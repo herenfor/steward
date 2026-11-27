@@ -26,13 +26,11 @@
 
 ### 第二部分：云就绪高密度存储、分代折叠与高阶协作形态
 
-- **Stage 5（🚧 规格已就绪）：Bonsai 增量快照、抗膨胀存储与云就绪无盘工作区**（详见 [Stage 5 规格](stage-5-bonsai-and-cloud-workspaces.md)）
-  1. *关键帧 + Bonsai 增量树与近时强校验*：每 32 步落关键帧、中间仅存路径增删改差集与 `context_file_changes` 因果索引，配合 `stat` 缓存与 1 秒近时强重算，消灭大仓库目录表膨胀与全盘重扫；
-  2. *抗膨胀与透明压缩去重*：默认启用 SQLite `WAL`，支持 `.stewardignore`、单文件 `2 MiB` 超限外部摘要防爆库，以及 `> 4 KiB` 大消息块 `zlib` 透明去重外置；
-  3. *云端 Scale-to-Zero 原语*：支持 `workspace=None` 零磁盘只读视图、按需稀疏物化 `materialize(..., paths=...)` 与中断脏盘一键无损回滚 `restore_workspace`。
-- **Stage 6：分代可证伪压缩、标准安全工具包与工作树协作原语**
-  1. *老年代零模型坍缩与带保质期锚点卡片（`Anchored Claim`）*：按哈希因果将已被 `VALID` 版本覆盖的中间试错读写折叠为单行变更账单；跨文件结论绑定源哈希与需求节点，变动自动标 `STALE`；
-  2. *标准安全工具与高阶协作*：内置哈希锁局部修改 `patch_file`、受限 `grep/glob`，以及基于无盘/稀疏工作树的 **受控盲审视图（Blind Reviewer）**、**投机赛马分支（Speculative Race）** 与 **时光机换模分叉（Time-Travel Fork）**。
+- **Stage 5（✅ 已完成）：Bonsai 增量快照、抗膨胀存储与云就绪无盘工作区**（见 [Stage 5 规格](stage-5-bonsai-and-cloud-workspaces.md)、[Stage 5 验收](stage-5-implementation.md)）
+  - 561 项离线测试通过；160 文件 × 40 步演进 `artifact_trees` JSON 缩减 **94.0%**、表页缩减 **92.9%**；原沙盒销毁后无盘视图审查 `12.9ms`、新沙盒稀疏检出 `2.7ms`。
+- **Stage 6（🚧 规格已就绪）：分代因果折叠、可证伪锚点卡片与工作树多代理原语**（详见 [Stage 6 规格](stage-6-folding-claims-and-teamwork.md)）
+  1. *老年代零模型折叠与带保质期锚点卡片（`Anchored Claim`）*：在 `VALID Attestation` 安全边界按哈希因果折叠中间失败命令与过期读取（保留 `assistant/tool` 配对与后续 `steady_step` 前缀缓存）；跨文件结论绑定源哈希与需求节点，变动自动标 `STALE`；
+  2. *标准安全工具与高阶协作*：内置经 `BatchRunner` 调度的哈希锁 `patch_file`、受限 `grep_files / glob_files`，以及 **图隔离无盘盲审（Blind Reviewer）**、**硬验证投机赛马（Speculative Race）** 与 **时光机负向分叉（Time-Travel Fork）**。
 
 ### 第三部分：工程化与跨语言路线（长期演进）
 
