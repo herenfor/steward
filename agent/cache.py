@@ -102,7 +102,7 @@ def provider_cache(requests, responses):
             "requests": rows}
 
 
-REGIMES = ("cold_init", "recompose_boot", "probe_enter", "probe_return", "steady_step", "legacy_unknown")
+REGIMES = ("cold_init", "recompose_boot", "probe_enter", "probe_return", "epoch_fold", "steady_step", "legacy_unknown")
 
 
 def regime_cache(requests, responses):

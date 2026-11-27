@@ -73,6 +73,8 @@ def apply(dialogue, plan_id, *, workspaces=None, trace=None, required_verifiers=
                                      (cursor, dialogue.thread_id, action["task"]))
                     phase = "READY"
                 else:
+                    from .teamwork import guard_blind_sources
+                    guard_blind_sources(store, source.base_id, refs)
                     messages = store.node(plan["intent_context_id"])["messages"] if action["action"] == "continue" else []
                     head = store._insert(messages, source.workspace, source.head_id, refs)
                     cursor, root = source.branch_id, source.base_id
@@ -98,6 +100,10 @@ def apply(dialogue, plan_id, *, workspaces=None, trace=None, required_verifiers=
             if any(requirements.values()):
                 result["required_verifiers"] = {name: list(names) for name, names in requirements.items()}
             store.db.execute("INSERT INTO dialogue_applications VALUES (?, ?)", (plan_id, json.dumps(result)))
+            from .capsule import freeze
+            for change in changes.values():
+                if change["action"] == "recompose":
+                    freeze(store, change["view_context_id"])
             store.db.execute("UPDATE dialogue_threads SET handled=? WHERE id=?", (plan["revision"], dialogue.thread_id))
     except BaseException:
         for target in reversed(created):
@@ -135,8 +141,6 @@ def _recompose(store, source, target, action, plan, refs, required_verifiers=())
             (source.head_id, root, source.branch_id, cursor, json.dumps(configuration), json.dumps(artifacts)))
         store.db.execute("INSERT INTO dialogue_recompositions VALUES (?, ?, ?, ?)",
                          (root, plan["id"], plan["intent_context_id"], action["task"]))
-        from .capsule import freeze
-        freeze(store, root)
         return root, cursor, head
     except BaseException:
         shutil.rmtree(target)

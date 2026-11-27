@@ -86,6 +86,11 @@ class ContextStore:
         from . import traps
         traps.initialize(self)
         message_blobs.initialize(self)
+        from . import claims, folding, teamwork
+        claims.initialize(self)
+        folding.initialize(self)
+        teamwork.initialize(self)
+        self.db.commit()
 
     def node(self, context_id: str) -> dict:
         row = self.db.execute("SELECT parent, messages, sources, workspace FROM context_nodes WHERE id=?",
@@ -143,6 +148,26 @@ class ContextStore:
             arguments = (head_id, path)
         keys = ("context_id", "path", "kind", "old_sha256", "new_sha256")
         return [dict(zip(keys, row)) for row in self.db.execute(query + " ORDER BY n.rowid DESC", arguments)]
+
+    def causal_ledger(self, base_id, head_id):
+        from .folding import causal_ledger
+        return causal_ledger(self, base_id, head_id)
+
+    def fold_epoch(self, context_id):
+        from .folding import fold_epoch
+        return fold_epoch(self, context_id)
+
+    def record_claim(self, context_id, claim, *, files=(), constraints=()):
+        from .claims import record
+        return record(self, context_id, claim, files=files, constraints=constraints)
+
+    def claim_status(self, claim_id, *, current_tree_id=None, branch_id=None):
+        from .claims import status
+        return status(self, claim_id, current_tree_id=current_tree_id, branch_id=branch_id)
+
+    def claims_for(self, context_id):
+        from .claims import for_context
+        return for_context(self, context_id)
 
     def workspace_dirty(self, branch_id):
         branch = self.branch(branch_id)

@@ -103,7 +103,9 @@ class Agent:
             from .workspace import WorkspaceTools
             from .views import find_view
             from .view_tools import ViewTools
-            registry = WorkspaceTools(self.tools, branch.workspace) if branch.workspace is not None else ToolRegistry()
+            from .snapshots import database_files
+            registry = (WorkspaceTools(self.tools, branch.workspace, protected_paths=database_files(store))
+                        if branch.workspace is not None else ToolRegistry())
             view = find_view(store, branch.branch_id)
             if view:
                 tools = ViewTools(registry, store, view, trace=self.trace)

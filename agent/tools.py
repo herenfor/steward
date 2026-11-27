@@ -6,19 +6,22 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from inspect import isawaitable
+from pathlib import Path
 from typing import Callable
 
-from agent_runtime.batch import CommandSpec
+from agent_runtime.batch import CommandSpec, TaskSpec
 
 
 @dataclass
 class Tool:
     name: str
     description: str
-    argv: Callable[[dict], list[str]]       # 模型给的参数 → 命令行
+    argv: Callable[[dict], list[str]] | None = None
     timeout: float = 30.0
     parameters: dict = field(default_factory=lambda: {"type": "object", "properties": {}})
     verifier: bool = False
+    workspace: Callable[[Path, dict, frozenset[Path]], object] | None = None
 
 
 class ToolRegistry:
@@ -43,7 +46,20 @@ class ToolRegistry:
         if name not in self._tools:
             raise KeyError(f"模型调用了没注册的工具：{name}")
         tool = self._tools[name]
+        if tool.workspace is not None:
+            raise ValueError(f"{name} requires a bound physical workspace")
         return CommandSpec(task_id, tool.argv(arguments), tool.timeout)
+
+    def build_in_workspace(self, name, arguments, task_id, workspace, protected_paths):
+        tool = getattr(self, "_tools", {}).get(name)
+        if tool is None or tool.workspace is None:
+            return self.build(name, arguments, task_id)
+
+        async def operation():
+            result = tool.workspace(workspace, arguments, protected_paths)
+            return await result if isawaitable(result) else result
+
+        return TaskSpec(task_id, operation, tool.timeout)
 
     def select(self, names):
         return SelectedTools(self, names)
@@ -75,3 +91,9 @@ class SelectedTools(ToolRegistry):
         if name not in self.selected:
             raise PermissionError(f"tool not selected in this context view: {name}")
         return self.registry.build(name, arguments, task_id)
+
+
+    def build_in_workspace(self, name, arguments, task_id, workspace, protected_paths):
+        if name not in self.selected:
+            raise PermissionError(f"tool not selected in this context view: {name}")
+        return self.registry.build_in_workspace(name, arguments, task_id, workspace, protected_paths)

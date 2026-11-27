@@ -15,7 +15,7 @@
 
 ## 二、全景分阶段路线图
 
-### 第一部分：核心微内核四步走（正在推进）
+### 第一部分：核心微内核四步走（全部完成）
 
 | 阶段 | 状态 | 核心交付 | 实验验收口径 |
 |---|---|---|---|
@@ -24,15 +24,15 @@
 | **Stage 3** | ✅ 已完成 | **调用栈探针子帧（`ProbeFrame`）、按行内核公证剪报与四阶段缓存观测** | 510 项测试通过；真实 DS 复测消除父帧重读（读取 12→**6 次**），弹栈后主干体积从 `28.7KB` 骤降至 **`8.5KB`**，二阶段窗口缩减 **58%**（`27.8KB`→`11.2KB`） |
 | **Stage 4** | ✅ 已完成 | **协议循环收拢、`trap_blocked` 软中断与安全边界反应堆**（见 [Stage 4 验收](stage-4-implementation.md)） | 548 项测试通过；真实 DS 双任务 48 次请求长跑 `steady_step` 缓存率 **91.4%**（每步仅 ~469 非缓存 token），跨任务重组零污染 |
 
-### 第二部分：云就绪高密度存储、分代折叠与高阶协作形态
+### 第二部分：云就绪高密度存储、分代折叠与高阶协作形态（全部完成）
 
 - **Stage 5（✅ 已完成）：Bonsai 增量快照、抗膨胀存储与云就绪无盘工作区**（见 [Stage 5 规格](stage-5-bonsai-and-cloud-workspaces.md)、[Stage 5 验收](stage-5-implementation.md)）
-  - 561 项离线测试通过；160 文件 × 40 步演进 `artifact_trees` JSON 缩减 **94.0%**、表页缩减 **92.9%**；原沙盒销毁后无盘视图审查 `12.9ms`、新沙盒稀疏检出 `2.7ms`。
-- **Stage 6（🚧 规格已就绪）：分代因果折叠、可证伪锚点卡片与工作树多代理原语**（详见 [Stage 6 规格](stage-6-folding-claims-and-teamwork.md)）
-  1. *老年代零模型折叠与带保质期锚点卡片（`Anchored Claim`）*：在 `VALID Attestation` 安全边界按哈希因果折叠中间失败命令与过期读取（保留 `assistant/tool` 配对与后续 `steady_step` 前缀缓存）；跨文件结论绑定源哈希与需求节点，变动自动标 `STALE`；
-  2. *标准安全工具与高阶协作*：内置经 `BatchRunner` 调度的哈希锁 `patch_file`、受限 `grep_files / glob_files`，以及 **图隔离无盘盲审（Blind Reviewer）**、**硬验证投机赛马（Speculative Race）** 与 **时光机负向分叉（Time-Travel Fork）**。
+  - 561 项离线测试通过；160 文件 × 40 步演进 `artifact_trees` JSON 缩减 **94.0%**、表页缩减 **92.9%**；原沙盒销毁后无盘视图审查 `12.9ms`、新沙盒稀疏检出 `2.7ms`；文件库默认开启 `WAL + busy_timeout`、`.stewardignore`、`> 2 MiB` 外部文件摘要与 `> 4 KiB` 消息块 `zlib` 去重。
+- **Stage 6（✅ 已完成）：分代因果折叠、可证伪锚点卡片与工作树多代理原语**（见 [Stage 6 规格](stage-6-folding-claims-and-teamwork.md)、[Stage 6 验收](stage-6-implementation.md)）
+  - 570 项离线测试通过；`fold_epoch` 老年代零模型确定性折叠使消息投影缩减 **75.2%** 并维持后续 `steady_step` `append_only`；`Anchored Claim` 在文件改动或任务级 `SUPERSEDES` 时自动标 `STALE`；内置句柄锁 `patch_file / grep_files / glob_files`，打通无盘图隔离 `Blind Reviewer`、硬验证 `Speculative Race` 与 `Time-Travel Fork`。
 
-### 第三部分：工程化与跨语言路线（长期演进）
+### 第三部分：产品化、云端多租户与跨语言演进（下一阶段方向）
 
-- **存储与并发深化**：启用 SQLite `WAL` 模式与 `busy_timeout` 支撑常驻 Bot 读写并发；超大二进制 blob 支持外部内容寻址目录分离。
-- **Rust 加速与单二进制分发**：依托纯 SQLite Schema + JSON `CommandSpec/ContextPacket` 边界，后期可按需用 Rust（`PyO3` 或独立宿主二进制）接管大仓库增量快照扫描、进程组/cgroup 沙箱与免 Python 环境 CLI 分发。
+- **真实长程基准与宿主应用层（CLI / Daemon / Bot 接入）**：基于 `BoundaryReactor` + 标准工具包封装开箱即用的本地/服务端宿主入口、可观测性面板与真实多仓库 benchmark。
+- **云端远端对象存储与外部沙盒后端**：将 `artifact_blobs` / `external` 大文件与对象存储（S3/R2）分层对接，把 `WorkspacePool + materialize` 对接云端轻量容器/微虚拟机实现秒级弹性拉起与 Scale-to-Zero。
+- **Rust 加速与单二进制分发**：依托纯 SQLite Schema + JSON `CommandSpec/ContextPacket` 边界，按需用 Rust（`PyO3` 或独立宿主二进制）接管超大仓库增量快照扫描、进程组/cgroup 沙箱与免 Python 环境单二进制分发。

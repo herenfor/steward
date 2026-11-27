@@ -35,5 +35,19 @@ def freeze(store, root):
             if tool not in latest:
                 latest[tool] = {"tool": tool, **store.attestation_status(key, tree), "tree_id": checked_tree}
         reference["handoff"]["predecessor_attestations"] = [latest[tool] for tool in sorted(latest)]
+    from .claims import evaluate, for_context
+    cards = for_context(store, root, include_root=False)
+    if cards:
+        anchored = []
+        for card in cards:
+            status = evaluate(store, card, current_tree_id=tree, branch_id=row[0])
+            if status["status"] == "VALID" and card["branch_id"] and card["branch_id"] != row[0]:
+                status = evaluate(store, card, current_tree_id=tree)
+            anchored.append({**card, **status})
+        reference["anchored_claims"] = anchored
+    from .teamwork import fork_origin
+    origin = fork_origin(store, root)
+    if origin is not None:
+        reference["time_travel"] = origin
     store.db.execute("UPDATE context_views SET capsule=? WHERE root=? AND capsule IS NULL", (encode(reference), root))
     return reference

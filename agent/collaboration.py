@@ -79,6 +79,18 @@ class ContextWorkbench:
                                   entries=entries, inputs=inputs, tools=tools, required_verifiers=required_verifiers,
                                   probe_enabled=probe_enabled, trap_enabled=trap_enabled)
 
+    def compose_blind_review(self, task, **options):
+        from .teamwork import compose_blind_review
+        return compose_blind_review(self.store, task, **options)
+
+    def time_travel_fork(self, historical_context_id, task, workspace, **options):
+        from .teamwork import time_travel_fork
+        return time_travel_fork(self.store, historical_context_id, task, workspace, **options)
+
+    async def speculative_race(self, base_id, task, workspaces, **options):
+        from .teamwork import speculative_race
+        return await speculative_race(self, base_id, task, workspaces, **options)
+
     async def implement(self, branch_ids: list[str]) -> None:
         if len(set(branch_ids)) != len(branch_ids):
             raise ValueError("duplicate branch IDs")

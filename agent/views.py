@@ -161,7 +161,7 @@ def compose(store, task, workspace=None, *, base_context=None, sources, entries,
         raise
 
 
-def _compose_locked(store, task, target, *, sources, entries, inputs, tools, required_verifiers=(), snapshot=True, probe_enabled=False, trap_enabled=False, base_context=None):
+def _compose_locked(store, task, target, *, sources, entries, inputs, tools, required_verifiers=(), snapshot=True, probe_enabled=False, trap_enabled=False, base_context=None, seed_tree=None):
     """Prepare a view inside the caller's transaction; remove a newly made directory on failure."""
     if any(isinstance(value, (str, bytes)) for value in (entries, inputs, tools)):
         raise ValueError("entries, inputs and tools must be sequences, not strings")
@@ -188,7 +188,9 @@ def _compose_locked(store, task, target, *, sources, entries, inputs, tools, req
             store.links(context_id)
         entry_ids = tuple(sources[name] for name in entries)
         baseline = base_context if base_context is not None else (entry_ids[0] if entry_ids else None)
-        if target is None and baseline is not None:
+        if seed_tree is not None:
+            tree = seed_tree
+        elif target is None and baseline is not None:
             tree = store.node_tree(baseline)
             if tree is None:
                 raise ValueError("diskless base_context has no immutable file snapshot")
@@ -215,6 +217,9 @@ def _compose_locked(store, task, target, *, sources, entries, inputs, tools, req
                     raise ValueError("view workspace must not overlap existing context workspaces")
             target.mkdir(parents=True)
             created = True
+            if seed_tree is not None:
+                from .snapshots import materialize
+                materialize(store, seed_tree, target)
         root = store._insert([], target, sources=entry_ids, snapshot=snapshot, inherited_tree=tree)
         cursor_id = store._bind(root, root, task, target)
         store.db.execute("INSERT INTO context_views(root, cursor, catalog, entries, inputs, tools, required_verifiers, probe_enabled, trap_enabled) "
@@ -267,6 +272,8 @@ def offer(store, context_id, sources):
         if cursor.state != "PENDING" and not (cursor.state == "RUNNING" and progress and progress["phase"] == "READY"):
             raise ContextNotReady("source offers require a safe step boundary")
         _validate(cursor.task, sources, (), (), ())
+        from .teamwork import guard_blind_sources
+        guard_blind_sources(store, view.context_id, sources.values())
         merged = dict(view.catalog)
         for name, source_id in sources.items():
             if name in merged and merged[name] != source_id:
@@ -371,7 +378,8 @@ class ViewContext(BranchContext):
             else:
                 parts.extend((message, {"kind": "trajectory", "context_id": context_id, "message_index": index})
                              for index, message in enumerate(messages))
-        return parts
+        from .folding import project
+        return project(self.store, self.branch_id, groups, parts, self.view.context_id)
 
     def request_parts(self):
         """Reuse selected originals before view identity; never reorder native tool exchanges."""

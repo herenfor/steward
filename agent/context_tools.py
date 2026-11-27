@@ -56,6 +56,8 @@ class ContextReader:
     def __init__(self, store, base_id, branches, *, trace=None, scope=None):
         self.store, self.allowed = store, set()
         self.trace, self.scope = trace, dict(scope or {})
+        from .teamwork import blind_baseline
+        self.blind_baseline = blind_baseline(store, base_id)
         self.workspaces = {b.branch_id: b.workspace for b in branches}
         self.workspace_contexts = {b.branch_id: b.head_id for b in branches}
         self.workspace_contexts["base"] = base_id
@@ -124,7 +126,10 @@ class ContextReader:
             elif name == "workspace_diff":
                 base_tree = snapshots.tree_for(self.store, self.workspace_contexts["base"])
                 if base_tree is not None and tree is not None:
-                    text = _snapshot_diff(self.store, base_tree, tree)
+                    if self.blind_baseline == context_id:
+                        text = _snapshot_diff(self.store, tree, base_tree)
+                    else:
+                        text = _snapshot_diff(self.store, base_tree, tree)
                 elif self.base is None or workspace is None:
                     raise ValueError("workspace diff requires immutable snapshots for diskless views")
                 else:

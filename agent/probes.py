@@ -223,6 +223,9 @@ def request_regime(store, cursor):
     frame = probe(store, cursor)
     if frame:
         return "probe_enter" if progress["next_step"] == 1 else "steady_step"
+    from .folding import pending_regime
+    if pending_regime(store, cursor, branch.head_id):
+        return "epoch_fold"
     # A resumed parent may have many previous steps; inspect its last actual frame result.
     head = branch.head_id
     while head != branch.base_id:

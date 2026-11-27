@@ -13,8 +13,9 @@ from .tools import ToolRegistry
 
 
 class WorkspaceTools(ToolRegistry):
-    def __init__(self, registry: ToolRegistry, workspace: Path) -> None:
+    def __init__(self, registry: ToolRegistry, workspace: Path, *, protected_paths=()) -> None:
         self.registry, self.workspace = registry, workspace.resolve(strict=True)
+        self.protected_paths = frozenset(protected_paths)
 
     def names(self) -> list[str]:
         return self.registry.names()
@@ -23,7 +24,7 @@ class WorkspaceTools(ToolRegistry):
         return self.registry.definitions()
 
     def build(self, name: str, arguments: dict, task_id: str):
-        spec = self.registry.build(name, arguments, task_id)
+        spec = self.registry.build_in_workspace(name, arguments, task_id, self.workspace, self.protected_paths)
         if isinstance(spec, TaskSpec):
             # Trusted coroutines manage their own paths; never change the process-wide cwd.
             return spec
