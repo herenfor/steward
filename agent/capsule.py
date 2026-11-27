@@ -2,7 +2,7 @@
 import json
 
 from .packet import encode
-from .snapshots import tree_for
+from .snapshots import entries_for, tree_for
 
 
 def initialize(store):
@@ -23,7 +23,7 @@ def freeze(store, root):
     reference = json.loads(ViewContext(store, store.view(root)).reference()["content"])
     reference.pop("read")
     tree = tree_for(store, root)
-    entries = json.loads(store.db.execute("SELECT entries FROM artifact_trees WHERE tree_id=?", (tree,)).fetchone()[0]) if tree else []
+    entries = entries_for(store, tree) if tree else []
     reference.update(workspace_tree_id=tree,
         workspace_files=[{key: item[key] for key in ("path", "size", "sha256")} for item in entries[:20]],
         workspace_file_total=len(entries), workspace_files_truncated=len(entries) > 20)

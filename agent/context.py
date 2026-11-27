@@ -8,6 +8,8 @@ import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
+from . import message_blobs, snapshots
+
 
 @dataclass(frozen=True)
 class Branch:
@@ -15,7 +17,7 @@ class Branch:
     base_id: str
     head_id: str
     task: str
-    workspace: Path
+    workspace: Path | None
     state: str
 
 
@@ -38,6 +40,9 @@ class ContextStore:
 
     def __init__(self, path: str | Path) -> None:
         self.db = sqlite3.connect(path)
+        self.db.execute("PRAGMA busy_timeout=5000")
+        if str(path) not in {":memory:", ""}:
+            self.db.execute("PRAGMA journal_mode=WAL")
         self.db.execute("PRAGMA foreign_keys=ON")
         self.db.executescript("""
             CREATE TABLE IF NOT EXISTS context_nodes (
@@ -72,7 +77,7 @@ class ContextStore:
         """)
         from .dialogue_store import initialize
         initialize(self)
-        from . import snapshots, attestation, capsule
+        from . import attestation, capsule
         snapshots.initialize(self)
         attestation.initialize(self)
         capsule.initialize(self)
@@ -80,36 +85,83 @@ class ContextStore:
         probes.initialize(self)
         from . import traps
         traps.initialize(self)
+        message_blobs.initialize(self)
 
     def node(self, context_id: str) -> dict:
         row = self.db.execute("SELECT parent, messages, sources, workspace FROM context_nodes WHERE id=?",
                               (context_id,)).fetchone()
         if row is None:
             raise KeyError(f"unknown context: {context_id}")
-        return {"id": context_id, "parent": row[0], "messages": json.loads(row[1]),
+        return {"id": context_id, "parent": row[0], "messages": message_blobs.hydrate(self, json.loads(row[1])),
                 "sources": json.loads(row[2]), "workspace": row[3]}
 
-    def _insert(self, messages: list[dict], workspace: Path, parent: str | None = None,
-                sources: tuple[str, ...] = (), *, snapshot=True) -> str:
+    def _insert(self, messages: list[dict], workspace: Path | None, parent: str | None = None,
+                sources: tuple[str, ...] = (), *, snapshot=True, inherited_tree=None) -> str:
         for source in sources:
             self.links(source)
         context_id = uuid.uuid4().hex
         self.db.execute("INSERT INTO context_nodes VALUES (?, ?, ?, ?, ?)", (
-            context_id, parent, json.dumps(messages, ensure_ascii=False, allow_nan=False),
-            json.dumps(sources), str(workspace.resolve())))
+            context_id, parent, json.dumps(message_blobs.externalize(self, messages), ensure_ascii=False, allow_nan=False),
+            json.dumps(sources), str(workspace.resolve()) if workspace is not None else ""))
         if snapshot:
-            tree = self.capture_tree(workspace)
-            self.db.execute("INSERT INTO context_node_trees VALUES (?, ?)", (context_id, tree))
+            parent_tree = snapshots.tree_for(self, parent)
+            if inherited_tree is not None:
+                tree = snapshots.checkpoint(self, inherited_tree) if parent is None else inherited_tree
+            else:
+                tree = self._snapshot(workspace, parent_tree)
+            snapshots.bind(self, context_id, tree, parent_tree)
         return context_id
 
+    def _snapshot(self, workspace, parent_tree):
+        if workspace is None:
+            return parent_tree or snapshots.save_tree(self, [])
+        return snapshots.capture(self, workspace, parent_tree=parent_tree)
+
     def capture_tree(self, workspace):
-        from .snapshots import capture
-        return capture(self, workspace)
+        return snapshots.capture(self, workspace)
 
     def node_tree(self, context_id):
-        from .snapshots import tree_for
         self.links(context_id)
-        return tree_for(self, context_id)
+        return snapshots.tree_for(self, context_id)
+
+    def tree_diff(self, base_tree_id, head_tree_id):
+        return snapshots.tree_diff(self, base_tree_id, head_tree_id)
+
+    def file_history(self, path, *, head_id=None):
+        path = snapshots.relative_path(path).as_posix()
+        query = """SELECT c.context, c.path, c.kind, c.old_sha256, c.new_sha256
+                   FROM context_file_changes c JOIN context_nodes n ON n.id=c.context WHERE c.path=?"""
+        arguments = (path,)
+        if head_id is not None:
+            self.links(head_id)
+            query = """WITH RECURSIVE lineage(id) AS (
+                VALUES (?) UNION
+                SELECT n.parent FROM context_nodes n JOIN lineage ON n.id=lineage.id WHERE n.parent IS NOT NULL
+                UNION
+                SELECT source.value FROM context_nodes n JOIN lineage ON n.id=lineage.id, json_each(n.sources) source
+            ) """ + query + " AND c.context IN (SELECT id FROM lineage)"
+            arguments = (head_id, path)
+        keys = ("context_id", "path", "kind", "old_sha256", "new_sha256")
+        return [dict(zip(keys, row)) for row in self.db.execute(query + " ORDER BY n.rowid DESC", arguments)]
+
+    def workspace_dirty(self, branch_id):
+        branch = self.branch(branch_id)
+        if branch.workspace is None:
+            return []
+        tree = self.node_tree(branch.head_id)
+        if tree is None:
+            raise ValueError("branch head has no immutable file snapshot")
+        current = snapshots.scan_entries(self, branch.workspace) if branch.workspace.exists() else []
+        return snapshots.diff_entries(snapshots.entries_for(self, tree), current)
+
+    def restore_workspace(self, branch_id):
+        branch = self.branch(branch_id)
+        if branch.workspace is None:
+            raise ValueError("branch has no physical workspace")
+        tree = self.node_tree(branch.head_id)
+        if tree is None:
+            raise ValueError("branch head has no immutable file snapshot")
+        return snapshots.materialize(self, tree, branch.workspace, clean=True)
 
     def attestation_status(self, attestation_id, current_tree_id):
         from .attestation import status
@@ -136,11 +188,11 @@ class ContextStore:
             if node["parent"]:
                 pending.append(node["parent"])
 
-    def compose(self, task, workspace, *, sources=None, entries=(), inputs=(), tools=(), required_verifiers=(), probe_enabled=False, trap_enabled=False):
+    def compose(self, task, workspace=None, *, base_context=None, sources=None, entries=(), inputs=(), tools=(), required_verifiers=(), probe_enabled=False, trap_enabled=False):
         from .views import compose
         return compose(self, task, workspace, sources={} if sources is None else sources,
                        entries=entries, inputs=inputs, tools=tools, required_verifiers=required_verifiers,
-                       probe_enabled=probe_enabled, trap_enabled=trap_enabled)
+                       probe_enabled=probe_enabled, trap_enabled=trap_enabled, base_context=base_context)
 
     def view(self, context_id):
         from .views import load_view
@@ -195,8 +247,9 @@ class ContextStore:
     def advance(self, context_id: str, messages: list[dict], *, workspace: str | Path | None = None) -> str:
         """把人工答复或新证据纳入下一版；文件基线需要调用者显式选择。"""
         node = self.node(context_id)
-        path = Path(workspace if workspace is not None else node["workspace"]).resolve(strict=True)
-        if not path.is_dir():
+        selected = workspace if workspace is not None else node["workspace"]
+        path = Path(selected).resolve(strict=True) if selected else None
+        if path is not None and not path.is_dir():
             raise ValueError("workspace must be a directory")
         with self.db:
             return self._insert(messages, path, context_id)
@@ -206,26 +259,30 @@ class ContextStore:
                               (branch_id,)).fetchone()
         if row is None:
             raise KeyError(f"unknown branch: {branch_id}")
-        return Branch(*row[:4], Path(row[4]), row[5])
+        return Branch(*row[:4], Path(row[4]) if row[4] else None, row[5])
 
     def _copy_workspace(self, base_id: str, task: str, workspace: str | Path) -> Path:
-        source = Path(self.node(base_id)["workspace"])
-        active = self.db.execute("SELECT state FROM context_branches WHERE workspace=?", (str(source),)).fetchone()
+        workspace_path = self.links(base_id)["workspace"]
+        source = Path(workspace_path) if workspace_path else None
+        active = self.db.execute("SELECT state FROM context_branches WHERE workspace=?", (workspace_path,)).fetchone() if source else None
         if active and active[0] in {"RUNNING", "UNKNOWN"}:
             raise ValueError("cannot fork a running or unknown workspace")
         target = Path(workspace).resolve()
-        if source == target or source in target.parents or target in source.parents:
+        if source is not None and (source == target or source in target.parents or target in source.parents):
             raise ValueError("branch workspace must be outside the baseline workspace")
         if not task.strip():
             raise ValueError("branch task must not be empty")
-        for (existing,) in self.db.execute("SELECT workspace FROM context_branches"):
+        for (existing,) in self.db.execute("SELECT workspace FROM context_branches WHERE workspace<>''"):
             path = Path(existing)
             if path == target or path in target.parents or target in path.parents:
                 raise ValueError("branch workspaces must not overlap")
         target.mkdir(parents=True)
         try:
-            shutil.copytree(source, target, ignore=shutil.ignore_patterns(
-                ".git", ".venv", "__pycache__", ".pytest_cache"), symlinks=True, dirs_exist_ok=True)
+            if source is None:
+                snapshots.materialize(self, self.node_tree(base_id), target)
+            else:
+                from .artifacts import copy_workspace
+                copy_workspace(source, target)
         except BaseException:
             shutil.rmtree(target)
             raise
@@ -246,7 +303,7 @@ class ContextStore:
         """One lightweight execution cursor, shared by branch, continuation and composition APIs."""
         cursor_id = uuid.uuid4().hex
         self.db.execute("INSERT INTO context_branches VALUES (?, ?, ?, ?, ?, 'PENDING')",
-                        (cursor_id, base_id, head_id, task, str(workspace)))
+                        (cursor_id, base_id, head_id, task, str(workspace) if workspace is not None else ""))
         return cursor_id
 
     def is_continuation(self, branch_id: str) -> bool:
@@ -349,7 +406,8 @@ class ContextStore:
                 messages = [*messages, {"role": "user", "content": "Use return_probe alone with conclusion and evidence to return to the parent."}]
                 done = False
             from .attestation import gate, record
-            tree = self.capture_tree(branch.workspace)
+            parent_tree = snapshots.tree_for(self, branch.head_id)
+            tree = self._snapshot(branch.workspace, parent_tree)
             rejected = gate(self, claim.branch_id, tree) if done and not is_probe else []
             if rejected:
                 messages = [*messages, {"role": "user", "content": json.dumps({
@@ -361,7 +419,7 @@ class ContextStore:
                     "content": json.dumps({"state": "WAITING", **{k: v for k, v in trap_action.items()
                         if k != "call_id"}}, ensure_ascii=False)}]
             head = self._insert(messages, branch.workspace, branch.head_id, snapshot=False)
-            self.db.execute("INSERT INTO context_node_trees VALUES (?, ?)", (head, tree))
+            snapshots.bind(self, head, tree, parent_tree)
             record(self, claim.branch_id, head, tree, attestations)
             state = ("RUNNING" if trap_action else "COMPLETE" if done or probe_action else
                      "INCOMPLETE" if claim.step >= claim.max_steps else "RUNNING")
@@ -385,7 +443,8 @@ class ContextStore:
         if progress and progress["phase"] == "PROBING":
             raise ContextNotReady("parent is parked at its probe anchor")
         with self.db:
-            head = self._insert(messages, branch.workspace, branch.head_id)
+            inherited = snapshots.tree_for(self, branch.head_id) if progress and progress["phase"] == "ACTIVE" else None
+            head = self._insert(messages, branch.workspace, branch.head_id, inherited_tree=inherited)
             self.db.execute("UPDATE context_branches SET head=? WHERE id=?", (head, branch_id))
         return head
 
@@ -395,10 +454,11 @@ class ContextStore:
         with self.db:
             if state != "UNKNOWN" and self.branch(branch_id).state == "RUNNING":
                 branch = self.branch(branch_id)
-                tree = self.capture_tree(branch.workspace)
-                if self.node_tree(branch.head_id) != tree:
+                parent_tree = snapshots.tree_for(self, branch.head_id)
+                tree = self._snapshot(branch.workspace, parent_tree)
+                if parent_tree != tree:
                     head = self._insert([], branch.workspace, branch.head_id, snapshot=False)
-                    self.db.execute("INSERT INTO context_node_trees VALUES (?, ?)", (head, tree))
+                    snapshots.bind(self, head, tree, parent_tree)
                     self.db.execute("UPDATE context_branches SET head=? WHERE id=?", (head, branch_id))
             changed = self.db.execute("UPDATE context_branches SET state=? WHERE id=? AND state='RUNNING'",
                                       (state, branch_id)).rowcount
@@ -418,7 +478,7 @@ class ContextStore:
         # 新的活跃历史只带决策；完整原始分支仍通过 sources 可达，不拼接全部历史。
         message = {"role": "assistant", "content": json.dumps(decision, ensure_ascii=False)}
         with self.db:
-            context_id = self._insert([message], Path(base["workspace"]), base_id, sources)
+            context_id = self._insert([message], Path(base["workspace"]) if base["workspace"] else None, base_id, sources)
             self.db.execute("INSERT INTO context_decisions VALUES (?, ?, ?)",
                              (base_id, json.dumps(sorted(sources)), context_id))
             return context_id

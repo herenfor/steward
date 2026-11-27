@@ -68,6 +68,9 @@ class ViewTools(ToolRegistry):
                                        (view.context_id,)).fetchone() is not None
         self.view_tools = [*(VIEW_TOOLS if has_handoff else VIEW_TOOLS[:-1]),
                            *(PROBE_TOOLS if view.probe_enabled else []), *([TRAP_TOOL] if view.trap_enabled else [])]
+        self.diskless = store.branch(view.execution_id).workspace is None
+        if self.diskless:
+            self.view_tools.append(deepcopy(DECISION_TOOLS[2]))
         self.probe_action, self.calls = None, []
         self.trap_action = None
 
@@ -155,6 +158,8 @@ class ViewTools(ToolRegistry):
                             "already_in_current_frame": True, "returned_chars": len(page["text"]),
                             "page_sha256": digest(page["text"])}
                 return page
+            if name == "workspace_diff" and self.diskless:
+                return self.reader().read(name, arguments, task_id=task_id)
             if name == "read_handoff" and any(d["function"]["name"] == name for d in self.view_tools):
                 if arguments.keys() - {"offset", "limit"}:
                     raise ValueError("unexpected handoff read arguments")

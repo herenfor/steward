@@ -46,7 +46,8 @@ class DialogueReader(ContextReader):
         super().__init__(dialogue.store, snapshot["intent_context_id"], branches, trace=trace, scope=scope)
         for context_id in dialogue.allowed(snapshot):
             self.allowed.add(context_id)
-            self.workspaces[context_id] = Path(dialogue.store.links(context_id)["workspace"])
+            workspace = dialogue.store.links(context_id)["workspace"]
+            self.workspaces[context_id] = Path(workspace) if workspace else None
         for task in snapshot["tasks"]:
             self.workspaces[task["name"]] = dialogue.store.branch(task["execution_id"]).workspace
             self.workspace_contexts[task["name"]] = task["head_context_id"]

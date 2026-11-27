@@ -8,6 +8,7 @@ from pathlib import Path
 
 from .artifacts import EXCLUDED, copy_verified
 from .context import ContextNotReady
+from .snapshots import bind, entries_for, materialize
 from .views import ContextSelection, FileSelection, _compose_locked, selection_data
 
 Selection = ContextSelection | FileSelection
@@ -133,9 +134,14 @@ def prepare_transfer(store, source, progress, target, task, sources, entries, in
                            required_verifiers=required_verifiers, snapshot=False, probe_enabled=probe_enabled,
                            trap_enabled=trap_enabled)
     try:
-        artifacts = copy_verified(source.workspace, target)
+        if source.workspace is None:
+            source_tree = store.node_tree(source.head_id)
+            materialize(store, source_tree, target)
+            artifacts = entries_for(store, source_tree)
+        else:
+            artifacts = copy_verified(source.workspace, target)
         tree = store.capture_tree(target)
-        store.db.execute("INSERT INTO context_node_trees VALUES (?, ?)", (root, tree))
+        bind(store, root, tree, None)
         cursor = store.view(root).execution_id
         head = store._insert([{"role": "user", "content": task}], target, root)
         store.db.execute("UPDATE context_branches SET state='RUNNING', head=? WHERE id=?", (head, cursor))

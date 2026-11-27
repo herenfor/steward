@@ -75,7 +75,10 @@ def validate_spawn(store, view, registry, arguments):
     remaining = progress["max_steps"] - progress["next_step"]
     if remaining < 2 or type(maximum) is not int or not 1 <= maximum <= remaining:
         raise ValueError("probe budget must fit remaining parent steps, with room for parent continuation")
-    return {"kind": "spawn", "goal": goal, "allowed_tools": sorted(READ_TOOLS | set(tools) | {"return_probe"}), "max_steps": maximum}
+    controls = {"return_probe"}
+    if store.branch(view.execution_id).workspace is None:
+        controls.add("workspace_diff")
+    return {"kind": "spawn", "goal": goal, "allowed_tools": sorted(READ_TOOLS | set(tools) | controls), "max_steps": maximum}
 
 
 def _message_text(node, index):

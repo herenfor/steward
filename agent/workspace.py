@@ -51,11 +51,14 @@ def workspace_diff(base: Path, branch: Path) -> str:
         left, right = before.get(name, b""), after.get(name, b"")
         if left == right and (name in before) == (name in after):
             continue
-        chunks.append(f"file: {name} ({'added' if name not in before else 'deleted' if name not in after else 'changed'})\n")
-        if b"\0" in left or b"\0" in right:
-            chunks.append("binary content differs\n")
-        else:
-            chunks.extend(difflib.unified_diff(left.decode(errors="replace").splitlines(True),
-                                              right.decode(errors="replace").splitlines(True),
-                                              fromfile=f"base/{name}", tofile=f"branch/{name}"))
+        kind = "added" if name not in before else "deleted" if name not in after else "changed"
+        chunks.append(file_diff(name, kind, left, right))
     return "".join(chunks)
+
+
+def file_diff(name, kind, left, right):
+    heading = f"file: {name} ({kind})\n"
+    if b"\0" in left or b"\0" in right:
+        return heading + "binary content differs\n"
+    return heading + "".join(difflib.unified_diff(left.decode(errors="replace").splitlines(True),
+        right.decode(errors="replace").splitlines(True), fromfile=f"base/{name}", tofile=f"branch/{name}"))

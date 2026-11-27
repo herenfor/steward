@@ -145,14 +145,15 @@ def _validate(task, sources, entries, inputs, tools):
         raise ValueError("context view tool names are reserved")
 
 
-def compose(store, task, workspace, *, sources, entries, inputs, tools, required_verifiers=(), probe_enabled=False, trap_enabled=False):
-    target, created = Path(workspace).resolve(), False
+def compose(store, task, workspace=None, *, base_context=None, sources, entries, inputs, tools, required_verifiers=(), probe_enabled=False, trap_enabled=False):
+    target = Path(workspace).resolve() if workspace is not None else None
+    created = False
     try:
         with store.db:
             root = _compose_locked(store, task, target, sources=sources, entries=entries,
                                    inputs=inputs, tools=tools, required_verifiers=required_verifiers,
-                                   probe_enabled=probe_enabled, trap_enabled=trap_enabled)
-            created = True
+                                   probe_enabled=probe_enabled, trap_enabled=trap_enabled, base_context=base_context)
+            created = target is not None
         return root
     except BaseException:
         if created:
@@ -160,7 +161,7 @@ def compose(store, task, workspace, *, sources, entries, inputs, tools, required
         raise
 
 
-def _compose_locked(store, task, target, *, sources, entries, inputs, tools, required_verifiers=(), snapshot=True, probe_enabled=False, trap_enabled=False):
+def _compose_locked(store, task, target, *, sources, entries, inputs, tools, required_verifiers=(), snapshot=True, probe_enabled=False, trap_enabled=False, base_context=None):
     """Prepare a view inside the caller's transaction; remove a newly made directory on failure."""
     if any(isinstance(value, (str, bytes)) for value in (entries, inputs, tools)):
         raise ValueError("entries, inputs and tools must be sequences, not strings")
@@ -176,12 +177,26 @@ def _compose_locked(store, task, target, *, sources, entries, inputs, tools, req
             or len(set(required_verifiers)) != len(required_verifiers) or not set(required_verifiers) <= set(tools)):
         raise ValueError("required_verifiers must be distinct names in the selected tools")
     _validate(task, sources, entries, inputs, tools)
+    if target is None and tools:
+        raise ValueError("diskless views may only use built-in context tools")
+    if target is not None and base_context is not None:
+        raise ValueError("base_context is only supported by diskless views")
     created = False
     try:
         store.db.execute("UPDATE context_views SET root=root WHERE 0")
         for context_id in sources.values():
             store.links(context_id)
-        selected = {node["id"] for node in store.walk([sources[name] for name in entries])}
+        entry_ids = tuple(sources[name] for name in entries)
+        baseline = base_context if base_context is not None else (entry_ids[0] if entry_ids else None)
+        if target is None and baseline is not None:
+            tree = store.node_tree(baseline)
+            if tree is None:
+                raise ValueError("diskless base_context has no immutable file snapshot")
+            if baseline not in entry_ids:
+                entry_ids += (baseline,)
+        else:
+            tree = None
+        selected = {node["id"] for node in store.walk(entry_ids)}
         if any(selection.context_id not in selected for selection in inputs):
             raise PermissionError("selected input outside initial entry scope")
         from .snapshots import read_file
@@ -191,13 +206,16 @@ def _compose_locked(store, task, target, *, sources, entries, inputs, tools, req
             elif selection.message_index is not None:
                 if selection.message_index >= len(store.node(selection.context_id)["messages"]):
                     raise ValueError("message_index is outside the selected node")
-        for (existing,) in store.db.execute("SELECT DISTINCT workspace FROM context_nodes UNION SELECT workspace FROM context_branches"):
-            path = Path(existing)
-            if target == path or target in path.parents or path in target.parents:
-                raise ValueError("view workspace must not overlap existing context workspaces")
-        target.mkdir(parents=True)
-        created = True
-        root = store._insert([], target, sources=tuple(sources[name] for name in entries), snapshot=snapshot)
+        if target is not None:
+            for (existing,) in store.db.execute(
+                    "SELECT workspace FROM context_nodes WHERE workspace<>'' "
+                    "UNION SELECT workspace FROM context_branches WHERE workspace<>''"):
+                path = Path(existing)
+                if target == path or target in path.parents or path in target.parents:
+                    raise ValueError("view workspace must not overlap existing context workspaces")
+            target.mkdir(parents=True)
+            created = True
+        root = store._insert([], target, sources=entry_ids, snapshot=snapshot, inherited_tree=tree)
         cursor_id = store._bind(root, root, task, target)
         store.db.execute("INSERT INTO context_views(root, cursor, catalog, entries, inputs, tools, required_verifiers, probe_enabled, trap_enabled) "
                          "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", (root, cursor_id,
@@ -231,7 +249,8 @@ def attach(store, context_id, source, *, during_step):
             raise PermissionError("source is not in this view's approved catalog")
         if source_id in {node["id"] for node in store.walk([cursor.head_id])}:
             return cursor.head_id
-        head = store._insert([], cursor.workspace, cursor.head_id, (source_id,))
+        tree = store.node_tree(cursor.head_id) if during_step else None
+        head = store._insert([], cursor.workspace, cursor.head_id, (source_id,), inherited_tree=tree)
         store.db.execute("UPDATE context_branches SET head=? WHERE id=?", (head, cursor.branch_id))
         return head
 

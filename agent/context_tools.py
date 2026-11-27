@@ -11,7 +11,8 @@ from agent_runtime.task_state import TaskState
 from .model import ModelResponseError, _reject_constant
 from .packet import digest, encode
 from .tools import ToolRegistry
-from .workspace import workspace_diff
+from .workspace import file_diff, workspace_diff
+from . import snapshots
 
 
 def _definition(name: str, properties: dict, required: list[str]) -> dict:
@@ -33,6 +34,24 @@ DECISION_TOOLS = [
 ]
 
 
+def _snapshot_diff(store, base, head):
+    if base == head:
+        return ""
+    left = {entry["path"]: entry for entry in snapshots.entries_for(store, base)} if base else {}
+    right = {entry["path"]: entry for entry in snapshots.entries_for(store, head)} if head else {}
+    chunks = []
+    for change in snapshots.tree_diff(store, base, head):
+        path, kind = change["path"], change["kind"]
+        kind = "changed" if kind == "modified" else kind
+        before, after = left.get(path), right.get(path)
+        if any(entry and entry.get("external") for entry in (before, after)):
+            chunks.append(f"file: {path} ({kind})\nexternal snapshot content is unavailable\n")
+        else:
+            chunks.append(file_diff(path, kind, snapshots.blob(store, before) if before else b"",
+                snapshots.blob(store, after) if after else b""))
+    return "".join(chunks)
+
+
 class ContextReader:
     def __init__(self, store, base_id, branches, *, trace=None, scope=None):
         self.store, self.allowed = store, set()
@@ -43,11 +62,12 @@ class ContextReader:
         if len(branches) == 1:
             self.workspace_contexts["current"] = branches[0].head_id
             self.workspaces["current"] = branches[0].workspace
-        self.workspaces["base"] = Path(store.links(base_id)["workspace"])
+        workspace = store.links(base_id)["workspace"]
+        self.workspaces["base"] = Path(workspace) if workspace else None
         self.base = self.workspaces["base"]
         for node in store.walk([base_id, *(b.head_id for b in branches)]):
             self.allowed.add(node["id"])
-            self.workspaces[node["id"]] = Path(node["workspace"])
+            self.workspaces[node["id"]] = Path(node["workspace"]) if node["workspace"] else None
 
     def read(self, name: str, arguments: dict, *, task_id=None) -> dict:
         allowed_keys = {"offset", "limit", "context_id", "message_index"} if name == "read_context" else {
@@ -84,12 +104,16 @@ class ContextReader:
             selectors = [arguments[key] for key in ("branch_id", "context_id") if key in arguments]
             if len(selectors) != 1:
                 raise ValueError("provide exactly one context_id or branch_id workspace reference")
-            workspace = self.workspaces[selectors[0]]
+            reference = selectors[0]
+            workspace = self.workspaces[reference]
+            context_id = self.workspace_contexts.get(reference, reference)
+            tree = snapshots.tree_for(self.store, context_id)
             if name == "read_file":
-                from .snapshots import read_file, tree_for
-                if "context_id" in arguments and tree_for(self.store, arguments["context_id"]) is not None:
-                    payload, captured = read_file(self.store, arguments["context_id"], arguments["path"])
+                if tree is not None and ("context_id" in arguments or workspace is None):
+                    payload, captured = snapshots.read_file(self.store, context_id, arguments["path"])
                     metadata.update(captured)
+                elif workspace is None:
+                    raise ValueError("workspace has no immutable file snapshot")
                 else:
                     path = (workspace / arguments["path"]).resolve(strict=True)
                     if not path.is_relative_to(workspace):
@@ -98,7 +122,13 @@ class ContextReader:
                 text = payload.decode("utf-8")
                 metadata["sha256"] = hashlib.sha256(payload).hexdigest()
             elif name == "workspace_diff":
-                text = workspace_diff(self.base, workspace)
+                base_tree = snapshots.tree_for(self.store, self.workspace_contexts["base"])
+                if base_tree is not None and tree is not None:
+                    text = _snapshot_diff(self.store, base_tree, tree)
+                elif self.base is None or workspace is None:
+                    raise ValueError("workspace diff requires immutable snapshots for diskless views")
+                else:
+                    text = workspace_diff(self.base, workspace)
             else:
                 raise KeyError(name)
         end = offset + limit

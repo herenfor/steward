@@ -67,10 +67,11 @@ class ContextWorkbench:
         """Prepare a separate workspace, then advance the decision with the same step entry point."""
         return self.store.continue_from(decision_id, task, workspace)
 
-    def compose(self, task, workspace, *, sources=None, entries=(), inputs=(), tools=(), required_verifiers=(), probe_enabled=False, trap_enabled=False):
+    def compose(self, task, workspace=None, *, base_context=None, sources=None, entries=(), inputs=(), tools=(), required_verifiers=(), probe_enabled=False, trap_enabled=False):
         """Compose an executable view without requiring a branch or a convergence decision."""
         return self.store.compose(task, workspace, sources=sources, entries=entries, inputs=inputs, tools=tools,
-                                  required_verifiers=required_verifiers, probe_enabled=probe_enabled, trap_enabled=trap_enabled)
+                                  required_verifiers=required_verifiers, probe_enabled=probe_enabled, trap_enabled=trap_enabled,
+                                  base_context=base_context)
 
     def handoff(self, context_id, workspace, *, state, sources=None, entries=(), inputs=(), tools=(), required_verifiers=None, probe_enabled=False, trap_enabled=None):
         """Transfer the same task at a safe boundary, with explicit evidence and capabilities."""

@@ -94,14 +94,16 @@ class Agent:
         from .step import advance
         if self.job:
             raise ValueError("context branches and single-run Job cannot share checkpoints")
+        branch = store.branch_at(context_id)
+        if branch.workspace is None and tools is not None:
+            raise ValueError("diskless views cannot override their built-in tools")
         if tools is None:
             from .context_tools import ContextReader, ContextTools
             from .integration import IntegrationTools
             from .workspace import WorkspaceTools
             from .views import find_view
             from .view_tools import ViewTools
-            branch = store.branch_at(context_id)
-            registry = WorkspaceTools(self.tools, branch.workspace)
+            registry = WorkspaceTools(self.tools, branch.workspace) if branch.workspace is not None else ToolRegistry()
             view = find_view(store, branch.branch_id)
             if view:
                 tools = ViewTools(registry, store, view, trace=self.trace)
