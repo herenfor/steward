@@ -11,7 +11,6 @@ from .context_tools import ContextReader, DECISION_TOOLS, _definition
 from .dialogue_protocol import SUBMIT_PLAN, feedback, parse
 from .dialogue_store import Dialogue, StaleIntent
 from .model import ModelResponseError
-from .observation import complete
 from .packet import ContextPacket, digest, encode
 from .trace import Trace
 
@@ -86,46 +85,43 @@ async def propose(dialogue: Dialogue, model, runner, *, trace=None, max_steps=8,
             origins.append({"kind": "dialogue", "context_id": entry["context_id"], "message_index": index})
     messages.append({"role": "user", "content": json.dumps({"execution_snapshot": snapshot}, ensure_ascii=False)})
     origins.append({"kind": "execution_snapshot", "revision": snapshot["revision"]})
-    if hasattr(model, "with_tools"):
-        model = model.with_tools(TOOLS)
-    rejected = 0
+    from .protocol_turn import drive, validate_submission
     invocation = uuid.uuid4().hex
-    for step in range(1, max_steps + 1):
-        reply = None
-        try:
-            extra = [{"kind": "dialogue_tool_exchange", "invocation": invocation, "index": index}
-                     for index in range(len(origins), len(messages))]
-            packet = ContextPacket.from_messages(messages, TOOLS,
-                origins=[*origins, *extra], state={"mode": "dialogue", **scope, "step": step})
-            reply = await complete(model, packet, trace, **scope, step=step)
-            trace.record("dialogue_model", **scope, step=step, text=reply.text,
-                         tool_calls=[{"name": call.name, "arguments": call.arguments} for call in reply.tool_calls])
-            if reply.tool_calls and not any(call.name == "submit_plan" for call in reply.tool_calls):
-                from .decision import validate_calls
-                validate_calls(reply)
-                await reader.fill(messages, reply, runner, f"dialogue-{invocation}-{step}")
-                continue
-            async def validate():
-                return parse(reply, snapshot, reader.allowed)
-            task_id = f"dialogue-{invocation}-{step}-submit"
-            trace.record("tool_request", **scope, step=step, task_id=task_id, name="submit_plan",
-                         call_id=reply.tool_calls[0].call_id if reply.tool_calls else None, prior_failures=None)
-            report = await runner.run([TaskSpec(task_id, validate, 5)])
-            record = report.records[0]
-            trace.record("tool_outcome", **scope, step=step, task_id=task_id, state=record.state.value)
-            if record.state.value != "SUCCEEDED":
-                if isinstance(record.error, ModelResponseError):
-                    raise record.error
-                raise RuntimeError("coordination validation did not complete") from record.error
-            data = record.result
-        except ModelResponseError as error:
-            rejected += 1
-            observation = feedback(messages, reply, error)
-            trace.record("dialogue_protocol_error", **scope, step=step, feedback=observation)
-            if rejected > max_repairs:
-                raise ModelResponseError("coordination repair budget exhausted") from error
-            continue
-        plan = dialogue.save(snapshot, data)
-        trace.record("dialogue_proposed", **scope, plan_id=plan["id"], context_id=plan["context_id"])
-        return plan
-    raise ModelResponseError("coordination step budget exhausted without a submitted plan")
+
+    def packet(step, rejected):
+        extra = [{"kind": "dialogue_tool_exchange", "invocation": invocation, "index": index}
+                 for index in range(len(origins), len(messages))]
+        return ContextPacket.from_messages(messages, TOOLS,
+            origins=[*origins, *extra], state={"mode": "dialogue", **scope, "step": step})
+
+    def observed(reply, step):
+        trace.record("dialogue_model", **scope, step=step, text=reply.text,
+            tool_calls=[{"name": call.name, "arguments": call.arguments} for call in reply.tool_calls])
+
+    async def submission(reply, step):
+        async def validate():
+            return parse(reply, snapshot, reader.allowed)
+        task_id = f"dialogue-{invocation}-{step}-submit"
+        return await validate_submission(runner, task_id, validate,
+            requested=lambda: trace.record("tool_request", **scope, step=step, task_id=task_id,
+                name="submit_plan", call_id=reply.tool_calls[0].call_id if reply.tool_calls else None,
+                prior_failures=None),
+            observed=lambda record: trace.record("tool_outcome", **scope, step=step,
+                task_id=task_id, state=record.state.value),
+            unexpected=lambda record: "coordination validation did not complete")
+
+    def rejected(reply, error, step, count, retryable):
+        observation = feedback(messages, reply, error)
+        trace.record("dialogue_protocol_error", **scope, step=step, feedback=observation)
+
+    data = await drive(model=model, runner=runner, trace=trace, messages=messages,
+        tools=TOOLS, reader=reader, max_steps=max_steps, max_repairs=max_repairs,
+        submit_name="submit_plan", packet=packet, scope=lambda step: {**scope, "step": step},
+        namespace=lambda step: f"dialogue-{invocation}-{step}", observed=observed,
+        submit=submission, rejected=rejected,
+        repair_exhausted=lambda error: ModelResponseError("coordination repair budget exhausted"),
+        steps_exhausted=lambda: ModelResponseError("coordination step budget exhausted without a submitted plan"),
+        mixed_error="submit_plan must be called alone", validate_submit_envelope=False)
+    plan = dialogue.save(snapshot, data)
+    trace.record("dialogue_proposed", **scope, plan_id=plan["id"], context_id=plan["context_id"])
+    return plan

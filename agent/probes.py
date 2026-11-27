@@ -125,7 +125,13 @@ def validate_return(store, cursor, arguments):
     conclusion, evidence = arguments["conclusion"], arguments["evidence"]
     if not isinstance(conclusion, str) or not conclusion.strip() or len(conclusion) > 1000:
         raise ValueError("probe conclusion must contain 1..1000 characters")
-    if not isinstance(evidence, list) or not evidence:
+    return {"kind": "return", "conclusion": conclusion,
+            "evidence": validate_evidence(store, cursor, evidence)}
+
+
+def validate_evidence(store, cursor, evidence, *, required=True):
+    """Resolve attached immutable originals for probe returns and parent blockers."""
+    if not isinstance(evidence, list) or (required and not evidence):
         raise ValueError("probe requires at least one original evidence reference")
     allowed = {node["id"] for node in store.walk([store.branch(cursor).head_id])}
     normalized = []
@@ -151,7 +157,7 @@ def validate_return(store, cursor, arguments):
         if keys & slice_keys:
             entry.update(_extract_slice(full_text, item))
         normalized.append(entry)
-    return {"kind": "return", "conclusion": conclusion, "evidence": normalized}
+    return normalized
 
 
 def push(store, claim, action, failures):

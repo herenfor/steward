@@ -80,6 +80,14 @@ def apply(dialogue, plan_id, *, workspaces=None, trace=None, required_verifiers=
                     store.db.execute("UPDATE context_branches SET head=? WHERE id=?", (head, cursor))
                     store.db.execute("UPDATE context_execution SET phase=? WHERE branch=?", (phase, cursor))
                 store.db.execute("DELETE FROM dialogue_waits WHERE cursor=?", (source.branch_id,))
+                if action["action"] in {"continue", "recompose"}:
+                    store.db.execute("DELETE FROM context_blockers WHERE cursor=?", (source.branch_id,))
+                    progress = store.execution(cursor)
+                    if progress["next_step"] > progress["max_steps"]:
+                        # A trap on the last available turn cannot replenish its budget.
+                        store.db.execute("UPDATE context_branches SET state='INCOMPLETE' WHERE id=?", (cursor,))
+                        store.db.execute("UPDATE context_execution SET phase='DONE' WHERE branch=?", (cursor,))
+                        phase = "DONE"
                 if phase == "WAITING":
                     store.db.execute("INSERT INTO dialogue_waits VALUES (?, ?, ?, ?)",
                                      (cursor, dialogue.thread_id, plan["intent_context_id"], plan_id))
@@ -103,6 +111,9 @@ def apply(dialogue, plan_id, *, workspaces=None, trace=None, required_verifiers=
 
 
 def _recompose(store, source, target, action, plan, refs, required_verifiers=()):
+    from .views import find_view
+    source_view = find_view(store, source.branch_id)
+    probe_enabled = source_view.probe_enabled if source_view else False
     ids = tuple(dict.fromkeys([source.head_id, *refs]))
     sources = {f"source{index}": context for index, context in enumerate(ids)}
     inputs = tuple(ContextSelection(context) for context in dict.fromkeys(
@@ -114,8 +125,11 @@ def _recompose(store, source, target, action, plan, refs, required_verifiers=())
                      "tools": action["tools"], "workspace": str(target)}
     if required_verifiers:
         configuration["required_verifiers"] = list(required_verifiers)
+    if probe_enabled:
+        configuration["probe_enabled"] = True
     root, cursor, head, artifacts = prepare_transfer(store, source, store.execution(source.branch_id), target,
-        action["assignment"], sources, tuple(sources), inputs, action["tools"], required_verifiers)
+        action["assignment"], sources, tuple(sources), inputs, action["tools"], required_verifiers,
+        probe_enabled=probe_enabled)
     try:
         store.db.execute("INSERT INTO context_handoffs VALUES (?, ?, ?, ?, ?, ?)",
             (source.head_id, root, source.branch_id, cursor, json.dumps(configuration), json.dumps(artifacts)))

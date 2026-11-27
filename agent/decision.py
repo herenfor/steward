@@ -3,8 +3,6 @@ from __future__ import annotations
 
 import json
 
-from agent_runtime.batch import TaskSpec
-from agent_runtime.task_state import TaskState
 
 from .context_tools import DECISION_TOOLS, _definition
 from .loop import assistant_message
@@ -91,19 +89,20 @@ async def submit(reply, runner, namespace: str, *, unknown: bool, trace=None, sc
     async def validate():
         return validate_decision(call.arguments, unknown=unknown)
     task_id = f"{namespace}-{call.call_id}"
-    if trace is not None:
-        trace.record("tool_request", **(scope or {}), task_id=task_id, call_id=call.call_id,
-                     name=call.name, arguments_sha256=digest(encode(call.arguments)), prior_failures=None)
-    report = await runner.run([TaskSpec(task_id, validate, 5)])
-    record = report.records[0]
-    if trace is not None:
-        trace.record("tool_outcome", **(scope or {}), task_id=task_id, state=record.state.value,
-                     cleanup=record.cleanup.value if record.cleanup else None)
-    if record.state == TaskState.SUCCEEDED:
-        return record.result
-    if isinstance(record.error, ModelResponseError):
-        raise record.error
-    raise RuntimeError(f"decision validation task ended unexpectedly: {record.state.value}") from record.error
+    from .protocol_turn import validate_submission
+
+    def requested():
+        if trace is not None:
+            trace.record("tool_request", **(scope or {}), task_id=task_id, call_id=call.call_id,
+                name=call.name, arguments_sha256=digest(encode(call.arguments)), prior_failures=None)
+
+    def observed(record):
+        if trace is not None:
+            trace.record("tool_outcome", **(scope or {}), task_id=task_id, state=record.state.value,
+                cleanup=record.cleanup.value if record.cleanup else None)
+
+    return await validate_submission(runner, task_id, validate, requested=requested, observed=observed,
+        unexpected=lambda record: f"decision validation task ended unexpectedly: {record.state.value}")
 
 
 def feedback(messages: list[dict], reply, error: ModelResponseError, *, retryable: bool) -> dict:

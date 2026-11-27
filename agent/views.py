@@ -86,17 +86,19 @@ class ContextView:
     required_verifiers: tuple[str, ...] = ()
     capsule: str | None = None
     probe_enabled: bool = False
+    trap_enabled: bool = False
 
 
 def _definition(row):
     return ContextView(row[0], row[1], json.loads(row[2]), tuple(json.loads(row[3])),
                        tuple(selection_from_data(selection) for selection in json.loads(row[4])),
                        tuple(json.loads(row[5])), tuple(json.loads(row[6])) if len(row) > 6 else (),
-                       row[7] if len(row) > 7 else None, bool(row[8]) if len(row) > 8 else False)
+                       row[7] if len(row) > 7 else None, bool(row[8]) if len(row) > 8 else False,
+                       bool(row[9]) if len(row) > 9 else False)
 
 
 def find_view(store, cursor_id):
-    row = store.db.execute("SELECT root, cursor, catalog, entries, inputs, tools, required_verifiers, capsule, probe_enabled "
+    row = store.db.execute("SELECT root, cursor, catalog, entries, inputs, tools, required_verifiers, capsule, probe_enabled, trap_enabled "
                            "FROM context_views WHERE cursor=?", (cursor_id,)).fetchone()
     if not row:
         from .probes import probe
@@ -139,17 +141,17 @@ def _validate(task, sources, entries, inputs, tools):
         raise ValueError("inputs must contain context or file selection references")
     if any(not isinstance(name, str) or not name for name in tools) or len(set(tools)) != len(tools):
         raise ValueError("tools must contain distinct names")
-    if set(tools) & {"read_context", "read_file", "list_sources", "attach_context", "read_handoff", "spawn_probe", "return_probe"}:
+    if set(tools) & {"read_context", "read_file", "list_sources", "attach_context", "read_handoff", "spawn_probe", "return_probe", "trap_blocked"}:
         raise ValueError("context view tool names are reserved")
 
 
-def compose(store, task, workspace, *, sources, entries, inputs, tools, required_verifiers=(), probe_enabled=False):
+def compose(store, task, workspace, *, sources, entries, inputs, tools, required_verifiers=(), probe_enabled=False, trap_enabled=False):
     target, created = Path(workspace).resolve(), False
     try:
         with store.db:
             root = _compose_locked(store, task, target, sources=sources, entries=entries,
                                    inputs=inputs, tools=tools, required_verifiers=required_verifiers,
-                                   probe_enabled=probe_enabled)
+                                   probe_enabled=probe_enabled, trap_enabled=trap_enabled)
             created = True
         return root
     except BaseException:
@@ -158,13 +160,15 @@ def compose(store, task, workspace, *, sources, entries, inputs, tools, required
         raise
 
 
-def _compose_locked(store, task, target, *, sources, entries, inputs, tools, required_verifiers=(), snapshot=True, probe_enabled=False):
+def _compose_locked(store, task, target, *, sources, entries, inputs, tools, required_verifiers=(), snapshot=True, probe_enabled=False, trap_enabled=False):
     """Prepare a view inside the caller's transaction; remove a newly made directory on failure."""
     if any(isinstance(value, (str, bytes)) for value in (entries, inputs, tools)):
         raise ValueError("entries, inputs and tools must be sequences, not strings")
     entries, inputs, tools = tuple(entries), tuple(inputs), tuple(tools)
     if type(probe_enabled) is not bool:
         raise ValueError("probe_enabled must be a bool")
+    if type(trap_enabled) is not bool:
+        raise ValueError("trap_enabled must be a bool")
     if isinstance(required_verifiers, (str, bytes)):
         raise ValueError("required_verifiers must be distinct names in the selected tools")
     required_verifiers = tuple(required_verifiers)
@@ -195,10 +199,10 @@ def _compose_locked(store, task, target, *, sources, entries, inputs, tools, req
         created = True
         root = store._insert([], target, sources=tuple(sources[name] for name in entries), snapshot=snapshot)
         cursor_id = store._bind(root, root, task, target)
-        store.db.execute("INSERT INTO context_views(root, cursor, catalog, entries, inputs, tools, required_verifiers, probe_enabled) "
-                         "VALUES (?, ?, ?, ?, ?, ?, ?, ?)", (root, cursor_id,
+        store.db.execute("INSERT INTO context_views(root, cursor, catalog, entries, inputs, tools, required_verifiers, probe_enabled, trap_enabled) "
+                         "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", (root, cursor_id,
             json.dumps(sources, ensure_ascii=False), json.dumps(entries),
-            json.dumps([selection_data(selection) for selection in inputs]), json.dumps(tools), json.dumps(required_verifiers), int(probe_enabled)))
+            json.dumps([selection_data(selection) for selection in inputs]), json.dumps(tools), json.dumps(required_verifiers), int(probe_enabled), int(trap_enabled)))
         if snapshot:
             from .capsule import freeze
             freeze(store, root)

@@ -148,6 +148,8 @@ class Dialogue:
             tasks.append({"name": name, "execution_id": cursor, "head_context_id": branch.head_id,
                 "task": branch.task, "state": branch.state, "execution": self.store.execution(cursor),
                 "allowed_tools": json.loads(tools), "waiting": {"intent_context_id": wait[0], "plan_id": wait[1]} if wait else None})
+            from .traps import blocked
+            tasks[-1]["blocked"] = blocked(self.store, cursor)
             from .views import find_view
             view = find_view(self.store, cursor)
             if view and view.required_verifiers:

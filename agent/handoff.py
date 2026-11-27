@@ -62,7 +62,7 @@ def _validate_state(store, state, head):
                 raise ValueError("continuation reference must select existing evidence")
 
 
-def transfer(store, context_id, workspace, *, state, sources, entries, inputs, tools, required_verifiers=None, probe_enabled=False):
+def transfer(store, context_id, workspace, *, state, sources, entries, inputs, tools, required_verifiers=None, probe_enabled=False, trap_enabled=None):
     if not isinstance(state, ContinuationState):
         raise ValueError("state must be ContinuationState")
     if any(isinstance(value, (str, bytes)) for value in (entries, inputs, tools)):
@@ -79,11 +79,19 @@ def transfer(store, context_id, workspace, *, state, sources, entries, inputs, t
         view = find_view(store, store.branch_at(context_id).branch_id)
         required_verifiers = view.required_verifiers if view else ()
     required_verifiers = tuple(required_verifiers)
+    if trap_enabled is None:
+        from .views import find_view
+        original = store.db.execute("SELECT source_cursor FROM context_handoffs WHERE source=?", (context_id,)).fetchone()
+        view = find_view(store, original[0] if original else store.branch_at(context_id).branch_id)
+        trap_enabled = view.trap_enabled if view else False
+    if type(trap_enabled) is not bool:
+        raise ValueError("trap_enabled must be a bool")
     target, created = Path(workspace).resolve(), False
     configuration = json.dumps({"state": asdict(state), "workspace": str(target), "sources": sources,
         "entries": entries, "inputs": [selection_data(ref) for ref in inputs], "tools": tools,
         **({"required_verifiers": required_verifiers} if required_verifiers else {}),
-        **({"probe_enabled": True} if probe_enabled else {})}, sort_keys=True)
+        **({"probe_enabled": True} if probe_enabled else {}),
+        **({"trap_enabled": True} if trap_enabled else {})}, sort_keys=True)
     try:
         with store.db:
             store.db.execute("UPDATE context_branches SET state=state WHERE head=?", (context_id,))
@@ -102,7 +110,7 @@ def transfer(store, context_id, workspace, *, state, sources, entries, inputs, t
             _validate_state(store, state, context_id)
             root, cursor, head, artifacts = prepare_transfer(
                 store, source, progress, target, source.task, sources, entries, inputs, tools, required_verifiers,
-                probe_enabled=probe_enabled)
+                probe_enabled=probe_enabled, trap_enabled=trap_enabled)
             created = True
             store.db.execute("INSERT INTO context_handoffs VALUES (?, ?, ?, ?, ?, ?)",
                 (context_id, root, source.branch_id, cursor, configuration, json.dumps(artifacts)))
@@ -115,10 +123,15 @@ def transfer(store, context_id, workspace, *, state, sources, entries, inputs, t
         raise
 
 
-def prepare_transfer(store, source, progress, target, task, sources, entries, inputs, tools, required_verifiers=(), *, probe_enabled=False):
+def prepare_transfer(store, source, progress, target, task, sources, entries, inputs, tools, required_verifiers=(), *, probe_enabled=False, trap_enabled=None):
     """Prepare inside the caller's transaction; caller owns rollback cleanup after success."""
+    if trap_enabled is None:
+        from .views import find_view
+        view = find_view(store, source.branch_id)
+        trap_enabled = view.trap_enabled if view else False
     root = _compose_locked(store, task, target, sources=sources, entries=entries, inputs=inputs, tools=tools,
-                           required_verifiers=required_verifiers, snapshot=False, probe_enabled=probe_enabled)
+                           required_verifiers=required_verifiers, snapshot=False, probe_enabled=probe_enabled,
+                           trap_enabled=trap_enabled)
     try:
         artifacts = copy_verified(source.workspace, target)
         tree = store.capture_tree(target)

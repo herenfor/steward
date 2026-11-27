@@ -67,7 +67,8 @@ async def advance(executor, store, context_id, registry) -> ContextStepResult:
         else:
             messages = [assistant]
         branch = store.complete_step(claim, messages, claim.failures, done=not reply.tool_calls, attestations=receipts,
-                                     probe_action=getattr(registry, "probe_action", None))
+                                     probe_action=getattr(registry, "probe_action", None),
+                                     trap_action=getattr(registry, "trap_action", None))
     except BaseException:
         # A caught failure and a process crash are both unsafe to replay automatically.
         if (store.branch(claim.branch_id).state == "RUNNING"

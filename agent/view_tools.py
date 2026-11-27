@@ -47,6 +47,17 @@ PROBE_TOOLS = [
 PROBE_TOOLS[0]["function"]["description"] = "Call ALONE to investigate sources in a temporary read-only frame. Use tools=[] for the default read tools; only optional extra parent verifier tools go in tools. No nested probes."
 PROBE_TOOLS[1]["function"]["description"] = "Call ALONE inside a probe to return a conclusion of at most 1000 characters plus original message/file references; pass start_line..end_line (1-based, <=600 chars) or offset/limit to attach a kernel-verified verbatim excerpt. Not available in parent."
 
+TRAP_TOOL = _definition("trap_blocked", {
+    "question": {"type": "string", "minLength": 1, "maxLength": 1000},
+    "options": {"type": "array", "maxItems": 5, "uniqueItems": True,
+                "items": {"type": "string", "minLength": 1}},
+    "evidence": {**deepcopy(PROBE_TOOLS[1]["function"]["parameters"]["properties"]["evidence"]), "minItems": 0},
+}, ["question"])
+TRAP_TOOL["function"]["description"] = (
+    "Call ALONE in the parent frame to ask the user about a missing prerequisite or ambiguous requirement. "
+    "Suspends this task until the user replies. Optional evidence uses immutable message/file references "
+    "with kernel-verified excerpts. Inside a probe return_probe first.")
+
 
 class ViewTools(ToolRegistry):
     def __init__(self, registry, store, view, *, trace=None):
@@ -55,8 +66,10 @@ class ViewTools(ToolRegistry):
         self.trace = trace
         has_handoff = store.db.execute("SELECT 1 FROM context_handoffs WHERE target=?",
                                        (view.context_id,)).fetchone() is not None
-        self.view_tools = [*(VIEW_TOOLS if has_handoff else VIEW_TOOLS[:-1]), *(PROBE_TOOLS if view.probe_enabled else [])]
+        self.view_tools = [*(VIEW_TOOLS if has_handoff else VIEW_TOOLS[:-1]),
+                           *(PROBE_TOOLS if view.probe_enabled else []), *([TRAP_TOOL] if view.trap_enabled else [])]
         self.probe_action, self.calls = None, []
+        self.trap_action = None
 
     def prepare_calls(self, calls):
         self.calls = calls
@@ -107,12 +120,19 @@ class ViewTools(ToolRegistry):
     def build(self, name, arguments, task_id):
         from . import probes
         frame = probes.probe(self.store, self.view.execution_id)
-        mixed = len(self.calls) != 1 and any(call.name in {"spawn_probe", "return_probe"} for call in self.calls)
+        mixed = len(self.calls) != 1 and any(call.name in {"spawn_probe", "return_probe", "trap_blocked"} for call in self.calls)
         denied = frame and name not in json.loads(frame["allowed_tools"])
         if mixed or denied:
             async def rejected():
                 raise PermissionError("probe controls must run alone; tool not authorized in this frame" if mixed else f"tool not authorized in probe: {name}")
             return TaskSpec(task_id, rejected, 5)
+        if name == "trap_blocked" and self.view.trap_enabled:
+            async def trap():
+                from .traps import validate
+                action = validate(self.store, self.view.execution_id, arguments)
+                self.trap_action = {**action, "call_id": self.calls[0].call_id}
+                return {"validated": name}
+            return TaskSpec(task_id, trap, 5)
         if self.view.probe_enabled and name in {"spawn_probe", "return_probe"}:
             async def control():
                 action = (probes.validate_spawn(self.store, self.view, self.registry, arguments) if name == "spawn_probe"

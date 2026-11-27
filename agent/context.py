@@ -78,6 +78,8 @@ class ContextStore:
         capsule.initialize(self)
         from . import probes
         probes.initialize(self)
+        from . import traps
+        traps.initialize(self)
 
     def node(self, context_id: str) -> dict:
         row = self.db.execute("SELECT parent, messages, sources, workspace FROM context_nodes WHERE id=?",
@@ -134,21 +136,21 @@ class ContextStore:
             if node["parent"]:
                 pending.append(node["parent"])
 
-    def compose(self, task, workspace, *, sources=None, entries=(), inputs=(), tools=(), required_verifiers=(), probe_enabled=False):
+    def compose(self, task, workspace, *, sources=None, entries=(), inputs=(), tools=(), required_verifiers=(), probe_enabled=False, trap_enabled=False):
         from .views import compose
         return compose(self, task, workspace, sources={} if sources is None else sources,
                        entries=entries, inputs=inputs, tools=tools, required_verifiers=required_verifiers,
-                       probe_enabled=probe_enabled)
+                       probe_enabled=probe_enabled, trap_enabled=trap_enabled)
 
     def view(self, context_id):
         from .views import load_view
         return load_view(self, context_id)
 
-    def handoff(self, context_id, workspace, *, state, sources=None, entries=(), inputs=(), tools=(), required_verifiers=None, probe_enabled=False):
+    def handoff(self, context_id, workspace, *, state, sources=None, entries=(), inputs=(), tools=(), required_verifiers=None, probe_enabled=False, trap_enabled=None):
         from .handoff import transfer
         return transfer(self, context_id, workspace, state=state, sources=sources,
                         entries=entries, inputs=inputs, tools=tools, required_verifiers=required_verifiers,
-                        probe_enabled=probe_enabled)
+                        probe_enabled=probe_enabled, trap_enabled=trap_enabled)
 
     def active_head(self, context_id):
         from .probes import active_head
@@ -331,7 +333,7 @@ class ContextStore:
                 raise ContextNotReady("cannot release a step after its context or execution phase changed")
 
     def complete_step(self, claim: StepClaim, messages: list[dict], failures: dict,
-                      *, done: bool, attestations=(), probe_action=None) -> Branch:
+                      *, done: bool, attestations=(), probe_action=None, trap_action=None) -> Branch:
         with self.db:
             branch = self.branch(claim.branch_id)
             progress = self.execution(claim.branch_id)
@@ -353,10 +355,16 @@ class ContextStore:
                 messages = [*messages, {"role": "user", "content": json.dumps({
                     "type": "verification_gate_rejected", "missing_or_stale": rejected}, ensure_ascii=False)}]
                 done = False
+            if trap_action:
+                # Replace the validation acknowledgement with the committed suspension.
+                messages = [{"role": "tool", "tool_call_id": trap_action["call_id"],
+                    "content": json.dumps({"state": "WAITING", **{k: v for k, v in trap_action.items()
+                        if k != "call_id"}}, ensure_ascii=False)}]
             head = self._insert(messages, branch.workspace, branch.head_id, snapshot=False)
             self.db.execute("INSERT INTO context_node_trees VALUES (?, ?)", (head, tree))
             record(self, claim.branch_id, head, tree, attestations)
-            state = "COMPLETE" if done or probe_action else "INCOMPLETE" if claim.step >= claim.max_steps else "RUNNING"
+            state = ("RUNNING" if trap_action else "COMPLETE" if done or probe_action else
+                     "INCOMPLETE" if claim.step >= claim.max_steps else "RUNNING")
             self.db.execute("UPDATE context_branches SET head=?, state=? WHERE id=?",
                             (head, state, claim.branch_id))
             self.db.execute("UPDATE context_execution SET next_step=?, phase=?, failures=? WHERE branch=?",
@@ -364,6 +372,9 @@ class ContextStore:
                              json.dumps(failures), claim.branch_id))
             if is_probe and state in {"COMPLETE", "INCOMPLETE"}:
                 probes.pop(self, claim.branch_id, probe_action)
+            if trap_action:
+                from .traps import suspend
+                suspend(self, claim, head, trap_action)
         return self.branch(claim.branch_id)
 
     def append(self, branch_id: str, messages: list[dict]) -> str:

@@ -9,10 +9,9 @@ from dataclasses import dataclass
 from .context import ContextStore
 from .context_tools import ContextReader, DECISION_TOOLS
 from .decision import (CONVERGENCE_TOOLS, DecisionRepairLimitExceeded, feedback,
-                       parse_decision, submit, validate_calls)
+                       parse_decision, submit)
 from .loop import Agent
 from .model import Model, ModelResponseError
-from .observation import complete
 from .packet import ContextPacket
 from .step import ContextStepResult
 
@@ -68,16 +67,16 @@ class ContextWorkbench:
         """Prepare a separate workspace, then advance the decision with the same step entry point."""
         return self.store.continue_from(decision_id, task, workspace)
 
-    def compose(self, task, workspace, *, sources=None, entries=(), inputs=(), tools=(), required_verifiers=(), probe_enabled=False):
+    def compose(self, task, workspace, *, sources=None, entries=(), inputs=(), tools=(), required_verifiers=(), probe_enabled=False, trap_enabled=False):
         """Compose an executable view without requiring a branch or a convergence decision."""
         return self.store.compose(task, workspace, sources=sources, entries=entries, inputs=inputs, tools=tools,
-                                  required_verifiers=required_verifiers, probe_enabled=probe_enabled)
+                                  required_verifiers=required_verifiers, probe_enabled=probe_enabled, trap_enabled=trap_enabled)
 
-    def handoff(self, context_id, workspace, *, state, sources=None, entries=(), inputs=(), tools=(), required_verifiers=None, probe_enabled=False):
+    def handoff(self, context_id, workspace, *, state, sources=None, entries=(), inputs=(), tools=(), required_verifiers=None, probe_enabled=False, trap_enabled=None):
         """Transfer the same task at a safe boundary, with explicit evidence and capabilities."""
         return self.store.handoff(context_id, workspace, state=state, sources=sources,
                                   entries=entries, inputs=inputs, tools=tools, required_verifiers=required_verifiers,
-                                  probe_enabled=probe_enabled)
+                                  probe_enabled=probe_enabled, trap_enabled=trap_enabled)
 
     async def implement(self, branch_ids: list[str]) -> None:
         if len(set(branch_ids)) != len(branch_ids):
@@ -126,54 +125,45 @@ class ContextWorkbench:
                      "state": b.state, "workspace": str(b.workspace)} for b in branches]
         messages.append({"role": "user", "content": json.dumps({"base_id": base_id, "branches": manifest})})
         arbiter = model if model is not None else self.executor.model
-        if hasattr(arbiter, "with_tools"):
-            arbiter = arbiter.with_tools(CONVERGENCE_TOOLS)
-        rejected = 0
+        from .protocol_turn import drive
         unknown = any(b.state == "UNKNOWN" for b in branches)
-        for step in range(max_steps):
-            reply = None
-            try:
-                packet = ContextPacket.from_messages(messages, CONVERGENCE_TOOLS,
-                    state={"mode": "decision", "decision_id": decision_id, "base_id": base_id,
-                           "step": step + 1, "rejected": rejected},
-                    origins=[{"kind": "decision", "decision_id": decision_id, "message_index": index}
-                             for index in range(len(messages))])
-                reply = await complete(arbiter, packet, self.executor.trace,
-                                       decision_id=decision_id, step=step + 1)
-                self.executor.trace.record("context_decision_model", decision_id=decision_id,
-                                           base_id=base_id, step=step + 1, text=reply.text,
-                                           tool_calls=[c.name for c in reply.tool_calls],
-                                           tool_call_details=[{"id": c.call_id, "name": c.name,
-                                               "arguments": json.dumps(c.arguments, ensure_ascii=False,
-                                                                       default=repr)} for c in reply.tool_calls])
-                namespace = f"decision-{decision_id}-{step}"
-                if not reply.tool_calls:
-                    data = parse_decision(reply.text, unknown=unknown)
-                else:
-                    validate_calls(reply)
-                    if any(c.name == "submit_decision" for c in reply.tool_calls):
-                        if len(reply.tool_calls) != 1:
-                            raise ModelResponseError("submit_decision must be called alone; mixed batch rejected")
-                        data = await submit(reply, self.executor.runner, namespace, unknown=unknown,
-                            trace=self.executor.trace, scope={"decision_id": decision_id, "step": step + 1})
-                    else:
-                        await reader.fill(messages, reply, self.executor.runner, namespace)
-                        continue
-            except ModelResponseError as error:
-                rejected += 1
-                can_repair = rejected <= max_repairs and step + 1 < max_steps
-                observation = feedback(messages, reply, error, retryable=can_repair)
-                self.executor.trace.record("context_decision_error", decision_id=decision_id,
-                                           base_id=base_id, step=step + 1, rejected=rejected,
-                                           max_repairs=max_repairs, feedback=observation)
-                if rejected > max_repairs:
-                    raise DecisionRepairLimitExceeded(
-                        f"decision repair limit ({max_repairs}) exhausted: {error}") from error
-                continue
-            # Commit only a validated decision. Storage/runtime errors are never model corrections.
-            context_id = self.store.converge(base_id, sources, data)
-            self.executor.trace.record("context_decision", base_id=base_id, context_id=context_id, **data)
-            return Decision(**data, context_id=context_id)
-        raise RuntimeError("convergence exhausted its decision budget without a decision")
 
+        def packet(step, rejected):
+            return ContextPacket.from_messages(messages, CONVERGENCE_TOOLS,
+                state={"mode": "decision", "decision_id": decision_id, "base_id": base_id,
+                       "step": step, "rejected": rejected},
+                origins=[{"kind": "decision", "decision_id": decision_id, "message_index": index}
+                         for index in range(len(messages))])
+
+        def observed(reply, step):
+            self.executor.trace.record("context_decision_model", decision_id=decision_id,
+                base_id=base_id, step=step, text=reply.text, tool_calls=[c.name for c in reply.tool_calls],
+                tool_call_details=[{"id": c.call_id, "name": c.name,
+                    "arguments": json.dumps(c.arguments, ensure_ascii=False, default=repr)} for c in reply.tool_calls])
+
+        async def submission(reply, step):
+            if not reply.tool_calls:
+                return parse_decision(reply.text, unknown=unknown)
+            return await submit(reply, self.executor.runner, f"decision-{decision_id}-{step - 1}",
+                unknown=unknown, trace=self.executor.trace, scope={"decision_id": decision_id, "step": step})
+
+        def rejected(reply, error, step, count, retryable):
+            observation = feedback(messages, reply, error, retryable=retryable)
+            self.executor.trace.record("context_decision_error", decision_id=decision_id,
+                base_id=base_id, step=step, rejected=count, max_repairs=max_repairs, feedback=observation)
+
+        data = await drive(model=arbiter, runner=self.executor.runner, trace=self.executor.trace,
+            messages=messages, tools=CONVERGENCE_TOOLS, reader=reader, max_steps=max_steps,
+            max_repairs=max_repairs, submit_name="submit_decision", packet=packet,
+            scope=lambda step: {"decision_id": decision_id, "step": step},
+            namespace=lambda step: f"decision-{decision_id}-{step - 1}", observed=observed,
+            submit=submission, rejected=rejected,
+            repair_exhausted=lambda error: DecisionRepairLimitExceeded(
+                f"decision repair limit ({max_repairs}) exhausted: {error}"),
+            steps_exhausted=lambda: RuntimeError("convergence exhausted its decision budget without a decision"),
+            mixed_error="submit_decision must be called alone; mixed batch rejected")
+        # Persistence is outside the repair loop: never repair storage/runtime errors.
+        context_id = self.store.converge(base_id, sources, data)
+        self.executor.trace.record("context_decision", base_id=base_id, context_id=context_id, **data)
+        return Decision(**data, context_id=context_id)
 
