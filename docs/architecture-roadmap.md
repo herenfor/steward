@@ -22,17 +22,17 @@
 | **Stage 1** | ✅ 已完成 | SQLite 内容寻址文件快照；`FileSelection` / 单消息选区；`SUPERSEDES` 边、`Attestation` 与硬完成门禁 | 461 项离线测试通过；根除历史文件穿越与未验假完成 |
 | **Stage 2** | ✅ 已完成 | 任务级 `SUPERSEDES` 隔离；确定性热交接胶囊 `stable_prefix_v2` | 478 项测试通过；真实 DS 四阶段发票题从历史 20 步降至 **10 步**、0 失败读取 |
 | **Stage 3** | ✅ 已完成 | **调用栈探针子帧（`ProbeFrame`）、按行内核公证剪报与四阶段缓存观测** | 510 项测试通过；真实 DS 复测消除父帧重读（读取 12→**6 次**），弹栈后主干体积从 `28.7KB` 骤降至 **`8.5KB`**，二阶段窗口缩减 **58%**（`27.8KB`→`11.2KB`） |
-| **Stage 4** | 🚧 规格已就绪 | **协议循环收拢、`trap_blocked` 软中断与安全边界反应堆**（详见 [Stage 4 规格](stage-4-reactor-and-unification.md)） | 25~45+ 步含中途需求插话变更与探针排错的长任务基准（考核长序列 `steady_step` 缓存表现与多任务隔离） |
+| **Stage 4** | ✅ 已完成 | **协议循环收拢、`trap_blocked` 软中断与安全边界反应堆**（见 [Stage 4 验收](stage-4-implementation.md)） | 548 项测试通过；真实 DS 双任务 48 次请求长跑 `steady_step` 缓存率 **91.4%**（每步仅 ~469 非缓存 token），跨任务重组零污染 |
 
-### 第二部分：非常规压缩与高阶协作形态（后续规划）
+### 第二部分：云就绪高密度存储、分代折叠与高阶协作形态
 
-- **Stage 5：分代可证伪压缩（Generational & Verifiable Folding）**
-  1. *新生代*：靠 Stage 3 `ProbeFrame` 即用即撕；
-  2. *老年代零模型坍缩*：满周期水位线时，按哈希因果把“已被最终 `VALID` 版本覆盖的中间试错读写”确定性折叠为单行变更账单，零 LLM 消耗、原节点随时可反查；
-  3. *带保质期的锚点卡片（`Anchored Claim`）*：跨文件结论强制绑定源 `FileSelection / ContextSelection` 哈希与需求节点，源文件或需求一变由内核自动标为 `STALE` 过期。
-- **Stage 6：标准安全工具包与前沿协作原语**
-  - 内置哈希锁局部修改 `patch_file`、受限目录检索 `grep/glob`；
-  - 开箱即用的 **受控盲审视图（Blind Reviewer）**、**投机赛马分支（Speculative Race）** 与 **任意历史节点时光机换模分叉（Time-Travel Fork）**。
+- **Stage 5（🚧 规格已就绪）：Bonsai 增量快照、抗膨胀存储与云就绪无盘工作区**（详见 [Stage 5 规格](stage-5-bonsai-and-cloud-workspaces.md)）
+  1. *关键帧 + Bonsai 增量树与近时强校验*：每 32 步落关键帧、中间仅存路径增删改差集与 `context_file_changes` 因果索引，配合 `stat` 缓存与 1 秒近时强重算，消灭大仓库目录表膨胀与全盘重扫；
+  2. *抗膨胀与透明压缩去重*：默认启用 SQLite `WAL`，支持 `.stewardignore`、单文件 `2 MiB` 超限外部摘要防爆库，以及 `> 4 KiB` 大消息块 `zlib` 透明去重外置；
+  3. *云端 Scale-to-Zero 原语*：支持 `workspace=None` 零磁盘只读视图、按需稀疏物化 `materialize(..., paths=...)` 与中断脏盘一键无损回滚 `restore_workspace`。
+- **Stage 6：分代可证伪压缩、标准安全工具包与工作树协作原语**
+  1. *老年代零模型坍缩与带保质期锚点卡片（`Anchored Claim`）*：按哈希因果将已被 `VALID` 版本覆盖的中间试错读写折叠为单行变更账单；跨文件结论绑定源哈希与需求节点，变动自动标 `STALE`；
+  2. *标准安全工具与高阶协作*：内置哈希锁局部修改 `patch_file`、受限 `grep/glob`，以及基于无盘/稀疏工作树的 **受控盲审视图（Blind Reviewer）**、**投机赛马分支（Speculative Race）** 与 **时光机换模分叉（Time-Travel Fork）**。
 
 ### 第三部分：工程化与跨语言路线（长期演进）
 
