@@ -35,6 +35,7 @@ PYTHONPATH=. .venv/bin/python examples/demo.py  # 用 FakeModel 跑一遍循环�
 | `tests/` | 执行层验收测试 + agent 循环的端到端测试 |
 | `tools/mutate.py` | 变异测试：改坏一处代码，看测试能不能抓住 |
 | `docs/runtime.md` | 执行层的语义：三个字段、状态机、清理流程、已知局限 |
+| [docs/handoff.md](docs/handoff.md) | 交接：现状、目录、下一步清单（接手先读） |
 
 ## 已知边界
 
