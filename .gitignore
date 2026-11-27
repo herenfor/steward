@@ -1,0 +1,14 @@
+# Python
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/
+
+# 运行产物
+*.db
+*.db-wal
+*.db-shm
+/traces/
+
+# 本机设置
+.claude/

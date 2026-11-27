@@ -1,0 +1,5 @@
+# 开发和测试用依赖。安装方法（本机 venv 没有 pip，用系统 pip 装进去）：
+#   python3 -m venv --without-pip .venv
+#   python3 -m pip --python .venv/bin/python install -r requirements-dev.txt
+pytest==9.1.1
+pytest-timeout==2.4.0
