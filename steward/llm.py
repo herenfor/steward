@@ -1,0 +1,534 @@
+"""Native SSE streaming client with stall detection and cache telemetry.
+
+The request always asks for ``stream: true`` and
+``stream_options: {"include_usage": true}``.  Text and fragmented tool calls
+are reassembled by index.  ``reasoning_content`` is replayed only for the
+active user turn (assistant tool-call messages after the last user message),
+so DeepSeek thinking + tool-call turns keep their plan without breaking the
+append-only prefix.  A watchdog measures content *and* reasoning activity,
+so a long thinking phase and empty keepalive comments are handled correctly.
+Transient transport/stall failures are retried a bounded number of times.
+
+Every request is recorded underwater with prompt/cached/uncached/completion
+tokens, elapsed time, and the append-only prefix ratio against the previous
+request on the same branch.
+"""
+from __future__ import annotations
+
+import asyncio
+import http.client
+import json
+import time
+from dataclasses import dataclass, field
+from typing import Any
+from urllib.error import HTTPError, URLError
+from urllib.request import Request, urlopen
+
+
+def _reject_constant(value: str) -> None:
+    raise ValueError(f"non-finite JSON constant: {value}")
+
+
+VALID_REASONING_EFFORTS = frozenset({"minimal", "low", "medium", "high", "xhigh", "max"})
+_UNSET = object()
+
+
+def _validate_effort(effort: str | None) -> str | None:
+    if effort is not None and effort not in VALID_REASONING_EFFORTS:
+        raise ValueError(f"invalid reasoning_effort: {effort!r}")
+    return effort
+
+
+def _integer(value: Any) -> int:
+    return value if type(value) is int and value >= 0 else 0
+
+
+class ModelTransportError(RuntimeError):
+    """A request failed before a complete reply was assembled."""
+
+    def __init__(self, message: str, *, retryable: bool = True) -> None:
+        super().__init__(message)
+        self.retryable = retryable
+
+
+class ModelHTTPError(ModelTransportError):
+    def __init__(self, message: str, *, status: int, retryable: bool) -> None:
+        super().__init__(message, retryable=retryable)
+        self.status = status
+
+
+class ModelResponseError(ValueError):
+    """The provider returned an incomplete or invalid response."""
+
+
+@dataclass
+class Usage:
+    prompt_tokens: int = 0
+    cached_tokens: int = 0
+    uncached_tokens: int = 0
+    completion_tokens: int = 0
+    total_tokens: int = 0
+
+    @classmethod
+    def from_payload(cls, payload: Any) -> "Usage":
+        if not isinstance(payload, dict):
+            return cls()
+        prompt = _integer(payload.get("prompt_tokens"))
+        completion = _integer(payload.get("completion_tokens"))
+        details = payload.get("prompt_tokens_details")
+        cached = 0
+        if isinstance(details, dict):
+            cached = _integer(details.get("cached_tokens"))
+        if not cached:
+            cached = _integer(payload.get("prompt_cache_hit_tokens"))
+        cached = min(cached, prompt)
+        total = _integer(payload.get("total_tokens")) or prompt + completion
+        return cls(prompt, cached, max(0, prompt - cached), completion, total)
+
+
+@dataclass
+class ToolCall:
+    call_id: str
+    name: str
+    arguments: dict
+
+
+@dataclass
+class ModelReply:
+    text: str = ""
+    tool_calls: list[ToolCall] = field(default_factory=list)
+    usage: Usage = field(default_factory=Usage)
+    finish_reason: str | None = None
+    reasoning: str = ""
+
+
+@dataclass
+class RequestRecord:
+    branch_id: str | None
+    prompt_tokens: int
+    cached_tokens: int
+    uncached_tokens: int
+    completion_tokens: int
+    elapsed_ms: float
+    attempts: int
+    append_only: bool | None = None
+    prefix_ratio: float | None = None
+    finish_reason: str | None = None
+    text_chars: int = 0
+    tool_calls: int = 0
+    reasoning_chars: int = 0
+    reasoning_effort: str | None = None
+
+
+class Telemetry:
+    """In-memory request ledger; one entry per successful model request."""
+
+    def __init__(self) -> None:
+        self.records: list[RequestRecord] = []
+        self._last: dict[str, list[dict]] = {}
+
+    def observe(self, branch_id: str | None, messages: list[dict], record: RequestRecord) -> None:
+        key = branch_id or ""
+        previous = self._last.get(key)
+        if previous is None:
+            record.append_only = None
+            record.prefix_ratio = None
+        else:
+            common = 0
+            for left, right in zip(previous, messages):
+                if left == right:
+                    common += 1
+                else:
+                    break
+            record.append_only = common == len(previous)
+            record.prefix_ratio = (common / len(previous)) if previous else 1.0
+        self.records.append(record)
+        self._last[key] = list(messages)
+
+    def summary(self) -> dict:
+        prompt = sum(record.prompt_tokens for record in self.records)
+        cached = sum(record.cached_tokens for record in self.records)
+        completion = sum(record.completion_tokens for record in self.records)
+        compared = [record for record in self.records if record.append_only is not None]
+        append_only = sum(1 for record in compared if record.append_only)
+        return {
+            "requests": len(self.records),
+            "prompt_tokens": prompt,
+            "cached_tokens": cached,
+            "uncached_tokens": sum(record.uncached_tokens for record in self.records),
+            "completion_tokens": completion,
+            "total_tokens": prompt + completion,
+            "elapsed_ms": round(sum(record.elapsed_ms for record in self.records), 3),
+            "cache_hit_rate": round(cached / prompt, 4) if prompt else 0.0,
+            "append_only_checks": len(compared),
+            "append_only_requests": append_only,
+            "append_only_rate": round(append_only / len(compared), 4) if compared else None,
+            "avg_prefix_ratio": (
+                round(sum(record.prefix_ratio or 0.0 for record in compared) / len(compared), 4)
+                if compared else None
+            ),
+            "tool_calls": sum(record.tool_calls for record in self.records),
+            "reasoning_chars": sum(record.reasoning_chars for record in self.records),
+        }
+
+
+def _clean_messages(messages: list[dict]) -> list[dict]:
+    """Keep reasoning_content only for the active user turn.
+
+    DeepSeek thinking + tool-call turns need the assistant's reasoning_content
+    replayed while the same user turn is still in flight.  Historical turns
+    (before the last user message, including fold receipts) are stripped so
+    the append-only prefix stays stable and old reasoning does not leak.
+    """
+    if not isinstance(messages, list):
+        raise ValueError("messages must be a list")
+    last_user_idx = -1
+    for index, message in enumerate(messages):
+        if isinstance(message, dict) and message.get("role") == "user":
+            last_user_idx = index
+    cleaned: list[dict] = []
+    for index, message in enumerate(messages):
+        if not isinstance(message, dict):
+            raise ValueError("each message must be a JSON object")
+        item = {key: value for key, value in message.items() if key != "reasoning"}
+        reasoning = message.get("reasoning_content")
+        active_tool_call = (
+            last_user_idx >= 0
+            and index > last_user_idx
+            and message.get("role") == "assistant"
+            and bool(message.get("tool_calls"))
+            and isinstance(reasoning, str)
+        )
+        if active_tool_call:
+            item["reasoning_content"] = reasoning
+        else:
+            item.pop("reasoning_content", None)
+        if "tool_calls" in item:
+            calls = []
+            for call in item.get("tool_calls") or []:
+                if not isinstance(call, dict):
+                    continue
+                function = call.get("function") or {}
+                arguments = function.get("arguments")
+                if isinstance(arguments, dict):
+                    arguments = json.dumps(arguments, ensure_ascii=False)
+                calls.append({
+                    "id": call.get("id"),
+                    "type": call.get("type", "function"),
+                    "function": {"name": function.get("name"), "arguments": arguments},
+                })
+            item["tool_calls"] = calls
+        cleaned.append(item)
+    return cleaned
+
+
+class OpenAIStreamClient:
+    """Minimal OpenAI-compatible streaming client built on the standard library."""
+
+    def __init__(self, base_url: str, model: str, *, api_key: str = "",
+                 timeout: float = 180.0, idle_timeout: float = 60.0,
+                 max_retries: int = 2, telemetry: Telemetry | None = None,
+                 user_agent: str = "steward-v2/1.0",
+                 reasoning_effort: str | None = None) -> None:
+        if not isinstance(base_url, str) or not base_url.startswith(("http://", "https://")):
+            raise ValueError("base_url must be an HTTP(S) URL")
+        if not isinstance(model, str) or not model.strip():
+            raise ValueError("model must not be empty")
+        if timeout <= 0 or idle_timeout <= 0:
+            raise ValueError("timeout and idle_timeout must be positive")
+        if type(max_retries) is not int or max_retries < 0:
+            raise ValueError("max_retries must be a non-negative integer")
+        url = base_url.rstrip("/")
+        if not url.endswith("/chat/completions"):
+            url += "/chat/completions"
+        self.url = url
+        self.model = model
+        self.api_key = api_key
+        self.timeout = float(timeout)
+        self.idle_timeout = float(idle_timeout)
+        self.max_retries = max_retries
+        self.telemetry = telemetry if telemetry is not None else Telemetry()
+        self.user_agent = user_agent
+        self.reasoning_effort = _validate_effort(reasoning_effort)
+
+    def with_effort(self, reasoning_effort: str | None) -> "_EffortView":
+        """Return a lightweight view sharing this client's telemetry ledger."""
+        return _EffortView(self, reasoning_effort)
+
+    async def complete(self, messages: list[dict], tools: list[dict] | None = None, *,
+                       branch_id: str | None = None,
+                       reasoning_effort: str | None | object = _UNSET) -> ModelReply:
+        effort = self.reasoning_effort if reasoning_effort is _UNSET else reasoning_effort
+        effort = _validate_effort(effort)  # type: ignore[arg-type]
+        cleaned = _clean_messages(messages)
+        definitions = sorted(tools or [], key=lambda item: item.get("function", {}).get("name", ""))
+        payload: dict[str, Any] = {
+            "model": self.model,
+            "messages": cleaned,
+            "stream": True,
+            "stream_options": {"include_usage": True},
+        }
+        if effort is not None:
+            payload["reasoning_effort"] = effort
+        if definitions:
+            payload["tools"] = definitions
+            payload["tool_choice"] = "auto"
+
+        attempts = 0
+        while True:
+            attempts += 1
+            started = time.monotonic()
+            try:
+                reply = await asyncio.to_thread(self._stream_once, payload)
+            except ModelTransportError as exc:
+                if not exc.retryable or attempts > self.max_retries:
+                    raise
+                await asyncio.sleep(min(2.0, 0.5 * attempts))
+                continue
+            elapsed_ms = (time.monotonic() - started) * 1000.0
+            record = RequestRecord(
+                branch_id=branch_id,
+                prompt_tokens=reply.usage.prompt_tokens,
+                cached_tokens=reply.usage.cached_tokens,
+                uncached_tokens=reply.usage.uncached_tokens,
+                completion_tokens=reply.usage.completion_tokens,
+                elapsed_ms=elapsed_ms,
+                attempts=attempts,
+                finish_reason=reply.finish_reason,
+                text_chars=len(reply.text),
+                tool_calls=len(reply.tool_calls),
+                reasoning_chars=len(reply.reasoning),
+                reasoning_effort=effort,
+            )
+            self.telemetry.observe(branch_id, cleaned, record)
+            return reply
+
+    # -- transport ---------------------------------------------------------
+
+    def _headers(self) -> dict[str, str]:
+        headers = {
+            "Content-Type": "application/json",
+            "Accept": "text/event-stream",
+            "User-Agent": self.user_agent,
+        }
+        if self.api_key:
+            headers["Authorization"] = f"Bearer {self.api_key}"
+        return headers
+
+    def _stream_once(self, payload: dict) -> ModelReply:
+        body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        request = Request(self.url, body, self._headers(), method="POST")
+        socket_timeout = min(self.timeout, self.idle_timeout)
+        try:
+            response = urlopen(request, timeout=socket_timeout)
+        except HTTPError as exc:
+            raw = exc.read()[:4000]
+            message = raw.decode("utf-8", errors="replace")
+            retryable = exc.code in {408, 409, 425, 429} or exc.code >= 500
+            raise ModelHTTPError(f"model HTTP {exc.code}: {message}",
+                                 status=exc.code, retryable=retryable) from None
+        except (URLError, TimeoutError, OSError) as exc:
+            raise ModelTransportError(f"model transport error: {exc}") from None
+
+        try:
+            with response:
+                content_type = response.headers.get("Content-Type", "")
+                if "text/event-stream" not in content_type.lower():
+                    return self._parse_nonstream(response.read())
+                return self._parse_sse(response)
+        except (http.client.HTTPException, OSError, TimeoutError) as exc:
+            raise ModelTransportError(f"model stream broke: {exc}") from None
+
+    def _parse_sse(self, response) -> ModelReply:
+        content: list[str] = []
+        reasoning_parts: list[str] = []
+        tool_calls: dict[int, dict] = {}
+        usage = Usage()
+        finish_reason: str | None = None
+        data_lines: list[str] = []
+        started = time.monotonic()
+        last_activity = started
+
+        def handle(data: str) -> bool:
+            nonlocal usage, finish_reason, last_activity
+            if data.strip() == "[DONE]":
+                return True
+            try:
+                chunk = json.loads(data, parse_constant=_reject_constant)
+            except ValueError as exc:
+                raise ModelResponseError(f"invalid SSE JSON: {exc}") from exc
+            if not isinstance(chunk, dict):
+                raise ModelResponseError("SSE payload must be a JSON object")
+            if chunk.get("error"):
+                error = chunk["error"]
+                message = error.get("message") if isinstance(error, dict) else str(error)
+                raise ModelResponseError(f"provider error: {message}")
+            activity = False
+            if isinstance(chunk.get("usage"), dict):
+                usage = Usage.from_payload(chunk["usage"])
+                activity = True
+            choices = chunk.get("choices")
+            if choices is None:
+                choices = []
+            if not isinstance(choices, list):
+                raise ModelResponseError("choices must be a list")
+            for choice in choices:
+                if not isinstance(choice, dict):
+                    continue
+                delta = choice.get("delta")
+                if not isinstance(delta, dict):
+                    delta = {}
+                text = delta.get("content")
+                if isinstance(text, str) and text:
+                    content.append(text)
+                    activity = True
+                reasoning_piece = delta.get("reasoning_content")
+                if not isinstance(reasoning_piece, str) or not reasoning_piece:
+                    reasoning_piece = delta.get("reasoning")
+                if isinstance(reasoning_piece, str) and reasoning_piece:
+                    reasoning_parts.append(reasoning_piece)
+                    activity = True
+                calls = delta.get("tool_calls")
+                if isinstance(calls, list):
+                    for call in calls:
+                        if not isinstance(call, dict):
+                            continue
+                        index = call.get("index", 0)
+                        if type(index) is not int:
+                            index = 0
+                        entry = tool_calls.setdefault(index, {"id": "", "name": "", "arguments": ""})
+                        call_id = call.get("id")
+                        if isinstance(call_id, str) and call_id and not entry["id"]:
+                            entry["id"] = call_id
+                        function = call.get("function")
+                        if isinstance(function, dict):
+                            name = function.get("name")
+                            if isinstance(name, str) and name:
+                                entry["name"] = name
+                            arguments = function.get("arguments")
+                            if isinstance(arguments, str):
+                                entry["arguments"] += arguments
+                        activity = True
+                finish = choice.get("finish_reason")
+                if isinstance(finish, str) and finish:
+                    finish_reason = finish
+            if activity:
+                last_activity = time.monotonic()
+            return False
+
+        for raw_line in response:
+            now = time.monotonic()
+            if now - started > self.timeout:
+                raise ModelTransportError("model stream exceeded total timeout")
+            if now - last_activity > self.idle_timeout:
+                raise ModelTransportError("model stream stalled: no content activity")
+            line = raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
+            if not line:
+                if data_lines:
+                    if handle("\n".join(data_lines)):
+                        data_lines = []
+                        break
+                    data_lines = []
+                continue
+            if line.startswith(":"):
+                # Keepalive comment: deliberately does not count as activity.
+                continue
+            if line.startswith("data:"):
+                data_lines.append(line[5:].lstrip())
+        if data_lines:
+            handle("\n".join(data_lines))
+
+        if finish_reason == "length":
+            raise ModelResponseError("model output was truncated (finish_reason=length)")
+        calls: list[ToolCall] = []
+        for index in sorted(tool_calls):
+            entry = tool_calls[index]
+            call_id = entry["id"] or f"call_{index}"
+            name = entry["name"]
+            if not name:
+                raise ModelResponseError("streamed tool call is missing a function name")
+            raw_arguments = entry["arguments"] or "{}"
+            try:
+                arguments = json.loads(raw_arguments, parse_constant=_reject_constant)
+            except ValueError as exc:
+                raise ModelResponseError(f"tool call arguments are not valid JSON: {exc}") from exc
+            if not isinstance(arguments, dict):
+                raise ModelResponseError("tool call arguments must be a JSON object")
+            calls.append(ToolCall(call_id, name, arguments))
+        if len({call.call_id for call in calls}) != len(calls):
+            raise ModelResponseError("duplicate tool call id")
+        text = "".join(content)
+        if not text and not calls:
+            raise ModelResponseError("empty streamed reply")
+        return ModelReply(text, calls, usage, finish_reason, "".join(reasoning_parts))
+
+    def _parse_nonstream(self, raw: bytes) -> ModelReply:
+        try:
+            payload = json.loads(raw.decode("utf-8"), parse_constant=_reject_constant)
+        except (ValueError, UnicodeDecodeError) as exc:
+            raise ModelResponseError(f"model response is not valid JSON: {exc}") from exc
+        if not isinstance(payload, dict):
+            raise ModelResponseError("model response must be a JSON object")
+        choices = payload.get("choices")
+        if not isinstance(choices, list) or not choices:
+            raise ModelResponseError("model response has no choices")
+        choice = choices[0]
+        if not isinstance(choice, dict):
+            raise ModelResponseError("model choice must be an object")
+        message = choice.get("message")
+        if not isinstance(message, dict):
+            raise ModelResponseError("model choice has no message")
+        text = message.get("content")
+        if text is None:
+            text = ""
+        if not isinstance(text, str):
+            raise ModelResponseError("message content must be a string")
+        calls: list[ToolCall] = []
+        for call in message.get("tool_calls") or []:
+            if not isinstance(call, dict):
+                continue
+            function = call.get("function") or {}
+            raw_arguments = function.get("arguments") or "{}"
+            try:
+                arguments = json.loads(raw_arguments, parse_constant=_reject_constant)
+            except ValueError as exc:
+                raise ModelResponseError(f"tool call arguments are not valid JSON: {exc}") from exc
+            if not isinstance(arguments, dict):
+                raise ModelResponseError("tool call arguments must be a JSON object")
+            call_id = call.get("id")
+            name = function.get("name")
+            if not isinstance(call_id, str) or not call_id or not isinstance(name, str) or not name:
+                raise ModelResponseError("invalid tool call")
+            calls.append(ToolCall(call_id, name, arguments))
+        if not text and not calls:
+            raise ModelResponseError("empty model reply")
+        finish = choice.get("finish_reason")
+        if finish == "length":
+            raise ModelResponseError("model output was truncated (finish_reason=length)")
+        reasoning = message.get("reasoning_content")
+        if not isinstance(reasoning, str):
+            reasoning = message.get("reasoning")
+        if not isinstance(reasoning, str):
+            reasoning = ""
+        return ModelReply(text, calls, Usage.from_payload(payload.get("usage")), finish, reasoning)
+
+
+class _EffortView:
+    """Client view with a default reasoning effort and the shared telemetry ledger."""
+
+    def __init__(self, client: OpenAIStreamClient, reasoning_effort: str | None) -> None:
+        self._client = client
+        self.telemetry = client.telemetry
+        self.reasoning_effort = _validate_effort(reasoning_effort)
+
+    async def complete(self, messages: list[dict], tools: list[dict] | None = None, *,
+                       branch_id: str | None = None,
+                       reasoning_effort: str | None | object = _UNSET) -> ModelReply:
+        if reasoning_effort is _UNSET:
+            reasoning_effort = self.reasoning_effort
+        return await self._client.complete(
+            messages, tools=tools, branch_id=branch_id,
+            reasoning_effort=reasoning_effort)
+
+    def with_effort(self, reasoning_effort: str | None) -> "_EffortView":
+        return self._client.with_effort(reasoning_effort)

@@ -1,0 +1,465 @@
+"""Underwater composition primitives built on ``Store.fork``.
+
+``run_probe`` shares the current conversation prefix but has no disk.
+``blind_review`` forks the candidate head with ``carry_history=False`` and
+``workspace=None``; it only gets ``read``/``glob``/``grep`` over the
+candidate snapshot and sees the original task plus a unified diff.
+``solve_with_review`` runs the author with the six plain tools, reviews a
+non-empty diff, and repairs only on ``NEEDS_FIX``.  ``speculative_race``
+runs isolated workspaces concurrently and stops at the first complete
+candidate with a non-empty diff.
+"""
+from __future__ import annotations
+
+import asyncio
+import re
+import shutil
+import tempfile
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from agent_runtime.batch import BatchRunner
+
+from . import loop, snapshots
+from .dag import Store
+from .tools import DEFAULT_SYSTEM_PROMPT, Tools
+
+PROBE_SYSTEM_PROMPT = """You are a read-only investigator. Explore the repository snapshot and answer the investigation goal concisely. Do not modify files. Use `read`, `glob`, and `grep` only."""
+
+REVIEW_SYSTEM_PROMPT = """You are an independent code reviewer. You have a read-only snapshot of the candidate repository. Inspect the code and the unified diff, then decide whether the change fully fixes the original task. Do not modify files. Finish with exactly one line: `VERDICT: APPROVED` or `VERDICT: NEEDS_FIX`, followed by a short technical reason."""
+
+MAX_REVIEW_DIFF_BYTES = 120_000
+MAX_REVIEW_FILE_DIFF_BYTES = 20_000
+
+
+@dataclass
+class ProbeResult:
+    branch_id: str
+    state: str
+    steps: int
+    text: str
+    error: str | None
+    tool_counts: dict[str, int]
+
+
+@dataclass
+class ReviewResult:
+    branch_id: str | None
+    verdict: str
+    reason: str
+    text: str
+    steps: int
+    state: str
+    error: str | None
+    skipped: bool = False
+    tool_counts: dict[str, int] = field(default_factory=dict)
+
+
+@dataclass
+class SolveResult:
+    base_node: str
+    base_tree: str | None
+    author_branch: str
+    author_head: str
+    author_tree: str | None
+    author_state: str
+    author_steps: int
+    author_text: str
+    author_error: str | None
+    author_tools: dict[str, int]
+    review: ReviewResult
+    repair_branch: str | None
+    repair_head: str | None
+    repair_tree: str | None
+    repair_state: str | None
+    repair_steps: int
+    repair_text: str
+    repair_error: str | None
+    repair_tools: dict[str, int]
+    final_tree: str | None
+    final_diff: str
+    files_changed: list[str]
+    author_workspace: str | None
+    repair_workspace: str | None
+
+
+@dataclass
+class RaceResult:
+    winner_branch: str | None
+    winner_tree: str | None
+    winner_diff: str
+    results: dict[str, object]
+    cleaned: list[str]
+
+
+def _spill_dir(value: str | Path | None) -> Path:
+    path = Path(value).resolve() if value is not None else Path(
+        tempfile.mkdtemp(prefix="steward-spill-"))
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def _tools_for(store: Store, workspace: str | Path | None, tree_id: str | None, *,
+               allowed: tuple[str, ...] | None = None, env: dict[str, str] | None = None,
+               spill_dir: Path | None = None) -> Tools:
+    return Tools(
+        db=store.db,
+        workspace=workspace,
+        tree_id=tree_id,
+        spill_dir=spill_dir,
+        env=env,
+        protected=snapshots.database_files(store.db),
+        allowed=allowed,
+    )
+
+
+def _parse_verdict(text: str) -> tuple[str, str]:
+    if not isinstance(text, str) or not text.strip():
+        return "NO_VERDICT", ""
+    match = re.search(r"VERDICT:\s*(APPROVED|NEEDS_FIX)", text)
+    if not match:
+        return "NO_VERDICT", text[-2000:]
+    verdict = match.group(1)
+    reason = text[match.end():].strip() or text.strip()
+    return verdict, reason[-2000:]
+
+
+def _stage_model(model, effort: str | None):
+    """Bind a stage-specific effort when the model supports lightweight views."""
+    if effort is not None and hasattr(model, "with_effort"):
+        return model.with_effort(effort)
+    return model
+
+
+async def run_probe(store: Store, node_id: str, goal: str, model, runner: BatchRunner, *,
+                    max_steps: int = 6, spill_dir: str | Path | None = None,
+                    env: dict[str, str] | None = None,
+                    reasoning_effort: str | None = None) -> ProbeResult:
+    """A shared-prefix, zero-disk read-only investigation subframe."""
+    if not isinstance(goal, str) or not goal.strip():
+        raise ValueError("probe goal must be non-empty text")
+    model = _stage_model(model, reasoning_effort)
+    branch_id = store.fork(node_id, workspace=None, system_prompt=PROBE_SYSTEM_PROMPT,
+                           carry_history=True)
+    store.append_user(branch_id, f"Investigation goal: {goal.strip()}\n\n"
+                                 "Return a concise conclusion, then stop.")
+    tools = _tools_for(store, None, store.tree_id(branch_id),
+                       allowed=("read", "glob", "grep"), env=env,
+                       spill_dir=_spill_dir(spill_dir))
+    result = await loop.run_branch(store, branch_id, model, tools, runner,
+                                   max_steps=max_steps,
+                                   default_system_prompt=PROBE_SYSTEM_PROMPT)
+    return ProbeResult(branch_id, result.state, result.steps, result.text,
+                       result.error, result.tool_counts)
+
+
+async def blind_review(store: Store, candidate_head: str, task: str, model,
+                       runner: BatchRunner, *, baseline_tree: str | None = None,
+                       max_steps: int = 8, spill_dir: str | Path | None = None,
+                       env: dict[str, str] | None = None,
+                       reasoning_effort: str | None = None) -> ReviewResult:
+    """Review a candidate from a zero-disk, zero-author-history fork."""
+    model = _stage_model(model, reasoning_effort)
+    candidate = store.node(candidate_head)
+    candidate_tree = candidate["tree_id"]
+    if candidate_tree is None:
+        return ReviewResult(None, "NO_DIFF", "candidate has no file snapshot", "",
+                            0, "SKIPPED", None, True)
+    if baseline_tree is None:
+        baseline_tree = store.root_tree(store.branch_at(candidate_head).branch_id)
+    changed = (snapshots.changed_files(store.db, baseline_tree, candidate_tree)
+               if baseline_tree else [])
+    if not changed:
+        return ReviewResult(None, "NO_DIFF", "no file changes", "", 0,
+                            "SKIPPED", None, True)
+
+    chunks: list[str] = []
+    total_bytes = 0
+    for path in changed:
+        chunk = snapshots.file_diff(store.db, baseline_tree, candidate_tree, path)
+        if not chunk:
+            continue
+        encoded = chunk.encode("utf-8")
+        if len(encoded) > MAX_REVIEW_FILE_DIFF_BYTES:
+            chunk = encoded[:MAX_REVIEW_FILE_DIFF_BYTES].decode("utf-8", errors="replace")
+            chunk = chunk.rstrip() + f"\n... [file diff truncated; use read on {path} if needed]\n"
+            encoded = chunk.encode("utf-8")
+        if total_bytes + len(encoded) > MAX_REVIEW_DIFF_BYTES:
+            remaining = MAX_REVIEW_DIFF_BYTES - total_bytes
+            if remaining > 0:
+                chunks.append(encoded[:remaining].decode("utf-8", errors="replace"))
+            chunks.append("\n... [diff truncated at 120 KB]\n")
+            break
+        chunks.append(chunk)
+        total_bytes += len(encoded)
+    diff = "".join(chunks)
+
+    branch_id = store.fork(candidate_head, workspace=None,
+                           system_prompt=REVIEW_SYSTEM_PROMPT, carry_history=False)
+    changed_list = ", ".join(changed)
+    store.append_user(branch_id,
+                      f"Changed files ({len(changed)}): {changed_list}\n\n"
+                      f"Original task:\n{task}\n\nCandidate unified diff:\n{diff}\n\n"
+                      "Inspect the snapshot with read/glob/grep, then output "
+                      "VERDICT: APPROVED or VERDICT: NEEDS_FIX with a short reason.")
+    tools = _tools_for(store, None, candidate_tree,
+                       allowed=("read", "glob", "grep"), env=env,
+                       spill_dir=_spill_dir(spill_dir))
+    result = await loop.run_branch(store, branch_id, model, tools, runner,
+                                   max_steps=max_steps,
+                                   default_system_prompt=REVIEW_SYSTEM_PROMPT)
+    verdict, reason = _parse_verdict(result.text)
+    state = result.state
+    text = result.text
+    if verdict == "NO_VERDICT":
+        store.append_user(
+            branch_id,
+            "Step budget reached. Without calling any tools, output "
+            "VERDICT: APPROVED or VERDICT: NEEDS_FIX on one line followed by a "
+            "short technical reason.")
+        final_reply = None
+        try:
+            final_reply = await model.complete(
+                store.projection(branch_id, default_system_prompt=REVIEW_SYSTEM_PROMPT),
+                tools=None, branch_id=branch_id)
+        except Exception:  # noqa: BLE001 - the review result stays data-shaped
+            final_reply = None
+        if final_reply is not None:
+            store.append_node(branch_id, [loop._assistant_message(final_reply)],
+                              tree_id=store.tree_id(branch_id))
+            store.set_state(branch_id, "COMPLETE")
+            state = "COMPLETE"
+            text = final_reply.text
+            verdict, reason = _parse_verdict(text)
+        if verdict == "NO_VERDICT":
+            verdict = "NEEDS_FIX"
+            reason = ("reviewer did not emit a verdict after the forced final turn; "
+                      "conservative repair")
+    return ReviewResult(branch_id, verdict, reason, text, result.steps, state,
+                        result.error, False, result.tool_counts)
+
+
+def _repair_workspace(author_workspace: Path | None) -> Path:
+    if author_workspace is None:
+        return Path(tempfile.mkdtemp(prefix="steward-repair-"))
+    return author_workspace.with_name(author_workspace.name + "-repair")
+
+
+async def solve_with_review(store: Store, base_node: str, task: str, model,
+                            runner: BatchRunner, *, workspace: str | Path,
+                            author_max_steps: int = 60, review_max_steps: int = 8,
+                            repair_max_steps: int = 25, probe_goal: str | None = None,
+                            author_effort: str | None = None,
+                            review_effort: str | None = None,
+                            repair_effort: str | None = None,
+                            probe_effort: str | None = None,
+                            repair_workspace: str | Path | None = None,
+                            env: dict[str, str] | None = None,
+                            spill_dir: str | Path | None = None,
+                            destroy_author_workspace: bool = False,
+                            default_system_prompt: str = DEFAULT_SYSTEM_PROMPT) -> SolveResult:
+    """Author with the six tools, blind-review a non-empty diff, repair on NEEDS_FIX."""
+    if not isinstance(task, str) or not task.strip():
+        raise ValueError("task must be non-empty text")
+    for name, value in (("author_max_steps", author_max_steps),
+                        ("review_max_steps", review_max_steps),
+                        ("repair_max_steps", repair_max_steps)):
+        if type(value) is not int or value < 1:
+            raise ValueError(f"{name} must be a positive integer")
+    base_tree = store.node(base_node)["tree_id"]
+    spill = _spill_dir(spill_dir)
+    author_branch = store.fork(base_node, workspace=workspace,
+                               system_prompt=default_system_prompt, carry_history=True)
+    store.append_user(author_branch, task)
+    if probe_goal:
+        probe = await run_probe(store, store.branch(author_branch).head_id, probe_goal,
+                                model, runner, spill_dir=spill, env=env,
+                                reasoning_effort=probe_effort)
+        if probe.text.strip():
+            store.append_user(author_branch,
+                              "Read-only investigation conclusion:\n" + probe.text.strip())
+    author_workspace = store.branch(author_branch).workspace
+    author_tools = _tools_for(store, author_workspace, store.tree_id(author_branch),
+                              env=env, spill_dir=spill)
+    author = await loop.run_branch(store, author_branch, _stage_model(model, author_effort),
+                                   author_tools, runner,
+                                   max_steps=author_max_steps,
+                                   default_system_prompt=default_system_prompt)
+    author_head = store.branch(author_branch).head_id
+    author_tree = store.tree_id(author_branch)
+    author_diff = (snapshots.tree_diff(store.db, base_tree, author_tree)
+                   if base_tree and author_tree else "")
+    author_files = (snapshots.changed_files(store.db, base_tree, author_tree)
+                    if base_tree and author_tree else [])
+    if destroy_author_workspace and author_workspace is not None:
+        shutil.rmtree(author_workspace, ignore_errors=True)
+
+    if not author_files:
+        review = ReviewResult(None, "NO_DIFF", "no author file changes", "", 0,
+                              "SKIPPED", None, True)
+    else:
+        review = await blind_review(store, author_head, task, model, runner,
+                                    baseline_tree=base_tree,
+                                    max_steps=review_max_steps,
+                                    spill_dir=spill, env=env,
+                                    reasoning_effort=review_effort)
+
+    repair_branch = repair_head = repair_tree = repair_state = None
+    repair_steps = 0
+    repair_text = ""
+    repair_error = None
+    repair_tools: dict[str, int] = {}
+    repair_path: Path | None = None
+    final_tree = author_tree
+    if review.verdict == "NEEDS_FIX":
+        repair_path = (Path(repair_workspace) if repair_workspace is not None
+                       else _repair_workspace(author_workspace))
+        repair_branch = store.fork(author_head, workspace=repair_path,
+                                   system_prompt=default_system_prompt,
+                                   carry_history=True)
+        reason = review.reason[-4000:] or review.text[-4000:]
+        store.append_user(repair_branch,
+                          f"Original task:\n{task}\n\n"
+                          f"An independent review found problems with the current candidate:\n"
+                          f"{reason}\n\nFix only these problems, keep existing behavior, "
+                          "add or update tests, and run the relevant checks.")
+        repair_tools_obj = _tools_for(store, store.branch(repair_branch).workspace,
+                                      store.tree_id(repair_branch), env=env, spill_dir=spill)
+        repair = await loop.run_branch(store, repair_branch, _stage_model(model, repair_effort),
+                                       repair_tools_obj, runner, max_steps=repair_max_steps,
+                                       default_system_prompt=default_system_prompt)
+        repair_head = store.branch(repair_branch).head_id
+        repair_tree = store.tree_id(repair_branch)
+        repair_state = repair.state
+        repair_steps = repair.steps
+        repair_text = repair.text
+        repair_error = repair.error
+        repair_tools = repair.tool_counts
+        repair_diff = (snapshots.tree_diff(store.db, base_tree, repair_tree)
+                       if base_tree and repair_tree else "")
+        if repair.state == "COMPLETE" and repair_tree and repair_tree != author_tree and repair_diff.strip():
+            final_tree = repair_tree
+
+    final_diff = (snapshots.tree_diff(store.db, base_tree, final_tree)
+                  if base_tree and final_tree else "")
+    files_changed = (snapshots.changed_files(store.db, base_tree, final_tree)
+                     if base_tree and final_tree else [])
+    return SolveResult(
+        base_node=base_node,
+        base_tree=base_tree,
+        author_branch=author_branch,
+        author_head=author_head,
+        author_tree=author_tree,
+        author_state=author.state,
+        author_steps=author.steps,
+        author_text=author.text,
+        author_error=author.error,
+        author_tools=author.tool_counts,
+        review=review,
+        repair_branch=repair_branch,
+        repair_head=repair_head,
+        repair_tree=repair_tree,
+        repair_state=repair_state,
+        repair_steps=repair_steps,
+        repair_text=repair_text,
+        repair_error=repair_error,
+        repair_tools=repair_tools,
+        final_tree=final_tree,
+        final_diff=final_diff,
+        files_changed=files_changed,
+        author_workspace=(str(author_workspace)
+                          if author_workspace is not None and Path(author_workspace).exists()
+                          else None),
+        repair_workspace=(str(repair_path)
+                          if repair_path is not None and Path(repair_path).exists()
+                          else None),
+    )
+
+
+async def speculative_race(store: Store, base_node: str, task: str, model,
+                           runner: BatchRunner, *, workspaces: list[str | Path],
+                           strategies: list[str] | None = None, max_steps: int = 60,
+                           env: dict[str, str] | None = None,
+                           spill_dir: str | Path | None = None,
+                           cleanup_losers: bool = False) -> RaceResult:
+    """Run isolated candidate workspaces concurrently; first complete non-empty diff wins."""
+    paths = [Path(workspace) for workspace in workspaces]
+    if len(paths) < 2:
+        raise ValueError("speculative_race needs at least two workspaces")
+    if len({str(path) for path in paths}) != len(paths):
+        raise ValueError("race workspaces must be distinct")
+    if strategies is not None:
+        if len(strategies) != len(paths):
+            raise ValueError("strategies must match the workspace count")
+        labels = list(strategies)
+    else:
+        labels = [""] * len(paths)
+    if type(max_steps) is not int or max_steps < 1:
+        raise ValueError("max_steps must be a positive integer")
+    base_tree = store.node(base_node)["tree_id"]
+    spill = _spill_dir(spill_dir)
+    tasks: dict[asyncio.Task, str] = {}
+    for path, label in zip(paths, labels):
+        branch = store.fork(base_node, workspace=path,
+                            system_prompt=DEFAULT_SYSTEM_PROMPT, carry_history=True)
+        text = task + (f"\n\nStrategy: {label}" if label else "")
+        store.append_user(branch, text)
+        tools = _tools_for(store, store.branch(branch).workspace, store.tree_id(branch),
+                           env=env, spill_dir=spill)
+        coroutine = loop.run_branch(store, branch, model, tools, runner,
+                                    max_steps=max_steps,
+                                    default_system_prompt=DEFAULT_SYSTEM_PROMPT)
+        tasks[asyncio.create_task(coroutine)] = branch
+
+    results: dict[str, object] = {}
+    winner: str | None = None
+    pending = set(tasks)
+    while pending and winner is None:
+        done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+        for finished in done:
+            branch = tasks[finished]
+            try:
+                result = finished.result()
+            except asyncio.CancelledError:
+                continue
+            except Exception as exc:  # noqa: BLE001 - a failed candidate is data
+                result = loop.RunResult(branch, "FAILED", 0, "", store.tree_id(branch),
+                                        f"{type(exc).__name__}: {exc}", 0, {})
+                store.set_state(branch, "FAILED")
+            results[branch] = result
+            if result.state == "COMPLETE" and result.tree_id:
+                diff = (snapshots.tree_diff(store.db, base_tree, result.tree_id)
+                        if base_tree else "")
+                if diff.strip():
+                    winner = branch
+                    break
+
+    if winner is None:
+        candidates = [branch for branch, result in results.items()
+                      if getattr(result, "state", None) == "COMPLETE"
+                      and getattr(result, "tree_id", None)]
+        if candidates:
+            winner = max(candidates, key=lambda branch: len(
+                snapshots.changed_files(store.db, base_tree, store.tree_id(branch))
+                if base_tree else []))
+
+    for task, branch in tasks.items():
+        if branch != winner and not task.done():
+            task.cancel()
+    await asyncio.gather(*tasks.keys(), return_exceptions=True)
+
+    cleaned: list[str] = []
+    for branch in tasks.values():
+        if branch == winner:
+            continue
+        if store.branch(branch).state == "RUNNING":
+            store.set_state(branch, "READY")
+        if cleanup_losers:
+            workspace = store.branch(branch).workspace
+            if workspace is not None:
+                shutil.rmtree(workspace, ignore_errors=True)
+                cleaned.append(str(workspace))
+    winner_tree = store.tree_id(winner) if winner else None
+    winner_diff = (snapshots.tree_diff(store.db, base_tree, winner_tree)
+                   if winner and base_tree and winner_tree else "")
+    return RaceResult(winner, winner_tree, winner_diff, results, cleaned)

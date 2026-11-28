@@ -1,0 +1,56 @@
+{
+  "mode": "fake",
+  "run_id": "steward-v2-fake-m0b49wd6",
+  "elapsed_seconds": 0.54,
+  "author": {
+    "state": "COMPLETE",
+    "steps": 5,
+    "tools": {
+      "read": 1,
+      "edit": 1,
+      "write": 1,
+      "bash": 1
+    },
+    "error": null
+  },
+  "review": {
+    "verdict": "NEEDS_FIX",
+    "reason": "Add a regression test and a fallback.",
+    "steps": 2,
+    "tools": {
+      "read": 1
+    },
+    "skipped": false
+  },
+  "repair": {
+    "used": true,
+    "state": "COMPLETE",
+    "steps": 4,
+    "tools": {
+      "read": 1,
+      "edit": 1,
+      "bash": 1
+    },
+    "error": null
+  },
+  "final": {
+    "tree": "16c3de045881f045b933e0d6028fc57e179266c9f98c4ad61dc793f3bb9ee828",
+    "files_changed": [
+      "src/app.py",
+      "tests/test_app.py"
+    ],
+    "diff": "--- base/src/app.py\n+++ head/src/app.py\n@@ -1,2 +1,2 @@\n def greet():\n-    return \"hello\"\n+    return \"hello repaired\"\n--- /dev/null\n+++ head/tests/test_app.py\n@@ -0,0 +1,5 @@\n+from src.app import greet\n+\n+\n+def test_greet():\n+    assert greet() == \"hello world\"\n"
+  },
+  "checks": {
+    "review_verdict_needs_fix": true,
+    "review_was_diskless": true,
+    "author_directory_destroyed": true,
+    "repair_used": true,
+    "repair_completed": true,
+    "final_contains_repaired": true,
+    "final_diff_nonempty": true,
+    "author_used_six_tools": true,
+    "all_checks_pass": true
+  },
+  "run_dir": "/tmp/steward-v2-fake-m0b49wd6"
+}

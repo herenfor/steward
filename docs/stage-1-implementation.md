@@ -1,3 +1,5 @@
+> **历史文档（v1）**：本文描述已退役的 `agent/` 架构、旧演示入口或旧 `ContextStore` API，仅保留设计与实验记录；当前实现请以 [`README.md`](../README.md) 和 [`v2 微内核蓝图`](v2-microkernel-blueprint.md) 为准。
+
 # Stage 1：实现与验收说明
 
 本轮按 [Stage 1 规格](stage-1-truth-and-snapshots.md) 实现，

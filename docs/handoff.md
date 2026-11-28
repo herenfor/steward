@@ -1,3 +1,5 @@
+> **历史文档（v1）**：本文描述已退役的 `agent/` 架构、旧演示入口或旧 `ContextStore` API，仅保留设计与实验记录；当前实现请以 [`README.md`](../README.md) 和 [`v2 微内核蓝图`](v2-microkernel-blueprint.md) 为准。
+
 # 工程线交接：现状、目录、下一步清单
 
 > 给接手这个仓库的 Agent。第四节是硬约束；第五节保留早期清单。

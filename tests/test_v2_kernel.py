@@ -1,0 +1,858 @@
+"""Fast offline acceptance tests for the Steward v2 microkernel.
+
+Covers the six items in the blueprint's section 4.2:
+tools/CRLF/symlinks/bash spill/barriers, Bonsai deltas and fork rollback,
+anchored-claim staleness and inbox, high-water folding with pinned receipts,
+diskless blind review plus fork repair, and SSE parsing/telemetry.
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import re
+import shutil
+import time
+from pathlib import Path
+
+import pytest
+
+from agent_runtime.batch import BatchRunner, TaskSpec
+from steward import Store, Tools, snapshots
+from steward.llm import (
+    ModelReply,
+    ModelTransportError,
+    OpenAIStreamClient,
+    RequestRecord,
+    Telemetry,
+    ToolCall,
+    VALID_REASONING_EFFORTS,
+    _clean_messages,
+)
+from steward.loop import run_branch, step
+from steward.tools import DEFAULT_SYSTEM_PROMPT, Invocation
+from steward.workflows import (
+    REVIEW_SYSTEM_PROMPT,
+    blind_review,
+    run_probe,
+    solve_with_review,
+)
+
+
+def _run(coro):
+    return asyncio.run(coro)
+
+
+def _call(tools: Tools, name: str, arguments: dict, task_id: str = "t") -> str:
+    invocation = tools.invocation(name, arguments, task_id)
+    report = _run(BatchRunner(2).run([invocation.spec]))
+    return invocation.finish(report.records[0])
+
+
+class ScriptedModel:
+    def __init__(self, replies: list[ModelReply]) -> None:
+        self.replies = list(replies)
+        self.calls: list[list[dict]] = []
+
+    async def complete(self, messages, tools=None, *, branch_id=None):
+        self.calls.append(messages)
+        if not self.replies:
+            raise AssertionError("scripted model ran out of replies")
+        return self.replies.pop(0)
+
+
+class RecordingTools(Tools):
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self.order: list[str] = []
+
+    def invocation(self, name, arguments, task_id):
+        async def run():
+            self.order.append(name)
+            return f"{name} ok"
+
+        return Invocation(TaskSpec(task_id, run, 1.0), lambda record: str(record.result))
+
+
+class CountingRunner(BatchRunner):
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self.calls: list[list[str]] = []
+
+    async def run(self, specs):
+        self.calls.append([spec.task_id for spec in specs])
+        return await super().run(specs)
+
+
+# ---------------------------------------------------------------------------
+# 1. Six plain-text tools, CRLF, symlinks, bash head/tail spill, barriers
+# ---------------------------------------------------------------------------
+
+def test_tools_plain_text_crlf_symlink_bash_and_barriers(tmp_path):
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    (workspace / "a.txt").write_text("alpha\nbeta\n")
+    (workspace / "crlf.txt").write_bytes(b"one\r\ntwo\r\n")
+    outside = tmp_path / "outside.txt"
+    outside.write_text("secret\n")
+    (workspace / "link.txt").symlink_to(outside)
+
+    with Store(tmp_path / "s.db") as store:
+        root_branch = store.create_root(workspace)
+        tools = Tools(db=store.db, workspace=workspace, spill_dir=tmp_path / "spill")
+
+        text = _call(tools, "read", {"file_path": "a.txt"})
+        assert isinstance(text, str) and text.startswith("1: alpha")
+        assert "(End of file - total 2 lines)" in text
+        assert not text.lstrip().startswith("{")
+
+        assert _call(tools, "glob", {"pattern": "*"}) == "a.txt\ncrlf.txt"
+        assert _call(tools, "grep", {"pattern": "beta"}) == "a.txt:2: beta"
+        assert _call(tools, "write", {"file_path": "z.txt", "content": "z\n"}) == "Wrote z.txt (1 lines)"
+        edited = _call(tools, "edit", {"file_path": "crlf.txt", "old_string": "two",
+                                       "new_string": "TWO"})
+        assert edited.startswith("Updated crlf.txt (lines 2-2):")
+        assert "2: TWO" in edited
+        assert (workspace / "crlf.txt").read_bytes() == b"one\r\nTWO\r\n"
+
+        assert "symlink" in _call(tools, "read", {"file_path": "link.txt"})
+        assert "symlink" in _call(tools, "write", {"file_path": "link.txt", "content": "x"})
+
+        command = "python3 -c \"print('H' * 40000); print('TAIL-MARKER')\""
+        bash = _call(tools, "bash", {"command": command, "timeout_ms": 10_000})
+        assert "truncated" in bash and "full output at" in bash
+        assert bash.endswith("[exit code: 0]")
+        spill_match = re.search(r"full output at (.*?)\]", bash)
+        assert spill_match is not None
+        spill_path = Path(spill_match.group(1))
+        assert spill_path.stat().st_size > 40_000
+        head = _call(tools, "read", {"file_path": str(spill_path), "offset": 1, "limit": 1})
+        assert head.startswith("1: HHHH")
+
+        barrier_workspace = tmp_path / "barrier"
+        barrier_branch = store.fork(store.branch(root_branch).head_id,
+                                    workspace=barrier_workspace, carry_history=True)
+        store.append_user(barrier_branch, "segment the calls")
+        recording = RecordingTools(db=store.db, workspace=barrier_workspace,
+                                   spill_dir=tmp_path / "spill")
+        runner = CountingRunner(4)
+        calls = [
+            ToolCall("c1", "read", {"file_path": "a.txt"}),
+            ToolCall("c2", "read", {"file_path": "crlf.txt"}),
+            ToolCall("c3", "edit", {"file_path": "a.txt", "old_string": "alpha", "new_string": "ALPHA"}),
+            ToolCall("c4", "bash", {"command": "true"}),
+            ToolCall("c5", "read", {"file_path": "a.txt"}),
+        ]
+        model = ScriptedModel([ModelReply(tool_calls=calls), ModelReply(text="done")])
+        result = _run(run_branch(store, barrier_branch, model, recording, runner, max_steps=2))
+        assert result.state == "COMPLETE"
+        assert recording.order[:2] == ["read", "read"]
+        assert recording.order[2:] == ["edit", "bash", "read"]
+        assert [len(call) for call in runner.calls] == [2, 1, 1, 1]
+
+
+# ---------------------------------------------------------------------------
+# 2. Bonsai deltas, diskless reads and synchronized fork rollback
+# ---------------------------------------------------------------------------
+
+def test_bonsai_delta_and_fork_rollback(tmp_path):
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    for index in range(40):
+        (workspace / f"f{index}.txt").write_text(f"v1-{index}\n")
+
+    with Store(tmp_path / "s.db") as store:
+        branch = store.create_root(workspace)
+        store.append_user(branch, "the original task")
+        task_node = store.branch(branch).head_id
+        first_tree = store.tree_id(branch)
+
+        (workspace / "f0.txt").write_text("v2\n")
+        second_tree = snapshots.capture(store.db, workspace, base_tree_id=first_tree)
+        store.append_node(branch, [{"role": "assistant", "content": "changed"}],
+                          tree_id=second_tree)
+
+        stats = snapshots.tree_stats(store.db)
+        assert stats["keyframes"] >= 1 and stats["deltas"] >= 1
+        assert stats["delta_bytes"] < stats["keyframe_bytes"]
+        assert snapshots.read_text(store.db, first_tree, "f0.txt") == "v1-0\n"
+        assert snapshots.read_text(store.db, second_tree, "f0.txt") == "v2\n"
+        assert snapshots.changed_files(store.db, first_tree, second_tree) == ["f0.txt"]
+        diff = snapshots.tree_diff(store.db, first_tree, second_tree)
+        assert "--- base/f0.txt" in diff and "+++ head/f0.txt" in diff
+        assert "-v1-0" in diff and "+v2" in diff
+
+        sparse = tmp_path / "sparse"
+        assert snapshots.materialize(store.db, second_tree, sparse, paths=["f1.txt"]) == ["f1.txt"]
+        assert (sparse / "f1.txt").read_text() == "v1-1\n"
+        assert not (sparse / "f0.txt").exists()
+
+        fork_workspace = tmp_path / "fork"
+        forked = store.fork(task_node, workspace=fork_workspace, carry_history=True)
+        assert (fork_workspace / "f0.txt").read_text() == "v1-0\n"
+        assert store.tree_id(forked) == first_tree
+        projection = store.projection(forked)
+        assert any(message.get("content") == "the original task" for message in projection)
+        assert not any(message.get("content") == "changed" for message in projection)
+
+
+# ---------------------------------------------------------------------------
+# 3. Anchored claim staleness and step-boundary inbox
+# ---------------------------------------------------------------------------
+
+def test_anchored_claim_stale_and_inbox(tmp_path):
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    (workspace / "a.txt").write_text("one\n")
+
+    with Store(tmp_path / "s.db") as store:
+        branch = store.create_root(workspace)
+        store.append_user(branch, "task")
+        store.record_claim(branch, "a is stable", ["a.txt"])
+        assert store.stale_claims(branch) == []
+
+        (workspace / "a.txt").write_text("one!\n")
+        tree = snapshots.capture(store.db, workspace, base_tree_id=store.tree_id(branch))
+        store.append_node(branch, [{"role": "assistant", "content": "changed"}], tree_id=tree)
+        stale = store.stale_claims(branch)
+        assert len(stale) == 1
+        assert stale[0]["paths"] == ["a.txt"]
+        assert store.stale_claims(branch) == []
+
+        store.enqueue_inbox(branch, "first")
+        store.enqueue_inbox(branch, "second", supersedes=True)
+        consumed = store.consume_inbox(branch)
+        assert [message["content"] for message in consumed] == ["second"]
+
+        store.record_claim(branch, "still stable", ["a.txt"])
+        (workspace / "a.txt").write_text("one!!\n")
+        tree = snapshots.capture(store.db, workspace, base_tree_id=store.tree_id(branch))
+        store.append_node(branch, [{"role": "assistant", "content": "changed again"}], tree_id=tree)
+        store.enqueue_inbox(branch, "please also check b")
+
+        model = ScriptedModel([ModelReply(text="done")])
+        tools = Tools(db=store.db, workspace=workspace, spill_dir=tmp_path / "spill")
+        result = _run(step(store, branch, model, tools, BatchRunner(2)))
+        assert result.state == "COMPLETE"
+        boundary = model.calls[0]
+        assert any("Stale claim: still stable" in str(message.get("content", ""))
+                   for message in boundary)
+        assert any("please also check b" in str(message.get("content", ""))
+                   for message in boundary)
+
+
+# ---------------------------------------------------------------------------
+# 4. High-water folding and pinned cross-generation receipts
+# ---------------------------------------------------------------------------
+
+class _BigReader:
+    def __init__(self, files: list[str]) -> None:
+        self.files = files
+        self.steps: dict[str, int] = {}
+
+    async def complete(self, messages, tools=None, *, branch_id=None):
+        count = self.steps.get(branch_id, 0) + 1
+        self.steps[branch_id] = count
+        if count <= 2:
+            return ModelReply(tool_calls=[
+                ToolCall(f"{count}-{index}", "read", {"file_path": name})
+                for index, name in enumerate(self.files)
+            ])
+        return ModelReply(text="done")
+
+
+def test_high_water_folds_pin_prefix(tmp_path):
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    files = []
+    for index in range(6):
+        name = f"big{index}.txt"
+        (workspace / name).write_text(("x" * 28 + "\n") * 2000)
+        files.append(name)
+
+    with Store(tmp_path / "s.db") as store:
+        branch = store.create_root(workspace)
+        store.append_user(branch, "read everything")
+        tools = Tools(db=store.db, workspace=workspace, spill_dir=tmp_path / "spill")
+        model = _BigReader(files)
+        runner = BatchRunner(8)
+
+        first = _run(step(store, branch, model, tools, runner))
+        assert first.folded is True
+        folds = store.folds(branch)
+        assert len(folds) == 1
+        pinned = folds[0]["receipt"]
+        assert "\n" not in pinned
+
+        second = _run(step(store, branch, model, tools, runner))
+        assert second.folded is True
+        folds = store.folds(branch)
+        assert len(folds) == 2
+        assert folds[0]["receipt"] == pinned
+
+        third = _run(step(store, branch, model, tools, runner))
+        assert third.state == "COMPLETE"
+        projection = store.projection(branch, default_system_prompt=DEFAULT_SYSTEM_PROMPT)
+        assert projection[0]["role"] == "system"
+        assert projection[1]["content"] == "read everything"
+        receipts = [message for message in projection
+                    if str(message.get("content", "")).startswith("[Earlier work folded:")]
+        assert len(receipts) == 2
+        assert receipts[0]["content"] == pinned
+
+
+# ---------------------------------------------------------------------------
+# 5. Diskless blind review after deleting the author directory, then repair
+# ---------------------------------------------------------------------------
+
+def test_diskless_blind_review_and_fork_repair(tmp_path):
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    (workspace / "a.txt").write_text("hello\n")
+
+    with Store(tmp_path / "s.db") as store:
+        branch = store.create_root(workspace)
+        store.append_user(branch, "make a change")
+        base_tree = store.tree_id(branch)
+        (workspace / "a.txt").write_text("hello world\n")
+        author_tree = snapshots.capture(store.db, workspace, base_tree_id=base_tree)
+        author_head = store.append_node(branch, [{"role": "assistant", "content": "changed"}],
+                                        tree_id=author_tree)
+        shutil.rmtree(workspace)
+        assert not workspace.exists()
+
+        review_model = ScriptedModel([
+            ModelReply(tool_calls=[ToolCall("r1", "read", {"file_path": "a.txt"})]),
+            ModelReply(text="VERDICT: NEEDS_FIX\nThe change needs an explicit test."),
+        ])
+        review = _run(blind_review(store, author_head, "make a change", review_model,
+                                   BatchRunner(2), baseline_tree=base_tree, max_steps=3,
+                                   spill_dir=tmp_path / "spill"))
+        assert review.verdict == "NEEDS_FIX"
+        assert review.tool_counts == {"read": 1}
+        review_projection = store.projection(review.branch_id,
+                                             default_system_prompt=REVIEW_SYSTEM_PROMPT)
+        tool_text = "\n".join(str(message.get("content", "")) for message in review_projection
+                              if message.get("role") == "tool")
+        assert "hello world" in tool_text
+
+        repair_workspace = tmp_path / "repair"
+        repair_branch = store.fork(author_head, workspace=repair_workspace, carry_history=True)
+        store.append_user(repair_branch, "fix the review")
+        repair_model = ScriptedModel([
+            ModelReply(tool_calls=[ToolCall("p1", "read", {"file_path": "a.txt"})]),
+            ModelReply(tool_calls=[ToolCall("p2", "edit", {
+                "file_path": "a.txt", "old_string": "hello world",
+                "new_string": "hello repaired"})]),
+            ModelReply(text="Repaired."),
+        ])
+        repair_tools = Tools(db=store.db, workspace=repair_workspace,
+                             spill_dir=tmp_path / "spill")
+        repaired = _run(run_branch(store, repair_branch, repair_model, repair_tools,
+                                   BatchRunner(2), max_steps=3))
+        assert repaired.state == "COMPLETE"
+        assert (repair_workspace / "a.txt").read_text() == "hello repaired\n"
+        final_diff = snapshots.tree_diff(store.db, base_tree, store.tree_id(repair_branch))
+        assert "hello repaired" in final_diff
+
+
+# ---------------------------------------------------------------------------
+# 6. SSE incremental parsing, usage, reasoning stripping and stall detection
+# ---------------------------------------------------------------------------
+
+def test_sse_stream_parsing_and_reasoning_stripping():
+    def event(payload: dict) -> bytes:
+        return b"data: " + json.dumps(payload).encode("utf-8") + b"\n\n"
+
+    lines = [
+        b": keepalive\n\n",
+        event({"id": "x", "choices": [{"index": 0, "delta": {
+            "role": "assistant", "reasoning_content": "SECRET", "content": "Hel"},
+            "finish_reason": None}]}),
+        event({"id": "x", "choices": [{"index": 0, "delta": {"content": "lo"},
+                                       "finish_reason": None}]}),
+        event({"id": "x", "choices": [{"index": 0, "delta": {"tool_calls": [{
+            "index": 0, "id": "call_a", "type": "function",
+            "function": {"name": "read", "arguments": "{\"file_"}}]},
+            "finish_reason": None}]}),
+        event({"id": "x", "choices": [{"index": 0, "delta": {"tool_calls": [{
+            "index": 0, "function": {"arguments": "path\":\"a.txt\"}"}}]},
+            "finish_reason": None}]}),
+        event({"id": "x", "choices": [{"index": 0, "delta": {"tool_calls": [{
+            "index": 1, "id": "call_b", "type": "function",
+            "function": {"name": "glob", "arguments": "{\"pattern\":\"*.py\"}"}}]},
+            "finish_reason": None}]}),
+        event({"id": "x", "choices": [{"index": 0, "delta": {},
+                                       "finish_reason": "tool_calls"}]}),
+        event({"id": "x", "choices": [], "usage": {
+            "prompt_tokens": 100, "completion_tokens": 7, "total_tokens": 107,
+            "prompt_tokens_details": {"cached_tokens": 80}}}),
+        b"data: [DONE]\n\n",
+    ]
+
+    class FakeResponse:
+        def __iter__(self):
+            for block in lines:
+                yield from block.splitlines(keepends=True)
+
+    client = OpenAIStreamClient("http://example.invalid", "deepseek-flash",
+                                timeout=1.0, idle_timeout=1.0, max_retries=0)
+    reply = client._parse_sse(FakeResponse())
+    assert reply.text == "Hello"
+    assert [(call.call_id, call.name, call.arguments) for call in reply.tool_calls] == [
+        ("call_a", "read", {"file_path": "a.txt"}),
+        ("call_b", "glob", {"pattern": "*.py"}),
+    ]
+    assert reply.usage.prompt_tokens == 100
+    assert reply.usage.cached_tokens == 80
+    assert reply.usage.uncached_tokens == 20
+    assert reply.usage.completion_tokens == 7
+    assert reply.finish_reason == "tool_calls"
+    assert reply.reasoning == "SECRET"
+    assert "SECRET" not in reply.text
+
+    cleaned = _clean_messages([{"role": "assistant", "content": "x",
+                                "reasoning_content": "SECRET"}])
+    assert "reasoning_content" not in cleaned[0]
+
+    class SlowKeepalives:
+        def __iter__(self):
+            yield b": keepalive\n"
+            time.sleep(0.03)
+            yield b": keepalive\n"
+
+    stalled = OpenAIStreamClient("http://example.invalid", "deepseek-flash",
+                                 timeout=1.0, idle_timeout=0.01, max_retries=0)
+    with pytest.raises(ModelTransportError):
+        stalled._parse_sse(SlowKeepalives())
+
+
+# ---------------------------------------------------------------------------
+# 7. Active-turn thinking replay, reasoning heartbeat, convergence hint
+# ---------------------------------------------------------------------------
+
+def test_clean_messages_active_turn_reasoning_and_append_only():
+    calls = [{"id": "c1", "type": "function",
+              "function": {"name": "read", "arguments": "{}"}}]
+    messages = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "task"},
+        {"role": "assistant", "content": None, "tool_calls": calls,
+         "reasoning_content": "R1"},
+        {"role": "tool", "tool_call_id": "c1", "content": "ok"},
+    ]
+    cleaned = _clean_messages(messages)
+    assert cleaned[2]["reasoning_content"] == "R1"
+
+    telemetry = Telemetry()
+    telemetry.observe("b", cleaned, RequestRecord("b", 1, 0, 1, 1, 1.0, 1))
+    messages2 = messages + [
+        {"role": "assistant", "content": None, "tool_calls": calls,
+         "reasoning_content": "R2"},
+        {"role": "tool", "tool_call_id": "c1", "content": "ok2"},
+    ]
+    cleaned2 = _clean_messages(messages2)
+    record = RequestRecord("b", 1, 0, 1, 1, 1.0, 1)
+    telemetry.observe("b", cleaned2, record)
+    assert record.append_only is True
+    assert record.prefix_ratio == 1.0
+
+    messages3 = messages2 + [{"role": "user", "content": "new task"}]
+    cleaned3 = _clean_messages(messages3)
+    assert "reasoning_content" not in cleaned3[2]
+
+    messages4 = messages3 + [
+        {"role": "assistant", "content": None, "tool_calls": calls,
+         "reasoning_content": "R3"},
+    ]
+    cleaned4 = _clean_messages(messages4)
+    assert "reasoning_content" not in cleaned4[2]
+    assert cleaned4[-1]["reasoning_content"] == "R3"
+
+    messages5 = messages3 + [
+        {"role": "assistant", "content": "final", "reasoning_content": "R4"},
+    ]
+    cleaned5 = _clean_messages(messages5)
+    assert "reasoning_content" not in cleaned5[-1]
+
+    cleaned6 = _clean_messages([
+        {"role": "assistant", "content": None, "tool_calls": calls,
+         "reasoning_content": "R5"},
+    ])
+    assert "reasoning_content" not in cleaned6[0]
+
+    cleaned7 = _clean_messages([
+        {"role": "user", "content": "u"},
+        {"role": "assistant", "content": None, "tool_calls": calls,
+         "reasoning": "R", "reasoning_content": "RC"},
+    ])
+    assert "reasoning" not in cleaned7[1]
+    assert cleaned7[1]["reasoning_content"] == "RC"
+
+
+def test_sse_reasoning_heartbeat_prevents_idle_stall():
+    def event(payload: dict) -> bytes:
+        return b"data: " + json.dumps(payload).encode("utf-8") + b"\n\n"
+
+    chunks = [
+        event({"id": "x", "choices": [{"index": 0, "delta": {
+            "reasoning_content": f"r{index}"}, "finish_reason": None}]})
+        for index in range(6)
+    ]
+    chunks.append(event({"id": "x", "choices": [{"index": 0, "delta": {
+        "content": "done"}, "finish_reason": "stop"}]}))
+    chunks.append(b"data: [DONE]\n\n")
+
+    class SlowReasoning:
+        def __iter__(self):
+            for chunk in chunks:
+                yield from chunk.splitlines(keepends=True)
+                time.sleep(0.003)
+
+    client = OpenAIStreamClient("http://example.invalid", "deepseek-flash",
+                                timeout=1.0, idle_timeout=0.01, max_retries=0)
+    reply = client._parse_sse(SlowReasoning())
+    assert reply.reasoning == "r0r1r2r3r4r5"
+    assert reply.text == "done"
+    assert "r0" not in reply.text
+
+
+class _ReadLoopModel:
+    def __init__(self) -> None:
+        self.steps: dict[str, int] = {}
+
+    async def complete(self, messages, tools=None, *, branch_id=None):
+        count = self.steps.get(branch_id, 0) + 1
+        self.steps[branch_id] = count
+        return ModelReply(tool_calls=[
+            ToolCall(f"r{count}", "read", {"file_path": "a.txt"})])
+
+
+def test_run_branch_convergence_hint_without_extra_user_node(tmp_path):
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    (workspace / "a.txt").write_text("hello\n")
+    with Store(tmp_path / "s.db") as store:
+        branch = store.create_root(workspace)
+        store.append_user(branch, "task")
+        tools = Tools(db=store.db, workspace=workspace, spill_dir=tmp_path / "spill")
+        result = _run(run_branch(store, branch, _ReadLoopModel(), tools,
+                                 BatchRunner(2), max_steps=10))
+        assert result.state == "INCOMPLETE"
+        rows = list(store.db.execute("SELECT messages FROM nodes ORDER BY created_ms"))
+        tool_texts = [message["content"] for row in rows
+                      for message in json.loads(row[0]) if message["role"] == "tool"]
+        assert any("[steward: step 6/10 with no workspace edits yet" in text
+                   for text in tool_texts)
+        assert any("[steward: 2 step(s) remaining" in text for text in tool_texts)
+        assert not any("[steward: 4 step(s) remaining" in text for text in tool_texts)
+        user_count = sum(1 for row in rows for message in json.loads(row[0])
+                         if message["role"] == "user")
+        assert user_count == 1
+
+
+# ---------------------------------------------------------------------------
+# 8. .gitignore filtering, tracked-baseline protection and review convergence
+# ---------------------------------------------------------------------------
+
+def test_gitignore_filtering_and_tracked_baseline(tmp_path):
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    (workspace / ".gitignore").write_text(
+        "src-tauri/gen/*\n"
+        "!src-tauri/gen/android/\n"
+        "!src-tauri/gen/android/**\n"
+        "/docs\n",
+        encoding="utf-8")
+    for relative in (
+        "src-tauri/gen/schemas/acl-manifests.json",
+        "src-tauri/gen/android/App.kt",
+        "src-tauri/gen/other.txt",
+        "docs/note.md",
+        "pkg/docs/keep.md",
+    ):
+        path = workspace / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(relative + "\n", encoding="utf-8")
+    (workspace / "tracked.log").write_text("tracked\n", encoding="utf-8")
+
+    patterns = snapshots.ignore_patterns(workspace)
+    assert snapshots.is_ignored("src-tauri/gen/schemas/acl-manifests.json", patterns)
+    assert not snapshots.is_ignored("src-tauri/gen/android/App.kt", patterns)
+    assert snapshots.is_ignored("docs/note.md", patterns)
+    assert not snapshots.is_ignored("pkg/docs/keep.md", patterns)
+    files = {relative for relative, _ in snapshots.workspace_files(workspace)}
+    assert "src-tauri/gen/schemas/acl-manifests.json" not in files
+    assert "src-tauri/gen/other.txt" not in files
+    assert "src-tauri/gen/android/App.kt" in files
+    assert "docs/note.md" not in files
+    assert "pkg/docs/keep.md" in files
+
+    (workspace / ".stewardignore").write_text("!docs/note.md\n", encoding="utf-8")
+    patterns = snapshots.ignore_patterns(workspace)
+    assert not snapshots.is_ignored("docs/note.md", patterns)
+    files = {relative for relative, _ in snapshots.workspace_files(workspace)}
+    assert "docs/note.md" in files
+
+    with Store(tmp_path / "s.db") as store:
+        base = snapshots.capture(store.db, workspace)
+        base_files = snapshots.list_files(store.db, base)
+        assert "tracked.log" in base_files
+        assert "src-tauri/gen/schemas/acl-manifests.json" not in base_files
+        (workspace / ".gitignore").write_text("*.log\n", encoding="utf-8")
+        tracked = snapshots.capture(store.db, workspace, base_tree_id=base)
+        assert "tracked.log" in snapshots.list_files(store.db, tracked)
+        (workspace / "new.log").write_text("new\n", encoding="utf-8")
+        after = snapshots.capture(store.db, workspace, base_tree_id=tracked)
+        assert "tracked.log" in snapshots.list_files(store.db, after)
+        assert "new.log" not in snapshots.list_files(store.db, after)
+
+
+def test_blind_review_file_cap_and_forced_verdict(tmp_path):
+    class ToolLoopThenVerdict:
+        def __init__(self) -> None:
+            self.calls: list[tuple[list[dict], object]] = []
+
+        async def complete(self, messages, tools=None, *, branch_id=None):
+            self.calls.append((messages, tools))
+            if tools is not None:
+                return ModelReply(tool_calls=[
+                    ToolCall(f"r{len(self.calls)}", "read", {"file_path": "small.txt"})])
+            return ModelReply(text="VERDICT: APPROVED\nThe change is acceptable.")
+
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    (workspace / "big.txt").write_text(("old-" + "x" * 100 + "\n") * 2000,
+                                       encoding="utf-8")
+    (workspace / "small.txt").write_text("small old\n", encoding="utf-8")
+    with Store(tmp_path / "s.db") as store:
+        branch = store.create_root(workspace)
+        store.append_user(branch, "change both files")
+        base_tree = store.tree_id(branch)
+        (workspace / "big.txt").write_text(("new-" + "x" * 100 + "\n") * 2000,
+                                           encoding="utf-8")
+        (workspace / "small.txt").write_text("small change\n", encoding="utf-8")
+        candidate_tree = snapshots.capture(store.db, workspace, base_tree_id=base_tree)
+        candidate_head = store.append_node(
+            branch, [{"role": "assistant", "content": "done"}], tree_id=candidate_tree)
+
+        model = ToolLoopThenVerdict()
+        review = _run(blind_review(store, candidate_head, "change both files", model,
+                                   BatchRunner(2), baseline_tree=base_tree, max_steps=2,
+                                   spill_dir=tmp_path / "spill"))
+        assert review.verdict == "APPROVED"
+        assert review.state == "COMPLETE"
+        assert review.steps == 2
+        assert review.tool_counts == {"read": 2}
+        assert model.calls[-1][1] is None
+        projection = store.projection(review.branch_id,
+                                      default_system_prompt=REVIEW_SYSTEM_PROMPT)
+        user_text = "\n".join(str(message.get("content", "")) for message in projection
+                              if message.get("role") == "user")
+        assert "Changed files (2): big.txt, small.txt" in user_text
+        assert "... [file diff truncated; use read on big.txt if needed]" in user_text
+        assert "+small change" in user_text
+        assert "Step budget reached." in user_text
+
+
+def test_read_only_branch_gets_final_countdown(tmp_path):
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    (workspace / "a.txt").write_text("hello\n", encoding="utf-8")
+    with Store(tmp_path / "s.db") as store:
+        branch = store.create_root(workspace)
+        store.append_user(branch, "inspect")
+        tools = Tools(db=store.db, workspace=None, tree_id=store.tree_id(branch),
+                      spill_dir=tmp_path / "spill")
+        result = _run(run_branch(store, branch, _ReadLoopModel(), tools,
+                                 BatchRunner(2), max_steps=8))
+        assert result.state == "INCOMPLETE"
+        rows = list(store.db.execute("SELECT messages FROM nodes ORDER BY created_ms"))
+        tool_texts = [message["content"] for row in rows
+                      for message in json.loads(row[0]) if message["role"] == "tool"]
+        assert any("[steward: 2 step(s) remaining — finish inspection" in text
+                   for text in tool_texts)
+        assert any("[steward: 1 step(s) remaining — finish inspection" in text
+                   for text in tool_texts)
+        assert not any("complete verification" in text for text in tool_texts)
+
+
+# ---------------------------------------------------------------------------
+# 9. Reasoning effort, edit fallbacks/preview and dirty-after-receipt reminder
+# ---------------------------------------------------------------------------
+
+def test_reasoning_effort_payload_view_and_telemetry():
+    class Capturing(OpenAIStreamClient):
+        def __init__(self, **kwargs):
+            super().__init__("http://example.invalid", "deepseek-flash", **kwargs)
+            self.payloads: list[dict] = []
+
+        def _stream_once(self, payload):
+            self.payloads.append(payload)
+            return ModelReply(text="ok", reasoning="think")
+
+    assert VALID_REASONING_EFFORTS == frozenset(
+        {"minimal", "low", "medium", "high", "xhigh", "max"})
+    telemetry = Telemetry()
+    client = Capturing(telemetry=telemetry, reasoning_effort="high")
+    _run(client.complete([{"role": "user", "content": "hi"}]))
+    assert client.payloads[-1]["reasoning_effort"] == "high"
+    assert telemetry.records[-1].reasoning_chars == 5
+    assert telemetry.records[-1].reasoning_effort == "high"
+    assert telemetry.summary()["reasoning_chars"] == 5
+
+    _run(client.complete([{"role": "user", "content": "hi"}], reasoning_effort=None))
+    assert "reasoning_effort" not in client.payloads[-1]
+    assert telemetry.records[-1].reasoning_effort is None
+
+    view = client.with_effort("low")
+    assert view.telemetry is telemetry
+    _run(view.complete([{"role": "user", "content": "hi"}]))
+    assert client.payloads[-1]["reasoning_effort"] == "low"
+    assert telemetry.records[-1].reasoning_effort == "low"
+
+    with pytest.raises(ValueError):
+        OpenAIStreamClient("http://example.invalid", "m", reasoning_effort="bogus")
+    with pytest.raises(ValueError):
+        client.with_effort("bogus")
+    with pytest.raises(ValueError):
+        _run(client.complete([{"role": "user", "content": "hi"}], reasoning_effort="bogus"))
+
+
+def test_workflow_stage_effort_binding(tmp_path):
+    class EffortModel:
+        def __init__(self) -> None:
+            self.efforts: list[str] = []
+            self.author_calls = 0
+
+        def with_effort(self, effort):
+            self.efforts.append(effort)
+            return self
+
+        async def complete(self, messages, tools=None, *, branch_id=None):
+            system = next((str(m.get("content", "")) for m in messages
+                           if m.get("role") == "system"), "")
+            if "independent code reviewer" in system:
+                return ModelReply(text="VERDICT: APPROVED\nlooks good")
+            self.author_calls += 1
+            if self.author_calls == 1:
+                return ModelReply(tool_calls=[ToolCall("e1", "edit", {
+                    "file_path": "a.txt", "old_string": "one", "new_string": "two"})])
+            return ModelReply(text="done")
+
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    (workspace / "a.txt").write_text("one\n", encoding="utf-8")
+    with Store(tmp_path / "s.db") as store:
+        branch = store.create_root(workspace)
+        base_node = store.branch(branch).head_id
+        model = EffortModel()
+        result = _run(solve_with_review(
+            store, base_node, "change one to two", model, BatchRunner(2),
+            workspace=tmp_path / "author", author_max_steps=2, review_max_steps=2,
+            author_effort="low", review_effort="high",
+            destroy_author_workspace=True, spill_dir=tmp_path / "spill"))
+        assert result.author_state == "COMPLETE"
+        assert result.review.verdict == "APPROVED"
+        assert model.efforts == ["low", "high"]
+
+
+def test_probe_effort_binding(tmp_path):
+    class ProbeModel:
+        def __init__(self) -> None:
+            self.efforts: list[str] = []
+
+        def with_effort(self, effort):
+            self.efforts.append(effort)
+            return self
+
+        async def complete(self, messages, tools=None, *, branch_id=None):
+            return ModelReply(text="conclusion")
+
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    (workspace / "a.txt").write_text("one\n", encoding="utf-8")
+    with Store(tmp_path / "s.db") as store:
+        branch = store.create_root(workspace)
+        model = ProbeModel()
+        probe = _run(run_probe(store, store.branch(branch).head_id, "inspect", model,
+                               BatchRunner(2), reasoning_effort="medium",
+                               spill_dir=tmp_path / "spill"))
+        assert probe.state == "COMPLETE"
+        assert model.efforts == ["medium"]
+
+
+def test_edit_whitespace_indent_fallback_and_preview(tmp_path):
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    (workspace / "a.py").write_text("def f():\n    value = 1\n    return value\n",
+                                    encoding="utf-8")
+    with Store(tmp_path / "s.db") as store:
+        store.create_root(workspace)
+        tools = Tools(db=store.db, workspace=workspace, spill_dir=tmp_path / "spill")
+
+        out = _call(tools, "edit", {
+            "file_path": "a.py",
+            "old_string": "    value = 1   \n    return value",
+            "new_string": "    value = 2\n    return value"})
+        assert out.startswith("Updated a.py (lines 2-3):")
+        assert "2:     value = 2" in out
+        assert (workspace / "a.py").read_text() == (
+            "def f():\n    value = 2\n    return value\n")
+
+        (workspace / "a.py").write_text("def f():\n    value = 2\n    return value\n",
+                                        encoding="utf-8")
+        out = _call(tools, "edit", {
+            "file_path": "a.py",
+            "old_string": "  value = 2\n  return value",
+            "new_string": "  value = 3\n  return value"})
+        assert out.startswith("Updated a.py (lines 2-3):")
+        assert (workspace / "a.py").read_text() == (
+            "def f():\n    value = 3\n    return value\n")
+
+        (workspace / "a.py").write_text("x\nx\n", encoding="utf-8")
+        out = _call(tools, "edit", {"file_path": "a.py", "old_string": "x",
+                                    "new_string": "y", "replace_all": True})
+        assert out == "Updated a.py (2 replacements)"
+        assert (workspace / "a.py").read_text() == "y\ny\n"
+
+        (workspace / "a.py").write_text("x\nx\n", encoding="utf-8")
+        ambiguous = _call(tools, "edit", {"file_path": "a.py", "old_string": "x",
+                                          "new_string": "y"})
+        assert "matched 2 locations" in ambiguous
+
+        (workspace / "a.py").write_text("before\nTARGET\nafter\n", encoding="utf-8")
+        out = _call(tools, "edit", {
+            "file_path": "a.py", "old_string": "TARGET",
+            "new_string": "\n".join(f"n{index}" for index in range(25))})
+        assert out.startswith("Updated a.py (lines 2-26):")
+        assert "..." in out
+        assert len(out.splitlines()) <= 21
+
+
+def test_dirty_after_last_receipt_reminds_once(tmp_path):
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    (workspace / "a.txt").write_text("one\n", encoding="utf-8")
+    with Store(tmp_path / "s.db") as store:
+        branch = store.create_root(workspace)
+        store.append_user(branch, "edit then inspect")
+        tools = Tools(db=store.db, workspace=workspace, spill_dir=tmp_path / "spill")
+        model = ScriptedModel([
+            ModelReply(tool_calls=[ToolCall("e1", "edit", {
+                "file_path": "a.txt", "old_string": "one", "new_string": "two"})]),
+            ModelReply(tool_calls=[ToolCall("r1", "read", {"file_path": "a.txt"})]),
+            ModelReply(text="done"),
+        ])
+        result = _run(run_branch(store, branch, model, tools, BatchRunner(2),
+                                 max_steps=3))
+        assert result.state == "COMPLETE"
+        rows = list(store.db.execute("SELECT messages FROM nodes ORDER BY created_ms"))
+        tool_texts = [message["content"] for row in rows
+                      for message in json.loads(row[0]) if message["role"] == "tool"]
+        assert sum("dirty-after-last-receipt" in text for text in tool_texts) == 1
+        assert any("run the relevant tests/checks" in text for text in tool_texts)
+
+
+def test_system_prompt_allows_parallel_investigation():
+    assert "parallel `read`/`glob`/`grep`" in DEFAULT_SYSTEM_PROMPT
+    assert "Any file modification must go through `edit` or `write`" in DEFAULT_SYSTEM_PROMPT

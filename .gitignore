@@ -1,14 +1,29 @@
 # Python
 __pycache__/
-*.pyc
+*.py[cod]
 .venv/
 .pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
 
 # 运行产物
 *.db
+*.db-journal
 *.db-wal
 *.db-shm
+*.sqlite
+*.sqlite3
+*.log
 /traces/
+/spill/
+steward-spill-*
+.steward-cache/
+cargo-home/
+cargo-target/
+cargo-tmp/
+benchmarks/results/*.tmp
 
 # 本机设置
 .claude/

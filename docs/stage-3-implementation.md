@@ -1,3 +1,5 @@
+> **历史文档（v1）**：本文描述已退役的 `agent/` 架构、旧演示入口或旧 `ContextStore` API，仅保留设计与实验记录；当前实现请以 [`README.md`](../README.md) 和 [`v2 微内核蓝图`](v2-microkernel-blueprint.md) 为准。
+
 # Stage 3：调用栈探针与分阶段缓存观测
 
 实现沿用 `step()`、`advance()` 和 `BatchRunner`。范围与不变量见 [Stage 3 规格](stage-3-probe-frames.md)。

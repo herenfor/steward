@@ -1,3 +1,5 @@
+> **历史文档（v1）**：本文描述已退役的 `agent/` 架构、旧演示入口或旧 `ContextStore` API，仅保留设计与实验记录；当前实现请以 [`README.md`](../README.md) 和 [`v2 微内核蓝图`](v2-microkernel-blueprint.md) 为准。
+
 # ContextPacket 与请求观测
 
 本文记录观测初版的基线和输入显式化。该版 Packet 保留原有输入内容、顺序及工具协议；

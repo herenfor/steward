@@ -1,3 +1,5 @@
+> **历史文档（v1）**：本文描述已退役的 `agent/` 架构、旧演示入口或旧 `ContextStore` API，仅保留设计与实验记录；当前实现请以 [`README.md`](../README.md) 和 [`v2 微内核蓝图`](v2-microkernel-blueprint.md) 为准。
+
 # Stage 2：任务隔离与确定性热交接
 
 按 [Stage 2 规格](stage-2-warm-capsule.md) 实施；没有修改 `agent_runtime/` 或 `docs/runtime.md`，

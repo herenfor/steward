@@ -1,0 +1,3316 @@
+{
+  "schema": "er0252-benchmark-v1",
+  "mode": "real",
+  "run_id": "20261127-221644-1",
+  "started_at": "2026-11-27T22:18:02-0700",
+  "elapsed_seconds": 82.998,
+  "model": "deepseek-flash",
+  "base_url": "https://neartoken.cc/v1",
+  "commit": "cc1c9e7",
+  "baseline_files": 1638,
+  "step_limit": 24,
+  "node_modules": "read-only source; symlink farm with writable .vite-temp",
+  "problem_statement": "在双页阅读模式下，当目录（侧边栏）处于固定（docked/pinned）状态时，将固定目录拖拽缩窄触发收起时，阅读页面会短暂变成单页，随后又恢复成双页；而直接点击关闭目录按钮则不会出现该单页闪烁。请定位原因并修复，保留原有的滑出过渡体验且不破坏其他面板与中途重开交互，并通过相关 Vitest 定向测试（如 `node ../node_modules/vitest/vitest.mjs run <test_file>`）验证。",
+  "preflight": {
+    "ok": true,
+    "content": "",
+    "requests": {
+      "calls": 1,
+      "attempts": 1,
+      "request_bytes": 130,
+      "prompt_tokens": 35,
+      "cached_tokens": 0,
+      "completion_tokens": 8,
+      "statuses": {
+        "ok": 1
+      }
+    },
+    "usage": {
+      "prompt_tokens": 35,
+      "total_tokens": 43,
+      "completion_tokens": 8,
+      "prompt_tokens_details": {
+        "cached_tokens": 0
+      },
+      "reasoning_tokens": 0,
+      "completion_tokens_details": null
+    }
+  },
+  "arm_a": {
+    "arm": "mini-swe-agent",
+    "mode": "real",
+    "runner_returncode": 1,
+    "stdout_tail": "",
+    "stderr_tail": "Traceback (most recent call last):\n  File \"/home/herenfor/projects/steward/benchmarks/er0252_mini_runner.py\", line 405, in <module>\n    raise SystemExit(main())\n                     ~~~~^^\n  File \"/home/herenfor/projects/steward/benchmarks/er0252_mini_runner.py\", line 397, in main\n    Path(CONFIG[\"result_path\"]).write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding=\"utf-8\")\n                                           ~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/usr/lib/python3.14/json/__init__.py\", line 242, in dumps\n    **kw).encode(obj)\n          ~~~~~~^^^^^\n  File \"/usr/lib/python3.14/json/encoder.py\", line 202, in encode\n    chunks = self.iterencode(o, _one_shot=True)\n  File \"/usr/lib/python3.14/json/encoder.py\", line 263, in iterencode\n    return _iterencode(o, 0)\nValueError: Circular reference detected\nwhen serializing dict item 'message'\nwhen serializing list item 0\nwhen serializing dict item 'choices'\nwhen serializing dict item 'response'\nwhen serializing dict item 'extra'\nwhen serializing list item 2\nwhen serializing dict item 'messages_tail'\n",
+    "elapsed_seconds": 1.856,
+    "request_log": [],
+    "requests": {
+      "calls": 0,
+      "attempts": 0,
+      "request_bytes": 0,
+      "prompt_tokens": 0,
+      "cached_tokens": 0,
+      "completion_tokens": 0,
+      "statuses": {}
+    },
+    "files_changed": [],
+    "diff": ""
+  },
+  "arm_b": {
+    "arm": "steward",
+    "mode": "real",
+    "author": {
+      "state": "INCOMPLETE",
+      "steps": 24,
+      "final_head": "1aa0dd09cea0422d9140600ae3612415",
+      "final_tree": "4266db80f204eb5a49daadec5d52b0bdb7a19fefe1b09f6bab6046d75e3724c3",
+      "error": null
+    },
+    "probe": {
+      "used": true,
+      "count": 1,
+      "steps": 8,
+      "kernel_verified_count": 0,
+      "items": [
+        {
+          "probe_cursor": "496d63e97e284786ad9db1bc1039444c",
+          "goal": "Read these files fully and report the exact relevant code: (1) src/App.tsx lines ~740-830 (the sidebar/dock wiring: chapterSettings with columnsPerView singlePageLock, requestDockCollapse callback, drag handler) and (2) src/ui/useReaderForeground.ts lines ~180-430 (the dock auto-collapse state machine: singlePageLock, autoCollapsePending, restoreLock, dockExiting, requestDockCollapse). (3) src/ui/SidebarDrawer.tsx around the drag handler (lines 140-320) and any onDockSettled usage. Quote verbatim code for these regions with line numbers so I can plan a fix for: in two-page reading mode, dragging a docked/pinned sidebar narrower to trigger collapse briefly flips the reader to a single page and then back to two pages; clicking the close-sidebar button does not flicker. I need to know exactly which state sets singlePageLock during the drag-collapse path and how the same lock is avoided by handleSidebarClose.",
+          "state": "INCOMPLETE",
+          "steps": 8,
+          "conclusion": null,
+          "evidence": null,
+          "kernel_verified_count": 0
+        }
+      ]
+    },
+    "attestations": [],
+    "metrics": {
+      "version": 1,
+      "observation_status": "available",
+      "model_attempts": 24,
+      "repeated_step_attempts": 0,
+      "model_outcomes": {
+        "returned": 24
+      },
+      "unanswered_requests": 0,
+      "provider_usage_status": {
+        "available": 24
+      },
+      "provider_usage": {
+        "input_tokens": {
+          "known_sum": 562609,
+          "reported_requests": 24,
+          "unavailable_requests": 0
+        },
+        "output_tokens": {
+          "known_sum": 10729,
+          "reported_requests": 24,
+          "unavailable_requests": 0
+        },
+        "total_tokens": {
+          "known_sum": 573338,
+          "reported_requests": 24,
+          "unavailable_requests": 0
+        },
+        "cached_input_tokens": {
+          "known_sum": 520960,
+          "reported_requests": 24,
+          "unavailable_requests": 0
+        },
+        "reasoning_tokens": {
+          "known_sum": null,
+          "reported_requests": 0,
+          "unavailable_requests": 24
+        }
+      },
+      "provider_cache": {
+        "paired_requests": 24,
+        "invalid_pairs": 0,
+        "unavailable_requests": 0,
+        "input_tokens": 562609,
+        "cached_input_tokens": 520960,
+        "uncached_input_tokens": 41649,
+        "hit_fraction": 0.92597167837699,
+        "paired_continuation_requests": 22,
+        "continuation_hit_fraction": 0.9298727274442652,
+        "requests": [
+          {
+            "request_id": "ed6acb3a821b4caea37260ef3e287751",
+            "scope": [
+              "execution",
+              "2c5f4d6fc80f4f47a27a090cdcdbb4ac"
+            ],
+            "continuation": false,
+            "input_tokens": 3628,
+            "cached_input_tokens": 0,
+            "uncached_input_tokens": 3628,
+            "hit_fraction": 0.0
+          },
+          {
+            "request_id": "ccbb52d9a2374e18ae4197a578769db0",
+            "scope": [
+              "execution",
+              "2c5f4d6fc80f4f47a27a090cdcdbb4ac"
+            ],
+            "continuation": true,
+            "input_tokens": 4339,
+            "cached_input_tokens": 3584,
+            "uncached_input_tokens": 755,
+            "hit_fraction": 0.8259967734501037
+          },
+          {
+            "request_id": "b78687ee4ec14380a6e5e6d56d3dc491",
+            "scope": [
+              "execution",
+              "2c5f4d6fc80f4f47a27a090cdcdbb4ac"
+            ],
+            "continuation": true,
+            "input_tokens": 5936,
+            "cached_input_tokens": 4096,
+            "uncached_input_tokens": 1840,
+            "hit_fraction": 0.6900269541778976
+          },
+          {
+            "request_id": "54b2d50b955b4164a6a2e47f6ddf2466",
+            "scope": [
+              "execution",
+              "2c5f4d6fc80f4f47a27a090cdcdbb4ac"
+            ],
+            "continuation": true,
+            "input_tokens": 6342,
+            "cached_input_tokens": 5888,
+            "uncached_input_tokens": 454,
+            "hit_fraction": 0.9284137496058026
+          },
+          {
+            "request_id": "3f8f88455adb40b29d28a61e698cd659",
+            "scope": [
+              "execution",
+              "2c5f4d6fc80f4f47a27a090cdcdbb4ac"
+            ],
+            "continuation": true,
+            "input_tokens": 15348,
+            "cached_input_tokens": 6144,
+            "uncached_input_tokens": 9204,
+            "hit_fraction": 0.400312744331509
+          },
+          {
+            "request_id": "1dd918527bcf43fc90ef1922ec2f417b",
+            "scope": [
+              "execution",
+              "2c5f4d6fc80f4f47a27a090cdcdbb4ac"
+            ],
+            "continuation": true,
+            "input_tokens": 17342,
+            "cached_input_tokens": 15104,
+            "uncached_input_tokens": 2238,
+            "hit_fraction": 0.8709491408142083
+          },
+          {
+            "request_id": "a8aa31ab542d4c0f9cca15e8a6889abf",
+            "scope": [
+              "execution",
+              "2c5f4d6fc80f4f47a27a090cdcdbb4ac"
+            ],
+            "continuation": true,
+            "input_tokens": 17540,
+            "cached_input_tokens": 17152,
+            "uncached_input_tokens": 388,
+            "hit_fraction": 0.9778791334093501
+          },
+          {
+            "request_id": "89655f78ef334be3bcbef63814f5b2d3",
+            "scope": [
+              "execution",
+              "2c5f4d6fc80f4f47a27a090cdcdbb4ac"
+            ],
+            "continuation": true,
+            "input_tokens": 19547,
+            "cached_input_tokens": 17408,
+            "uncached_input_tokens": 2139,
+            "hit_fraction": 0.890571443188213
+          },
+          {
+            "request_id": "a3523f7faa2345afbf20106643fa7cc3",
+            "scope": [
+              "execution",
+              "2c5f4d6fc80f4f47a27a090cdcdbb4ac"
+            ],
+            "continuation": true,
+            "input_tokens": 20281,
+            "cached_input_tokens": 19456,
+            "uncached_input_tokens": 825,
+            "hit_fraction": 0.9593215324688131
+          },
+          {
+            "request_id": "29a075b59b8a4298865bd96c9bfd6913",
+            "scope": [
+              "execution",
+              "2c5f4d6fc80f4f47a27a090cdcdbb4ac"
+            ],
+            "continuation": true,
+            "input_tokens": 21753,
+            "cached_input_tokens": 20224,
+            "uncached_input_tokens": 1529,
+            "hit_fraction": 0.929710844481221
+          },
+          {
+            "request_id": "0ef57bc039f148488e6f364cc5d54201",
+            "scope": [
+              "execution",
+              "2c5f4d6fc80f4f47a27a090cdcdbb4ac"
+            ],
+            "continuation": true,
+            "input_tokens": 24671,
+            "cached_input_tokens": 21504,
+            "uncached_input_tokens": 3167,
+            "hit_fraction": 0.8716306594787402
+          },
+          {
+            "request_id": "190ce791e03640959ac602b5172e99b7",
+            "scope": [
+              "execution",
+              "2c5f4d6fc80f4f47a27a090cdcdbb4ac"
+            ],
+            "continuation": true,
+            "input_tokens": 26006,
+            "cached_input_tokens": 24576,
+            "uncached_input_tokens": 1430,
+            "hit_fraction": 0.945012689379374
+          },
+          {
+            "request_id": "5c2bb4d1c4be4a45a2e7284ae46d3318",
+            "scope": [
+              "execution",
+              "2c5f4d6fc80f4f47a27a090cdcdbb4ac"
+            ],
+            "continuation": true,
+            "input_tokens": 27050,
+            "cached_input_tokens": 25856,
+            "uncached_input_tokens": 1194,
+            "hit_fraction": 0.9558595194085028
+          },
+          {
+            "request_id": "8b0e980d0bc24e75a4845e8bf74901d6",
+            "scope": [
+              "execution",
+              "2c5f4d6fc80f4f47a27a090cdcdbb4ac"
+            ],
+            "continuation": true,
+            "input_tokens": 27707,
+            "cached_input_tokens": 26880,
+            "uncached_input_tokens": 827,
+            "hit_fraction": 0.9701519471613672
+          },
+          {
+            "request_id": "55b7db248e66427281e6019fe5e8d679",
+            "scope": [
+              "execution",
+              "2c5f4d6fc80f4f47a27a090cdcdbb4ac"
+            ],
+            "continuation": true,
+            "input_tokens": 28355,
+            "cached_input_tokens": 27648,
+            "uncached_input_tokens": 707,
+            "hit_fraction": 0.9750661259037207
+          },
+          {
+            "request_id": "7da0cae15422426b95ff1070ebc415c2",
+            "scope": [
+              "execution",
+              "496d63e97e284786ad9db1bc1039444c"
+            ],
+            "continuation": false,
+            "input_tokens": 29016,
+            "cached_input_tokens": 28160,
+            "uncached_input_tokens": 856,
+            "hit_fraction": 0.9704990350151641
+          },
+          {
+            "request_id": "015b26790c8d4fa0880b63dba516741b",
+            "scope": [
+              "execution",
+              "496d63e97e284786ad9db1bc1039444c"
+            ],
+            "continuation": true,
+            "input_tokens": 30335,
+            "cached_input_tokens": 28928,
+            "uncached_input_tokens": 1407,
+            "hit_fraction": 0.9536179330805999
+          },
+          {
+            "request_id": "c7c4ce9c132a4ba1a6ca031f974d8576",
+            "scope": [
+              "execution",
+              "496d63e97e284786ad9db1bc1039444c"
+            ],
+            "continuation": true,
+            "input_tokens": 31794,
+            "cached_input_tokens": 30208,
+            "uncached_input_tokens": 1586,
+            "hit_fraction": 0.9501163741586462
+          },
+          {
+            "request_id": "9c9a4d98a7db4ff5985080135fd6eaad",
+            "scope": [
+              "execution",
+              "496d63e97e284786ad9db1bc1039444c"
+            ],
+            "continuation": true,
+            "input_tokens": 33237,
+            "cached_input_tokens": 31744,
+            "uncached_input_tokens": 1493,
+            "hit_fraction": 0.9550801817251858
+          },
+          {
+            "request_id": "7cdbbc4b24d747b0b94820b3ce47d46b",
+            "scope": [
+              "execution",
+              "496d63e97e284786ad9db1bc1039444c"
+            ],
+            "continuation": true,
+            "input_tokens": 33701,
+            "cached_input_tokens": 33024,
+            "uncached_input_tokens": 677,
+            "hit_fraction": 0.9799115753241744
+          },
+          {
+            "request_id": "f82d9a4ddafe40f2bf25ecce50130b9e",
+            "scope": [
+              "execution",
+              "496d63e97e284786ad9db1bc1039444c"
+            ],
+            "continuation": true,
+            "input_tokens": 35091,
+            "cached_input_tokens": 33536,
+            "uncached_input_tokens": 1555,
+            "hit_fraction": 0.9556866432988516
+          },
+          {
+            "request_id": "fa8db5597d4e4e4ba4618eb28991f350",
+            "scope": [
+              "execution",
+              "496d63e97e284786ad9db1bc1039444c"
+            ],
+            "continuation": true,
+            "input_tokens": 36638,
+            "cached_input_tokens": 35072,
+            "uncached_input_tokens": 1566,
+            "hit_fraction": 0.9572574922211912
+          },
+          {
+            "request_id": "60202ffcf6434eb5b77fd48ec7ae28dc",
+            "scope": [
+              "execution",
+              "496d63e97e284786ad9db1bc1039444c"
+            ],
+            "continuation": true,
+            "input_tokens": 38233,
+            "cached_input_tokens": 36608,
+            "uncached_input_tokens": 1625,
+            "hit_fraction": 0.9574974498469908
+          },
+          {
+            "request_id": "2b2eb0b1c0e542a59989280b2ec50fc0",
+            "scope": [
+              "execution",
+              "2c5f4d6fc80f4f47a27a090cdcdbb4ac"
+            ],
+            "continuation": true,
+            "input_tokens": 28719,
+            "cached_input_tokens": 28160,
+            "uncached_input_tokens": 559,
+            "hit_fraction": 0.9805355339670602
+          }
+        ]
+      },
+      "regime_cache": {
+        "cold_init": {
+          "requests": 1,
+          "local_comparisons": 0,
+          "append_only": 0,
+          "append_only_fraction": null,
+          "provider_cache": {
+            "paired_requests": 1,
+            "invalid_pairs": 0,
+            "unavailable_requests": 0,
+            "input_tokens": 3628,
+            "cached_input_tokens": 0,
+            "uncached_input_tokens": 3628,
+            "hit_fraction": 0.0,
+            "paired_continuation_requests": 0,
+            "continuation_hit_fraction": null,
+            "requests": [
+              {
+                "request_id": "ed6acb3a821b4caea37260ef3e287751",
+                "scope": [
+                  "execution",
+                  "2c5f4d6fc80f4f47a27a090cdcdbb4ac"
+                ],
+                "continuation": false,
+                "input_tokens": 3628,
+                "cached_input_tokens": 0,
+                "uncached_input_tokens": 3628,
+                "hit_fraction": 0.0
+              }
+            ]
+          }
+        },
+        "recompose_boot": {
+          "requests": 0,
+          "local_comparisons": 0,
+          "append_only": 0,
+          "append_only_fraction": null,
+          "provider_cache": {
+            "paired_requests": 0,
+            "invalid_pairs": 0,
+            "unavailable_requests": 0,
+            "input_tokens": null,
+            "cached_input_tokens": null,
+            "uncached_input_tokens": null,
+            "hit_fraction": null,
+            "paired_continuation_requests": 0,
+            "continuation_hit_fraction": null,
+            "requests": []
+          }
+        },
+        "probe_enter": {
+          "requests": 1,
+          "local_comparisons": 1,
+          "append_only": 1,
+          "append_only_fraction": 1.0,
+          "provider_cache": {
+            "paired_requests": 1,
+            "invalid_pairs": 0,
+            "unavailable_requests": 0,
+            "input_tokens": 29016,
+            "cached_input_tokens": 28160,
+            "uncached_input_tokens": 856,
+            "hit_fraction": 0.9704990350151641,
+            "paired_continuation_requests": 0,
+            "continuation_hit_fraction": null,
+            "requests": [
+              {
+                "request_id": "7da0cae15422426b95ff1070ebc415c2",
+                "scope": [
+                  "execution",
+                  "496d63e97e284786ad9db1bc1039444c"
+                ],
+                "continuation": false,
+                "input_tokens": 29016,
+                "cached_input_tokens": 28160,
+                "uncached_input_tokens": 856,
+                "hit_fraction": 0.9704990350151641
+              }
+            ]
+          }
+        },
+        "probe_return": {
+          "requests": 1,
+          "local_comparisons": 1,
+          "append_only": 1,
+          "append_only_fraction": 1.0,
+          "provider_cache": {
+            "paired_requests": 1,
+            "invalid_pairs": 0,
+            "unavailable_requests": 0,
+            "input_tokens": 28719,
+            "cached_input_tokens": 28160,
+            "uncached_input_tokens": 559,
+            "hit_fraction": 0.9805355339670602,
+            "paired_continuation_requests": 0,
+            "continuation_hit_fraction": null,
+            "requests": [
+              {
+                "request_id": "2b2eb0b1c0e542a59989280b2ec50fc0",
+                "scope": [
+                  "execution",
+                  "2c5f4d6fc80f4f47a27a090cdcdbb4ac"
+                ],
+                "continuation": false,
+                "input_tokens": 28719,
+                "cached_input_tokens": 28160,
+                "uncached_input_tokens": 559,
+                "hit_fraction": 0.9805355339670602
+              }
+            ]
+          }
+        },
+        "epoch_fold": {
+          "requests": 0,
+          "local_comparisons": 0,
+          "append_only": 0,
+          "append_only_fraction": null,
+          "provider_cache": {
+            "paired_requests": 0,
+            "invalid_pairs": 0,
+            "unavailable_requests": 0,
+            "input_tokens": null,
+            "cached_input_tokens": null,
+            "uncached_input_tokens": null,
+            "hit_fraction": null,
+            "paired_continuation_requests": 0,
+            "continuation_hit_fraction": null,
+            "requests": []
+          }
+        },
+        "steady_step": {
+          "requests": 21,
+          "local_comparisons": 21,
+          "append_only": 21,
+          "append_only_fraction": 1.0,
+          "provider_cache": {
+            "paired_requests": 21,
+            "invalid_pairs": 0,
+            "unavailable_requests": 0,
+            "input_tokens": 501246,
+            "cached_input_tokens": 464640,
+            "uncached_input_tokens": 36606,
+            "hit_fraction": 0.9269699907829688,
+            "paired_continuation_requests": 19,
+            "continuation_hit_fraction": 0.9261764529375959,
+            "requests": [
+              {
+                "request_id": "ccbb52d9a2374e18ae4197a578769db0",
+                "scope": [
+                  "execution",
+                  "2c5f4d6fc80f4f47a27a090cdcdbb4ac"
+                ],
+                "continuation": false,
+                "input_tokens": 4339,
+                "cached_input_tokens": 3584,
+                "uncached_input_tokens": 755,
+                "hit_fraction": 0.8259967734501037
+              },
+              {
+                "request_id": "b78687ee4ec14380a6e5e6d56d3dc491",
+                "scope": [
+                  "execution",
+                  "2c5f4d6fc80f4f47a27a090cdcdbb4ac"
+                ],
+                "continuation": true,
+                "input_tokens": 5936,
+                "cached_input_tokens": 4096,
+                "uncached_input_tokens": 1840,
+                "hit_fraction": 0.6900269541778976
+              },
+              {
+                "request_id": "54b2d50b955b4164a6a2e47f6ddf2466",
+                "scope": [
+                  "execution",
+                  "2c5f4d6fc80f4f47a27a090cdcdbb4ac"
+                ],
+                "continuation": true,
+                "input_tokens": 6342,
+                "cached_input_tokens": 5888,
+                "uncached_input_tokens": 454,
+                "hit_fraction": 0.9284137496058026
+              },
+              {
+                "request_id": "3f8f88455adb40b29d28a61e698cd659",
+                "scope": [
+                  "execution",
+                  "2c5f4d6fc80f4f47a27a090cdcdbb4ac"
+                ],
+                "continuation": true,
+                "input_tokens": 15348,
+                "cached_input_tokens": 6144,
+                "uncached_input_tokens": 9204,
+                "hit_fraction": 0.400312744331509
+              },
+              {
+                "request_id": "1dd918527bcf43fc90ef1922ec2f417b",
+                "scope": [
+                  "execution",
+                  "2c5f4d6fc80f4f47a27a090cdcdbb4ac"
+                ],
+                "continuation": true,
+                "input_tokens": 17342,
+                "cached_input_tokens": 15104,
+                "uncached_input_tokens": 2238,
+                "hit_fraction": 0.8709491408142083
+              },
+              {
+                "request_id": "a8aa31ab542d4c0f9cca15e8a6889abf",
+                "scope": [
+                  "execution",
+                  "2c5f4d6fc80f4f47a27a090cdcdbb4ac"
+                ],
+                "continuation": true,
+                "input_tokens": 17540,
+                "cached_input_tokens": 17152,
+                "uncached_input_tokens": 388,
+                "hit_fraction": 0.9778791334093501
+              },
+              {
+                "request_id": "89655f78ef334be3bcbef63814f5b2d3",
+                "scope": [
+                  "execution",
+                  "2c5f4d6fc80f4f47a27a090cdcdbb4ac"
+                ],
+                "continuation": true,
+                "input_tokens": 19547,
+                "cached_input_tokens": 17408,
+                "uncached_input_tokens": 2139,
+                "hit_fraction": 0.890571443188213
+              },
+              {
+                "request_id": "a3523f7faa2345afbf20106643fa7cc3",
+                "scope": [
+                  "execution",
+                  "2c5f4d6fc80f4f47a27a090cdcdbb4ac"
+                ],
+                "continuation": true,
+                "input_tokens": 20281,
+                "cached_input_tokens": 19456,
+                "uncached_input_tokens": 825,
+                "hit_fraction": 0.9593215324688131
+              },
+              {
+                "request_id": "29a075b59b8a4298865bd96c9bfd6913",
+                "scope": [
+                  "execution",
+                  "2c5f4d6fc80f4f47a27a090cdcdbb4ac"
+                ],
+                "continuation": true,
+                "input_tokens": 21753,
+                "cached_input_tokens": 20224,
+                "uncached_input_tokens": 1529,
+                "hit_fraction": 0.929710844481221
+              },
+              {
+                "request_id": "0ef57bc039f148488e6f364cc5d54201",
+                "scope": [
+                  "execution",
+                  "2c5f4d6fc80f4f47a27a090cdcdbb4ac"
+                ],
+                "continuation": true,
+                "input_tokens": 24671,
+                "cached_input_tokens": 21504,
+                "uncached_input_tokens": 3167,
+                "hit_fraction": 0.8716306594787402
+              },
+              {
+                "request_id": "190ce791e03640959ac602b5172e99b7",
+                "scope": [
+                  "execution",
+                  "2c5f4d6fc80f4f47a27a090cdcdbb4ac"
+                ],
+                "continuation": true,
+                "input_tokens": 26006,
+                "cached_input_tokens": 24576,
+                "uncached_input_tokens": 1430,
+                "hit_fraction": 0.945012689379374
+              },
+              {
+                "request_id": "5c2bb4d1c4be4a45a2e7284ae46d3318",
+                "scope": [
+                  "execution",
+                  "2c5f4d6fc80f4f47a27a090cdcdbb4ac"
+                ],
+                "continuation": true,
+                "input_tokens": 27050,
+                "cached_input_tokens": 25856,
+                "uncached_input_tokens": 1194,
+                "hit_fraction": 0.9558595194085028
+              },
+              {
+                "request_id": "8b0e980d0bc24e75a4845e8bf74901d6",
+                "scope": [
+                  "execution",
+                  "2c5f4d6fc80f4f47a27a090cdcdbb4ac"
+                ],
+                "continuation": true,
+                "input_tokens": 27707,
+                "cached_input_tokens": 26880,
+                "uncached_input_tokens": 827,
+                "hit_fraction": 0.9701519471613672
+              },
+              {
+                "request_id": "55b7db248e66427281e6019fe5e8d679",
+                "scope": [
+                  "execution",
+                  "2c5f4d6fc80f4f47a27a090cdcdbb4ac"
+                ],
+                "continuation": true,
+                "input_tokens": 28355,
+                "cached_input_tokens": 27648,
+                "uncached_input_tokens": 707,
+                "hit_fraction": 0.9750661259037207
+              },
+              {
+                "request_id": "015b26790c8d4fa0880b63dba516741b",
+                "scope": [
+                  "execution",
+                  "496d63e97e284786ad9db1bc1039444c"
+                ],
+                "continuation": false,
+                "input_tokens": 30335,
+                "cached_input_tokens": 28928,
+                "uncached_input_tokens": 1407,
+                "hit_fraction": 0.9536179330805999
+              },
+              {
+                "request_id": "c7c4ce9c132a4ba1a6ca031f974d8576",
+                "scope": [
+                  "execution",
+                  "496d63e97e284786ad9db1bc1039444c"
+                ],
+                "continuation": true,
+                "input_tokens": 31794,
+                "cached_input_tokens": 30208,
+                "uncached_input_tokens": 1586,
+                "hit_fraction": 0.9501163741586462
+              },
+              {
+                "request_id": "9c9a4d98a7db4ff5985080135fd6eaad",
+                "scope": [
+                  "execution",
+                  "496d63e97e284786ad9db1bc1039444c"
+                ],
+                "continuation": true,
+                "input_tokens": 33237,
+                "cached_input_tokens": 31744,
+                "uncached_input_tokens": 1493,
+                "hit_fraction": 0.9550801817251858
+              },
+              {
+                "request_id": "7cdbbc4b24d747b0b94820b3ce47d46b",
+                "scope": [
+                  "execution",
+                  "496d63e97e284786ad9db1bc1039444c"
+                ],
+                "continuation": true,
+                "input_tokens": 33701,
+                "cached_input_tokens": 33024,
+                "uncached_input_tokens": 677,
+                "hit_fraction": 0.9799115753241744
+              },
+              {
+                "request_id": "f82d9a4ddafe40f2bf25ecce50130b9e",
+                "scope": [
+                  "execution",
+                  "496d63e97e284786ad9db1bc1039444c"
+                ],
+                "continuation": true,
+                "input_tokens": 35091,
+                "cached_input_tokens": 33536,
+                "uncached_input_tokens": 1555,
+                "hit_fraction": 0.9556866432988516
+              },
+              {
+                "request_id": "fa8db5597d4e4e4ba4618eb28991f350",
+                "scope": [
+                  "execution",
+                  "496d63e97e284786ad9db1bc1039444c"
+                ],
+                "continuation": true,
+                "input_tokens": 36638,
+                "cached_input_tokens": 35072,
+                "uncached_input_tokens": 1566,
+                "hit_fraction": 0.9572574922211912
+              },
+              {
+                "request_id": "60202ffcf6434eb5b77fd48ec7ae28dc",
+                "scope": [
+                  "execution",
+                  "496d63e97e284786ad9db1bc1039444c"
+                ],
+                "continuation": true,
+                "input_tokens": 38233,
+                "cached_input_tokens": 36608,
+                "uncached_input_tokens": 1625,
+                "hit_fraction": 0.9574974498469908
+              }
+            ]
+          }
+        },
+        "legacy_unknown": {
+          "requests": 0,
+          "local_comparisons": 0,
+          "append_only": 0,
+          "append_only_fraction": null,
+          "provider_cache": {
+            "paired_requests": 0,
+            "invalid_pairs": 0,
+            "unavailable_requests": 0,
+            "input_tokens": null,
+            "cached_input_tokens": null,
+            "uncached_input_tokens": null,
+            "hit_fraction": null,
+            "paired_continuation_requests": 0,
+            "continuation_hit_fraction": null,
+            "requests": []
+          }
+        }
+      },
+      "prefix_diagnostics": [
+        {
+          "request_id": "ed6acb3a821b4caea37260ef3e287751",
+          "previous_in_execution": null,
+          "best_previous": null
+        },
+        {
+          "request_id": "ccbb52d9a2374e18ae4197a578769db0",
+          "previous_in_execution": {
+            "request_id": "ed6acb3a821b4caea37260ef3e287751",
+            "status": "available",
+            "shared_messages": 3,
+            "shared_complete_message_bytes": 6318,
+            "first_difference": null,
+            "reason": "append_only"
+          },
+          "best_previous": {
+            "request_id": "ed6acb3a821b4caea37260ef3e287751",
+            "status": "available",
+            "shared_messages": 3,
+            "shared_complete_message_bytes": 6318,
+            "first_difference": null,
+            "reason": "append_only"
+          }
+        },
+        {
+          "request_id": "b78687ee4ec14380a6e5e6d56d3dc491",
+          "previous_in_execution": {
+            "request_id": "ccbb52d9a2374e18ae4197a578769db0",
+            "status": "available",
+            "shared_messages": 6,
+            "shared_complete_message_bytes": 8514,
+            "first_difference": null,
+            "reason": "append_only"
+          },
+          "best_previous": {
+            "request_id": "ccbb52d9a2374e18ae4197a578769db0",
+            "status": "available",
+            "shared_messages": 6,
+            "shared_complete_message_bytes": 8514,
+            "first_difference": null,
+            "reason": "append_only"
+          }
+        },
+        {
+          "request_id": "54b2d50b955b4164a6a2e47f6ddf2466",
+          "previous_in_execution": {
+            "request_id": "b78687ee4ec14380a6e5e6d56d3dc491",
+            "status": "available",
+            "shared_messages": 9,
+            "shared_complete_message_bytes": 13940,
+            "first_difference": null,
+            "reason": "append_only"
+          },
+          "best_previous": {
+            "request_id": "b78687ee4ec14380a6e5e6d56d3dc491",
+            "status": "available",
+            "shared_messages": 9,
+            "shared_complete_message_bytes": 13940,
+            "first_difference": null,
+            "reason": "append_only"
+          }
+        },
+        {
+          "request_id": "3f8f88455adb40b29d28a61e698cd659",
+          "previous_in_execution": {
+            "request_id": "54b2d50b955b4164a6a2e47f6ddf2466",
+            "status": "available",
+            "shared_messages": 12,
+            "shared_complete_message_bytes": 15179,
+            "first_difference": null,
+            "reason": "append_only"
+          },
+          "best_previous": {
+            "request_id": "54b2d50b955b4164a6a2e47f6ddf2466",
+            "status": "available",
+            "shared_messages": 12,
+            "shared_complete_message_bytes": 15179,
+            "first_difference": null,
+            "reason": "append_only"
+          }
+        },
+        {
+          "request_id": "1dd918527bcf43fc90ef1922ec2f417b",
+          "previous_in_execution": {
+            "request_id": "3f8f88455adb40b29d28a61e698cd659",
+            "status": "available",
+            "shared_messages": 15,
+            "shared_complete_message_bytes": 45100,
+            "first_difference": null,
+            "reason": "append_only"
+          },
+          "best_previous": {
+            "request_id": "3f8f88455adb40b29d28a61e698cd659",
+            "status": "available",
+            "shared_messages": 15,
+            "shared_complete_message_bytes": 45100,
+            "first_difference": null,
+            "reason": "append_only"
+          }
+        },
+        {
+          "request_id": "a8aa31ab542d4c0f9cca15e8a6889abf",
+          "previous_in_execution": {
+            "request_id": "1dd918527bcf43fc90ef1922ec2f417b",
+            "status": "available",
+            "shared_messages": 18,
+            "shared_complete_message_bytes": 51665,
+            "first_difference": null,
+            "reason": "append_only"
+          },
+          "best_previous": {
+            "request_id": "1dd918527bcf43fc90ef1922ec2f417b",
+            "status": "available",
+            "shared_messages": 18,
+            "shared_complete_message_bytes": 51665,
+            "first_difference": null,
+            "reason": "append_only"
+          }
+        },
+        {
+          "request_id": "89655f78ef334be3bcbef63814f5b2d3",
+          "previous_in_execution": {
+            "request_id": "a8aa31ab542d4c0f9cca15e8a6889abf",
+            "status": "available",
+            "shared_messages": 20,
+            "shared_complete_message_bytes": 52299,
+            "first_difference": null,
+            "reason": "append_only"
+          },
+          "best_previous": {
+            "request_id": "a8aa31ab542d4c0f9cca15e8a6889abf",
+            "status": "available",
+            "shared_messages": 20,
+            "shared_complete_message_bytes": 52299,
+            "first_difference": null,
+            "reason": "append_only"
+          }
+        },
+        {
+          "request_id": "a3523f7faa2345afbf20106643fa7cc3",
+          "previous_in_execution": {
+            "request_id": "89655f78ef334be3bcbef63814f5b2d3",
+            "status": "available",
+            "shared_messages": 23,
+            "shared_complete_message_bytes": 58623,
+            "first_difference": null,
+            "reason": "append_only"
+          },
+          "best_previous": {
+            "request_id": "89655f78ef334be3bcbef63814f5b2d3",
+            "status": "available",
+            "shared_messages": 23,
+            "shared_complete_message_bytes": 58623,
+            "first_difference": null,
+            "reason": "append_only"
+          }
+        },
+        {
+          "request_id": "29a075b59b8a4298865bd96c9bfd6913",
+          "previous_in_execution": {
+            "request_id": "a3523f7faa2345afbf20106643fa7cc3",
+            "status": "available",
+            "shared_messages": 26,
+            "shared_complete_message_bytes": 60750,
+            "first_difference": null,
+            "reason": "append_only"
+          },
+          "best_previous": {
+            "request_id": "a3523f7faa2345afbf20106643fa7cc3",
+            "status": "available",
+            "shared_messages": 26,
+            "shared_complete_message_bytes": 60750,
+            "first_difference": null,
+            "reason": "append_only"
+          }
+        },
+        {
+          "request_id": "0ef57bc039f148488e6f364cc5d54201",
+          "previous_in_execution": {
+            "request_id": "29a075b59b8a4298865bd96c9bfd6913",
+            "status": "available",
+            "shared_messages": 28,
+            "shared_complete_message_bytes": 65928,
+            "first_difference": null,
+            "reason": "append_only"
+          },
+          "best_previous": {
+            "request_id": "29a075b59b8a4298865bd96c9bfd6913",
+            "status": "available",
+            "shared_messages": 28,
+            "shared_complete_message_bytes": 65928,
+            "first_difference": null,
+            "reason": "append_only"
+          }
+        },
+        {
+          "request_id": "190ce791e03640959ac602b5172e99b7",
+          "previous_in_execution": {
+            "request_id": "0ef57bc039f148488e6f364cc5d54201",
+            "status": "available",
+            "shared_messages": 31,
+            "shared_complete_message_bytes": 76157,
+            "first_difference": null,
+            "reason": "append_only"
+          },
+          "best_previous": {
+            "request_id": "0ef57bc039f148488e6f364cc5d54201",
+            "status": "available",
+            "shared_messages": 31,
+            "shared_complete_message_bytes": 76157,
+            "first_difference": null,
+            "reason": "append_only"
+          }
+        },
+        {
+          "request_id": "5c2bb4d1c4be4a45a2e7284ae46d3318",
+          "previous_in_execution": {
+            "request_id": "190ce791e03640959ac602b5172e99b7",
+            "status": "available",
+            "shared_messages": 33,
+            "shared_complete_message_bytes": 80696,
+            "first_difference": null,
+            "reason": "append_only"
+          },
+          "best_previous": {
+            "request_id": "190ce791e03640959ac602b5172e99b7",
+            "status": "available",
+            "shared_messages": 33,
+            "shared_complete_message_bytes": 80696,
+            "first_difference": null,
+            "reason": "append_only"
+          }
+        },
+        {
+          "request_id": "8b0e980d0bc24e75a4845e8bf74901d6",
+          "previous_in_execution": {
+            "request_id": "5c2bb4d1c4be4a45a2e7284ae46d3318",
+            "status": "available",
+            "shared_messages": 35,
+            "shared_complete_message_bytes": 84301,
+            "first_difference": null,
+            "reason": "append_only"
+          },
+          "best_previous": {
+            "request_id": "5c2bb4d1c4be4a45a2e7284ae46d3318",
+            "status": "available",
+            "shared_messages": 35,
+            "shared_complete_message_bytes": 84301,
+            "first_difference": null,
+            "reason": "append_only"
+          }
+        },
+        {
+          "request_id": "55b7db248e66427281e6019fe5e8d679",
+          "previous_in_execution": {
+            "request_id": "8b0e980d0bc24e75a4845e8bf74901d6",
+            "status": "available",
+            "shared_messages": 38,
+            "shared_complete_message_bytes": 86213,
+            "first_difference": null,
+            "reason": "append_only"
+          },
+          "best_previous": {
+            "request_id": "8b0e980d0bc24e75a4845e8bf74901d6",
+            "status": "available",
+            "shared_messages": 38,
+            "shared_complete_message_bytes": 86213,
+            "first_difference": null,
+            "reason": "append_only"
+          }
+        },
+        {
+          "request_id": "7da0cae15422426b95ff1070ebc415c2",
+          "previous_in_execution": null,
+          "best_previous": {
+            "request_id": "55b7db248e66427281e6019fe5e8d679",
+            "status": "available",
+            "shared_messages": 41,
+            "shared_complete_message_bytes": 87936,
+            "first_difference": null,
+            "reason": "append_only"
+          }
+        },
+        {
+          "request_id": "015b26790c8d4fa0880b63dba516741b",
+          "previous_in_execution": {
+            "request_id": "7da0cae15422426b95ff1070ebc415c2",
+            "status": "available",
+            "shared_messages": 43,
+            "shared_complete_message_bytes": 90767,
+            "first_difference": null,
+            "reason": "append_only"
+          },
+          "best_previous": {
+            "request_id": "7da0cae15422426b95ff1070ebc415c2",
+            "status": "available",
+            "shared_messages": 43,
+            "shared_complete_message_bytes": 90767,
+            "first_difference": null,
+            "reason": "append_only"
+          }
+        },
+        {
+          "request_id": "c7c4ce9c132a4ba1a6ca031f974d8576",
+          "previous_in_execution": {
+            "request_id": "015b26790c8d4fa0880b63dba516741b",
+            "status": "available",
+            "shared_messages": 45,
+            "shared_complete_message_bytes": 95843,
+            "first_difference": null,
+            "reason": "append_only"
+          },
+          "best_previous": {
+            "request_id": "015b26790c8d4fa0880b63dba516741b",
+            "status": "available",
+            "shared_messages": 45,
+            "shared_complete_message_bytes": 95843,
+            "first_difference": null,
+            "reason": "append_only"
+          }
+        },
+        {
+          "request_id": "9c9a4d98a7db4ff5985080135fd6eaad",
+          "previous_in_execution": {
+            "request_id": "c7c4ce9c132a4ba1a6ca031f974d8576",
+            "status": "available",
+            "shared_messages": 47,
+            "shared_complete_message_bytes": 100861,
+            "first_difference": null,
+            "reason": "append_only"
+          },
+          "best_previous": {
+            "request_id": "c7c4ce9c132a4ba1a6ca031f974d8576",
+            "status": "available",
+            "shared_messages": 47,
+            "shared_complete_message_bytes": 100861,
+            "first_difference": null,
+            "reason": "append_only"
+          }
+        },
+        {
+          "request_id": "7cdbbc4b24d747b0b94820b3ce47d46b",
+          "previous_in_execution": {
+            "request_id": "9c9a4d98a7db4ff5985080135fd6eaad",
+            "status": "available",
+            "shared_messages": 49,
+            "shared_complete_message_bytes": 106045,
+            "first_difference": null,
+            "reason": "append_only"
+          },
+          "best_previous": {
+            "request_id": "9c9a4d98a7db4ff5985080135fd6eaad",
+            "status": "available",
+            "shared_messages": 49,
+            "shared_complete_message_bytes": 106045,
+            "first_difference": null,
+            "reason": "append_only"
+          }
+        },
+        {
+          "request_id": "f82d9a4ddafe40f2bf25ecce50130b9e",
+          "previous_in_execution": {
+            "request_id": "7cdbbc4b24d747b0b94820b3ce47d46b",
+            "status": "available",
+            "shared_messages": 52,
+            "shared_complete_message_bytes": 107495,
+            "first_difference": null,
+            "reason": "append_only"
+          },
+          "best_previous": {
+            "request_id": "7cdbbc4b24d747b0b94820b3ce47d46b",
+            "status": "available",
+            "shared_messages": 52,
+            "shared_complete_message_bytes": 107495,
+            "first_difference": null,
+            "reason": "append_only"
+          }
+        },
+        {
+          "request_id": "fa8db5597d4e4e4ba4618eb28991f350",
+          "previous_in_execution": {
+            "request_id": "f82d9a4ddafe40f2bf25ecce50130b9e",
+            "status": "available",
+            "shared_messages": 54,
+            "shared_complete_message_bytes": 112527,
+            "first_difference": null,
+            "reason": "append_only"
+          },
+          "best_previous": {
+            "request_id": "f82d9a4ddafe40f2bf25ecce50130b9e",
+            "status": "available",
+            "shared_messages": 54,
+            "shared_complete_message_bytes": 112527,
+            "first_difference": null,
+            "reason": "append_only"
+          }
+        },
+        {
+          "request_id": "60202ffcf6434eb5b77fd48ec7ae28dc",
+          "previous_in_execution": {
+            "request_id": "fa8db5597d4e4e4ba4618eb28991f350",
+            "status": "available",
+            "shared_messages": 56,
+            "shared_complete_message_bytes": 117947,
+            "first_difference": null,
+            "reason": "append_only"
+          },
+          "best_previous": {
+            "request_id": "fa8db5597d4e4e4ba4618eb28991f350",
+            "status": "available",
+            "shared_messages": 56,
+            "shared_complete_message_bytes": 117947,
+            "first_difference": null,
+            "reason": "append_only"
+          }
+        },
+        {
+          "request_id": "2b2eb0b1c0e542a59989280b2ec50fc0",
+          "previous_in_execution": {
+            "request_id": "55b7db248e66427281e6019fe5e8d679",
+            "status": "available",
+            "shared_messages": 41,
+            "shared_complete_message_bytes": 87936,
+            "first_difference": null,
+            "reason": "append_only"
+          },
+          "best_previous": {
+            "request_id": "60202ffcf6434eb5b77fd48ec7ae28dc",
+            "status": "available",
+            "shared_messages": 42,
+            "shared_complete_message_bytes": 89137,
+            "first_difference": {
+              "index": 42,
+              "previous_origin": {
+                "kind": "probe_entry",
+                "context_id": "f91db79acf0f46a8afb4dd7ce92e43e8"
+              },
+              "current_origin": {
+                "kind": "trajectory",
+                "context_id": "211027a9bbcf4cc182f42f3f3c60211a",
+                "message_index": 0
+              }
+            },
+            "reason": "message_changed"
+          }
+        }
+      ],
+      "model_elapsed_seconds": 60.38520092999988,
+      "input_bytes": {
+        "encoding": "json_utf8_ensure_ascii_false",
+        "first": 6324,
+        "last": 89466,
+        "max": 123267,
+        "sum": 1739205,
+        "resent_identical_message_bytes": 1614241
+      },
+      "request_body_bytes": {
+        "known_sum": 1913610,
+        "reported_requests": 24
+      },
+      "source_reads": 20,
+      "repeated_identical_page_reads": 0,
+      "source_versions": [
+        {
+          "context_id": "122c818f549f4d17a27bd9ecbb1e73e0",
+          "path": "src/App.tsx",
+          "sha256": "c5159e93733a87dbea9e185714f95663210ad76e2dd53d6c740aa74179ed351a"
+        },
+        {
+          "context_id": "1cfdef5ad0a6421ab6de6dd57d56c5bd",
+          "path": "src/App.tsx",
+          "sha256": "c5159e93733a87dbea9e185714f95663210ad76e2dd53d6c740aa74179ed351a"
+        },
+        {
+          "context_id": "223a96de7e134762b076852d7e817336",
+          "path": "src/ui/sidebarDock.ts",
+          "sha256": "5f523469e0cdaaa28847887f404b5a460c8217aa8ff956316d355c2a1352ebc1"
+        },
+        {
+          "context_id": "47ff2be146a2415c867e7d7f0915a361",
+          "path": "src/ui/SidebarDrawer.tsx",
+          "sha256": "987af709adb8992a45c505d24998a14410d7e4d7be97c48ebd521aab9c4ca379"
+        },
+        {
+          "context_id": "47ff2be146a2415c867e7d7f0915a361",
+          "path": "src/ui/useReaderForeground.ts",
+          "sha256": "4c3e6bc48c5901a3d003986a2420636feea7068ace404b31655084c804c5a5c5"
+        },
+        {
+          "context_id": "63883d1ddfe4489a9cd559019689e227",
+          "path": "src/ui/useReaderForeground.ts",
+          "sha256": "4c3e6bc48c5901a3d003986a2420636feea7068ace404b31655084c804c5a5c5"
+        },
+        {
+          "context_id": "69a789d10dd44c3e9dfc91a3ff99b34a",
+          "path": "src/App.tsx",
+          "sha256": "c5159e93733a87dbea9e185714f95663210ad76e2dd53d6c740aa74179ed351a"
+        },
+        {
+          "context_id": "778da0d16d8d43f2b1ff367759334007",
+          "path": "src/App.tsx",
+          "sha256": "c5159e93733a87dbea9e185714f95663210ad76e2dd53d6c740aa74179ed351a"
+        },
+        {
+          "context_id": "778da0d16d8d43f2b1ff367759334007",
+          "path": "src/ui/useReaderForeground.test.ts",
+          "sha256": "8af8682efb6d096dcc774dd52dedf71f758fc22db900ddc743f6c50a004d0c37"
+        },
+        {
+          "context_id": "9208acf39e4844abb3a4a767503a644d",
+          "path": "src/ui/useReaderForeground.ts",
+          "sha256": "4c3e6bc48c5901a3d003986a2420636feea7068ace404b31655084c804c5a5c5"
+        },
+        {
+          "context_id": "a7d8cb3108274c38ab247820a1f072c3",
+          "path": "src/ui/useReaderForeground.ts",
+          "sha256": "4c3e6bc48c5901a3d003986a2420636feea7068ace404b31655084c804c5a5c5"
+        },
+        {
+          "context_id": "ae84ff141f29481395f969229298a08d",
+          "path": "src/App.tsx",
+          "sha256": "c5159e93733a87dbea9e185714f95663210ad76e2dd53d6c740aa74179ed351a"
+        },
+        {
+          "context_id": "bfbfe0cf4e634e9096456416d7547901",
+          "path": "src/ui/SidebarDrawer.tsx",
+          "sha256": "987af709adb8992a45c505d24998a14410d7e4d7be97c48ebd521aab9c4ca379"
+        },
+        {
+          "context_id": "c8d5376f1e3942ff9871270d5b539080",
+          "path": "src/App.tsx",
+          "sha256": "c5159e93733a87dbea9e185714f95663210ad76e2dd53d6c740aa74179ed351a"
+        },
+        {
+          "context_id": "e5b6fecd54804787aff03b3682194c72",
+          "path": "src/render/pageLayout.ts",
+          "sha256": "6e81aba05e815b7c118c1443b1f5d61fa605842c44cc0fcb70f5a17048c771ed"
+        },
+        {
+          "context_id": "ea6f42b48ac9450ea391f746ae099403",
+          "path": "src/App.tsx",
+          "sha256": "c5159e93733a87dbea9e185714f95663210ad76e2dd53d6c740aa74179ed351a"
+        },
+        {
+          "context_id": "ea6f42b48ac9450ea391f746ae099403",
+          "path": "src/ui/useReaderForeground.test.ts",
+          "sha256": "8af8682efb6d096dcc774dd52dedf71f758fc22db900ddc743f6c50a004d0c37"
+        },
+        {
+          "context_id": "ec728c94bf374f1884546d2f301e6444",
+          "path": "src/ui/SidebarDrawer.tsx",
+          "sha256": "987af709adb8992a45c505d24998a14410d7e4d7be97c48ebd521aab9c4ca379"
+        },
+        {
+          "context_id": "efb04f32390d45a9870add2ed7755d19",
+          "path": "src/App.tsx",
+          "sha256": "c5159e93733a87dbea9e185714f95663210ad76e2dd53d6c740aa74179ed351a"
+        }
+      ],
+      "model_requested_tools": 36,
+      "tool_execution_requests": 36,
+      "tool_outcomes": {
+        "SUCCEEDED": 34,
+        "FAILED": 2
+      },
+      "failed_tool_retries": 0,
+      "decision_protocol_errors": 0,
+      "coordination_protocol_errors": 0,
+      "coordination_proposals": 0,
+      "coordination_applications": 0,
+      "acceptance_results": [],
+      "token_estimate": null,
+      "estimated_cost": null
+    },
+    "author_metrics": {
+      "version": 1,
+      "observation_status": "available",
+      "model_attempts": 24,
+      "repeated_step_attempts": 0,
+      "model_outcomes": {
+        "returned": 24
+      },
+      "unanswered_requests": 0,
+      "provider_usage_status": {
+        "available": 24
+      },
+      "provider_usage": {
+        "input_tokens": {
+          "known_sum": 562609,
+          "reported_requests": 24,
+          "unavailable_requests": 0
+        },
+        "output_tokens": {
+          "known_sum": 10729,
+          "reported_requests": 24,
+          "unavailable_requests": 0
+        },
+        "total_tokens": {
+          "known_sum": 573338,
+          "reported_requests": 24,
+          "unavailable_requests": 0
+        },
+        "cached_input_tokens": {
+          "known_sum": 520960,
+          "reported_requests": 24,
+          "unavailable_requests": 0
+        },
+        "reasoning_tokens": {
+          "known_sum": null,
+          "reported_requests": 0,
+          "unavailable_requests": 24
+        }
+      },
+      "provider_cache": {
+        "paired_requests": 24,
+        "invalid_pairs": 0,
+        "unavailable_requests": 0,
+        "input_tokens": 562609,
+        "cached_input_tokens": 520960,
+        "uncached_input_tokens": 41649,
+        "hit_fraction": 0.92597167837699,
+        "paired_continuation_requests": 22,
+        "continuation_hit_fraction": 0.9298727274442652,
+        "requests": [
+          {
+            "request_id": "ed6acb3a821b4caea37260ef3e287751",
+            "scope": [
+              "execution",
+              "2c5f4d6fc80f4f47a27a090cdcdbb4ac"
+            ],
+            "continuation": false,
+            "input_tokens": 3628,
+            "cached_input_tokens": 0,
+            "uncached_input_tokens": 3628,
+            "hit_fraction": 0.0
+          },
+          {
+            "request_id": "ccbb52d9a2374e18ae4197a578769db0",
+            "scope": [
+              "execution",
+              "2c5f4d6fc80f4f47a27a090cdcdbb4ac"
+            ],
+            "continuation": true,
+            "input_tokens": 4339,
+            "cached_input_tokens": 3584,
+            "uncached_input_tokens": 755,
+            "hit_fraction": 0.8259967734501037
+          },
+          {
+            "request_id": "b78687ee4ec14380a6e5e6d56d3dc491",
+            "scope": [
+              "execution",
+              "2c5f4d6fc80f4f47a27a090cdcdbb4ac"
+            ],
+            "continuation": true,
+            "input_tokens": 5936,
+            "cached_input_tokens": 4096,
+            "uncached_input_tokens": 1840,
+            "hit_fraction": 0.6900269541778976
+          },
+          {
+            "request_id": "54b2d50b955b4164a6a2e47f6ddf2466",
+            "scope": [
+              "execution",
+              "2c5f4d6fc80f4f47a27a090cdcdbb4ac"
+            ],
+            "continuation": true,
+            "input_tokens": 6342,
+            "cached_input_tokens": 5888,
+            "uncached_input_tokens": 454,
+            "hit_fraction": 0.9284137496058026
+          },
+          {
+            "request_id": "3f8f88455adb40b29d28a61e698cd659",
+            "scope": [
+              "execution",
+              "2c5f4d6fc80f4f47a27a090cdcdbb4ac"
+            ],
+            "continuation": true,
+            "input_tokens": 15348,
+            "cached_input_tokens": 6144,
+            "uncached_input_tokens": 9204,
+            "hit_fraction": 0.400312744331509
+          },
+          {
+            "request_id": "1dd918527bcf43fc90ef1922ec2f417b",
+            "scope": [
+              "execution",
+              "2c5f4d6fc80f4f47a27a090cdcdbb4ac"
+            ],
+            "continuation": true,
+            "input_tokens": 17342,
+            "cached_input_tokens": 15104,
+            "uncached_input_tokens": 2238,
+            "hit_fraction": 0.8709491408142083
+          },
+          {
+            "request_id": "a8aa31ab542d4c0f9cca15e8a6889abf",
+            "scope": [
+              "execution",
+              "2c5f4d6fc80f4f47a27a090cdcdbb4ac"
+            ],
+            "continuation": true,
+            "input_tokens": 17540,
+            "cached_input_tokens": 17152,
+            "uncached_input_tokens": 388,
+            "hit_fraction": 0.9778791334093501
+          },
+          {
+            "request_id": "89655f78ef334be3bcbef63814f5b2d3",
+            "scope": [
+              "execution",
+              "2c5f4d6fc80f4f47a27a090cdcdbb4ac"
+            ],
+            "continuation": true,
+            "input_tokens": 19547,
+            "cached_input_tokens": 17408,
+            "uncached_input_tokens": 2139,
+            "hit_fraction": 0.890571443188213
+          },
+          {
+            "request_id": "a3523f7faa2345afbf20106643fa7cc3",
+            "scope": [
+              "execution",
+              "2c5f4d6fc80f4f47a27a090cdcdbb4ac"
+            ],
+            "continuation": true,
+            "input_tokens": 20281,
+            "cached_input_tokens": 19456,
+            "uncached_input_tokens": 825,
+            "hit_fraction": 0.9593215324688131
+          },
+          {
+            "request_id": "29a075b59b8a4298865bd96c9bfd6913",
+            "scope": [
+              "execution",
+              "2c5f4d6fc80f4f47a27a090cdcdbb4ac"
+            ],
+            "continuation": true,
+            "input_tokens": 21753,
+            "cached_input_tokens": 20224,
+            "uncached_input_tokens": 1529,
+            "hit_fraction": 0.929710844481221
+          },
+          {
+            "request_id": "0ef57bc039f148488e6f364cc5d54201",
+            "scope": [
+              "execution",
+              "2c5f4d6fc80f4f47a27a090cdcdbb4ac"
+            ],
+            "continuation": true,
+            "input_tokens": 24671,
+            "cached_input_tokens": 21504,
+            "uncached_input_tokens": 3167,
+            "hit_fraction": 0.8716306594787402
+          },
+          {
+            "request_id": "190ce791e03640959ac602b5172e99b7",
+            "scope": [
+              "execution",
+              "2c5f4d6fc80f4f47a27a090cdcdbb4ac"
+            ],
+            "continuation": true,
+            "input_tokens": 26006,
+            "cached_input_tokens": 24576,
+            "uncached_input_tokens": 1430,
+            "hit_fraction": 0.945012689379374
+          },
+          {
+            "request_id": "5c2bb4d1c4be4a45a2e7284ae46d3318",
+            "scope": [
+              "execution",
+              "2c5f4d6fc80f4f47a27a090cdcdbb4ac"
+            ],
+            "continuation": true,
+            "input_tokens": 27050,
+            "cached_input_tokens": 25856,
+            "uncached_input_tokens": 1194,
+            "hit_fraction": 0.9558595194085028
+          },
+          {
+            "request_id": "8b0e980d0bc24e75a4845e8bf74901d6",
+            "scope": [
+              "execution",
+              "2c5f4d6fc80f4f47a27a090cdcdbb4ac"
+            ],
+            "continuation": true,
+            "input_tokens": 27707,
+            "cached_input_tokens": 26880,
+            "uncached_input_tokens": 827,
+            "hit_fraction": 0.9701519471613672
+          },
+          {
+            "request_id": "55b7db248e66427281e6019fe5e8d679",
+            "scope": [
+              "execution",
+              "2c5f4d6fc80f4f47a27a090cdcdbb4ac"
+            ],
+            "continuation": true,
+            "input_tokens": 28355,
+            "cached_input_tokens": 27648,
+            "uncached_input_tokens": 707,
+            "hit_fraction": 0.9750661259037207
+          },
+          {
+            "request_id": "7da0cae15422426b95ff1070ebc415c2",
+            "scope": [
+              "execution",
+              "496d63e97e284786ad9db1bc1039444c"
+            ],
+            "continuation": false,
+            "input_tokens": 29016,
+            "cached_input_tokens": 28160,
+            "uncached_input_tokens": 856,
+            "hit_fraction": 0.9704990350151641
+          },
+          {
+            "request_id": "015b26790c8d4fa0880b63dba516741b",
+            "scope": [
+              "execution",
+              "496d63e97e284786ad9db1bc1039444c"
+            ],
+            "continuation": true,
+            "input_tokens": 30335,
+            "cached_input_tokens": 28928,
+            "uncached_input_tokens": 1407,
+            "hit_fraction": 0.9536179330805999
+          },
+          {
+            "request_id": "c7c4ce9c132a4ba1a6ca031f974d8576",
+            "scope": [
+              "execution",
+              "496d63e97e284786ad9db1bc1039444c"
+            ],
+            "continuation": true,
+            "input_tokens": 31794,
+            "cached_input_tokens": 30208,
+            "uncached_input_tokens": 1586,
+            "hit_fraction": 0.9501163741586462
+          },
+          {
+            "request_id": "9c9a4d98a7db4ff5985080135fd6eaad",
+            "scope": [
+              "execution",
+              "496d63e97e284786ad9db1bc1039444c"
+            ],
+            "continuation": true,
+            "input_tokens": 33237,
+            "cached_input_tokens": 31744,
+            "uncached_input_tokens": 1493,
+            "hit_fraction": 0.9550801817251858
+          },
+          {
+            "request_id": "7cdbbc4b24d747b0b94820b3ce47d46b",
+            "scope": [
+              "execution",
+              "496d63e97e284786ad9db1bc1039444c"
+            ],
+            "continuation": true,
+            "input_tokens": 33701,
+            "cached_input_tokens": 33024,
+            "uncached_input_tokens": 677,
+            "hit_fraction": 0.9799115753241744
+          },
+          {
+            "request_id": "f82d9a4ddafe40f2bf25ecce50130b9e",
+            "scope": [
+              "execution",
+              "496d63e97e284786ad9db1bc1039444c"
+            ],
+            "continuation": true,
+            "input_tokens": 35091,
+            "cached_input_tokens": 33536,
+            "uncached_input_tokens": 1555,
+            "hit_fraction": 0.9556866432988516
+          },
+          {
+            "request_id": "fa8db5597d4e4e4ba4618eb28991f350",
+            "scope": [
+              "execution",
+              "496d63e97e284786ad9db1bc1039444c"
+            ],
+            "continuation": true,
+            "input_tokens": 36638,
+            "cached_input_tokens": 35072,
+            "uncached_input_tokens": 1566,
+            "hit_fraction": 0.9572574922211912
+          },
+          {
+            "request_id": "60202ffcf6434eb5b77fd48ec7ae28dc",
+            "scope": [
+              "execution",
+              "496d63e97e284786ad9db1bc1039444c"
+            ],
+            "continuation": true,
+            "input_tokens": 38233,
+            "cached_input_tokens": 36608,
+            "uncached_input_tokens": 1625,
+            "hit_fraction": 0.9574974498469908
+          },
+          {
+            "request_id": "2b2eb0b1c0e542a59989280b2ec50fc0",
+            "scope": [
+              "execution",
+              "2c5f4d6fc80f4f47a27a090cdcdbb4ac"
+            ],
+            "continuation": true,
+            "input_tokens": 28719,
+            "cached_input_tokens": 28160,
+            "uncached_input_tokens": 559,
+            "hit_fraction": 0.9805355339670602
+          }
+        ]
+      },
+      "regime_cache": {
+        "cold_init": {
+          "requests": 1,
+          "local_comparisons": 0,
+          "append_only": 0,
+          "append_only_fraction": null,
+          "provider_cache": {
+            "paired_requests": 1,
+            "invalid_pairs": 0,
+            "unavailable_requests": 0,
+            "input_tokens": 3628,
+            "cached_input_tokens": 0,
+            "uncached_input_tokens": 3628,
+            "hit_fraction": 0.0,
+            "paired_continuation_requests": 0,
+            "continuation_hit_fraction": null,
+            "requests": [
+              {
+                "request_id": "ed6acb3a821b4caea37260ef3e287751",
+                "scope": [
+                  "execution",
+                  "2c5f4d6fc80f4f47a27a090cdcdbb4ac"
+                ],
+                "continuation": false,
+                "input_tokens": 3628,
+                "cached_input_tokens": 0,
+                "uncached_input_tokens": 3628,
+                "hit_fraction": 0.0
+              }
+            ]
+          }
+        },
+        "recompose_boot": {
+          "requests": 0,
+          "local_comparisons": 0,
+          "append_only": 0,
+          "append_only_fraction": null,
+          "provider_cache": {
+            "paired_requests": 0,
+            "invalid_pairs": 0,
+            "unavailable_requests": 0,
+            "input_tokens": null,
+            "cached_input_tokens": null,
+            "uncached_input_tokens": null,
+            "hit_fraction": null,
+            "paired_continuation_requests": 0,
+            "continuation_hit_fraction": null,
+            "requests": []
+          }
+        },
+        "probe_enter": {
+          "requests": 1,
+          "local_comparisons": 1,
+          "append_only": 1,
+          "append_only_fraction": 1.0,
+          "provider_cache": {
+            "paired_requests": 1,
+            "invalid_pairs": 0,
+            "unavailable_requests": 0,
+            "input_tokens": 29016,
+            "cached_input_tokens": 28160,
+            "uncached_input_tokens": 856,
+            "hit_fraction": 0.9704990350151641,
+            "paired_continuation_requests": 0,
+            "continuation_hit_fraction": null,
+            "requests": [
+              {
+                "request_id": "7da0cae15422426b95ff1070ebc415c2",
+                "scope": [
+                  "execution",
+                  "496d63e97e284786ad9db1bc1039444c"
+                ],
+                "continuation": false,
+                "input_tokens": 29016,
+                "cached_input_tokens": 28160,
+                "uncached_input_tokens": 856,
+                "hit_fraction": 0.9704990350151641
+              }
+            ]
+          }
+        },
+        "probe_return": {
+          "requests": 1,
+          "local_comparisons": 1,
+          "append_only": 1,
+          "append_only_fraction": 1.0,
+          "provider_cache": {
+            "paired_requests": 1,
+            "invalid_pairs": 0,
+            "unavailable_requests": 0,
+            "input_tokens": 28719,
+            "cached_input_tokens": 28160,
+            "uncached_input_tokens": 559,
+            "hit_fraction": 0.9805355339670602,
+            "paired_continuation_requests": 0,
+            "continuation_hit_fraction": null,
+            "requests": [
+              {
+                "request_id": "2b2eb0b1c0e542a59989280b2ec50fc0",
+                "scope": [
+                  "execution",
+                  "2c5f4d6fc80f4f47a27a090cdcdbb4ac"
+                ],
+                "continuation": false,
+                "input_tokens": 28719,
+                "cached_input_tokens": 28160,
+                "uncached_input_tokens": 559,
+                "hit_fraction": 0.9805355339670602
+              }
+            ]
+          }
+        },
+        "epoch_fold": {
+          "requests": 0,
+          "local_comparisons": 0,
+          "append_only": 0,
+          "append_only_fraction": null,
+          "provider_cache": {
+            "paired_requests": 0,
+            "invalid_pairs": 0,
+            "unavailable_requests": 0,
+            "input_tokens": null,
+            "cached_input_tokens": null,
+            "uncached_input_tokens": null,
+            "hit_fraction": null,
+            "paired_continuation_requests": 0,
+            "continuation_hit_fraction": null,
+            "requests": []
+          }
+        },
+        "steady_step": {
+          "requests": 21,
+          "local_comparisons": 21,
+          "append_only": 21,
+          "append_only_fraction": 1.0,
+          "provider_cache": {
+            "paired_requests": 21,
+            "invalid_pairs": 0,
+            "unavailable_requests": 0,
+            "input_tokens": 501246,
+            "cached_input_tokens": 464640,
+            "uncached_input_tokens": 36606,
+            "hit_fraction": 0.9269699907829688,
+            "paired_continuation_requests": 19,
+            "continuation_hit_fraction": 0.9261764529375959,
+            "requests": [
+              {
+                "request_id": "ccbb52d9a2374e18ae4197a578769db0",
+                "scope": [
+                  "execution",
+                  "2c5f4d6fc80f4f47a27a090cdcdbb4ac"
+                ],
+                "continuation": false,
+                "input_tokens": 4339,
+                "cached_input_tokens": 3584,
+                "uncached_input_tokens": 755,
+                "hit_fraction": 0.8259967734501037
+              },
+              {
+                "request_id": "b78687ee4ec14380a6e5e6d56d3dc491",
+                "scope": [
+                  "execution",
+                  "2c5f4d6fc80f4f47a27a090cdcdbb4ac"
+                ],
+                "continuation": true,
+                "input_tokens": 5936,
+                "cached_input_tokens": 4096,
+                "uncached_input_tokens": 1840,
+                "hit_fraction": 0.6900269541778976
+              },
+              {
+                "request_id": "54b2d50b955b4164a6a2e47f6ddf2466",
+                "scope": [
+                  "execution",
+                  "2c5f4d6fc80f4f47a27a090cdcdbb4ac"
+                ],
+                "continuation": true,
+                "input_tokens": 6342,
+                "cached_input_tokens": 5888,
+                "uncached_input_tokens": 454,
+                "hit_fraction": 0.9284137496058026
+              },
+              {
+                "request_id": "3f8f88455adb40b29d28a61e698cd659",
+                "scope": [
+                  "execution",
+                  "2c5f4d6fc80f4f47a27a090cdcdbb4ac"
+                ],
+                "continuation": true,
+                "input_tokens": 15348,
+                "cached_input_tokens": 6144,
+                "uncached_input_tokens": 9204,
+                "hit_fraction": 0.400312744331509
+              },
+              {
+                "request_id": "1dd918527bcf43fc90ef1922ec2f417b",
+                "scope": [
+                  "execution",
+                  "2c5f4d6fc80f4f47a27a090cdcdbb4ac"
+                ],
+                "continuation": true,
+                "input_tokens": 17342,
+                "cached_input_tokens": 15104,
+                "uncached_input_tokens": 2238,
+                "hit_fraction": 0.8709491408142083
+              },
+              {
+                "request_id": "a8aa31ab542d4c0f9cca15e8a6889abf",
+                "scope": [
+                  "execution",
+                  "2c5f4d6fc80f4f47a27a090cdcdbb4ac"
+                ],
+                "continuation": true,
+                "input_tokens": 17540,
+                "cached_input_tokens": 17152,
+                "uncached_input_tokens": 388,
+                "hit_fraction": 0.9778791334093501
+              },
+              {
+                "request_id": "89655f78ef334be3bcbef63814f5b2d3",
+                "scope": [
+                  "execution",
+                  "2c5f4d6fc80f4f47a27a090cdcdbb4ac"
+                ],
+                "continuation": true,
+                "input_tokens": 19547,
+                "cached_input_tokens": 17408,
+                "uncached_input_tokens": 2139,
+                "hit_fraction": 0.890571443188213
+              },
+              {
+                "request_id": "a3523f7faa2345afbf20106643fa7cc3",
+                "scope": [
+                  "execution",
+                  "2c5f4d6fc80f4f47a27a090cdcdbb4ac"
+                ],
+                "continuation": true,
+                "input_tokens": 20281,
+                "cached_input_tokens": 19456,
+                "uncached_input_tokens": 825,
+                "hit_fraction": 0.9593215324688131
+              },
+              {
+                "request_id": "29a075b59b8a4298865bd96c9bfd6913",
+                "scope": [
+                  "execution",
+                  "2c5f4d6fc80f4f47a27a090cdcdbb4ac"
+                ],
+                "continuation": true,
+                "input_tokens": 21753,
+                "cached_input_tokens": 20224,
+                "uncached_input_tokens": 1529,
+                "hit_fraction": 0.929710844481221
+              },
+              {
+                "request_id": "0ef57bc039f148488e6f364cc5d54201",
+                "scope": [
+                  "execution",
+                  "2c5f4d6fc80f4f47a27a090cdcdbb4ac"
+                ],
+                "continuation": true,
+                "input_tokens": 24671,
+                "cached_input_tokens": 21504,
+                "uncached_input_tokens": 3167,
+                "hit_fraction": 0.8716306594787402
+              },
+              {
+                "request_id": "190ce791e03640959ac602b5172e99b7",
+                "scope": [
+                  "execution",
+                  "2c5f4d6fc80f4f47a27a090cdcdbb4ac"
+                ],
+                "continuation": true,
+                "input_tokens": 26006,
+                "cached_input_tokens": 24576,
+                "uncached_input_tokens": 1430,
+                "hit_fraction": 0.945012689379374
+              },
+              {
+                "request_id": "5c2bb4d1c4be4a45a2e7284ae46d3318",
+                "scope": [
+                  "execution",
+                  "2c5f4d6fc80f4f47a27a090cdcdbb4ac"
+                ],
+                "continuation": true,
+                "input_tokens": 27050,
+                "cached_input_tokens": 25856,
+                "uncached_input_tokens": 1194,
+                "hit_fraction": 0.9558595194085028
+              },
+              {
+                "request_id": "8b0e980d0bc24e75a4845e8bf74901d6",
+                "scope": [
+                  "execution",
+                  "2c5f4d6fc80f4f47a27a090cdcdbb4ac"
+                ],
+                "continuation": true,
+                "input_tokens": 27707,
+                "cached_input_tokens": 26880,
+                "uncached_input_tokens": 827,
+                "hit_fraction": 0.9701519471613672
+              },
+              {
+                "request_id": "55b7db248e66427281e6019fe5e8d679",
+                "scope": [
+                  "execution",
+                  "2c5f4d6fc80f4f47a27a090cdcdbb4ac"
+                ],
+                "continuation": true,
+                "input_tokens": 28355,
+                "cached_input_tokens": 27648,
+                "uncached_input_tokens": 707,
+                "hit_fraction": 0.9750661259037207
+              },
+              {
+                "request_id": "015b26790c8d4fa0880b63dba516741b",
+                "scope": [
+                  "execution",
+                  "496d63e97e284786ad9db1bc1039444c"
+                ],
+                "continuation": false,
+                "input_tokens": 30335,
+                "cached_input_tokens": 28928,
+                "uncached_input_tokens": 1407,
+                "hit_fraction": 0.9536179330805999
+              },
+              {
+                "request_id": "c7c4ce9c132a4ba1a6ca031f974d8576",
+                "scope": [
+                  "execution",
+                  "496d63e97e284786ad9db1bc1039444c"
+                ],
+                "continuation": true,
+                "input_tokens": 31794,
+                "cached_input_tokens": 30208,
+                "uncached_input_tokens": 1586,
+                "hit_fraction": 0.9501163741586462
+              },
+              {
+                "request_id": "9c9a4d98a7db4ff5985080135fd6eaad",
+                "scope": [
+                  "execution",
+                  "496d63e97e284786ad9db1bc1039444c"
+                ],
+                "continuation": true,
+                "input_tokens": 33237,
+                "cached_input_tokens": 31744,
+                "uncached_input_tokens": 1493,
+                "hit_fraction": 0.9550801817251858
+              },
+              {
+                "request_id": "7cdbbc4b24d747b0b94820b3ce47d46b",
+                "scope": [
+                  "execution",
+                  "496d63e97e284786ad9db1bc1039444c"
+                ],
+                "continuation": true,
+                "input_tokens": 33701,
+                "cached_input_tokens": 33024,
+                "uncached_input_tokens": 677,
+                "hit_fraction": 0.9799115753241744
+              },
+              {
+                "request_id": "f82d9a4ddafe40f2bf25ecce50130b9e",
+                "scope": [
+                  "execution",
+                  "496d63e97e284786ad9db1bc1039444c"
+                ],
+                "continuation": true,
+                "input_tokens": 35091,
+                "cached_input_tokens": 33536,
+                "uncached_input_tokens": 1555,
+                "hit_fraction": 0.9556866432988516
+              },
+              {
+                "request_id": "fa8db5597d4e4e4ba4618eb28991f350",
+                "scope": [
+                  "execution",
+                  "496d63e97e284786ad9db1bc1039444c"
+                ],
+                "continuation": true,
+                "input_tokens": 36638,
+                "cached_input_tokens": 35072,
+                "uncached_input_tokens": 1566,
+                "hit_fraction": 0.9572574922211912
+              },
+              {
+                "request_id": "60202ffcf6434eb5b77fd48ec7ae28dc",
+                "scope": [
+                  "execution",
+                  "496d63e97e284786ad9db1bc1039444c"
+                ],
+                "continuation": true,
+                "input_tokens": 38233,
+                "cached_input_tokens": 36608,
+                "uncached_input_tokens": 1625,
+                "hit_fraction": 0.9574974498469908
+              }
+            ]
+          }
+        },
+        "legacy_unknown": {
+          "requests": 0,
+          "local_comparisons": 0,
+          "append_only": 0,
+          "append_only_fraction": null,
+          "provider_cache": {
+            "paired_requests": 0,
+            "invalid_pairs": 0,
+            "unavailable_requests": 0,
+            "input_tokens": null,
+            "cached_input_tokens": null,
+            "uncached_input_tokens": null,
+            "hit_fraction": null,
+            "paired_continuation_requests": 0,
+            "continuation_hit_fraction": null,
+            "requests": []
+          }
+        }
+      },
+      "prefix_diagnostics": [
+        {
+          "request_id": "ed6acb3a821b4caea37260ef3e287751",
+          "previous_in_execution": null,
+          "best_previous": null
+        },
+        {
+          "request_id": "ccbb52d9a2374e18ae4197a578769db0",
+          "previous_in_execution": {
+            "request_id": "ed6acb3a821b4caea37260ef3e287751",
+            "status": "available",
+            "shared_messages": 3,
+            "shared_complete_message_bytes": 6318,
+            "first_difference": null,
+            "reason": "append_only"
+          },
+          "best_previous": {
+            "request_id": "ed6acb3a821b4caea37260ef3e287751",
+            "status": "available",
+            "shared_messages": 3,
+            "shared_complete_message_bytes": 6318,
+            "first_difference": null,
+            "reason": "append_only"
+          }
+        },
+        {
+          "request_id": "b78687ee4ec14380a6e5e6d56d3dc491",
+          "previous_in_execution": {
+            "request_id": "ccbb52d9a2374e18ae4197a578769db0",
+            "status": "available",
+            "shared_messages": 6,
+            "shared_complete_message_bytes": 8514,
+            "first_difference": null,
+            "reason": "append_only"
+          },
+          "best_previous": {
+            "request_id": "ccbb52d9a2374e18ae4197a578769db0",
+            "status": "available",
+            "shared_messages": 6,
+            "shared_complete_message_bytes": 8514,
+            "first_difference": null,
+            "reason": "append_only"
+          }
+        },
+        {
+          "request_id": "54b2d50b955b4164a6a2e47f6ddf2466",
+          "previous_in_execution": {
+            "request_id": "b78687ee4ec14380a6e5e6d56d3dc491",
+            "status": "available",
+            "shared_messages": 9,
+            "shared_complete_message_bytes": 13940,
+            "first_difference": null,
+            "reason": "append_only"
+          },
+          "best_previous": {
+            "request_id": "b78687ee4ec14380a6e5e6d56d3dc491",
+            "status": "available",
+            "shared_messages": 9,
+            "shared_complete_message_bytes": 13940,
+            "first_difference": null,
+            "reason": "append_only"
+          }
+        },
+        {
+          "request_id": "3f8f88455adb40b29d28a61e698cd659",
+          "previous_in_execution": {
+            "request_id": "54b2d50b955b4164a6a2e47f6ddf2466",
+            "status": "available",
+            "shared_messages": 12,
+            "shared_complete_message_bytes": 15179,
+            "first_difference": null,
+            "reason": "append_only"
+          },
+          "best_previous": {
+            "request_id": "54b2d50b955b4164a6a2e47f6ddf2466",
+            "status": "available",
+            "shared_messages": 12,
+            "shared_complete_message_bytes": 15179,
+            "first_difference": null,
+            "reason": "append_only"
+          }
+        },
+        {
+          "request_id": "1dd918527bcf43fc90ef1922ec2f417b",
+          "previous_in_execution": {
+            "request_id": "3f8f88455adb40b29d28a61e698cd659",
+            "status": "available",
+            "shared_messages": 15,
+            "shared_complete_message_bytes": 45100,
+            "first_difference": null,
+            "reason": "append_only"
+          },
+          "best_previous": {
+            "request_id": "3f8f88455adb40b29d28a61e698cd659",
+            "status": "available",
+            "shared_messages": 15,
+            "shared_complete_message_bytes": 45100,
+            "first_difference": null,
+            "reason": "append_only"
+          }
+        },
+        {
+          "request_id": "a8aa31ab542d4c0f9cca15e8a6889abf",
+          "previous_in_execution": {
+            "request_id": "1dd918527bcf43fc90ef1922ec2f417b",
+            "status": "available",
+            "shared_messages": 18,
+            "shared_complete_message_bytes": 51665,
+            "first_difference": null,
+            "reason": "append_only"
+          },
+          "best_previous": {
+            "request_id": "1dd918527bcf43fc90ef1922ec2f417b",
+            "status": "available",
+            "shared_messages": 18,
+            "shared_complete_message_bytes": 51665,
+            "first_difference": null,
+            "reason": "append_only"
+          }
+        },
+        {
+          "request_id": "89655f78ef334be3bcbef63814f5b2d3",
+          "previous_in_execution": {
+            "request_id": "a8aa31ab542d4c0f9cca15e8a6889abf",
+            "status": "available",
+            "shared_messages": 20,
+            "shared_complete_message_bytes": 52299,
+            "first_difference": null,
+            "reason": "append_only"
+          },
+          "best_previous": {
+            "request_id": "a8aa31ab542d4c0f9cca15e8a6889abf",
+            "status": "available",
+            "shared_messages": 20,
+            "shared_complete_message_bytes": 52299,
+            "first_difference": null,
+            "reason": "append_only"
+          }
+        },
+        {
+          "request_id": "a3523f7faa2345afbf20106643fa7cc3",
+          "previous_in_execution": {
+            "request_id": "89655f78ef334be3bcbef63814f5b2d3",
+            "status": "available",
+            "shared_messages": 23,
+            "shared_complete_message_bytes": 58623,
+            "first_difference": null,
+            "reason": "append_only"
+          },
+          "best_previous": {
+            "request_id": "89655f78ef334be3bcbef63814f5b2d3",
+            "status": "available",
+            "shared_messages": 23,
+            "shared_complete_message_bytes": 58623,
+            "first_difference": null,
+            "reason": "append_only"
+          }
+        },
+        {
+          "request_id": "29a075b59b8a4298865bd96c9bfd6913",
+          "previous_in_execution": {
+            "request_id": "a3523f7faa2345afbf20106643fa7cc3",
+            "status": "available",
+            "shared_messages": 26,
+            "shared_complete_message_bytes": 60750,
+            "first_difference": null,
+            "reason": "append_only"
+          },
+          "best_previous": {
+            "request_id": "a3523f7faa2345afbf20106643fa7cc3",
+            "status": "available",
+            "shared_messages": 26,
+            "shared_complete_message_bytes": 60750,
+            "first_difference": null,
+            "reason": "append_only"
+          }
+        },
+        {
+          "request_id": "0ef57bc039f148488e6f364cc5d54201",
+          "previous_in_execution": {
+            "request_id": "29a075b59b8a4298865bd96c9bfd6913",
+            "status": "available",
+            "shared_messages": 28,
+            "shared_complete_message_bytes": 65928,
+            "first_difference": null,
+            "reason": "append_only"
+          },
+          "best_previous": {
+            "request_id": "29a075b59b8a4298865bd96c9bfd6913",
+            "status": "available",
+            "shared_messages": 28,
+            "shared_complete_message_bytes": 65928,
+            "first_difference": null,
+            "reason": "append_only"
+          }
+        },
+        {
+          "request_id": "190ce791e03640959ac602b5172e99b7",
+          "previous_in_execution": {
+            "request_id": "0ef57bc039f148488e6f364cc5d54201",
+            "status": "available",
+            "shared_messages": 31,
+            "shared_complete_message_bytes": 76157,
+            "first_difference": null,
+            "reason": "append_only"
+          },
+          "best_previous": {
+            "request_id": "0ef57bc039f148488e6f364cc5d54201",
+            "status": "available",
+            "shared_messages": 31,
+            "shared_complete_message_bytes": 76157,
+            "first_difference": null,
+            "reason": "append_only"
+          }
+        },
+        {
+          "request_id": "5c2bb4d1c4be4a45a2e7284ae46d3318",
+          "previous_in_execution": {
+            "request_id": "190ce791e03640959ac602b5172e99b7",
+            "status": "available",
+            "shared_messages": 33,
+            "shared_complete_message_bytes": 80696,
+            "first_difference": null,
+            "reason": "append_only"
+          },
+          "best_previous": {
+            "request_id": "190ce791e03640959ac602b5172e99b7",
+            "status": "available",
+            "shared_messages": 33,
+            "shared_complete_message_bytes": 80696,
+            "first_difference": null,
+            "reason": "append_only"
+          }
+        },
+        {
+          "request_id": "8b0e980d0bc24e75a4845e8bf74901d6",
+          "previous_in_execution": {
+            "request_id": "5c2bb4d1c4be4a45a2e7284ae46d3318",
+            "status": "available",
+            "shared_messages": 35,
+            "shared_complete_message_bytes": 84301,
+            "first_difference": null,
+            "reason": "append_only"
+          },
+          "best_previous": {
+            "request_id": "5c2bb4d1c4be4a45a2e7284ae46d3318",
+            "status": "available",
+            "shared_messages": 35,
+            "shared_complete_message_bytes": 84301,
+            "first_difference": null,
+            "reason": "append_only"
+          }
+        },
+        {
+          "request_id": "55b7db248e66427281e6019fe5e8d679",
+          "previous_in_execution": {
+            "request_id": "8b0e980d0bc24e75a4845e8bf74901d6",
+            "status": "available",
+            "shared_messages": 38,
+            "shared_complete_message_bytes": 86213,
+            "first_difference": null,
+            "reason": "append_only"
+          },
+          "best_previous": {
+            "request_id": "8b0e980d0bc24e75a4845e8bf74901d6",
+            "status": "available",
+            "shared_messages": 38,
+            "shared_complete_message_bytes": 86213,
+            "first_difference": null,
+            "reason": "append_only"
+          }
+        },
+        {
+          "request_id": "7da0cae15422426b95ff1070ebc415c2",
+          "previous_in_execution": null,
+          "best_previous": {
+            "request_id": "55b7db248e66427281e6019fe5e8d679",
+            "status": "available",
+            "shared_messages": 41,
+            "shared_complete_message_bytes": 87936,
+            "first_difference": null,
+            "reason": "append_only"
+          }
+        },
+        {
+          "request_id": "015b26790c8d4fa0880b63dba516741b",
+          "previous_in_execution": {
+            "request_id": "7da0cae15422426b95ff1070ebc415c2",
+            "status": "available",
+            "shared_messages": 43,
+            "shared_complete_message_bytes": 90767,
+            "first_difference": null,
+            "reason": "append_only"
+          },
+          "best_previous": {
+            "request_id": "7da0cae15422426b95ff1070ebc415c2",
+            "status": "available",
+            "shared_messages": 43,
+            "shared_complete_message_bytes": 90767,
+            "first_difference": null,
+            "reason": "append_only"
+          }
+        },
+        {
+          "request_id": "c7c4ce9c132a4ba1a6ca031f974d8576",
+          "previous_in_execution": {
+            "request_id": "015b26790c8d4fa0880b63dba516741b",
+            "status": "available",
+            "shared_messages": 45,
+            "shared_complete_message_bytes": 95843,
+            "first_difference": null,
+            "reason": "append_only"
+          },
+          "best_previous": {
+            "request_id": "015b26790c8d4fa0880b63dba516741b",
+            "status": "available",
+            "shared_messages": 45,
+            "shared_complete_message_bytes": 95843,
+            "first_difference": null,
+            "reason": "append_only"
+          }
+        },
+        {
+          "request_id": "9c9a4d98a7db4ff5985080135fd6eaad",
+          "previous_in_execution": {
+            "request_id": "c7c4ce9c132a4ba1a6ca031f974d8576",
+            "status": "available",
+            "shared_messages": 47,
+            "shared_complete_message_bytes": 100861,
+            "first_difference": null,
+            "reason": "append_only"
+          },
+          "best_previous": {
+            "request_id": "c7c4ce9c132a4ba1a6ca031f974d8576",
+            "status": "available",
+            "shared_messages": 47,
+            "shared_complete_message_bytes": 100861,
+            "first_difference": null,
+            "reason": "append_only"
+          }
+        },
+        {
+          "request_id": "7cdbbc4b24d747b0b94820b3ce47d46b",
+          "previous_in_execution": {
+            "request_id": "9c9a4d98a7db4ff5985080135fd6eaad",
+            "status": "available",
+            "shared_messages": 49,
+            "shared_complete_message_bytes": 106045,
+            "first_difference": null,
+            "reason": "append_only"
+          },
+          "best_previous": {
+            "request_id": "9c9a4d98a7db4ff5985080135fd6eaad",
+            "status": "available",
+            "shared_messages": 49,
+            "shared_complete_message_bytes": 106045,
+            "first_difference": null,
+            "reason": "append_only"
+          }
+        },
+        {
+          "request_id": "f82d9a4ddafe40f2bf25ecce50130b9e",
+          "previous_in_execution": {
+            "request_id": "7cdbbc4b24d747b0b94820b3ce47d46b",
+            "status": "available",
+            "shared_messages": 52,
+            "shared_complete_message_bytes": 107495,
+            "first_difference": null,
+            "reason": "append_only"
+          },
+          "best_previous": {
+            "request_id": "7cdbbc4b24d747b0b94820b3ce47d46b",
+            "status": "available",
+            "shared_messages": 52,
+            "shared_complete_message_bytes": 107495,
+            "first_difference": null,
+            "reason": "append_only"
+          }
+        },
+        {
+          "request_id": "fa8db5597d4e4e4ba4618eb28991f350",
+          "previous_in_execution": {
+            "request_id": "f82d9a4ddafe40f2bf25ecce50130b9e",
+            "status": "available",
+            "shared_messages": 54,
+            "shared_complete_message_bytes": 112527,
+            "first_difference": null,
+            "reason": "append_only"
+          },
+          "best_previous": {
+            "request_id": "f82d9a4ddafe40f2bf25ecce50130b9e",
+            "status": "available",
+            "shared_messages": 54,
+            "shared_complete_message_bytes": 112527,
+            "first_difference": null,
+            "reason": "append_only"
+          }
+        },
+        {
+          "request_id": "60202ffcf6434eb5b77fd48ec7ae28dc",
+          "previous_in_execution": {
+            "request_id": "fa8db5597d4e4e4ba4618eb28991f350",
+            "status": "available",
+            "shared_messages": 56,
+            "shared_complete_message_bytes": 117947,
+            "first_difference": null,
+            "reason": "append_only"
+          },
+          "best_previous": {
+            "request_id": "fa8db5597d4e4e4ba4618eb28991f350",
+            "status": "available",
+            "shared_messages": 56,
+            "shared_complete_message_bytes": 117947,
+            "first_difference": null,
+            "reason": "append_only"
+          }
+        },
+        {
+          "request_id": "2b2eb0b1c0e542a59989280b2ec50fc0",
+          "previous_in_execution": {
+            "request_id": "55b7db248e66427281e6019fe5e8d679",
+            "status": "available",
+            "shared_messages": 41,
+            "shared_complete_message_bytes": 87936,
+            "first_difference": null,
+            "reason": "append_only"
+          },
+          "best_previous": {
+            "request_id": "60202ffcf6434eb5b77fd48ec7ae28dc",
+            "status": "available",
+            "shared_messages": 42,
+            "shared_complete_message_bytes": 89137,
+            "first_difference": {
+              "index": 42,
+              "previous_origin": {
+                "kind": "probe_entry",
+                "context_id": "f91db79acf0f46a8afb4dd7ce92e43e8"
+              },
+              "current_origin": {
+                "kind": "trajectory",
+                "context_id": "211027a9bbcf4cc182f42f3f3c60211a",
+                "message_index": 0
+              }
+            },
+            "reason": "message_changed"
+          }
+        }
+      ],
+      "model_elapsed_seconds": 60.38520092999988,
+      "input_bytes": {
+        "encoding": "json_utf8_ensure_ascii_false",
+        "first": 6324,
+        "last": 89466,
+        "max": 123267,
+        "sum": 1739205,
+        "resent_identical_message_bytes": 1614241
+      },
+      "request_body_bytes": {
+        "known_sum": 1913610,
+        "reported_requests": 24
+      },
+      "source_reads": 20,
+      "repeated_identical_page_reads": 0,
+      "source_versions": [
+        {
+          "context_id": "122c818f549f4d17a27bd9ecbb1e73e0",
+          "path": "src/App.tsx",
+          "sha256": "c5159e93733a87dbea9e185714f95663210ad76e2dd53d6c740aa74179ed351a"
+        },
+        {
+          "context_id": "1cfdef5ad0a6421ab6de6dd57d56c5bd",
+          "path": "src/App.tsx",
+          "sha256": "c5159e93733a87dbea9e185714f95663210ad76e2dd53d6c740aa74179ed351a"
+        },
+        {
+          "context_id": "223a96de7e134762b076852d7e817336",
+          "path": "src/ui/sidebarDock.ts",
+          "sha256": "5f523469e0cdaaa28847887f404b5a460c8217aa8ff956316d355c2a1352ebc1"
+        },
+        {
+          "context_id": "47ff2be146a2415c867e7d7f0915a361",
+          "path": "src/ui/SidebarDrawer.tsx",
+          "sha256": "987af709adb8992a45c505d24998a14410d7e4d7be97c48ebd521aab9c4ca379"
+        },
+        {
+          "context_id": "47ff2be146a2415c867e7d7f0915a361",
+          "path": "src/ui/useReaderForeground.ts",
+          "sha256": "4c3e6bc48c5901a3d003986a2420636feea7068ace404b31655084c804c5a5c5"
+        },
+        {
+          "context_id": "63883d1ddfe4489a9cd559019689e227",
+          "path": "src/ui/useReaderForeground.ts",
+          "sha256": "4c3e6bc48c5901a3d003986a2420636feea7068ace404b31655084c804c5a5c5"
+        },
+        {
+          "context_id": "69a789d10dd44c3e9dfc91a3ff99b34a",
+          "path": "src/App.tsx",
+          "sha256": "c5159e93733a87dbea9e185714f95663210ad76e2dd53d6c740aa74179ed351a"
+        },
+        {
+          "context_id": "778da0d16d8d43f2b1ff367759334007",
+          "path": "src/App.tsx",
+          "sha256": "c5159e93733a87dbea9e185714f95663210ad76e2dd53d6c740aa74179ed351a"
+        },
+        {
+          "context_id": "778da0d16d8d43f2b1ff367759334007",
+          "path": "src/ui/useReaderForeground.test.ts",
+          "sha256": "8af8682efb6d096dcc774dd52dedf71f758fc22db900ddc743f6c50a004d0c37"
+        },
+        {
+          "context_id": "9208acf39e4844abb3a4a767503a644d",
+          "path": "src/ui/useReaderForeground.ts",
+          "sha256": "4c3e6bc48c5901a3d003986a2420636feea7068ace404b31655084c804c5a5c5"
+        },
+        {
+          "context_id": "a7d8cb3108274c38ab247820a1f072c3",
+          "path": "src/ui/useReaderForeground.ts",
+          "sha256": "4c3e6bc48c5901a3d003986a2420636feea7068ace404b31655084c804c5a5c5"
+        },
+        {
+          "context_id": "ae84ff141f29481395f969229298a08d",
+          "path": "src/App.tsx",
+          "sha256": "c5159e93733a87dbea9e185714f95663210ad76e2dd53d6c740aa74179ed351a"
+        },
+        {
+          "context_id": "bfbfe0cf4e634e9096456416d7547901",
+          "path": "src/ui/SidebarDrawer.tsx",
+          "sha256": "987af709adb8992a45c505d24998a14410d7e4d7be97c48ebd521aab9c4ca379"
+        },
+        {
+          "context_id": "c8d5376f1e3942ff9871270d5b539080",
+          "path": "src/App.tsx",
+          "sha256": "c5159e93733a87dbea9e185714f95663210ad76e2dd53d6c740aa74179ed351a"
+        },
+        {
+          "context_id": "e5b6fecd54804787aff03b3682194c72",
+          "path": "src/render/pageLayout.ts",
+          "sha256": "6e81aba05e815b7c118c1443b1f5d61fa605842c44cc0fcb70f5a17048c771ed"
+        },
+        {
+          "context_id": "ea6f42b48ac9450ea391f746ae099403",
+          "path": "src/App.tsx",
+          "sha256": "c5159e93733a87dbea9e185714f95663210ad76e2dd53d6c740aa74179ed351a"
+        },
+        {
+          "context_id": "ea6f42b48ac9450ea391f746ae099403",
+          "path": "src/ui/useReaderForeground.test.ts",
+          "sha256": "8af8682efb6d096dcc774dd52dedf71f758fc22db900ddc743f6c50a004d0c37"
+        },
+        {
+          "context_id": "ec728c94bf374f1884546d2f301e6444",
+          "path": "src/ui/SidebarDrawer.tsx",
+          "sha256": "987af709adb8992a45c505d24998a14410d7e4d7be97c48ebd521aab9c4ca379"
+        },
+        {
+          "context_id": "efb04f32390d45a9870add2ed7755d19",
+          "path": "src/App.tsx",
+          "sha256": "c5159e93733a87dbea9e185714f95663210ad76e2dd53d6c740aa74179ed351a"
+        }
+      ],
+      "model_requested_tools": 36,
+      "tool_execution_requests": 36,
+      "tool_outcomes": {
+        "SUCCEEDED": 34,
+        "FAILED": 2
+      },
+      "failed_tool_retries": 0,
+      "decision_protocol_errors": 0,
+      "coordination_protocol_errors": 0,
+      "coordination_proposals": 0,
+      "coordination_applications": 0,
+      "acceptance_results": [],
+      "token_estimate": null,
+      "estimated_cost": null
+    },
+    "causal_ledger": {
+      "base_context_id": "c9a6cb1359d1440390cf676b6ac7dc5b",
+      "head_context_id": "1aa0dd09cea0422d9140600ae3612415",
+      "file_changes": [],
+      "touches": {},
+      "covered_failures": [],
+      "attestations": []
+    },
+    "artifact_trees": {
+      "trees": 1,
+      "tree_json_bytes": 255299,
+      "keyframes": 1,
+      "keyframe_bytes": 255299,
+      "delta_bytes": 0,
+      "blobs": 1634,
+      "blob_bytes": 21611193,
+      "context_nodes": 52,
+      "file_change_rows": 3276,
+      "stat_cache_rows": 3276,
+      "tree_table_page_bytes": 258048
+    },
+    "final_artifact_trees": {
+      "trees": 1,
+      "tree_json_bytes": 255299,
+      "keyframes": 1,
+      "keyframe_bytes": 255299,
+      "delta_bytes": 0,
+      "blobs": 1634,
+      "blob_bytes": 21611193,
+      "context_nodes": 70,
+      "file_change_rows": 4914,
+      "stat_cache_rows": 3276,
+      "tree_table_page_bytes": 258048
+    },
+    "blind_review": {
+      "root": "632b06b8b0e44261a8b452cc72f94fe6",
+      "steps": 8,
+      "verdict": "NO_VERDICT",
+      "reason": "达到最大步数 8",
+      "text": "达到最大步数 8",
+      "error": null
+    },
+    "repair": {
+      "used": false
+    },
+    "final_output": "/tmp/er0252-real-run/20261127-221644-1/arm_b_final",
+    "final_tree": "4266db80f204eb5a49daadec5d52b0bdb7a19fefe1b09f6bab6046d75e3724c3",
+    "files_changed": [],
+    "diff": "",
+    "author_diff": "",
+    "author_files_changed": [],
+    "requests": {
+      "calls": 32,
+      "attempts": 32,
+      "request_bytes": 2009801,
+      "prompt_tokens": 594730,
+      "cached_tokens": 546816,
+      "completion_tokens": 12585,
+      "statuses": {
+        "ok": 32
+      }
+    },
+    "request_log": [
+      {
+        "arm": "steward",
+        "phase": "author",
+        "call": 1,
+        "attempt": 1,
+        "request_bytes": 12031,
+        "status": "ok",
+        "prompt_tokens": 3628,
+        "cached_tokens": 0,
+        "completion_tokens": 124,
+        "elapsed_seconds": 1.236,
+        "error": null
+      },
+      {
+        "arm": "steward",
+        "phase": "author",
+        "call": 2,
+        "attempt": 1,
+        "request_bytes": 14233,
+        "status": "ok",
+        "prompt_tokens": 4339,
+        "cached_tokens": 3584,
+        "completion_tokens": 164,
+        "elapsed_seconds": 1.231,
+        "error": null
+      },
+      {
+        "arm": "steward",
+        "phase": "author",
+        "call": 3,
+        "attempt": 1,
+        "request_bytes": 19665,
+        "status": "ok",
+        "prompt_tokens": 5936,
+        "cached_tokens": 4096,
+        "completion_tokens": 158,
+        "elapsed_seconds": 2.228,
+        "error": null
+      },
+      {
+        "arm": "steward",
+        "phase": "author",
+        "call": 4,
+        "attempt": 1,
+        "request_bytes": 20910,
+        "status": "ok",
+        "prompt_tokens": 6342,
+        "cached_tokens": 5888,
+        "completion_tokens": 156,
+        "elapsed_seconds": 1.31,
+        "error": null
+      },
+      {
+        "arm": "steward",
+        "phase": "author",
+        "call": 5,
+        "attempt": 1,
+        "request_bytes": 50999,
+        "status": "ok",
+        "prompt_tokens": 15348,
+        "cached_tokens": 6144,
+        "completion_tokens": 294,
+        "elapsed_seconds": 1.377,
+        "error": null
+      },
+      {
+        "arm": "steward",
+        "phase": "author",
+        "call": 6,
+        "attempt": 1,
+        "request_bytes": 58803,
+        "status": "ok",
+        "prompt_tokens": 17342,
+        "cached_tokens": 15104,
+        "completion_tokens": 166,
+        "elapsed_seconds": 1.996,
+        "error": null
+      },
+      {
+        "arm": "steward",
+        "phase": "author",
+        "call": 7,
+        "attempt": 1,
+        "request_bytes": 59441,
+        "status": "ok",
+        "prompt_tokens": 17540,
+        "cached_tokens": 17152,
+        "completion_tokens": 286,
+        "elapsed_seconds": 1.449,
+        "error": null
+      },
+      {
+        "arm": "steward",
+        "phase": "author",
+        "call": 8,
+        "attempt": 1,
+        "request_bytes": 65771,
+        "status": "ok",
+        "prompt_tokens": 19547,
+        "cached_tokens": 17408,
+        "completion_tokens": 535,
+        "elapsed_seconds": 2.442,
+        "error": null
+      },
+      {
+        "arm": "steward",
+        "phase": "author",
+        "call": 9,
+        "attempt": 1,
+        "request_bytes": 67904,
+        "status": "ok",
+        "prompt_tokens": 20281,
+        "cached_tokens": 19456,
+        "completion_tokens": 190,
+        "elapsed_seconds": 2.558,
+        "error": null
+      },
+      {
+        "arm": "steward",
+        "phase": "author",
+        "call": 10,
+        "attempt": 1,
+        "request_bytes": 73254,
+        "status": "ok",
+        "prompt_tokens": 21753,
+        "cached_tokens": 20224,
+        "completion_tokens": 485,
+        "elapsed_seconds": 2.555,
+        "error": null
+      },
+      {
+        "arm": "steward",
+        "phase": "author",
+        "call": 11,
+        "attempt": 1,
+        "request_bytes": 83678,
+        "status": "ok",
+        "prompt_tokens": 24671,
+        "cached_tokens": 21504,
+        "completion_tokens": 97,
+        "elapsed_seconds": 2.372,
+        "error": null
+      },
+      {
+        "arm": "steward",
+        "phase": "author",
+        "call": 12,
+        "attempt": 1,
+        "request_bytes": 88323,
+        "status": "ok",
+        "prompt_tokens": 26006,
+        "cached_tokens": 24576,
+        "completion_tokens": 368,
+        "elapsed_seconds": 2.439,
+        "error": null
+      },
+      {
+        "arm": "steward",
+        "phase": "author",
+        "call": 13,
+        "attempt": 1,
+        "request_bytes": 91932,
+        "status": "ok",
+        "prompt_tokens": 27050,
+        "cached_tokens": 25856,
+        "completion_tokens": 190,
+        "elapsed_seconds": 2.785,
+        "error": null
+      },
+      {
+        "arm": "steward",
+        "phase": "author",
+        "call": 14,
+        "attempt": 1,
+        "request_bytes": 93850,
+        "status": "ok",
+        "prompt_tokens": 27707,
+        "cached_tokens": 26880,
+        "completion_tokens": 508,
+        "elapsed_seconds": 5.079,
+        "error": null
+      },
+      {
+        "arm": "steward",
+        "phase": "author",
+        "call": 15,
+        "attempt": 1,
+        "request_bytes": 95579,
+        "status": "ok",
+        "prompt_tokens": 28355,
+        "cached_tokens": 27648,
+        "completion_tokens": 360,
+        "elapsed_seconds": 2.532,
+        "error": null
+      },
+      {
+        "arm": "steward",
+        "phase": "author",
+        "call": 16,
+        "attempt": 1,
+        "request_bytes": 98414,
+        "status": "ok",
+        "prompt_tokens": 29016,
+        "cached_tokens": 28160,
+        "completion_tokens": 678,
+        "elapsed_seconds": 3.473,
+        "error": null
+      },
+      {
+        "arm": "steward",
+        "phase": "author",
+        "call": 17,
+        "attempt": 1,
+        "request_bytes": 103599,
+        "status": "ok",
+        "prompt_tokens": 30335,
+        "cached_tokens": 28928,
+        "completion_tokens": 410,
+        "elapsed_seconds": 3.019,
+        "error": null
+      },
+      {
+        "arm": "steward",
+        "phase": "author",
+        "call": 18,
+        "attempt": 1,
+        "request_bytes": 108687,
+        "status": "ok",
+        "prompt_tokens": 31794,
+        "cached_tokens": 30208,
+        "completion_tokens": 211,
+        "elapsed_seconds": 2.145,
+        "error": null
+      },
+      {
+        "arm": "steward",
+        "phase": "author",
+        "call": 19,
+        "attempt": 1,
+        "request_bytes": 114163,
+        "status": "ok",
+        "prompt_tokens": 33237,
+        "cached_tokens": 31744,
+        "completion_tokens": 3398,
+        "elapsed_seconds": 7.079,
+        "error": null
+      },
+      {
+        "arm": "steward",
+        "phase": "author",
+        "call": 20,
+        "attempt": 1,
+        "request_bytes": 115619,
+        "status": "ok",
+        "prompt_tokens": 33701,
+        "cached_tokens": 33024,
+        "completion_tokens": 347,
+        "elapsed_seconds": 2.265,
+        "error": null
+      },
+      {
+        "arm": "steward",
+        "phase": "author",
+        "call": 21,
+        "attempt": 1,
+        "request_bytes": 120778,
+        "status": "ok",
+        "prompt_tokens": 35091,
+        "cached_tokens": 33536,
+        "completion_tokens": 144,
+        "elapsed_seconds": 2.142,
+        "error": null
+      },
+      {
+        "arm": "steward",
+        "phase": "author",
+        "call": 22,
+        "attempt": 1,
+        "request_bytes": 126814,
+        "status": "ok",
+        "prompt_tokens": 36638,
+        "cached_tokens": 35072,
+        "completion_tokens": 1123,
+        "elapsed_seconds": 3.025,
+        "error": null
+      },
+      {
+        "arm": "steward",
+        "phase": "author",
+        "call": 23,
+        "attempt": 1,
+        "request_bytes": 132136,
+        "status": "ok",
+        "prompt_tokens": 38233,
+        "cached_tokens": 36608,
+        "completion_tokens": 98,
+        "elapsed_seconds": 1.631,
+        "error": null
+      },
+      {
+        "arm": "steward",
+        "phase": "author",
+        "call": 24,
+        "attempt": 1,
+        "request_bytes": 97027,
+        "status": "ok",
+        "prompt_tokens": 28719,
+        "cached_tokens": 28160,
+        "completion_tokens": 239,
+        "elapsed_seconds": 2.007,
+        "error": null
+      },
+      {
+        "arm": "steward",
+        "phase": "review",
+        "call": 25,
+        "attempt": 1,
+        "request_bytes": 8143,
+        "status": "ok",
+        "prompt_tokens": 2750,
+        "cached_tokens": 0,
+        "completion_tokens": 85,
+        "elapsed_seconds": 1.525,
+        "error": null
+      },
+      {
+        "arm": "steward",
+        "phase": "review",
+        "call": 26,
+        "attempt": 1,
+        "request_bytes": 8846,
+        "status": "ok",
+        "prompt_tokens": 2966,
+        "cached_tokens": 2816,
+        "completion_tokens": 242,
+        "elapsed_seconds": 1.526,
+        "error": null
+      },
+      {
+        "arm": "steward",
+        "phase": "review",
+        "call": 27,
+        "attempt": 1,
+        "request_bytes": 10096,
+        "status": "ok",
+        "prompt_tokens": 3385,
+        "cached_tokens": 2816,
+        "completion_tokens": 169,
+        "elapsed_seconds": 2.234,
+        "error": null
+      },
+      {
+        "arm": "steward",
+        "phase": "review",
+        "call": 28,
+        "attempt": 1,
+        "request_bytes": 11341,
+        "status": "ok",
+        "prompt_tokens": 3751,
+        "cached_tokens": 3328,
+        "completion_tokens": 245,
+        "elapsed_seconds": 2.257,
+        "error": null
+      },
+      {
+        "arm": "steward",
+        "phase": "review",
+        "call": 29,
+        "attempt": 1,
+        "request_bytes": 12911,
+        "status": "ok",
+        "prompt_tokens": 4297,
+        "cached_tokens": 3584,
+        "completion_tokens": 229,
+        "elapsed_seconds": 1.341,
+        "error": null
+      },
+      {
+        "arm": "steward",
+        "phase": "review",
+        "call": 30,
+        "attempt": 1,
+        "request_bytes": 13581,
+        "status": "ok",
+        "prompt_tokens": 4508,
+        "cached_tokens": 4096,
+        "completion_tokens": 313,
+        "elapsed_seconds": 1.448,
+        "error": null
+      },
+      {
+        "arm": "steward",
+        "phase": "review",
+        "call": 31,
+        "attempt": 1,
+        "request_bytes": 14911,
+        "status": "ok",
+        "prompt_tokens": 4992,
+        "cached_tokens": 4352,
+        "completion_tokens": 299,
+        "elapsed_seconds": 1.508,
+        "error": null
+      },
+      {
+        "arm": "steward",
+        "phase": "review",
+        "call": 32,
+        "attempt": 1,
+        "request_bytes": 16362,
+        "status": "ok",
+        "prompt_tokens": 5472,
+        "cached_tokens": 4864,
+        "completion_tokens": 274,
+        "elapsed_seconds": 1.574,
+        "error": null
+      }
+    ],
+    "elapsed_seconds": 76.568,
+    "store_path": "/tmp/er0252-real-run/20261127-221644-1/steward-context.db",
+    "trace_path": "/tmp/er0252-real-run/20261127-221644-1/steward-trace.db",
+    "trace_events": 267
+  },
+  "oracle": {
+    "a": {
+      "check_dir": "/tmp/er0252-real-run/20261127-221644-1/oracle-check-a",
+      "original": {
+        "command": "node ../node_modules/vitest/vitest.mjs run src/ui/useReaderForeground.test.ts",
+        "returncode": 0,
+        "passed": 7,
+        "failed": 0,
+        "elapsed_seconds": 0.72,
+        "stdout_tail": "\n RUN  v3.2.7 /tmp/er0252-real-run/20261127-221644-1/oracle-check-a\n\n ✓ src/ui/useReaderForeground.test.ts (7 tests) 18ms\n\n Test Files  1 passed (1)\n      Tests  7 passed (7)\n   Start at  22:17:58\n   Duration  484ms (transform 188ms, setup 0ms, collect 334ms, tests 18ms, environment 0ms, prepare 41ms)\n\n",
+        "stderr_tail": "(node:172) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.\n(Use `node --trace-warnings ...` to show where the warning was created)\n(node:260) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.\n(Use `node --trace-warnings ...` to show where the warning was created)\n(node:261) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.\n(Use `node --trace-warnings ...` to show where the warning was created)\n(node:267) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.\n(Use `node --trace-warnings ...` to show where the warning was created)\n(node:268) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.\n(Use `node --trace-warnings ...` to show where the warning was created)\n(node:274) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.\n(Use `node --trace-warnings ...` to show where the warning was created)\n(node:280) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.\n(Use `node --trace-warnings ...` to show where the warning was created)\n(node:286) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.\n(Use `node --trace-warnings ...` to show where the warning was created)\n(node:292) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.\n(Use `node --trace-warnings ...` to show where the warning was created)\n(node:337) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.\n(Use `node --trace-warnings ...` to show where the warning was created)\n(node:388) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.\n(Use `node --trace-warnings ...` to show where the warning was created)\n(node:415) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.\n(Use `node --trace-warnings ...` to show where the warning was created)\n(node:495) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.\n(Use `node --trace-warnings ...` to show where the warning was created)\n(node:672) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.\n(Use `node --trace-warnings ...` to show where the warning was created)\n(node:810) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.\n(Use `node --trace-warnings ...` to show where the warning was created)\n(node:765) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.\n(Use `node --trace-warnings ...` to show where the warning was created)\n(node:798) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.\n(Use `node --trace-warnings ...` to show where the warning was created)\n(node:749) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.\n(Use `node --trace-warnings ...` to show where the warning was created)\n(node:816) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.\n(Use `node --trace-warnings ...` to show where the warning was created)\n(node:841) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.\n(Use `node --trace-warnings ...` to show where the warning was created)\n(node:845) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.\n(Use `node --trace-warnings ...` to show where the warning was created)\n(node:866) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.\n(Use `node --trace-warnings ...` to show where the warning was created)\n(node:827) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.\n(Use `node --trace-warnings ...` to show where the warning was created)\n(node:871) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.\n(Use `node --trace-warnings ...` to show where the warning was created)\n(node:1872) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.\n(Use `node --trace-warnings ...` to show where the warning was created)\n"
+      },
+      "oracle": {
+        "command": "node ../node_modules/vitest/vitest.mjs run src/ui/er0252.oracle.test.ts",
+        "returncode": 1,
+        "passed": 0,
+        "failed": 3,
+        "elapsed_seconds": 0.679,
+        "stdout_tail": "\n RUN  v3.2.7 /tmp/er0252-real-run/20261127-221644-1/oracle-check-a\n\n ❯ src/ui/er0252.oracle.test.ts (3 tests | 3 failed) 18ms\n   × ER-0252 hidden behavior contract > keeps the docked two-page layout during the 320ms drag-collapse slide-out 12ms\n     → expected true to be false // Object.is equality\n   × ER-0252 hidden behavior contract > cancels the exit when the dock is reopened during the slide-out 3ms\n     → expected false to be true // Object.is equality\n   × ER-0252 hidden behavior contract > does not dismiss a panel opened during the slide-out 3ms\n     → expected { kind: 'none' } to deeply equal { kind: 'panel', panel: 'search' }\n\n Test Files  1 failed (1)\n      Tests  3 failed (3)\n   Start at  22:17:59\n   Duration  483ms (transform 176ms, setup 0ms, collect 333ms, tests 18ms, environment 0ms, prepare 37ms)\n\n",
+        "stderr_tail": "(node:1942) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.\n(Use `node --trace-warnings ...` to show where the warning was created)\n(node:2030) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.\n(Use `node --trace-warnings ...` to show where the warning was created)\n(node:2031) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.\n(Use `node --trace-warnings ...` to show where the warning was created)\n(node:2037) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.\n(Use `node --trace-warnings ...` to show where the warning was created)\n(node:2038) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.\n(Use `node --trace-warnings ...` to show where the warning was created)\n(node:2044) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.\n(Use `node --trace-warnings ...` to show where the warning was created)\n(node:2050) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.\n(Use `node --trace-warnings ...` to show where the warning was created)\n(node:2056) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.\n(Use `node --trace-warnings ...` to show where the warning was created)\n(node:2062) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.\n(Use `node --trace-warnings ...` to show where the warning was created)\n(node:2167) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.\n(Use `node --trace-warnings ...` to show where the warning was created)\n(node:2264) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.\n(Use `node --trace-warnings ...` to show where the warning was created)\n(node:2361) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.\n(Use `node --trace-warnings ...` to show where the warning was created)\n(node:2390) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.\n(Use `node --trace-warnings ...` to show where the warning was created)\n(node:2244) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.\n(Use `node --trace-warnings ...` to show where the warning was created)\n(node:2440) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.\n(Use `node --trace-warnings ...` to show where the warning was created)\n(node:2323) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.\n(Use `node --trace-warnings ...` to show where the warning was created)\n(node:2521) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.\n(Use `node --trace-warnings ...` to show where the warning was created)\n(node:2635) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.\n(Use `node --trace-warnings ...` to show where the warning was created)\n(node:2609) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.\n(Use `node --trace-warnings ...` to show where the warning was created)\n(node:2660) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.\n(Use `node --trace-warnings ...` to show where the warning was created)\n(node:2649) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.\n(Use `node --trace-warnings ...` to show where the warning was created)\n(node:2642) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.\n(Use `node --trace-warnings ...` to show where the warning was created)\n(node:2655) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.\n(Use `node --trace-warnings ...` to show where the warning was created)\n(node:2678) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.\n(Use `node --trace-warnings ...` to show where the warning was created)\n\n⎯⎯⎯⎯⎯⎯⎯ Failed Tests 3 ⎯⎯⎯⎯⎯⎯⎯\n\n FAIL  src/ui/er0252.oracle.test.ts > ER-0252 hidden behavior contract > keeps the docked two-page layout during the 320ms drag-collapse slide-out\nAssertionError: expected true to be false // Object.is equality\n\n- Expected\n+ Received\n\n- false\n+ true\n\n ❯ src/ui/er0252.oracle.test.ts:87:52\n     85|       for (const elapsed of [0, 100, 319]) {\n     86|         if (elapsed) await advance(t, elapsed === 100 ? 100 : 219);\n     87|         expect(t.current().sidebar.singlePageLock).toBe(false);\n       |                                                    ^\n     88|         expect(t.current().sidebar.isDockedSidebar).toBe(true);\n     89|         expect(t.current().sidebar.isDockedSidebarVisible).toBe(false);\n\n⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[1/3]⎯\n\n FAIL  src/ui/er0252.oracle.test.ts > ER-0252 hidden behavior contract > cancels the exit when the dock is reopened during the slide-out\nAssertionError: expected false to be true // Object.is equality\n\n- Expected\n+ Received\n\n- true\n+ false\n\n ❯ src/ui/er0252.oracle.test.ts:113:51\n    111|       await t.dom.run(() => t.current().sidebar.handleToggleSidebar(\"l…\n    112|       await advance(t, 220);\n    113|       expect(t.current().sidebar.isDockedSidebar).toBe(true);\n       |                                                   ^\n    114|       expect(t.current().sidebar.isDockedSidebarVisible).toBe(true);\n    115|       expect(t.current().sidebar.singlePageLock).toBe(false);\n\n⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[2/3]⎯\n\n FAIL  src/ui/er0252.oracle.test.ts > ER-0252 hidden behavior contract > does not dismiss a panel opened during the slide-out\nAssertionError: expected { kind: 'none' } to deeply equal { kind: 'panel', panel: 'search' }\n\n- Expected\n+ Received\n\n  {\n-   \"kind\": \"panel\",\n-   \"panel\": \"search\",\n+   \"kind\": \"none\",\n  }\n\n ❯ src/ui/er0252.oracle.test.ts:136:38\n    134|       expect(t.current().foreground).toEqual({ kind: \"panel\", panel: \"…\n    135|       await advance(t, 220);\n    136|       expect(t.current().foreground).toEqual({ kind: \"panel\", panel: \"…\n       |                                      ^\n    137|       expect(t.current().sidebar.isDockedSidebar).toBe(false);\n    138|     } finally {\n\n⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[3/3]⎯\n\n(node:3641) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.\n(Use `node --trace-warnings ...` to show where the warning was created)\n"
+      },
+      "pass": false
+    },
+    "b": {
+      "check_dir": "/tmp/er0252-real-run/20261127-221644-1/oracle-check-b",
+      "original": {
+        "command": "node ../node_modules/vitest/vitest.mjs run src/ui/useReaderForeground.test.ts",
+        "returncode": 0,
+        "passed": 7,
+        "failed": 0,
+        "elapsed_seconds": 0.71,
+        "stdout_tail": "\n RUN  v3.2.7 /tmp/er0252-real-run/20261127-221644-1/oracle-check-b\n\n ✓ src/ui/useReaderForeground.test.ts (7 tests) 19ms\n\n Test Files  1 passed (1)\n      Tests  7 passed (7)\n   Start at  22:18:00\n   Duration  504ms (transform 185ms, setup 0ms, collect 345ms, tests 19ms, environment 0ms, prepare 38ms)\n\n",
+        "stderr_tail": "(node:3711) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.\n(Use `node --trace-warnings ...` to show where the warning was created)\n(node:3798) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.\n(Use `node --trace-warnings ...` to show where the warning was created)\n(node:3799) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.\n(Use `node --trace-warnings ...` to show where the warning was created)\n(node:3805) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.\n(Use `node --trace-warnings ...` to show where the warning was created)\n(node:3806) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.\n(Use `node --trace-warnings ...` to show where the warning was created)\n(node:3812) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.\n(Use `node --trace-warnings ...` to show where the warning was created)\n(node:3818) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.\n(Use `node --trace-warnings ...` to show where the warning was created)\n(node:3824) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.\n(Use `node --trace-warnings ...` to show where the warning was created)\n(node:3830) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.\n(Use `node --trace-warnings ...` to show where the warning was created)\n(node:4076) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.\n(Use `node --trace-warnings ...` to show where the warning was created)\n(node:4001) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.\n(Use `node --trace-warnings ...` to show where the warning was created)\n(node:4142) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.\n(Use `node --trace-warnings ...` to show where the warning was created)\n(node:4218) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.\n(Use `node --trace-warnings ...` to show where the warning was created)\n(node:4339) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.\n(Use `node --trace-warnings ...` to show where the warning was created)\n(node:4382) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.\n(Use `node --trace-warnings ...` to show where the warning was created)\n(node:4180) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.\n(Use `node --trace-warnings ...` to show where the warning was created)\n(node:4396) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.\n(Use `node --trace-warnings ...` to show where the warning was created)\n(node:4246) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.\n(Use `node --trace-warnings ...` to show where the warning was created)\n(node:4418) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.\n(Use `node --trace-warnings ...` to show where the warning was created)\n(node:4402) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.\n(Use `node --trace-warnings ...` to show where the warning was created)\n(node:4410) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.\n(Use `node --trace-warnings ...` to show where the warning was created)\n(node:4420) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.\n(Use `node --trace-warnings ...` to show where the warning was created)\n(node:4429) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.\n(Use `node --trace-warnings ...` to show where the warning was created)\n(node:4433) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.\n(Use `node --trace-warnings ...` to show where the warning was created)\n(node:5410) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.\n(Use `node --trace-warnings ...` to show where the warning was created)\n"
+      },
+      "oracle": {
+        "command": "node ../node_modules/vitest/vitest.mjs run src/ui/er0252.oracle.test.ts",
+        "returncode": 1,
+        "passed": 0,
+        "failed": 3,
+        "elapsed_seconds": 0.716,
+        "stdout_tail": "\n RUN  v3.2.7 /tmp/er0252-real-run/20261127-221644-1/oracle-check-b\n\n ❯ src/ui/er0252.oracle.test.ts (3 tests | 3 failed) 18ms\n   × ER-0252 hidden behavior contract > keeps the docked two-page layout during the 320ms drag-collapse slide-out 12ms\n     → expected true to be false // Object.is equality\n   × ER-0252 hidden behavior contract > cancels the exit when the dock is reopened during the slide-out 3ms\n     → expected false to be true // Object.is equality\n   × ER-0252 hidden behavior contract > does not dismiss a panel opened during the slide-out 3ms\n     → expected { kind: 'none' } to deeply equal { kind: 'panel', panel: 'search' }\n\n Test Files  1 failed (1)\n      Tests  3 failed (3)\n   Start at  22:18:00\n   Duration  504ms (transform 184ms, setup 0ms, collect 341ms, tests 18ms, environment 0ms, prepare 44ms)\n\n",
+        "stderr_tail": "(node:5480) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.\n(Use `node --trace-warnings ...` to show where the warning was created)\n(node:5569) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.\n(Use `node --trace-warnings ...` to show where the warning was created)\n(node:5570) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.\n(Use `node --trace-warnings ...` to show where the warning was created)\n(node:5576) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.\n(Use `node --trace-warnings ...` to show where the warning was created)\n(node:5577) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.\n(Use `node --trace-warnings ...` to show where the warning was created)\n(node:5583) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.\n(Use `node --trace-warnings ...` to show where the warning was created)\n(node:5589) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.\n(Use `node --trace-warnings ...` to show where the warning was created)\n(node:5595) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.\n(Use `node --trace-warnings ...` to show where the warning was created)\n(node:5601) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.\n(Use `node --trace-warnings ...` to show where the warning was created)\n(node:5633) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.\n(Use `node --trace-warnings ...` to show where the warning was created)\n(node:5641) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.\n(Use `node --trace-warnings ...` to show where the warning was created)\n(node:5655) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.\n(Use `node --trace-warnings ...` to show where the warning was created)\n(node:5634) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.\n(Use `node --trace-warnings ...` to show where the warning was created)\n(node:5648) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.\n(Use `node --trace-warnings ...` to show where the warning was created)\n(node:5635) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.\n(Use `node --trace-warnings ...` to show where the warning was created)\n(node:5788) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.\n(Use `node --trace-warnings ...` to show where the warning was created)\n(node:5665) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.\n(Use `node --trace-warnings ...` to show where the warning was created)\n(node:5739) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.\n(Use `node --trace-warnings ...` to show where the warning was created)\n(node:5905) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.\n(Use `node --trace-warnings ...` to show where the warning was created)\n(node:5826) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.\n(Use `node --trace-warnings ...` to show where the warning was created)\n(node:5930) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.\n(Use `node --trace-warnings ...` to show where the warning was created)\n(node:6098) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.\n(Use `node --trace-warnings ...` to show where the warning was created)\n(node:6147) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.\n(Use `node --trace-warnings ...` to show where the warning was created)\n(node:6074) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.\n(Use `node --trace-warnings ...` to show where the warning was created)\n\n⎯⎯⎯⎯⎯⎯⎯ Failed Tests 3 ⎯⎯⎯⎯⎯⎯⎯\n\n FAIL  src/ui/er0252.oracle.test.ts > ER-0252 hidden behavior contract > keeps the docked two-page layout during the 320ms drag-collapse slide-out\nAssertionError: expected true to be false // Object.is equality\n\n- Expected\n+ Received\n\n- false\n+ true\n\n ❯ src/ui/er0252.oracle.test.ts:87:52\n     85|       for (const elapsed of [0, 100, 319]) {\n     86|         if (elapsed) await advance(t, elapsed === 100 ? 100 : 219);\n     87|         expect(t.current().sidebar.singlePageLock).toBe(false);\n       |                                                    ^\n     88|         expect(t.current().sidebar.isDockedSidebar).toBe(true);\n     89|         expect(t.current().sidebar.isDockedSidebarVisible).toBe(false);\n\n⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[1/3]⎯\n\n FAIL  src/ui/er0252.oracle.test.ts > ER-0252 hidden behavior contract > cancels the exit when the dock is reopened during the slide-out\nAssertionError: expected false to be true // Object.is equality\n\n- Expected\n+ Received\n\n- true\n+ false\n\n ❯ src/ui/er0252.oracle.test.ts:113:51\n    111|       await t.dom.run(() => t.current().sidebar.handleToggleSidebar(\"l…\n    112|       await advance(t, 220);\n    113|       expect(t.current().sidebar.isDockedSidebar).toBe(true);\n       |                                                   ^\n    114|       expect(t.current().sidebar.isDockedSidebarVisible).toBe(true);\n    115|       expect(t.current().sidebar.singlePageLock).toBe(false);\n\n⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[2/3]⎯\n\n FAIL  src/ui/er0252.oracle.test.ts > ER-0252 hidden behavior contract > does not dismiss a panel opened during the slide-out\nAssertionError: expected { kind: 'none' } to deeply equal { kind: 'panel', panel: 'search' }\n\n- Expected\n+ Received\n\n  {\n-   \"kind\": \"panel\",\n-   \"panel\": \"search\",\n+   \"kind\": \"none\",\n  }\n\n ❯ src/ui/er0252.oracle.test.ts:136:38\n    134|       expect(t.current().foreground).toEqual({ kind: \"panel\", panel: \"…\n    135|       await advance(t, 220);\n    136|       expect(t.current().foreground).toEqual({ kind: \"panel\", panel: \"…\n       |                                      ^\n    137|       expect(t.current().sidebar.isDockedSidebar).toBe(false);\n    138|     } finally {\n\n⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[3/3]⎯\n\n(node:7179) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.\n(Use `node --trace-warnings ...` to show where the warning was created)\n"
+      },
+      "pass": false
+    },
+    "baseline": {
+      "check_dir": "/tmp/er0252-real-run/20261127-221644-1/oracle-check-baseline",
+      "original": {
+        "command": "node ../node_modules/vitest/vitest.mjs run src/ui/useReaderForeground.test.ts",
+        "returncode": 0,
+        "passed": 7,
+        "failed": 0,
+        "elapsed_seconds": 0.732,
+        "stdout_tail": "\n RUN  v3.2.7 /tmp/er0252-real-run/20261127-221644-1/oracle-check-baseline\n\n ✓ src/ui/useReaderForeground.test.ts (7 tests) 20ms\n\n Test Files  1 passed (1)\n      Tests  7 passed (7)\n   Start at  22:18:01\n   Duration  521ms (transform 190ms, setup 0ms, collect 360ms, tests 20ms, environment 0ms, prepare 36ms)\n\n",
+        "stderr_tail": "(node:7249) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.\n(Use `node --trace-warnings ...` to show where the warning was created)\n(node:7336) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.\n(Use `node --trace-warnings ...` to show where the warning was created)\n(node:7337) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.\n(Use `node --trace-warnings ...` to show where the warning was created)\n(node:7343) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.\n(Use `node --trace-warnings ...` to show where the warning was created)\n(node:7349) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.\n(Use `node --trace-warnings ...` to show where the warning was created)\n(node:7351) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.\n(Use `node --trace-warnings ...` to show where the warning was created)\n(node:7356) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.\n(Use `node --trace-warnings ...` to show where the warning was created)\n(node:7362) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.\n(Use `node --trace-warnings ...` to show where the warning was created)\n(node:7368) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.\n(Use `node --trace-warnings ...` to show where the warning was created)\n(node:7832) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.\n(Use `node --trace-warnings ...` to show where the warning was created)\n(node:7717) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.\n(Use `node --trace-warnings ...` to show where the warning was created)\n(node:7904) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.\n(Use `node --trace-warnings ...` to show where the warning was created)\n(node:7873) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.\n(Use `node --trace-warnings ...` to show where the warning was created)\n(node:7916) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.\n(Use `node --trace-warnings ...` to show where the warning was created)\n(node:7924) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.\n(Use `node --trace-warnings ...` to show where the warning was created)\n(node:7910) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.\n(Use `node --trace-warnings ...` to show where the warning was created)\n(node:7922) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.\n(Use `node --trace-warnings ...` to show where the warning was created)\n(node:7952) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.\n(Use `node --trace-warnings ...` to show where the warning was created)\n(node:7934) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.\n(Use `node --trace-warnings ...` to show where the warning was created)\n(node:7954) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.\n(Use `node --trace-warnings ...` to show where the warning was created)\n(node:7942) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.\n(Use `node --trace-warnings ...` to show where the warning was created)\n(node:7972) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.\n(Use `node --trace-warnings ...` to show where the warning was created)\n(node:7960) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.\n(Use `node --trace-warnings ...` to show where the warning was created)\n(node:7963) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.\n(Use `node --trace-warnings ...` to show where the warning was created)\n(node:8948) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.\n(Use `node --trace-warnings ...` to show where the warning was created)\n"
+      },
+      "oracle": {
+        "command": "node ../node_modules/vitest/vitest.mjs run src/ui/er0252.oracle.test.ts",
+        "returncode": 1,
+        "passed": 0,
+        "failed": 3,
+        "elapsed_seconds": 0.734,
+        "stdout_tail": "\n RUN  v3.2.7 /tmp/er0252-real-run/20261127-221644-1/oracle-check-baseline\n\n ❯ src/ui/er0252.oracle.test.ts (3 tests | 3 failed) 19ms\n   × ER-0252 hidden behavior contract > keeps the docked two-page layout during the 320ms drag-collapse slide-out 13ms\n     → expected true to be false // Object.is equality\n   × ER-0252 hidden behavior contract > cancels the exit when the dock is reopened during the slide-out 3ms\n     → expected false to be true // Object.is equality\n   × ER-0252 hidden behavior contract > does not dismiss a panel opened during the slide-out 3ms\n     → expected { kind: 'none' } to deeply equal { kind: 'panel', panel: 'search' }\n\n Test Files  1 failed (1)\n      Tests  3 failed (3)\n   Start at  22:18:02\n   Duration  523ms (transform 187ms, setup 0ms, collect 346ms, tests 19ms, environment 0ms, prepare 46ms)\n\n",
+        "stderr_tail": "(node:9018) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.\n(Use `node --trace-warnings ...` to show where the warning was created)\n(node:9105) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.\n(Use `node --trace-warnings ...` to show where the warning was created)\n(node:9106) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.\n(Use `node --trace-warnings ...` to show where the warning was created)\n(node:9112) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.\n(Use `node --trace-warnings ...` to show where the warning was created)\n(node:9113) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.\n(Use `node --trace-warnings ...` to show where the warning was created)\n(node:9119) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.\n(Use `node --trace-warnings ...` to show where the warning was created)\n(node:9125) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.\n(Use `node --trace-warnings ...` to show where the warning was created)\n(node:9131) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.\n(Use `node --trace-warnings ...` to show where the warning was created)\n(node:9142) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.\n(Use `node --trace-warnings ...` to show where the warning was created)\n(node:9169) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.\n(Use `node --trace-warnings ...` to show where the warning was created)\n(node:9170) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.\n(Use `node --trace-warnings ...` to show where the warning was created)\n(node:9171) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.\n(Use `node --trace-warnings ...` to show where the warning was created)\n(node:9220) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.\n(Use `node --trace-warnings ...` to show where the warning was created)\n(node:9177) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.\n(Use `node --trace-warnings ...` to show where the warning was created)\n(node:9183) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.\n(Use `node --trace-warnings ...` to show where the warning was created)\n(node:9251) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.\n(Use `node --trace-warnings ...` to show where the warning was created)\n(node:9197) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.\n(Use `node --trace-warnings ...` to show where the warning was created)\n(node:9301) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.\n(Use `node --trace-warnings ...` to show where the warning was created)\n(node:9189) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.\n(Use `node --trace-warnings ...` to show where the warning was created)\n(node:9351) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.\n(Use `node --trace-warnings ...` to show where the warning was created)\n(node:9390) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.\n(Use `node --trace-warnings ...` to show where the warning was created)\n(node:9409) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.\n(Use `node --trace-warnings ...` to show where the warning was created)\n(node:9458) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.\n(Use `node --trace-warnings ...` to show where the warning was created)\n(node:9434) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.\n(Use `node --trace-warnings ...` to show where the warning was created)\n\n⎯⎯⎯⎯⎯⎯⎯ Failed Tests 3 ⎯⎯⎯⎯⎯⎯⎯\n\n FAIL  src/ui/er0252.oracle.test.ts > ER-0252 hidden behavior contract > keeps the docked two-page layout during the 320ms drag-collapse slide-out\nAssertionError: expected true to be false // Object.is equality\n\n- Expected\n+ Received\n\n- false\n+ true\n\n ❯ src/ui/er0252.oracle.test.ts:87:52\n     85|       for (const elapsed of [0, 100, 319]) {\n     86|         if (elapsed) await advance(t, elapsed === 100 ? 100 : 219);\n     87|         expect(t.current().sidebar.singlePageLock).toBe(false);\n       |                                                    ^\n     88|         expect(t.current().sidebar.isDockedSidebar).toBe(true);\n     89|         expect(t.current().sidebar.isDockedSidebarVisible).toBe(false);\n\n⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[1/3]⎯\n\n FAIL  src/ui/er0252.oracle.test.ts > ER-0252 hidden behavior contract > cancels the exit when the dock is reopened during the slide-out\nAssertionError: expected false to be true // Object.is equality\n\n- Expected\n+ Received\n\n- true\n+ false\n\n ❯ src/ui/er0252.oracle.test.ts:113:51\n    111|       await t.dom.run(() => t.current().sidebar.handleToggleSidebar(\"l…\n    112|       await advance(t, 220);\n    113|       expect(t.current().sidebar.isDockedSidebar).toBe(true);\n       |                                                   ^\n    114|       expect(t.current().sidebar.isDockedSidebarVisible).toBe(true);\n    115|       expect(t.current().sidebar.singlePageLock).toBe(false);\n\n⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[2/3]⎯\n\n FAIL  src/ui/er0252.oracle.test.ts > ER-0252 hidden behavior contract > does not dismiss a panel opened during the slide-out\nAssertionError: expected { kind: 'none' } to deeply equal { kind: 'panel', panel: 'search' }\n\n- Expected\n+ Received\n\n  {\n-   \"kind\": \"panel\",\n-   \"panel\": \"search\",\n+   \"kind\": \"none\",\n  }\n\n ❯ src/ui/er0252.oracle.test.ts:136:38\n    134|       expect(t.current().foreground).toEqual({ kind: \"panel\", panel: \"…\n    135|       await advance(t, 220);\n    136|       expect(t.current().foreground).toEqual({ kind: \"panel\", panel: \"…\n       |                                      ^\n    137|       expect(t.current().sidebar.isDockedSidebar).toBe(false);\n    138|     } finally {\n\n⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[3/3]⎯\n\n(node:10717) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.\n(Use `node --trace-warnings ...` to show where the warning was created)\n"
+      },
+      "pass": false
+    }
+  },
+  "conclusion": {
+    "arm_a_pass": false,
+    "arm_b_pass": false,
+    "winner": "none"
+  },
+  "run_dir": "/tmp/er0252-real-run/20261127-221644-1"
+}

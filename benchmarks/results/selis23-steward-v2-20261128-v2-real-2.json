@@ -1,0 +1,1061 @@
+{
+  "mode": "real",
+  "run_id": "20261128-v2-real-2",
+  "run_dir": "/home/herenfor/projects/steward/.selis23-cache/v2-runs/20261128-v2-real-2",
+  "baseline_commit": "cc1c9e7",
+  "baseline_files": 1638,
+  "model": "deepseek-flash",
+  "base_url": "https://neartoken.cc/v1",
+  "elapsed_seconds": 493.087,
+  "author": {
+    "branch": "b5572eea5c4df4f6db0c5e0f10cdc837b",
+    "head": "n46eac72b474e453bb142ee4e02572c8e",
+    "tree": "53993867348e16b3077ff20c1e5034433088a4a671d187f9c1a17e1eac9ace78",
+    "state": "INCOMPLETE",
+    "steps": 50,
+    "tools": {
+      "bash": 84,
+      "grep": 5,
+      "read": 4
+    },
+    "text": "I'll start by exploring the repository structure to understand the architecture.",
+    "error": null
+  },
+  "review": {
+    "branch": null,
+    "verdict": "NO_DIFF",
+    "reason": "no author file changes",
+    "steps": 0,
+    "tools": {},
+    "state": "SKIPPED",
+    "error": null,
+    "skipped": true
+  },
+  "repair": {
+    "branch": null,
+    "head": null,
+    "tree": null,
+    "state": null,
+    "steps": 0,
+    "tools": {},
+    "text": "",
+    "error": null
+  },
+  "final": {
+    "tree": "53993867348e16b3077ff20c1e5034433088a4a671d187f9c1a17e1eac9ace78",
+    "files_changed": [],
+    "diff": ""
+  },
+  "telemetry": {
+    "requests": 50,
+    "prompt_tokens": 1828411,
+    "cached_tokens": 1760256,
+    "uncached_tokens": 68155,
+    "completion_tokens": 109466,
+    "total_tokens": 1937877,
+    "elapsed_ms": 411593.182,
+    "cache_hit_rate": 0.9627,
+    "append_only_checks": 49,
+    "append_only_requests": 49,
+    "append_only_rate": 1.0,
+    "avg_prefix_ratio": 1.0,
+    "tool_calls": 93
+  },
+  "requests": [
+    {
+      "branch_id": "b5572eea5c4df4f6db0c5e0f10cdc837b",
+      "prompt_tokens": 1580,
+      "cached_tokens": 0,
+      "uncached_tokens": 1580,
+      "completion_tokens": 86,
+      "elapsed_ms": 6055.35566600156,
+      "attempts": 1,
+      "append_only": null,
+      "prefix_ratio": null,
+      "finish_reason": "tool_calls",
+      "text_chars": 80,
+      "tool_calls": 2
+    },
+    {
+      "branch_id": "b5572eea5c4df4f6db0c5e0f10cdc837b",
+      "prompt_tokens": 3355,
+      "cached_tokens": 1536,
+      "uncached_tokens": 1819,
+      "completion_tokens": 151,
+      "elapsed_ms": 4392.881009000121,
+      "attempts": 1,
+      "append_only": true,
+      "prefix_ratio": 1.0,
+      "finish_reason": "tool_calls",
+      "text_chars": 0,
+      "tool_calls": 2
+    },
+    {
+      "branch_id": "b5572eea5c4df4f6db0c5e0f10cdc837b",
+      "prompt_tokens": 4162,
+      "cached_tokens": 3328,
+      "uncached_tokens": 834,
+      "completion_tokens": 46,
+      "elapsed_ms": 3410.2277209967724,
+      "attempts": 1,
+      "append_only": true,
+      "prefix_ratio": 1.0,
+      "finish_reason": "tool_calls",
+      "text_chars": 0,
+      "tool_calls": 1
+    },
+    {
+      "branch_id": "b5572eea5c4df4f6db0c5e0f10cdc837b",
+      "prompt_tokens": 7661,
+      "cached_tokens": 4096,
+      "uncached_tokens": 3565,
+      "completion_tokens": 128,
+      "elapsed_ms": 5008.932575001381,
+      "attempts": 1,
+      "append_only": true,
+      "prefix_ratio": 1.0,
+      "finish_reason": "tool_calls",
+      "text_chars": 0,
+      "tool_calls": 2
+    },
+    {
+      "branch_id": "b5572eea5c4df4f6db0c5e0f10cdc837b",
+      "prompt_tokens": 10714,
+      "cached_tokens": 7424,
+      "uncached_tokens": 3290,
+      "completion_tokens": 364,
+      "elapsed_ms": 5371.50143100007,
+      "attempts": 1,
+      "append_only": true,
+      "prefix_ratio": 1.0,
+      "finish_reason": "tool_calls",
+      "text_chars": 0,
+      "tool_calls": 2
+    },
+    {
+      "branch_id": "b5572eea5c4df4f6db0c5e0f10cdc837b",
+      "prompt_tokens": 17342,
+      "cached_tokens": 10496,
+      "uncached_tokens": 6846,
+      "completion_tokens": 241,
+      "elapsed_ms": 4505.850258999999,
+      "attempts": 1,
+      "append_only": true,
+      "prefix_ratio": 1.0,
+      "finish_reason": "tool_calls",
+      "text_chars": 0,
+      "tool_calls": 2
+    },
+    {
+      "branch_id": "b5572eea5c4df4f6db0c5e0f10cdc837b",
+      "prompt_tokens": 18477,
+      "cached_tokens": 17152,
+      "uncached_tokens": 1325,
+      "completion_tokens": 401,
+      "elapsed_ms": 4717.182106000109,
+      "attempts": 1,
+      "append_only": true,
+      "prefix_ratio": 1.0,
+      "finish_reason": "tool_calls",
+      "text_chars": 0,
+      "tool_calls": 2
+    },
+    {
+      "branch_id": "b5572eea5c4df4f6db0c5e0f10cdc837b",
+      "prompt_tokens": 20334,
+      "cached_tokens": 18432,
+      "uncached_tokens": 1902,
+      "completion_tokens": 1369,
+      "elapsed_ms": 5526.7959459997655,
+      "attempts": 1,
+      "append_only": true,
+      "prefix_ratio": 1.0,
+      "finish_reason": "tool_calls",
+      "text_chars": 0,
+      "tool_calls": 2
+    },
+    {
+      "branch_id": "b5572eea5c4df4f6db0c5e0f10cdc837b",
+      "prompt_tokens": 21888,
+      "cached_tokens": 20224,
+      "uncached_tokens": 1664,
+      "completion_tokens": 757,
+      "elapsed_ms": 6973.441287002061,
+      "attempts": 1,
+      "append_only": true,
+      "prefix_ratio": 1.0,
+      "finish_reason": "tool_calls",
+      "text_chars": 0,
+      "tool_calls": 2
+    },
+    {
+      "branch_id": "b5572eea5c4df4f6db0c5e0f10cdc837b",
+      "prompt_tokens": 24106,
+      "cached_tokens": 21760,
+      "uncached_tokens": 2346,
+      "completion_tokens": 643,
+      "elapsed_ms": 5595.1795789987955,
+      "attempts": 1,
+      "append_only": true,
+      "prefix_ratio": 1.0,
+      "finish_reason": "tool_calls",
+      "text_chars": 0,
+      "tool_calls": 2
+    },
+    {
+      "branch_id": "b5572eea5c4df4f6db0c5e0f10cdc837b",
+      "prompt_tokens": 24303,
+      "cached_tokens": 24064,
+      "uncached_tokens": 239,
+      "completion_tokens": 592,
+      "elapsed_ms": 5582.209888001671,
+      "attempts": 2,
+      "append_only": true,
+      "prefix_ratio": 1.0,
+      "finish_reason": "tool_calls",
+      "text_chars": 0,
+      "tool_calls": 2
+    },
+    {
+      "branch_id": "b5572eea5c4df4f6db0c5e0f10cdc837b",
+      "prompt_tokens": 25870,
+      "cached_tokens": 24064,
+      "uncached_tokens": 1806,
+      "completion_tokens": 1192,
+      "elapsed_ms": 6404.508208997868,
+      "attempts": 1,
+      "append_only": true,
+      "prefix_ratio": 1.0,
+      "finish_reason": "tool_calls",
+      "text_chars": 0,
+      "tool_calls": 2
+    },
+    {
+      "branch_id": "b5572eea5c4df4f6db0c5e0f10cdc837b",
+      "prompt_tokens": 28214,
+      "cached_tokens": 25856,
+      "uncached_tokens": 2358,
+      "completion_tokens": 1359,
+      "elapsed_ms": 8084.75689700208,
+      "attempts": 1,
+      "append_only": true,
+      "prefix_ratio": 1.0,
+      "finish_reason": "tool_calls",
+      "text_chars": 0,
+      "tool_calls": 2
+    },
+    {
+      "branch_id": "b5572eea5c4df4f6db0c5e0f10cdc837b",
+      "prompt_tokens": 28663,
+      "cached_tokens": 28160,
+      "uncached_tokens": 503,
+      "completion_tokens": 415,
+      "elapsed_ms": 4335.881706996588,
+      "attempts": 1,
+      "append_only": true,
+      "prefix_ratio": 1.0,
+      "finish_reason": "tool_calls",
+      "text_chars": 0,
+      "tool_calls": 2
+    },
+    {
+      "branch_id": "b5572eea5c4df4f6db0c5e0f10cdc837b",
+      "prompt_tokens": 29810,
+      "cached_tokens": 28416,
+      "uncached_tokens": 1394,
+      "completion_tokens": 1944,
+      "elapsed_ms": 6899.349704999622,
+      "attempts": 1,
+      "append_only": true,
+      "prefix_ratio": 1.0,
+      "finish_reason": "tool_calls",
+      "text_chars": 0,
+      "tool_calls": 2
+    },
+    {
+      "branch_id": "b5572eea5c4df4f6db0c5e0f10cdc837b",
+      "prompt_tokens": 30546,
+      "cached_tokens": 29696,
+      "uncached_tokens": 850,
+      "completion_tokens": 1297,
+      "elapsed_ms": 5304.050302001997,
+      "attempts": 1,
+      "append_only": true,
+      "prefix_ratio": 1.0,
+      "finish_reason": "tool_calls",
+      "text_chars": 0,
+      "tool_calls": 2
+    },
+    {
+      "branch_id": "b5572eea5c4df4f6db0c5e0f10cdc837b",
+      "prompt_tokens": 31261,
+      "cached_tokens": 30464,
+      "uncached_tokens": 797,
+      "completion_tokens": 2944,
+      "elapsed_ms": 11572.092474001693,
+      "attempts": 1,
+      "append_only": true,
+      "prefix_ratio": 1.0,
+      "finish_reason": "tool_calls",
+      "text_chars": 0,
+      "tool_calls": 2
+    },
+    {
+      "branch_id": "b5572eea5c4df4f6db0c5e0f10cdc837b",
+      "prompt_tokens": 31978,
+      "cached_tokens": 31232,
+      "uncached_tokens": 746,
+      "completion_tokens": 1991,
+      "elapsed_ms": 5695.93457800147,
+      "attempts": 1,
+      "append_only": true,
+      "prefix_ratio": 1.0,
+      "finish_reason": "tool_calls",
+      "text_chars": 0,
+      "tool_calls": 2
+    },
+    {
+      "branch_id": "b5572eea5c4df4f6db0c5e0f10cdc837b",
+      "prompt_tokens": 34075,
+      "cached_tokens": 31744,
+      "uncached_tokens": 2331,
+      "completion_tokens": 2293,
+      "elapsed_ms": 6729.608180001378,
+      "attempts": 1,
+      "append_only": true,
+      "prefix_ratio": 1.0,
+      "finish_reason": "tool_calls",
+      "text_chars": 0,
+      "tool_calls": 2
+    },
+    {
+      "branch_id": "b5572eea5c4df4f6db0c5e0f10cdc837b",
+      "prompt_tokens": 35016,
+      "cached_tokens": 34048,
+      "uncached_tokens": 968,
+      "completion_tokens": 3377,
+      "elapsed_ms": 8788.869224998052,
+      "attempts": 1,
+      "append_only": true,
+      "prefix_ratio": 1.0,
+      "finish_reason": "tool_calls",
+      "text_chars": 0,
+      "tool_calls": 2
+    },
+    {
+      "branch_id": "b5572eea5c4df4f6db0c5e0f10cdc837b",
+      "prompt_tokens": 35336,
+      "cached_tokens": 34816,
+      "uncached_tokens": 520,
+      "completion_tokens": 1227,
+      "elapsed_ms": 7103.471790000185,
+      "attempts": 1,
+      "append_only": true,
+      "prefix_ratio": 1.0,
+      "finish_reason": "tool_calls",
+      "text_chars": 0,
+      "tool_calls": 2
+    },
+    {
+      "branch_id": "b5572eea5c4df4f6db0c5e0f10cdc837b",
+      "prompt_tokens": 36762,
+      "cached_tokens": 35328,
+      "uncached_tokens": 1434,
+      "completion_tokens": 187,
+      "elapsed_ms": 4701.763553999626,
+      "attempts": 1,
+      "append_only": true,
+      "prefix_ratio": 1.0,
+      "finish_reason": "tool_calls",
+      "text_chars": 0,
+      "tool_calls": 2
+    },
+    {
+      "branch_id": "b5572eea5c4df4f6db0c5e0f10cdc837b",
+      "prompt_tokens": 37345,
+      "cached_tokens": 36608,
+      "uncached_tokens": 737,
+      "completion_tokens": 3440,
+      "elapsed_ms": 14824.98481500079,
+      "attempts": 1,
+      "append_only": true,
+      "prefix_ratio": 1.0,
+      "finish_reason": "tool_calls",
+      "text_chars": 0,
+      "tool_calls": 2
+    },
+    {
+      "branch_id": "b5572eea5c4df4f6db0c5e0f10cdc837b",
+      "prompt_tokens": 37532,
+      "cached_tokens": 37120,
+      "uncached_tokens": 412,
+      "completion_tokens": 134,
+      "elapsed_ms": 4851.555825000105,
+      "attempts": 1,
+      "append_only": true,
+      "prefix_ratio": 1.0,
+      "finish_reason": "tool_calls",
+      "text_chars": 0,
+      "tool_calls": 2
+    },
+    {
+      "branch_id": "b5572eea5c4df4f6db0c5e0f10cdc837b",
+      "prompt_tokens": 38453,
+      "cached_tokens": 37632,
+      "uncached_tokens": 821,
+      "completion_tokens": 652,
+      "elapsed_ms": 8372.420874002273,
+      "attempts": 1,
+      "append_only": true,
+      "prefix_ratio": 1.0,
+      "finish_reason": "tool_calls",
+      "text_chars": 0,
+      "tool_calls": 2
+    },
+    {
+      "branch_id": "b5572eea5c4df4f6db0c5e0f10cdc837b",
+      "prompt_tokens": 39418,
+      "cached_tokens": 38400,
+      "uncached_tokens": 1018,
+      "completion_tokens": 1077,
+      "elapsed_ms": 5758.421540998825,
+      "attempts": 1,
+      "append_only": true,
+      "prefix_ratio": 1.0,
+      "finish_reason": "tool_calls",
+      "text_chars": 0,
+      "tool_calls": 2
+    },
+    {
+      "branch_id": "b5572eea5c4df4f6db0c5e0f10cdc837b",
+      "prompt_tokens": 39622,
+      "cached_tokens": 39168,
+      "uncached_tokens": 454,
+      "completion_tokens": 71,
+      "elapsed_ms": 5598.097385001893,
+      "attempts": 1,
+      "append_only": true,
+      "prefix_ratio": 1.0,
+      "finish_reason": "tool_calls",
+      "text_chars": 0,
+      "tool_calls": 1
+    },
+    {
+      "branch_id": "b5572eea5c4df4f6db0c5e0f10cdc837b",
+      "prompt_tokens": 40897,
+      "cached_tokens": 39680,
+      "uncached_tokens": 1217,
+      "completion_tokens": 2287,
+      "elapsed_ms": 8291.869886001223,
+      "attempts": 1,
+      "append_only": true,
+      "prefix_ratio": 1.0,
+      "finish_reason": "tool_calls",
+      "text_chars": 0,
+      "tool_calls": 2
+    },
+    {
+      "branch_id": "b5572eea5c4df4f6db0c5e0f10cdc837b",
+      "prompt_tokens": 41626,
+      "cached_tokens": 40704,
+      "uncached_tokens": 922,
+      "completion_tokens": 1915,
+      "elapsed_ms": 6716.874427998846,
+      "attempts": 1,
+      "append_only": true,
+      "prefix_ratio": 1.0,
+      "finish_reason": "tool_calls",
+      "text_chars": 0,
+      "tool_calls": 2
+    },
+    {
+      "branch_id": "b5572eea5c4df4f6db0c5e0f10cdc837b",
+      "prompt_tokens": 41843,
+      "cached_tokens": 41472,
+      "uncached_tokens": 371,
+      "completion_tokens": 1619,
+      "elapsed_ms": 7830.593984999723,
+      "attempts": 1,
+      "append_only": true,
+      "prefix_ratio": 1.0,
+      "finish_reason": "tool_calls",
+      "text_chars": 0,
+      "tool_calls": 1
+    },
+    {
+      "branch_id": "b5572eea5c4df4f6db0c5e0f10cdc837b",
+      "prompt_tokens": 41972,
+      "cached_tokens": 41728,
+      "uncached_tokens": 244,
+      "completion_tokens": 3963,
+      "elapsed_ms": 13060.402408002119,
+      "attempts": 1,
+      "append_only": true,
+      "prefix_ratio": 1.0,
+      "finish_reason": "tool_calls",
+      "text_chars": 0,
+      "tool_calls": 2
+    },
+    {
+      "branch_id": "b5572eea5c4df4f6db0c5e0f10cdc837b",
+      "prompt_tokens": 43605,
+      "cached_tokens": 41728,
+      "uncached_tokens": 1877,
+      "completion_tokens": 3742,
+      "elapsed_ms": 9264.008014000865,
+      "attempts": 1,
+      "append_only": true,
+      "prefix_ratio": 1.0,
+      "finish_reason": "tool_calls",
+      "text_chars": 0,
+      "tool_calls": 2
+    },
+    {
+      "branch_id": "b5572eea5c4df4f6db0c5e0f10cdc837b",
+      "prompt_tokens": 44578,
+      "cached_tokens": 43520,
+      "uncached_tokens": 1058,
+      "completion_tokens": 2063,
+      "elapsed_ms": 9355.783140999847,
+      "attempts": 1,
+      "append_only": true,
+      "prefix_ratio": 1.0,
+      "finish_reason": "tool_calls",
+      "text_chars": 0,
+      "tool_calls": 2
+    },
+    {
+      "branch_id": "b5572eea5c4df4f6db0c5e0f10cdc837b",
+      "prompt_tokens": 45650,
+      "cached_tokens": 44544,
+      "uncached_tokens": 1106,
+      "completion_tokens": 2343,
+      "elapsed_ms": 9051.17454700303,
+      "attempts": 1,
+      "append_only": true,
+      "prefix_ratio": 1.0,
+      "finish_reason": "tool_calls",
+      "text_chars": 0,
+      "tool_calls": 2
+    },
+    {
+      "branch_id": "b5572eea5c4df4f6db0c5e0f10cdc837b",
+      "prompt_tokens": 45878,
+      "cached_tokens": 45568,
+      "uncached_tokens": 310,
+      "completion_tokens": 4082,
+      "elapsed_ms": 11087.982769000519,
+      "attempts": 1,
+      "append_only": true,
+      "prefix_ratio": 1.0,
+      "finish_reason": "tool_calls",
+      "text_chars": 0,
+      "tool_calls": 2
+    },
+    {
+      "branch_id": "b5572eea5c4df4f6db0c5e0f10cdc837b",
+      "prompt_tokens": 46133,
+      "cached_tokens": 45824,
+      "uncached_tokens": 309,
+      "completion_tokens": 507,
+      "elapsed_ms": 5941.373752997606,
+      "attempts": 1,
+      "append_only": true,
+      "prefix_ratio": 1.0,
+      "finish_reason": "tool_calls",
+      "text_chars": 0,
+      "tool_calls": 1
+    },
+    {
+      "branch_id": "b5572eea5c4df4f6db0c5e0f10cdc837b",
+      "prompt_tokens": 46330,
+      "cached_tokens": 46080,
+      "uncached_tokens": 250,
+      "completion_tokens": 743,
+      "elapsed_ms": 6231.694656999025,
+      "attempts": 1,
+      "append_only": true,
+      "prefix_ratio": 1.0,
+      "finish_reason": "tool_calls",
+      "text_chars": 0,
+      "tool_calls": 2
+    },
+    {
+      "branch_id": "b5572eea5c4df4f6db0c5e0f10cdc837b",
+      "prompt_tokens": 47059,
+      "cached_tokens": 46080,
+      "uncached_tokens": 979,
+      "completion_tokens": 1570,
+      "elapsed_ms": 8301.06140299904,
+      "attempts": 1,
+      "append_only": true,
+      "prefix_ratio": 1.0,
+      "finish_reason": "tool_calls",
+      "text_chars": 0,
+      "tool_calls": 2
+    },
+    {
+      "branch_id": "b5572eea5c4df4f6db0c5e0f10cdc837b",
+      "prompt_tokens": 47841,
+      "cached_tokens": 46848,
+      "uncached_tokens": 993,
+      "completion_tokens": 1703,
+      "elapsed_ms": 8736.038250001002,
+      "attempts": 1,
+      "append_only": true,
+      "prefix_ratio": 1.0,
+      "finish_reason": "tool_calls",
+      "text_chars": 0,
+      "tool_calls": 2
+    },
+    {
+      "branch_id": "b5572eea5c4df4f6db0c5e0f10cdc837b",
+      "prompt_tokens": 48480,
+      "cached_tokens": 47616,
+      "uncached_tokens": 864,
+      "completion_tokens": 815,
+      "elapsed_ms": 5517.757079000148,
+      "attempts": 1,
+      "append_only": true,
+      "prefix_ratio": 1.0,
+      "finish_reason": "tool_calls",
+      "text_chars": 0,
+      "tool_calls": 1
+    },
+    {
+      "branch_id": "b5572eea5c4df4f6db0c5e0f10cdc837b",
+      "prompt_tokens": 49910,
+      "cached_tokens": 48384,
+      "uncached_tokens": 1526,
+      "completion_tokens": 2683,
+      "elapsed_ms": 7598.366235000867,
+      "attempts": 1,
+      "append_only": true,
+      "prefix_ratio": 1.0,
+      "finish_reason": "tool_calls",
+      "text_chars": 0,
+      "tool_calls": 2
+    },
+    {
+      "branch_id": "b5572eea5c4df4f6db0c5e0f10cdc837b",
+      "prompt_tokens": 51186,
+      "cached_tokens": 49664,
+      "uncached_tokens": 1522,
+      "completion_tokens": 3284,
+      "elapsed_ms": 9561.235535999003,
+      "attempts": 1,
+      "append_only": true,
+      "prefix_ratio": 1.0,
+      "finish_reason": "tool_calls",
+      "text_chars": 0,
+      "tool_calls": 2
+    },
+    {
+      "branch_id": "b5572eea5c4df4f6db0c5e0f10cdc837b",
+      "prompt_tokens": 52337,
+      "cached_tokens": 50944,
+      "uncached_tokens": 1393,
+      "completion_tokens": 4575,
+      "elapsed_ms": 16097.94625500217,
+      "attempts": 1,
+      "append_only": true,
+      "prefix_ratio": 1.0,
+      "finish_reason": "tool_calls",
+      "text_chars": 0,
+      "tool_calls": 1
+    },
+    {
+      "branch_id": "b5572eea5c4df4f6db0c5e0f10cdc837b",
+      "prompt_tokens": 53489,
+      "cached_tokens": 52224,
+      "uncached_tokens": 1265,
+      "completion_tokens": 4445,
+      "elapsed_ms": 12551.277500999277,
+      "attempts": 1,
+      "append_only": true,
+      "prefix_ratio": 1.0,
+      "finish_reason": "tool_calls",
+      "text_chars": 0,
+      "tool_calls": 2
+    },
+    {
+      "branch_id": "b5572eea5c4df4f6db0c5e0f10cdc837b",
+      "prompt_tokens": 54132,
+      "cached_tokens": 53248,
+      "uncached_tokens": 884,
+      "completion_tokens": 926,
+      "elapsed_ms": 5763.247140999738,
+      "attempts": 1,
+      "append_only": true,
+      "prefix_ratio": 1.0,
+      "finish_reason": "tool_calls",
+      "text_chars": 0,
+      "tool_calls": 1
+    },
+    {
+      "branch_id": "b5572eea5c4df4f6db0c5e0f10cdc837b",
+      "prompt_tokens": 54978,
+      "cached_tokens": 54016,
+      "uncached_tokens": 962,
+      "completion_tokens": 3000,
+      "elapsed_ms": 11929.104691997054,
+      "attempts": 1,
+      "append_only": true,
+      "prefix_ratio": 1.0,
+      "finish_reason": "tool_calls",
+      "text_chars": 0,
+      "tool_calls": 2
+    },
+    {
+      "branch_id": "b5572eea5c4df4f6db0c5e0f10cdc837b",
+      "prompt_tokens": 56113,
+      "cached_tokens": 54784,
+      "uncached_tokens": 1329,
+      "completion_tokens": 4324,
+      "elapsed_ms": 9496.241386998008,
+      "attempts": 1,
+      "append_only": true,
+      "prefix_ratio": 1.0,
+      "finish_reason": "tool_calls",
+      "text_chars": 0,
+      "tool_calls": 2
+    },
+    {
+      "branch_id": "b5572eea5c4df4f6db0c5e0f10cdc837b",
+      "prompt_tokens": 57912,
+      "cached_tokens": 56064,
+      "uncached_tokens": 1848,
+      "completion_tokens": 9481,
+      "elapsed_ms": 18529.617897002026,
+      "attempts": 1,
+      "append_only": true,
+      "prefix_ratio": 1.0,
+      "finish_reason": "tool_calls",
+      "text_chars": 0,
+      "tool_calls": 2
+    },
+    {
+      "branch_id": "b5572eea5c4df4f6db0c5e0f10cdc837b",
+      "prompt_tokens": 60649,
+      "cached_tokens": 57856,
+      "uncached_tokens": 2793,
+      "completion_tokens": 13647,
+      "elapsed_ms": 21255.094134998217,
+      "attempts": 1,
+      "append_only": true,
+      "prefix_ratio": 1.0,
+      "finish_reason": "tool_calls",
+      "text_chars": 0,
+      "tool_calls": 2
+    },
+    {
+      "branch_id": "b5572eea5c4df4f6db0c5e0f10cdc837b",
+      "prompt_tokens": 61990,
+      "cached_tokens": 60416,
+      "uncached_tokens": 1574,
+      "completion_tokens": 7371,
+      "elapsed_ms": 17259.112781001022,
+      "attempts": 1,
+      "append_only": true,
+      "prefix_ratio": 1.0,
+      "finish_reason": "tool_calls",
+      "text_chars": 0,
+      "tool_calls": 2
+    }
+  ],
+  "phase_requests": {
+    "author": {
+      "requests": 50,
+      "prompt_tokens": 1828411,
+      "cached_tokens": 1760256,
+      "uncached_tokens": 68155,
+      "completion_tokens": 109466,
+      "elapsed_ms": 411593.182
+    },
+    "review": {
+      "requests": 0,
+      "prompt_tokens": 0,
+      "cached_tokens": 0,
+      "uncached_tokens": 0,
+      "completion_tokens": 0,
+      "elapsed_ms": 0
+    },
+    "repair": {
+      "requests": 0,
+      "prompt_tokens": 0,
+      "cached_tokens": 0,
+      "uncached_tokens": 0,
+      "completion_tokens": 0,
+      "elapsed_ms": 0
+    }
+  },
+  "artifact_trees": {
+    "trees": 1,
+    "tree_json_bytes": 242196,
+    "keyframes": 1,
+    "deltas": 0,
+    "keyframe_bytes": 242196,
+    "delta_bytes": 0,
+    "blobs": 1634,
+    "blob_raw_bytes": 21611193,
+    "blob_stored_bytes": 11668207,
+    "stat_cache_rows": 3276,
+    "workspaces": 2
+  },
+  "prewarm": {
+    "command": [
+      "/home/herenfor/test/rust-toolchain/bin/cargo",
+      "test",
+      "--manifest-path",
+      "src-tauri/Cargo.toml",
+      "--lib"
+    ],
+    "returncode": 101,
+    "elapsed_seconds": 119.642,
+    "stdout_tail": "nization ... ok\ntest portable_state::tests::c6_legacy_import_merges_missing_annotations_without_replacing_v3_progress ... ok\ntest portable_state::tests::causal_merge_and_trusted_basis_match_the_frozen_core ... ok\ntest portable_state::tests::dto_accepts_minimal_state_and_rejects_unknown_or_invalid_fields ... ok\ntest portable_state::tests::dto_allows_legacy_wall_clock_rollback_in_note_versions ... ok\ntest portable_state::tests::dto_requires_version_value_but_accepts_explicit_null_progress_reset ... ok\ntest lan_save::tests::lan_pending_join_close_wakes_connection_attempt ... ok\ntest portable_state::tests::project_shelf_hides_tombstones_and_keeps_folder_effective_projection ... ok\ntest portable_state::tests::repository_linked_snapshot_binding_visibility_and_is_new_work ... ok\ntest linked_library::tests::shelf_move_reservation_keeps_same_content_imports_separate ... ok\ntest portable_state::tests::repository_merge_is_idempotent_and_collision_rolls_back ... ok\ntest portable_state::tests::repository_progress_basis_write_and_annotation_lifecycle_work ... ok\ntest portable_state::schema::schema_version_tests::marked_highlight_database_reopens_idempotently ... ok\ntest portable_state::tests::migration_transaction_failure_leaves_no_half_state ... ok\ntest portable_state::tests::c5_legacy_activation_keeps_bound_records_and_reuses_identity ... ok\ntest portable_state::tests::tombstone_survives_stale_import_and_stale_raw_clock_bounds_allocation ... ok\ntest portable_state_commands::tests::runtime_status_is_read_only_and_reports_store_generation ... ok\ntest portable_state_commands::tests::activation_fallback_requires_an_empty_initial_repository ... ok\ntest ai::store::tests::batch_deletion_cleans_fts_staging_and_jobs_but_preserves_other_books ... ok\ntest portable_state::schema::schema_version_tests::highlight_newer_database_is_rejected_without_changes ... ok\ntest reader_search::results::tests::keyword_windows_preserve_reading_order_and_prefer_phrase_duplicates ... ok\ntest reader_search::results::tests::windows_use_original_utf16_ranges_and_deduplicate_expansions ... ok\ntest reader_search::tests::preserves_utf16_positions_across_ruby_and_normalization ... ok\ntest readest_import::intake::copy_tests::cancelled_copy_removes_its_partial_file_without_touching_original_or_existing_target ... ok\ntest readest_import::intake::tests::failed_publication_cleans_only_owned_files_and_success_keeps_only_bound_copies ... ok\ntest readest_import::tests::readest_annotations_only_keep_the_live_reader_basis ... ok\ntest readest_import::tests::readest_backup_lists_book_files_and_stages_one_without_touching_others ... ok\ntest readest_import::tests::readest_backup_rejects_own_format_and_late_adoption ... ok\ntest readest_import::tests::readest_backup_whitelists_json_and_closes_during_chunked_read ... ok\ntest lan_save::tests::lan_shutdown_notifies_quiet_session_and_drains_before_retry ... ok\ntest readest_import::tests::readest_bundle_repairs_a_missing_binding_without_replacing_existing_records ... ok\ntest readest_import::tests::readest_bundle_publishes_book_binding_and_records_together_and_preserves_duplicates ... ok\ntest readest_import::tests::readest_cancel_at_sql_commit_rolls_back_data_receipt_and_clock ... ok\ntest readest_import::tests::readest_bundle_rolls_back_new_book_and_existing_records_on_invalid_note_or_cancel ... ok\ntest readest_import::tests::readest_dto_rejects_foreign_clock_and_null_progress ... ok\ntest readest_import::tests::readest_commit_gate_reports_committed_if_cancel_loses ... ok\ntest readest_import::tests::readest_folders_preserve_five_levels_and_repeat_without_reclassifying_local_books ... ok\ntest readest_import::tests::readest_invalid_record_rolls_back_and_deletion_clears_receipt ... ok\ntest readest_import::tests::readest_folders_reuse_only_matching_siblings_and_rollback_with_the_originals ... ok\ntest readest_import::tests::readest_library_folder_is_found_at_any_level_and_read_like_a_backup ... ok\ntest readest_import::tests::readest_lock_intent_during_final_source_guard_rolls_back ... ok\ntest readest_import::tests::readest_match_token_cannot_be_reused_for_another_source_identity ... ok\ntest readest_import::tests::readest_prepared_original_rejects_wrong_digest_and_cancellation_before_publication ... ok\ntest readest_import::tests::readest_partial_md5_matches_ranges_and_bounds_large_source_reads ... ok\ntest readest_import::tests::readest_repeat_keeps_local_edit_and_deletion_but_new_progress_can_import ... ok\ntest readest_import::tests::readest_staged_names_are_plain_and_portable ... ok\ntest readest_import::tests::readest_session_commits_in_batches_until_cancelled ... ok\ntest reading_letter::tests::reading_activity_and_letter_state_round_trip ... ok\ntest save_file::archive::tests::archive_export_observes_cancel_before_delivery ... ok\ntest readest_import::tests::readest_stale_progress_live_reader_and_changed_source_do_not_write ... ok\ntest save_file::archive::tests::archive_rejects_zip_without_manifest ... ok\ntest save_file::archive::tests::archive_roundtrip_preserves_concurrent_progress_deleted_note_and_is_idempotent ... ok\ntest lan_save::tests::lan_busy_retries_same_offer_and_preview_disconnect_releases_slot ... ok\ntest save_file::archive::tests::file_review_conflicts_only_describe_the_imported_books ... ok\ntest save_file::archive::tests::archive_version_probe_rejects_future_and_old_combinations_early ... FAILED\ntest save_file::archive::tests::file_review_rejects_tampered_state_and_out_of_scope_organization ... ok\ntest save_file::archive::tests::archive_roundtrip_streams_one_epub_attachment ... ok\ntest ai::store::tests::clearing_full_text_index_reclaims_disk_space_and_can_index_again ... ok\ntest save_file::archive::tests::select_export_state_keeps_folder_relationships_without_a_second_wire ... ok\ntest save_file::commands::tests::c6_attachment_validation_precedes_publication ... ok\ntest save_file::archive::tests::highlight_archive_roundtrip_uses_state_six ... ok\ntest save_file::commands::tests::file_review_publication_preserves_existing_files_and_cleans_only_own ... ok\ntest save_file::commands::tests::file_review_publication_rejects_cancelled_tasks_before_replacement ... ok\ntest save_file::commands::tests::readable_managed_binding_keeps_its_name_across_save_and_export ... ok\ntest save_file::version_policy::tests::selectors_use_exact_registered_versions_for_highlights ... ok\ntest system_fonts::android::tests::android_lists_named_families_and_valid_aliases_not_font_filenames ... ok\ntest system_fonts::android::tests::android_supports_vendor_named_families_and_xml_escaping ... ok\ntest system_fonts::tests::family_prefers_en_us_and_normalizes_localized_names ... ok\ntest system_fonts::tests::family_uses_first_sorted_localized_name_when_english_is_unavailable ... ok\ntest system_fonts::tests::system_font_list_is_sorted_and_case_insensitively_deduplicated ... ok\ntest tests::content_hash_requires_full_sha256_hex ... ok\ntest tests::second_instance_shows_and_restores_main_window_before_focusing_it ... ok\ntest transfer_policy::tests::compact_result_uses_counts_for_large_libraries ... ok\ntest transfer_policy::tests::inventory_matches_one_chunk_exactly ... ok\ntest transfer_policy::tests::metadata_writer_rejects_before_appending ... ok\ntest transfer_policy::tests::preview_heartbeats_and_replays_do_not_extend_confirmation ... ok\ntest transfer_policy::tests::processing_can_exceed_ten_minutes_with_liveness ... ok\ntest transfer_policy::tests::space_counts_incremental_files_and_rejects_overflow ... ok\ntest window_state::tests::dimensions_are_clamped_to_the_minimum_and_current_work_area ... ok\ntest window_state::tests::invalid_or_unknown_saved_data_falls_back_to_none ... ok\ntest save_file::commands::tests::file_review_android_copy_fallback_is_exclusive_and_idempotent ... ok\ntest window_state::tests::physical_sizes_are_converted_back_to_logical_pixels ... ok\ntest window_state::tests::stored_size_has_only_the_version_and_dimensions ... ok\ntest window_state::tests::work_area_uses_logical_pixels_and_rejects_bad_scale_factors ... ok\ntest portable_state::tests::review_linked_batch_removal_is_atomic_and_preserves_unrelated_books ... ok\ntest lan_save::tests::lan_merge_cancel_reaches_pump_while_inventory_is_blocked ... ok\ntest portable_state::tests::repository_rejects_unknown_book_adopt_and_write_without_corrupting_snapshot ... ok\ntest portable_state::tests::review_linked_import_rolls_back_book_binding_flags_and_counter ... ok\ntest lan_save::tests::lan_space_preflight_rejects_without_accept_or_store_change ... ok\ntest save_file::archive::tests::source_archives_keep_original_suffix_bytes_and_version ... ok\ntest private_shelf::operations::tests::isolated_import_and_archive_never_publish_to_normal_repository ... ok\ntest cloud_sync::engine::tests::two_sqlite_repositories_preserve_cloud_history_and_late_local_events ... ok\ntest lan_save::tests::lan_close_and_dropped_invoke_do_not_cancel_accepted_commit ... ok\ntest portable_state::schema::schema_version_tests::unmarked_legacy_is_recognized_and_marked ... ok\ntest cloud_sync::engine::tests::progress_sources_keep_three_independent_choices_and_resolve_them ... ok\ntest private_shelf::operations::tests::moving_a_book_is_atomic_and_keeps_the_original_bytes ... ok\ntest linked_library::tests::shelf_move_keeps_copy_ownership_and_external_files ... ok\ntest lan_save::tests::lan_loopback_streams_archive_then_prepares_and_commits ... ok\ntest lan_save::tests::reuse::lan_reuse_decline_and_preview_cancel_release_files_without_repairing ... ok\ntest portable_state::schema::schema_version_tests::version_one_conversion_keeps_bound_missing_book_and_backs_up_wal ... ok\ntest portable_state::schema::schema_version_tests::version_one_failure_rolls_back_and_can_retry ... ok\ntest lan_save::tests::reuse::lan_reuse_same_connection_for_three_batches_and_reverse_direction ... ok\ntest save_file::archive::tests::metadata_limits_are_64mib_for_state_and_16mib_for_manifest ... ok\ntest private_shelf::tests::setup_restart_lock_and_reset_keep_original_files ... ok\ntest portable_state::schema::schema_version_tests::kindle_prior_versions_are_backed_up_without_purging_records ... ok\ntest cloud_sync::remote::tests::dav_original_book_batch_uploads_once_and_reports_partial_success ... ok\n\nfailures:\n\n---- ai::tests::cache_settings_review_freezes_startup_and_keeps_unavailable_selection stdout ----\n\nthread 'ai::tests::cache_settings_review_freezes_startup_and_keeps_unavailable_selection' (9225) panicked at src/ai/mod.rs:1080:9:\nassertion `left == right` failed\n  left: None\n right: Some(\".selis23-cache/v2-runs/20261128-v2-real-2/tmp/epub-reader-ai-state-test-9188-2/blocker-file\")\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n\n---- external_open::external_open_tests::argv_keeps_unicode_spaces_and_relative_paths_without_accepting_other_inputs stdout ----\n\nthread 'external_open::external_open_tests::argv_keeps_unicode_spaces_and_relative_paths_without_accepting_other_inputs' (9405) panicked at src/external_open.rs:235:57:\ncalled `Result::unwrap()` on an `Err` value: ()\n\n---- linked_library::library_copy::tests::library_names_keep_the_original_file_name_and_stay_windows_safe stdout ----\n\nthread 'linked_library::library_copy::tests::library_names_keep_the_original_file_name_and_stay_windows_safe' (9516) panicked at src/linked_library/library_copy.rs:392:13:\na.txt\n\n---- linked_library::library_location::tests::location_cancel_corruption_space_and_overlap_keep_originals stdout ----\n\nthread 'linked_library::library_location::tests::location_cancel_corruption_space_and_overlap_keep_originals' (9518) panicked at src/linked_library/library_location.rs:1090:9:\nassertion `left == right` failed\n  left: \"invalid-request\"\n right: \"cancelled\"\n\n---- linked_library::library_location::tests::location_move_unifies_named_legacy_export_staging_and_missing_drive stdout ----\n\nthread 'linked_library::library_location::tests::location_move_unifies_named_legacy_export_staging_and_missing_drive' (9519) panicked at src/linked_library/library_location.rs:1033:14:\ncalled `Result::unwrap()` on an `Err` value: LinkedLibraryError { code: \"invalid-request\", message: \"目标目录必须是绝对路径\" }\n\n---- linked_library::library_location::tests::location_reconnect_checks_hash_even_with_matching_name_and_size stdout ----\n\nthread 'linked_library::library_location::tests::location_reconnect_checks_hash_even_with_matching_name_and_size' (9520) panicked at src/linked_library/library_location.rs:1208:9:\nassertion `left == right` failed\n  left: \"invalid-request\"\n right: \"library-verification-failed\"\n\n---- linked_library::library_location::tests::location_recovery_handles_before_and_after_settings_commit stdout ----\n\nthread 'linked_library::library_location::tests::location_recovery_handles_before_and_after_settings_commit' (9521) panicked at src/linked_library/library_location.rs:1244:52:\ncalled `Result::unwrap()` on an `Err` value: LinkedLibraryError { code: \"library-location-io-error\", message: \"书库迁移日志无效，未删除任何文件\" }\n\n---- linked_library::library_location::tests::location_restore_default_accepts_only_empty_reader_staging stdout ----\n\nthread 'linked_library::library_location::tests::location_restore_default_accepts_only_empty_reader_staging' (9522) panicked at src/linked_library/library_location.rs:1154:18:\ncalled `Result::unwrap()` on an `Err` value: LinkedLibraryError { code: \"invalid-request\", message: \"目标目录必须是绝对路径\" }\n\n---- linked_library::tests::bk1_legacy_binding_without_storage_kind_is_linked_and_keeps_path stdout ----\n\nthread 'linked_library::tests::bk1_legacy_binding_without_storage_kind_is_linked_and_keeps_path' (9530) panicked at src/linked_library/tests.rs:203:59:\ncalled `Result::unwrap()` on an `Err` value: \"linked 设备绑定的 canonicalSourcePath 必须是绝对路径\"\n\n---- linked_library::tests::bk2_committed_results_same_hash_publish_failure_returns_failed_for_each_input stdout ----\n\nthread 'linked_library::tests::bk2_committed_results_same_hash_publish_failure_returns_failed_for_each_input' (9535) panicked at src/linked_library/tests.rs:1232:13:\nassertion failed: item.error.as_deref().unwrap_or(\"\").contains(\"无法发布正式副本\")\n\n---- linked_library::tests::bk3_cover_same_bytes_stat_change_verifies_once_and_updates_binding stdout ----\n\nthread 'linked_library::tests::bk3_cover_same_bytes_stat_change_verifies_once_and_updates_binding' (9544) panicked at src/linked_library/tests.rs:1710:74:\ncalled `Result::unwrap()` on an `Err` value: \"linked 设备绑定的 canonicalSourcePath 必须是绝对路径\"\n\n---- linked_library::tests::bk3_finalize_unchanged_signature_does_not_write_or_update_time stdout ----\n\nthread 'linked_library::tests::bk3_finalize_unchanged_signature_does_not_write_or_update_time' (9546) panicked at src/linked_library/tests.rs:1425:78:\ncalled `Result::unwrap()` on an `Err` value: LinkedLibraryError { code: \"failed\", message: \"linked 设备绑定的 canonicalSourcePath 必须是绝对路径\" }\n\n---- linked_library::tests::bk3_cover_signature_change_requires_same_handle_whole_book_hash stdout ----\n\nthread 'linked_library::tests::bk3_cover_signature_change_requires_same_handle_whole_book_hash' (9545) panicked at src/linked_library/tests.rs:1673:81:\ncalled `Result::unwrap()` on an `Err` value: \"linked 设备绑定的 canonicalSourcePath 必须是绝对路径\"\n\n---- linked_library::tests::bk3_read_finalize_preserves_concurrent_progress_and_updates_binding stdout ----\n\nthread 'linked_library::tests::bk3_read_finalize_preserves_concurrent_progress_and_updates_binding' (9549) panicked at src/linked_library/tests.rs:1373:78:\ncalled `Result::unwrap()` on an `Err` value: LinkedLibraryError { code: \"failed\", message: \"linked 设备绑定的 canonicalSourcePath 必须是绝对路径\" }\n\n---- linked_library::tests::bk3_read_rejects_hash_mismatch_on_opened_handle stdout ----\n\nthread 'linked_library::tests::bk3_read_rejects_hash_mismatch_on_opened_handle' (9550) panicked at src/linked_library/tests.rs:1606:87:\ncalled `Result::unwrap()` on an `Err` value: LinkedLibraryError { code: \"failed\", message: \"linked 设备绑定的 canonicalSourcePath 必须是绝对路径\" }\n\n---- linked_library::tests::bk3_stale_read_result_is_rejected_after_delete_change_or_relink stdout ----\n\nthread 'linked_library::tests::bk3_stale_read_result_is_rejected_after_delete_change_or_relink' (9551) panicked at src/linked_library/tests.rs:1458:78:\ncalled `Result::unwrap()` on an `Err` value: LinkedLibraryError { code: \"failed\", message: \"linked 设备绑定的 canonicalSourcePath 必须是绝对路径\" }\n\n---- linked_library::tests::bk4_linked_source_file_is_never_deleted stdout ----\n\nthread 'linked_library::tests::bk4_linked_source_file_is_never_deleted' (9553) panicked at src/linked_library/tests.rs:1819:63:\ncalled `Result::unwrap()` on an `Err` value: \"设备绑定损坏：linked 设备绑定的 canonicalSourcePath 必须是绝对路径\"\n\n---- linked_library::tests::reveal_points_at_the_linked_original_or_the_library_copy_and_reports_missing_files stdout ----\n\nthread 'linked_library::tests::reveal_points_at_the_linked_original_or_the_library_copy_and_reports_missing_files' (9576) panicked at src/linked_library/tests.rs:1771:9:\nassertion `left == right` failed\n  left: Missing\n right: File(\".selis23-cache/v2-runs/20261128-v2-real-2/tmp/epub-reader-organization-reveal-target-9188-80/用户的书 01.epub\")\n\n---- linked_library::tests::source_protection_open_distinguishes_missing_and_permission_failures stdout ----\n\nthread 'linked_library::tests::source_protection_open_distinguishes_missing_and_permission_failures' (9581) panicked at src/linked_library/tests.rs:35:9:\nassertion failed: prepare_source_read(&root, &records, &bindings, &hash).is_ok()\n\n---- save_file::archive::tests::archive_version_probe_rejects_future_and_old_combinations_early stdout ----\n\nthread 'save_file::archive::tests::archive_version_probe_rejects_future_and_old_combinations_early' (9702) panicked at src/save_file/archive/tests.rs:383:9:\nnew-schema: invalid-data: manifest.json 无法解析：unknown field `futureTopLevelField`, expected one of `format`, `containerVersion`, `stateSchemaVersion`, `packageId`, `createdAtMs`, `scope`, `entries` at line 1 column 207\n\n\nfailures:\n    ai::tests::cache_settings_review_freezes_startup_and_keeps_unavailable_selection\n    external_open::external_open_tests::argv_keeps_unicode_spaces_and_relative_paths_without_accepting_other_inputs\n    linked_library::library_copy::tests::library_names_keep_the_original_file_name_and_stay_windows_safe\n    linked_library::library_location::tests::location_cancel_corruption_space_and_overlap_keep_originals\n    linked_library::library_location::tests::location_move_unifies_named_legacy_export_staging_and_missing_drive\n    linked_library::library_location::tests::location_reconnect_checks_hash_even_with_matching_name_and_size\n    linked_library::library_location::tests::location_recovery_handles_before_and_after_settings_commit\n    linked_library::library_location::tests::location_restore_default_accepts_only_empty_reader_staging\n    linked_library::tests::bk1_legacy_binding_without_storage_kind_is_linked_and_keeps_path\n    linked_library::tests::bk2_committed_results_same_hash_publish_failure_returns_failed_for_each_input\n    linked_library::tests::bk3_cover_same_bytes_stat_change_verifies_once_and_updates_binding\n    linked_library::tests::bk3_cover_signature_change_requires_same_handle_whole_book_hash\n    linked_library::tests::bk3_finalize_unchanged_signature_does_not_write_or_update_time\n    linked_library::tests::bk3_read_finalize_preserves_concurrent_progress_and_updates_binding\n    linked_library::tests::bk3_read_rejects_hash_mismatch_on_opened_handle\n    linked_library::tests::bk3_stale_read_result_is_rejected_after_delete_change_or_relink\n    linked_library::tests::bk4_linked_source_file_is_never_deleted\n    linked_library::tests::reveal_points_at_the_linked_original_or_the_library_copy_and_reports_missing_files\n    linked_library::tests::source_protection_open_distinguishes_missing_and_permission_failures\n    save_file::archive::tests::archive_version_probe_rejects_future_and_old_combinations_early\n\ntest result: FAILED. 434 passed; 20 failed; 2 ignored; 0 measured; 0 filtered out; finished in 10.26s\n\n",
+    "stderr_tail": ".2.15\n   Compiling async-executor v1.14.0\n   Compiling blocking v1.6.2\n   Compiling async-broadcast v0.7.2\n   Compiling is-docker v0.2.0\n   Compiling ordered-stream v0.2.0\n   Compiling sync_wrapper v1.0.2\n   Compiling rfd v0.16.0\n   Compiling tower-layer v0.3.3\n   Compiling bumpalo v3.20.3\n   Compiling openssl-probe v0.2.1\n   Compiling hex v0.4.3\n   Compiling zip v2.4.2\n   Compiling ipnet v2.12.1\n   Compiling rustls-native-certs v0.8.4\n   Compiling libsqlite3-sys v0.30.1\n   Compiling is-wsl v0.4.0\n   Compiling zopfli v0.8.3\n   Compiling serde_derive v1.0.229\n   Compiling zerovec-derive v0.11.4\n   Compiling displaydoc v0.2.7\n   Compiling zerofrom-derive v0.1.7\n   Compiling yoke-derive v0.8.2\n   Compiling thiserror-impl v1.0.69\n   Compiling phf_macros v0.13.1\n   Compiling futures-macro v0.3.34\n   Compiling thiserror-impl v2.0.20\n   Compiling cssparser-macros v0.6.1\n   Compiling derive_more-impl v2.1.1\n   Compiling schemars_derive v0.8.22\n   Compiling tokio-macros v2.7.2\n   Compiling enumflags2_derive v0.7.12\n   Compiling dlopen2_derive v0.4.3\n   Compiling tracing-attributes v0.1.31\n   Compiling serialize-to-javascript-impl v0.1.2\n   Compiling serde_repr v0.1.21\n   Compiling phf v0.13.1\n   Compiling futures-util v0.3.34\n   Compiling encoding_rs v0.8.44\n   Compiling cssparser v0.36.0\n   Compiling tokio v1.53.1\n   Compiling dlopen2 v0.8.2\n   Compiling async-recursion v1.1.1\n   Compiling darling_macro v0.23.0\n   Compiling derive_more v2.1.1\n   Compiling zerofrom v0.1.8\n   Compiling async-trait v0.1.92\n   Compiling yoke v0.8.3\n   Compiling mobi-adapter v0.1.0 (/home/herenfor/projects/steward/.selis23-cache/v2-runs/20261128-v2-real-2/l1-final-retry/src-tauri/crates/mobi-adapter)\n   Compiling simdutf8 v0.1.5\n   Compiling multiversion_no_op v1.0.0\n   Compiling core_detect v1.0.0\n   Compiling zerovec v0.11.7\n   Compiling zerotrie v0.2.5\n   Compiling open v5.4.1\n   Compiling markup5ever v0.38.0\n   Compiling darling v0.23.0\n   Compiling yasna v0.6.0\n   Compiling serde_with_macros v3.22.0\n   Compiling http-body-util v0.1.5\n   Compiling fallible-iterator v0.3.0\n   Compiling fallible-streaming-iterator v0.1.9\n   Compiling html5ever v0.38.0\n   Compiling polling v3.11.0\n   Compiling tinystr v0.8.4\n   Compiling potential_utf v0.1.6\n   Compiling icu_collections v2.3.0\n   Compiling tracing v0.1.44\n   Compiling icu_locale_core v2.3.0\n   Compiling tempfile v3.27.0\n   Compiling md-5 v0.10.6\n   Compiling fs2 v0.4.3\n   Compiling roxmltree v0.21.2\n   Compiling async-signal v0.2.14\n   Compiling dom_query v0.27.0\n   Compiling chardetng v0.1.17\n   Compiling async-process v2.5.0\n   Compiling imagesize v0.15.0\n   Compiling futures-executor v0.3.34\n   Compiling serde_with v3.22.0\n   Compiling icu_provider v2.3.0\n   Compiling hashbrown v0.14.5\n   Compiling icu_normalizer v2.3.0\n   Compiling icu_properties v2.3.0\n   Compiling toml_datetime v0.6.3\n   Compiling serde_spanned v0.6.9\n   Compiling jsonptr v0.6.3\n   Compiling cargo-platform v0.1.9\n   Compiling plist v1.10.0\n   Compiling cargo_toml v0.22.3\n   Compiling dpi v0.1.2\n   Compiling toml_edit v0.20.2\n   Compiling cargo_metadata v0.19.2\n   Compiling toml_edit v0.19.15\n   Compiling zvariant_utils v4.0.0\n   Compiling json-patch v3.0.1\n   Compiling enumflags2 v0.7.12\n   Compiling zcheapstr v1.1.0\n   Compiling keyboard-types v0.7.0\n   Compiling serialize-to-javascript v0.1.2\n   Compiling hashlink v0.9.1\n   Compiling idna_adapter v1.2.2\n   Compiling zvariant_derive v5.14.0\n   Compiling idna v1.1.0\n   Compiling rcgen v0.14.10\n   Compiling url v2.5.8\n   Compiling urlpattern v0.3.0\n   Compiling zvariant v5.14.0\n   Compiling proc-macro-crate v1.3.1\n   Compiling toml v0.8.2\n   Compiling proc-macro-crate v2.0.2\n   Compiling hyper v1.11.0\n   Compiling tower v0.5.3\n   Compiling gtk3-macros v0.18.2\n   Compiling tauri-utils v2.9.3\n   Compiling system-deps v6.2.2\n   Compiling glib-macros v0.18.5\n   Compiling tower-http v0.6.11\n   Compiling hyper-util v0.1.20\nwarning: mobi-adapter@0.1.0: /home/herenfor/projects/steward/.selis23-cache/v2-runs/20261128-v2-real-2/l1-final-retry/src-tauri/crates/mobi-adapter/vendor/libmobi/src/write.c: In function 'mobi_serialize_mobiheader':\nwarning: mobi-adapter@0.1.0: /home/herenfor/projects/steward/.selis23-cache/v2-runs/20261128-v2-real-2/l1-final-retry/src-tauri/crates/mobi-adapter/vendor/libmobi/src/write.c:119:14: warning: variable 'drm_offset' set but not used [-Wunused-but-set-variable]\nwarning: mobi-adapter@0.1.0:   119 |     uint32_t drm_offset = 0;\nwarning: mobi-adapter@0.1.0:       |              ^~~~~~~~~~\nwarning: mobi-adapter@0.1.0: /home/herenfor/projects/steward/.selis23-cache/v2-runs/20261128-v2-real-2/l1-final-retry/src-tauri/crates/mobi-adapter/vendor/libmobi/src/miniz.c:1033:18: warning: 'def_realloc_func' defined but not used [-Wunused-function]\nwarning: mobi-adapter@0.1.0:  1033 |     static void *def_realloc_func(void *opaque, void *address, size_t items, size_t size) {\nwarning: mobi-adapter@0.1.0:       |                  ^~~~~~~~~~~~~~~~\n   Compiling glib-sys v0.18.1\n   Compiling gobject-sys v0.18.0\n   Compiling gio-sys v0.18.1\n   Compiling gdk-sys v0.18.2\n   Compiling pango-sys v0.18.0\n   Compiling atk-sys v0.18.2\n   Compiling gdk-pixbuf-sys v0.18.0\n   Compiling cairo-sys-rs v0.18.2\n   Compiling gtk-sys v0.18.2\n   Compiling soup3-sys v0.5.0\n   Compiling javascriptcore-rs-sys v1.1.1\n   Compiling webkit2gtk-sys v2.0.2\n   Compiling gdkx11-sys v0.18.2\n   Compiling zbus_names v4.3.4\n   Compiling zbus_macros v5.19.0\n   Compiling glib v0.18.5\n   Compiling gdkwayland-sys v0.18.2\n   Compiling rusqlite v0.32.1\n   Compiling zbus v5.19.0\n   Compiling tauri-build v2.6.3\n   Compiling tauri-plugin v2.6.3\n   Compiling tauri-codegen v2.6.3\n   Compiling cairo-rs v0.18.5\n   Compiling atk v0.18.2\n   Compiling javascriptcore-rs v1.1.2\n   Compiling rustls-webpki v0.103.15\n   Compiling tauri v2.11.5\n   Compiling tauri-plugin-fs v2.5.1\n   Compiling tauri-macros v2.6.3\n   Compiling tauri-plugin-opener v2.5.4\n   Compiling tauri-plugin-dialog v2.7.2\n   Compiling epub-reader v0.4.9 (/home/herenfor/projects/steward/.selis23-cache/v2-runs/20261128-v2-real-2/l1-final-retry/src-tauri)\n   Compiling tokio-rustls v0.26.4\n   Compiling rustls-platform-verifier v0.7.0\n   Compiling hyper-rustls v0.27.9\n   Compiling reqwest v0.13.4\n   Compiling pango v0.18.3\n   Compiling gdk-pixbuf v0.18.5\n   Compiling soup3 v0.5.0\n   Compiling gdk v0.18.2\n   Compiling gdkx11 v0.18.2\n   Compiling webkit2gtk v2.0.2\n   Compiling tao v0.35.3\n   Compiling muda v0.19.3\n   Compiling tauri-plugin-single-instance v2.4.3\nwarning: variable does not need to be mutable\n    --> src/linked_library/tests.rs:1294:13\n     |\n1294 |         let mut bad = bk2_prepared_document(&root, &bad_hash, 1, b\"bad\", \"Bad\");\n     |             ----^^^\n     |             |\n     |             help: remove this `mut`\n     |\n     = note: `#[warn(unused_mut)]` (part of `#[warn(unused)]`) on by default\n\nwarning: fields `bytes` and `sha256` are never read\n   --> src/save_file/mod.rs:275:9\n    |\n272 | pub(crate) struct PreparedAttachment {\n    |                   ------------------ fields in this struct\n...\n275 |     pub bytes: u64,\n    |         ^^^^^\n276 |     pub sha256: String,\n    |         ^^^^^^\n    |\n    = note: `PreparedAttachment` has derived impls for the traits `Clone` and `Debug`, but these are intentionally ignored during dead code analysis\n    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default\n\nwarning: method `with_metadata_connection` is never used\n    --> src/ai/store.rs:2295:19\n     |\n  61 | impl AiStore {\n     | ------------ method in this implementation\n...\n2295 |     pub(super) fn with_metadata_connection<T>(\n     |                   ^^^^^^^^^^^^^^^^^^^^^^^^\n\nwarning: struct `ImportTaskGuard` is never constructed\n   --> src/linked_library.rs:344:8\n    |\n344 | struct ImportTaskGuard {\n    |        ^^^^^^^^^^^^^^^\n\nwarning: associated items `new` and `track_staging` are never used\n   --> src/linked_library.rs:351:8\n    |\n350 | impl ImportTaskGuard {\n    | -------------------- associated items in this implementation\n351 |     fn new(app: AppHandle, job: Arc<ImportJob>) -> Self {\n    |        ^^^\n...\n359 |     fn track_staging(&mut self, path: PathBuf) {\n    |        ^^^^^^^^^^^^^\n\nwarning: associated function `busy` is never used\n   --> src/linked_library.rs:726:8\n    |\n708 | impl NativeImportError {\n    | ---------------------- associated function in this implementation\n...\n726 |     fn busy() -> Self {\n    |        ^^^^\n\nwarning: field `content_hash` is never read\n   --> src/linked_library.rs:888:9\n    |\n887 |     Failed {\n    |     ------ field in this variant\n888 |         content_hash: Option<String>,\n    |         ^^^^^^^^^^^^\n    |\n    = note: `PrepareError` has a derived impl for the trait `Debug`, but this is intentionally ignored during dead code analysis\n\nwarning: function `reserve_import` is never used\n  --> src/linked_library/import.rs:43:15\n   |\n43 | pub(super) fn reserve_import(\n   |               ^^^^^^^^^^^^^^\n\nwarning: function `send_import_progress` is never used\n  --> src/linked_library/import.rs:98:15\n   |\n98 | pub(super) fn send_import_progress(\n   |               ^^^^^^^^^^^^^^^^^^^^\n\nwarning: function `cleanup_stale_staging` is never used\n   --> src/linked_library/import.rs:113:15\n    |\n113 | pub(super) fn cleanup_stale_staging(root: &Path) -> Result<(), String> {\n    |               ^^^^^^^^^^^^^^^^^^^^^\n\nwarning: function `prepare_document_from_reader` is never used\n   --> src/linked_library/import.rs:235:15\n    |\n235 | pub(super) fn prepare_document_from_reader(\n    |               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n\nwarning: `epub-reader` (lib test) generated 11 warnings (run `cargo fix --lib -p epub-reader --tests` to apply 1 suggestion)\n    Finished `test` profile [unoptimized + debuginfo] target(s) in 1m 49s\n     Running unittests src/lib.rs (.selis23-cache/v2-runs/20261128-v2-real-2/cargo-target/debug/deps/epub_reader_lib-6f9975d4cab85489)\nerror: test failed, to rerun pass `--lib`\n",
+    "passed": 434,
+    "failed": 20,
+    "pass": false
+  },
+  "target_copy": {
+    "source": "/home/herenfor/test/epub-read/src-tauri/target",
+    "target": "/home/herenfor/projects/steward/.selis23-cache/v2-runs/20261128-v2-real-2/cargo-target",
+    "method": "cp -a --reflink=auto",
+    "elapsed_seconds": 3.021
+  },
+  "l1": {
+    "dir": ".selis23-cache/v2-runs/20261128-v2-real-2/l1-final-retry",
+    "cargo": {
+      "command": [
+        "/home/herenfor/test/rust-toolchain/bin/cargo",
+        "test",
+        "--manifest-path",
+        "src-tauri/Cargo.toml",
+        "--lib"
+      ],
+      "returncode": 101,
+      "elapsed_seconds": 119.642,
+      "stdout_tail": "nization ... ok\ntest portable_state::tests::c6_legacy_import_merges_missing_annotations_without_replacing_v3_progress ... ok\ntest portable_state::tests::causal_merge_and_trusted_basis_match_the_frozen_core ... ok\ntest portable_state::tests::dto_accepts_minimal_state_and_rejects_unknown_or_invalid_fields ... ok\ntest portable_state::tests::dto_allows_legacy_wall_clock_rollback_in_note_versions ... ok\ntest portable_state::tests::dto_requires_version_value_but_accepts_explicit_null_progress_reset ... ok\ntest lan_save::tests::lan_pending_join_close_wakes_connection_attempt ... ok\ntest portable_state::tests::project_shelf_hides_tombstones_and_keeps_folder_effective_projection ... ok\ntest portable_state::tests::repository_linked_snapshot_binding_visibility_and_is_new_work ... ok\ntest linked_library::tests::shelf_move_reservation_keeps_same_content_imports_separate ... ok\ntest portable_state::tests::repository_merge_is_idempotent_and_collision_rolls_back ... ok\ntest portable_state::tests::repository_progress_basis_write_and_annotation_lifecycle_work ... ok\ntest portable_state::schema::schema_version_tests::marked_highlight_database_reopens_idempotently ... ok\ntest portable_state::tests::migration_transaction_failure_leaves_no_half_state ... ok\ntest portable_state::tests::c5_legacy_activation_keeps_bound_records_and_reuses_identity ... ok\ntest portable_state::tests::tombstone_survives_stale_import_and_stale_raw_clock_bounds_allocation ... ok\ntest portable_state_commands::tests::runtime_status_is_read_only_and_reports_store_generation ... ok\ntest portable_state_commands::tests::activation_fallback_requires_an_empty_initial_repository ... ok\ntest ai::store::tests::batch_deletion_cleans_fts_staging_and_jobs_but_preserves_other_books ... ok\ntest portable_state::schema::schema_version_tests::highlight_newer_database_is_rejected_without_changes ... ok\ntest reader_search::results::tests::keyword_windows_preserve_reading_order_and_prefer_phrase_duplicates ... ok\ntest reader_search::results::tests::windows_use_original_utf16_ranges_and_deduplicate_expansions ... ok\ntest reader_search::tests::preserves_utf16_positions_across_ruby_and_normalization ... ok\ntest readest_import::intake::copy_tests::cancelled_copy_removes_its_partial_file_without_touching_original_or_existing_target ... ok\ntest readest_import::intake::tests::failed_publication_cleans_only_owned_files_and_success_keeps_only_bound_copies ... ok\ntest readest_import::tests::readest_annotations_only_keep_the_live_reader_basis ... ok\ntest readest_import::tests::readest_backup_lists_book_files_and_stages_one_without_touching_others ... ok\ntest readest_import::tests::readest_backup_rejects_own_format_and_late_adoption ... ok\ntest readest_import::tests::readest_backup_whitelists_json_and_closes_during_chunked_read ... ok\ntest lan_save::tests::lan_shutdown_notifies_quiet_session_and_drains_before_retry ... ok\ntest readest_import::tests::readest_bundle_repairs_a_missing_binding_without_replacing_existing_records ... ok\ntest readest_import::tests::readest_bundle_publishes_book_binding_and_records_together_and_preserves_duplicates ... ok\ntest readest_import::tests::readest_cancel_at_sql_commit_rolls_back_data_receipt_and_clock ... ok\ntest readest_import::tests::readest_bundle_rolls_back_new_book_and_existing_records_on_invalid_note_or_cancel ... ok\ntest readest_import::tests::readest_dto_rejects_foreign_clock_and_null_progress ... ok\ntest readest_import::tests::readest_commit_gate_reports_committed_if_cancel_loses ... ok\ntest readest_import::tests::readest_folders_preserve_five_levels_and_repeat_without_reclassifying_local_books ... ok\ntest readest_import::tests::readest_invalid_record_rolls_back_and_deletion_clears_receipt ... ok\ntest readest_import::tests::readest_folders_reuse_only_matching_siblings_and_rollback_with_the_originals ... ok\ntest readest_import::tests::readest_library_folder_is_found_at_any_level_and_read_like_a_backup ... ok\ntest readest_import::tests::readest_lock_intent_during_final_source_guard_rolls_back ... ok\ntest readest_import::tests::readest_match_token_cannot_be_reused_for_another_source_identity ... ok\ntest readest_import::tests::readest_prepared_original_rejects_wrong_digest_and_cancellation_before_publication ... ok\ntest readest_import::tests::readest_partial_md5_matches_ranges_and_bounds_large_source_reads ... ok\ntest readest_import::tests::readest_repeat_keeps_local_edit_and_deletion_but_new_progress_can_import ... ok\ntest readest_import::tests::readest_staged_names_are_plain_and_portable ... ok\ntest readest_import::tests::readest_session_commits_in_batches_until_cancelled ... ok\ntest reading_letter::tests::reading_activity_and_letter_state_round_trip ... ok\ntest save_file::archive::tests::archive_export_observes_cancel_before_delivery ... ok\ntest readest_import::tests::readest_stale_progress_live_reader_and_changed_source_do_not_write ... ok\ntest save_file::archive::tests::archive_rejects_zip_without_manifest ... ok\ntest save_file::archive::tests::archive_roundtrip_preserves_concurrent_progress_deleted_note_and_is_idempotent ... ok\ntest lan_save::tests::lan_busy_retries_same_offer_and_preview_disconnect_releases_slot ... ok\ntest save_file::archive::tests::file_review_conflicts_only_describe_the_imported_books ... ok\ntest save_file::archive::tests::archive_version_probe_rejects_future_and_old_combinations_early ... FAILED\ntest save_file::archive::tests::file_review_rejects_tampered_state_and_out_of_scope_organization ... ok\ntest save_file::archive::tests::archive_roundtrip_streams_one_epub_attachment ... ok\ntest ai::store::tests::clearing_full_text_index_reclaims_disk_space_and_can_index_again ... ok\ntest save_file::archive::tests::select_export_state_keeps_folder_relationships_without_a_second_wire ... ok\ntest save_file::commands::tests::c6_attachment_validation_precedes_publication ... ok\ntest save_file::archive::tests::highlight_archive_roundtrip_uses_state_six ... ok\ntest save_file::commands::tests::file_review_publication_preserves_existing_files_and_cleans_only_own ... ok\ntest save_file::commands::tests::file_review_publication_rejects_cancelled_tasks_before_replacement ... ok\ntest save_file::commands::tests::readable_managed_binding_keeps_its_name_across_save_and_export ... ok\ntest save_file::version_policy::tests::selectors_use_exact_registered_versions_for_highlights ... ok\ntest system_fonts::android::tests::android_lists_named_families_and_valid_aliases_not_font_filenames ... ok\ntest system_fonts::android::tests::android_supports_vendor_named_families_and_xml_escaping ... ok\ntest system_fonts::tests::family_prefers_en_us_and_normalizes_localized_names ... ok\ntest system_fonts::tests::family_uses_first_sorted_localized_name_when_english_is_unavailable ... ok\ntest system_fonts::tests::system_font_list_is_sorted_and_case_insensitively_deduplicated ... ok\ntest tests::content_hash_requires_full_sha256_hex ... ok\ntest tests::second_instance_shows_and_restores_main_window_before_focusing_it ... ok\ntest transfer_policy::tests::compact_result_uses_counts_for_large_libraries ... ok\ntest transfer_policy::tests::inventory_matches_one_chunk_exactly ... ok\ntest transfer_policy::tests::metadata_writer_rejects_before_appending ... ok\ntest transfer_policy::tests::preview_heartbeats_and_replays_do_not_extend_confirmation ... ok\ntest transfer_policy::tests::processing_can_exceed_ten_minutes_with_liveness ... ok\ntest transfer_policy::tests::space_counts_incremental_files_and_rejects_overflow ... ok\ntest window_state::tests::dimensions_are_clamped_to_the_minimum_and_current_work_area ... ok\ntest window_state::tests::invalid_or_unknown_saved_data_falls_back_to_none ... ok\ntest save_file::commands::tests::file_review_android_copy_fallback_is_exclusive_and_idempotent ... ok\ntest window_state::tests::physical_sizes_are_converted_back_to_logical_pixels ... ok\ntest window_state::tests::stored_size_has_only_the_version_and_dimensions ... ok\ntest window_state::tests::work_area_uses_logical_pixels_and_rejects_bad_scale_factors ... ok\ntest portable_state::tests::review_linked_batch_removal_is_atomic_and_preserves_unrelated_books ... ok\ntest lan_save::tests::lan_merge_cancel_reaches_pump_while_inventory_is_blocked ... ok\ntest portable_state::tests::repository_rejects_unknown_book_adopt_and_write_without_corrupting_snapshot ... ok\ntest portable_state::tests::review_linked_import_rolls_back_book_binding_flags_and_counter ... ok\ntest lan_save::tests::lan_space_preflight_rejects_without_accept_or_store_change ... ok\ntest save_file::archive::tests::source_archives_keep_original_suffix_bytes_and_version ... ok\ntest private_shelf::operations::tests::isolated_import_and_archive_never_publish_to_normal_repository ... ok\ntest cloud_sync::engine::tests::two_sqlite_repositories_preserve_cloud_history_and_late_local_events ... ok\ntest lan_save::tests::lan_close_and_dropped_invoke_do_not_cancel_accepted_commit ... ok\ntest portable_state::schema::schema_version_tests::unmarked_legacy_is_recognized_and_marked ... ok\ntest cloud_sync::engine::tests::progress_sources_keep_three_independent_choices_and_resolve_them ... ok\ntest private_shelf::operations::tests::moving_a_book_is_atomic_and_keeps_the_original_bytes ... ok\ntest linked_library::tests::shelf_move_keeps_copy_ownership_and_external_files ... ok\ntest lan_save::tests::lan_loopback_streams_archive_then_prepares_and_commits ... ok\ntest lan_save::tests::reuse::lan_reuse_decline_and_preview_cancel_release_files_without_repairing ... ok\ntest portable_state::schema::schema_version_tests::version_one_conversion_keeps_bound_missing_book_and_backs_up_wal ... ok\ntest portable_state::schema::schema_version_tests::version_one_failure_rolls_back_and_can_retry ... ok\ntest lan_save::tests::reuse::lan_reuse_same_connection_for_three_batches_and_reverse_direction ... ok\ntest save_file::archive::tests::metadata_limits_are_64mib_for_state_and_16mib_for_manifest ... ok\ntest private_shelf::tests::setup_restart_lock_and_reset_keep_original_files ... ok\ntest portable_state::schema::schema_version_tests::kindle_prior_versions_are_backed_up_without_purging_records ... ok\ntest cloud_sync::remote::tests::dav_original_book_batch_uploads_once_and_reports_partial_success ... ok\n\nfailures:\n\n---- ai::tests::cache_settings_review_freezes_startup_and_keeps_unavailable_selection stdout ----\n\nthread 'ai::tests::cache_settings_review_freezes_startup_and_keeps_unavailable_selection' (9225) panicked at src/ai/mod.rs:1080:9:\nassertion `left == right` failed\n  left: None\n right: Some(\".selis23-cache/v2-runs/20261128-v2-real-2/tmp/epub-reader-ai-state-test-9188-2/blocker-file\")\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n\n---- external_open::external_open_tests::argv_keeps_unicode_spaces_and_relative_paths_without_accepting_other_inputs stdout ----\n\nthread 'external_open::external_open_tests::argv_keeps_unicode_spaces_and_relative_paths_without_accepting_other_inputs' (9405) panicked at src/external_open.rs:235:57:\ncalled `Result::unwrap()` on an `Err` value: ()\n\n---- linked_library::library_copy::tests::library_names_keep_the_original_file_name_and_stay_windows_safe stdout ----\n\nthread 'linked_library::library_copy::tests::library_names_keep_the_original_file_name_and_stay_windows_safe' (9516) panicked at src/linked_library/library_copy.rs:392:13:\na.txt\n\n---- linked_library::library_location::tests::location_cancel_corruption_space_and_overlap_keep_originals stdout ----\n\nthread 'linked_library::library_location::tests::location_cancel_corruption_space_and_overlap_keep_originals' (9518) panicked at src/linked_library/library_location.rs:1090:9:\nassertion `left == right` failed\n  left: \"invalid-request\"\n right: \"cancelled\"\n\n---- linked_library::library_location::tests::location_move_unifies_named_legacy_export_staging_and_missing_drive stdout ----\n\nthread 'linked_library::library_location::tests::location_move_unifies_named_legacy_export_staging_and_missing_drive' (9519) panicked at src/linked_library/library_location.rs:1033:14:\ncalled `Result::unwrap()` on an `Err` value: LinkedLibraryError { code: \"invalid-request\", message: \"目标目录必须是绝对路径\" }\n\n---- linked_library::library_location::tests::location_reconnect_checks_hash_even_with_matching_name_and_size stdout ----\n\nthread 'linked_library::library_location::tests::location_reconnect_checks_hash_even_with_matching_name_and_size' (9520) panicked at src/linked_library/library_location.rs:1208:9:\nassertion `left == right` failed\n  left: \"invalid-request\"\n right: \"library-verification-failed\"\n\n---- linked_library::library_location::tests::location_recovery_handles_before_and_after_settings_commit stdout ----\n\nthread 'linked_library::library_location::tests::location_recovery_handles_before_and_after_settings_commit' (9521) panicked at src/linked_library/library_location.rs:1244:52:\ncalled `Result::unwrap()` on an `Err` value: LinkedLibraryError { code: \"library-location-io-error\", message: \"书库迁移日志无效，未删除任何文件\" }\n\n---- linked_library::library_location::tests::location_restore_default_accepts_only_empty_reader_staging stdout ----\n\nthread 'linked_library::library_location::tests::location_restore_default_accepts_only_empty_reader_staging' (9522) panicked at src/linked_library/library_location.rs:1154:18:\ncalled `Result::unwrap()` on an `Err` value: LinkedLibraryError { code: \"invalid-request\", message: \"目标目录必须是绝对路径\" }\n\n---- linked_library::tests::bk1_legacy_binding_without_storage_kind_is_linked_and_keeps_path stdout ----\n\nthread 'linked_library::tests::bk1_legacy_binding_without_storage_kind_is_linked_and_keeps_path' (9530) panicked at src/linked_library/tests.rs:203:59:\ncalled `Result::unwrap()` on an `Err` value: \"linked 设备绑定的 canonicalSourcePath 必须是绝对路径\"\n\n---- linked_library::tests::bk2_committed_results_same_hash_publish_failure_returns_failed_for_each_input stdout ----\n\nthread 'linked_library::tests::bk2_committed_results_same_hash_publish_failure_returns_failed_for_each_input' (9535) panicked at src/linked_library/tests.rs:1232:13:\nassertion failed: item.error.as_deref().unwrap_or(\"\").contains(\"无法发布正式副本\")\n\n---- linked_library::tests::bk3_cover_same_bytes_stat_change_verifies_once_and_updates_binding stdout ----\n\nthread 'linked_library::tests::bk3_cover_same_bytes_stat_change_verifies_once_and_updates_binding' (9544) panicked at src/linked_library/tests.rs:1710:74:\ncalled `Result::unwrap()` on an `Err` value: \"linked 设备绑定的 canonicalSourcePath 必须是绝对路径\"\n\n---- linked_library::tests::bk3_finalize_unchanged_signature_does_not_write_or_update_time stdout ----\n\nthread 'linked_library::tests::bk3_finalize_unchanged_signature_does_not_write_or_update_time' (9546) panicked at src/linked_library/tests.rs:1425:78:\ncalled `Result::unwrap()` on an `Err` value: LinkedLibraryError { code: \"failed\", message: \"linked 设备绑定的 canonicalSourcePath 必须是绝对路径\" }\n\n---- linked_library::tests::bk3_cover_signature_change_requires_same_handle_whole_book_hash stdout ----\n\nthread 'linked_library::tests::bk3_cover_signature_change_requires_same_handle_whole_book_hash' (9545) panicked at src/linked_library/tests.rs:1673:81:\ncalled `Result::unwrap()` on an `Err` value: \"linked 设备绑定的 canonicalSourcePath 必须是绝对路径\"\n\n---- linked_library::tests::bk3_read_finalize_preserves_concurrent_progress_and_updates_binding stdout ----\n\nthread 'linked_library::tests::bk3_read_finalize_preserves_concurrent_progress_and_updates_binding' (9549) panicked at src/linked_library/tests.rs:1373:78:\ncalled `Result::unwrap()` on an `Err` value: LinkedLibraryError { code: \"failed\", message: \"linked 设备绑定的 canonicalSourcePath 必须是绝对路径\" }\n\n---- linked_library::tests::bk3_read_rejects_hash_mismatch_on_opened_handle stdout ----\n\nthread 'linked_library::tests::bk3_read_rejects_hash_mismatch_on_opened_handle' (9550) panicked at src/linked_library/tests.rs:1606:87:\ncalled `Result::unwrap()` on an `Err` value: LinkedLibraryError { code: \"failed\", message: \"linked 设备绑定的 canonicalSourcePath 必须是绝对路径\" }\n\n---- linked_library::tests::bk3_stale_read_result_is_rejected_after_delete_change_or_relink stdout ----\n\nthread 'linked_library::tests::bk3_stale_read_result_is_rejected_after_delete_change_or_relink' (9551) panicked at src/linked_library/tests.rs:1458:78:\ncalled `Result::unwrap()` on an `Err` value: LinkedLibraryError { code: \"failed\", message: \"linked 设备绑定的 canonicalSourcePath 必须是绝对路径\" }\n\n---- linked_library::tests::bk4_linked_source_file_is_never_deleted stdout ----\n\nthread 'linked_library::tests::bk4_linked_source_file_is_never_deleted' (9553) panicked at src/linked_library/tests.rs:1819:63:\ncalled `Result::unwrap()` on an `Err` value: \"设备绑定损坏：linked 设备绑定的 canonicalSourcePath 必须是绝对路径\"\n\n---- linked_library::tests::reveal_points_at_the_linked_original_or_the_library_copy_and_reports_missing_files stdout ----\n\nthread 'linked_library::tests::reveal_points_at_the_linked_original_or_the_library_copy_and_reports_missing_files' (9576) panicked at src/linked_library/tests.rs:1771:9:\nassertion `left == right` failed\n  left: Missing\n right: File(\".selis23-cache/v2-runs/20261128-v2-real-2/tmp/epub-reader-organization-reveal-target-9188-80/用户的书 01.epub\")\n\n---- linked_library::tests::source_protection_open_distinguishes_missing_and_permission_failures stdout ----\n\nthread 'linked_library::tests::source_protection_open_distinguishes_missing_and_permission_failures' (9581) panicked at src/linked_library/tests.rs:35:9:\nassertion failed: prepare_source_read(&root, &records, &bindings, &hash).is_ok()\n\n---- save_file::archive::tests::archive_version_probe_rejects_future_and_old_combinations_early stdout ----\n\nthread 'save_file::archive::tests::archive_version_probe_rejects_future_and_old_combinations_early' (9702) panicked at src/save_file/archive/tests.rs:383:9:\nnew-schema: invalid-data: manifest.json 无法解析：unknown field `futureTopLevelField`, expected one of `format`, `containerVersion`, `stateSchemaVersion`, `packageId`, `createdAtMs`, `scope`, `entries` at line 1 column 207\n\n\nfailures:\n    ai::tests::cache_settings_review_freezes_startup_and_keeps_unavailable_selection\n    external_open::external_open_tests::argv_keeps_unicode_spaces_and_relative_paths_without_accepting_other_inputs\n    linked_library::library_copy::tests::library_names_keep_the_original_file_name_and_stay_windows_safe\n    linked_library::library_location::tests::location_cancel_corruption_space_and_overlap_keep_originals\n    linked_library::library_location::tests::location_move_unifies_named_legacy_export_staging_and_missing_drive\n    linked_library::library_location::tests::location_reconnect_checks_hash_even_with_matching_name_and_size\n    linked_library::library_location::tests::location_recovery_handles_before_and_after_settings_commit\n    linked_library::library_location::tests::location_restore_default_accepts_only_empty_reader_staging\n    linked_library::tests::bk1_legacy_binding_without_storage_kind_is_linked_and_keeps_path\n    linked_library::tests::bk2_committed_results_same_hash_publish_failure_returns_failed_for_each_input\n    linked_library::tests::bk3_cover_same_bytes_stat_change_verifies_once_and_updates_binding\n    linked_library::tests::bk3_cover_signature_change_requires_same_handle_whole_book_hash\n    linked_library::tests::bk3_finalize_unchanged_signature_does_not_write_or_update_time\n    linked_library::tests::bk3_read_finalize_preserves_concurrent_progress_and_updates_binding\n    linked_library::tests::bk3_read_rejects_hash_mismatch_on_opened_handle\n    linked_library::tests::bk3_stale_read_result_is_rejected_after_delete_change_or_relink\n    linked_library::tests::bk4_linked_source_file_is_never_deleted\n    linked_library::tests::reveal_points_at_the_linked_original_or_the_library_copy_and_reports_missing_files\n    linked_library::tests::source_protection_open_distinguishes_missing_and_permission_failures\n    save_file::archive::tests::archive_version_probe_rejects_future_and_old_combinations_early\n\ntest result: FAILED. 434 passed; 20 failed; 2 ignored; 0 measured; 0 filtered out; finished in 10.26s\n\n",
+      "stderr_tail": ".2.15\n   Compiling async-executor v1.14.0\n   Compiling blocking v1.6.2\n   Compiling async-broadcast v0.7.2\n   Compiling is-docker v0.2.0\n   Compiling ordered-stream v0.2.0\n   Compiling sync_wrapper v1.0.2\n   Compiling rfd v0.16.0\n   Compiling tower-layer v0.3.3\n   Compiling bumpalo v3.20.3\n   Compiling openssl-probe v0.2.1\n   Compiling hex v0.4.3\n   Compiling zip v2.4.2\n   Compiling ipnet v2.12.1\n   Compiling rustls-native-certs v0.8.4\n   Compiling libsqlite3-sys v0.30.1\n   Compiling is-wsl v0.4.0\n   Compiling zopfli v0.8.3\n   Compiling serde_derive v1.0.229\n   Compiling zerovec-derive v0.11.4\n   Compiling displaydoc v0.2.7\n   Compiling zerofrom-derive v0.1.7\n   Compiling yoke-derive v0.8.2\n   Compiling thiserror-impl v1.0.69\n   Compiling phf_macros v0.13.1\n   Compiling futures-macro v0.3.34\n   Compiling thiserror-impl v2.0.20\n   Compiling cssparser-macros v0.6.1\n   Compiling derive_more-impl v2.1.1\n   Compiling schemars_derive v0.8.22\n   Compiling tokio-macros v2.7.2\n   Compiling enumflags2_derive v0.7.12\n   Compiling dlopen2_derive v0.4.3\n   Compiling tracing-attributes v0.1.31\n   Compiling serialize-to-javascript-impl v0.1.2\n   Compiling serde_repr v0.1.21\n   Compiling phf v0.13.1\n   Compiling futures-util v0.3.34\n   Compiling encoding_rs v0.8.44\n   Compiling cssparser v0.36.0\n   Compiling tokio v1.53.1\n   Compiling dlopen2 v0.8.2\n   Compiling async-recursion v1.1.1\n   Compiling darling_macro v0.23.0\n   Compiling derive_more v2.1.1\n   Compiling zerofrom v0.1.8\n   Compiling async-trait v0.1.92\n   Compiling yoke v0.8.3\n   Compiling mobi-adapter v0.1.0 (/home/herenfor/projects/steward/.selis23-cache/v2-runs/20261128-v2-real-2/l1-final-retry/src-tauri/crates/mobi-adapter)\n   Compiling simdutf8 v0.1.5\n   Compiling multiversion_no_op v1.0.0\n   Compiling core_detect v1.0.0\n   Compiling zerovec v0.11.7\n   Compiling zerotrie v0.2.5\n   Compiling open v5.4.1\n   Compiling markup5ever v0.38.0\n   Compiling darling v0.23.0\n   Compiling yasna v0.6.0\n   Compiling serde_with_macros v3.22.0\n   Compiling http-body-util v0.1.5\n   Compiling fallible-iterator v0.3.0\n   Compiling fallible-streaming-iterator v0.1.9\n   Compiling html5ever v0.38.0\n   Compiling polling v3.11.0\n   Compiling tinystr v0.8.4\n   Compiling potential_utf v0.1.6\n   Compiling icu_collections v2.3.0\n   Compiling tracing v0.1.44\n   Compiling icu_locale_core v2.3.0\n   Compiling tempfile v3.27.0\n   Compiling md-5 v0.10.6\n   Compiling fs2 v0.4.3\n   Compiling roxmltree v0.21.2\n   Compiling async-signal v0.2.14\n   Compiling dom_query v0.27.0\n   Compiling chardetng v0.1.17\n   Compiling async-process v2.5.0\n   Compiling imagesize v0.15.0\n   Compiling futures-executor v0.3.34\n   Compiling serde_with v3.22.0\n   Compiling icu_provider v2.3.0\n   Compiling hashbrown v0.14.5\n   Compiling icu_normalizer v2.3.0\n   Compiling icu_properties v2.3.0\n   Compiling toml_datetime v0.6.3\n   Compiling serde_spanned v0.6.9\n   Compiling jsonptr v0.6.3\n   Compiling cargo-platform v0.1.9\n   Compiling plist v1.10.0\n   Compiling cargo_toml v0.22.3\n   Compiling dpi v0.1.2\n   Compiling toml_edit v0.20.2\n   Compiling cargo_metadata v0.19.2\n   Compiling toml_edit v0.19.15\n   Compiling zvariant_utils v4.0.0\n   Compiling json-patch v3.0.1\n   Compiling enumflags2 v0.7.12\n   Compiling zcheapstr v1.1.0\n   Compiling keyboard-types v0.7.0\n   Compiling serialize-to-javascript v0.1.2\n   Compiling hashlink v0.9.1\n   Compiling idna_adapter v1.2.2\n   Compiling zvariant_derive v5.14.0\n   Compiling idna v1.1.0\n   Compiling rcgen v0.14.10\n   Compiling url v2.5.8\n   Compiling urlpattern v0.3.0\n   Compiling zvariant v5.14.0\n   Compiling proc-macro-crate v1.3.1\n   Compiling toml v0.8.2\n   Compiling proc-macro-crate v2.0.2\n   Compiling hyper v1.11.0\n   Compiling tower v0.5.3\n   Compiling gtk3-macros v0.18.2\n   Compiling tauri-utils v2.9.3\n   Compiling system-deps v6.2.2\n   Compiling glib-macros v0.18.5\n   Compiling tower-http v0.6.11\n   Compiling hyper-util v0.1.20\nwarning: mobi-adapter@0.1.0: /home/herenfor/projects/steward/.selis23-cache/v2-runs/20261128-v2-real-2/l1-final-retry/src-tauri/crates/mobi-adapter/vendor/libmobi/src/write.c: In function 'mobi_serialize_mobiheader':\nwarning: mobi-adapter@0.1.0: /home/herenfor/projects/steward/.selis23-cache/v2-runs/20261128-v2-real-2/l1-final-retry/src-tauri/crates/mobi-adapter/vendor/libmobi/src/write.c:119:14: warning: variable 'drm_offset' set but not used [-Wunused-but-set-variable]\nwarning: mobi-adapter@0.1.0:   119 |     uint32_t drm_offset = 0;\nwarning: mobi-adapter@0.1.0:       |              ^~~~~~~~~~\nwarning: mobi-adapter@0.1.0: /home/herenfor/projects/steward/.selis23-cache/v2-runs/20261128-v2-real-2/l1-final-retry/src-tauri/crates/mobi-adapter/vendor/libmobi/src/miniz.c:1033:18: warning: 'def_realloc_func' defined but not used [-Wunused-function]\nwarning: mobi-adapter@0.1.0:  1033 |     static void *def_realloc_func(void *opaque, void *address, size_t items, size_t size) {\nwarning: mobi-adapter@0.1.0:       |                  ^~~~~~~~~~~~~~~~\n   Compiling glib-sys v0.18.1\n   Compiling gobject-sys v0.18.0\n   Compiling gio-sys v0.18.1\n   Compiling gdk-sys v0.18.2\n   Compiling pango-sys v0.18.0\n   Compiling atk-sys v0.18.2\n   Compiling gdk-pixbuf-sys v0.18.0\n   Compiling cairo-sys-rs v0.18.2\n   Compiling gtk-sys v0.18.2\n   Compiling soup3-sys v0.5.0\n   Compiling javascriptcore-rs-sys v1.1.1\n   Compiling webkit2gtk-sys v2.0.2\n   Compiling gdkx11-sys v0.18.2\n   Compiling zbus_names v4.3.4\n   Compiling zbus_macros v5.19.0\n   Compiling glib v0.18.5\n   Compiling gdkwayland-sys v0.18.2\n   Compiling rusqlite v0.32.1\n   Compiling zbus v5.19.0\n   Compiling tauri-build v2.6.3\n   Compiling tauri-plugin v2.6.3\n   Compiling tauri-codegen v2.6.3\n   Compiling cairo-rs v0.18.5\n   Compiling atk v0.18.2\n   Compiling javascriptcore-rs v1.1.2\n   Compiling rustls-webpki v0.103.15\n   Compiling tauri v2.11.5\n   Compiling tauri-plugin-fs v2.5.1\n   Compiling tauri-macros v2.6.3\n   Compiling tauri-plugin-opener v2.5.4\n   Compiling tauri-plugin-dialog v2.7.2\n   Compiling epub-reader v0.4.9 (/home/herenfor/projects/steward/.selis23-cache/v2-runs/20261128-v2-real-2/l1-final-retry/src-tauri)\n   Compiling tokio-rustls v0.26.4\n   Compiling rustls-platform-verifier v0.7.0\n   Compiling hyper-rustls v0.27.9\n   Compiling reqwest v0.13.4\n   Compiling pango v0.18.3\n   Compiling gdk-pixbuf v0.18.5\n   Compiling soup3 v0.5.0\n   Compiling gdk v0.18.2\n   Compiling gdkx11 v0.18.2\n   Compiling webkit2gtk v2.0.2\n   Compiling tao v0.35.3\n   Compiling muda v0.19.3\n   Compiling tauri-plugin-single-instance v2.4.3\nwarning: variable does not need to be mutable\n    --> src/linked_library/tests.rs:1294:13\n     |\n1294 |         let mut bad = bk2_prepared_document(&root, &bad_hash, 1, b\"bad\", \"Bad\");\n     |             ----^^^\n     |             |\n     |             help: remove this `mut`\n     |\n     = note: `#[warn(unused_mut)]` (part of `#[warn(unused)]`) on by default\n\nwarning: fields `bytes` and `sha256` are never read\n   --> src/save_file/mod.rs:275:9\n    |\n272 | pub(crate) struct PreparedAttachment {\n    |                   ------------------ fields in this struct\n...\n275 |     pub bytes: u64,\n    |         ^^^^^\n276 |     pub sha256: String,\n    |         ^^^^^^\n    |\n    = note: `PreparedAttachment` has derived impls for the traits `Clone` and `Debug`, but these are intentionally ignored during dead code analysis\n    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default\n\nwarning: method `with_metadata_connection` is never used\n    --> src/ai/store.rs:2295:19\n     |\n  61 | impl AiStore {\n     | ------------ method in this implementation\n...\n2295 |     pub(super) fn with_metadata_connection<T>(\n     |                   ^^^^^^^^^^^^^^^^^^^^^^^^\n\nwarning: struct `ImportTaskGuard` is never constructed\n   --> src/linked_library.rs:344:8\n    |\n344 | struct ImportTaskGuard {\n    |        ^^^^^^^^^^^^^^^\n\nwarning: associated items `new` and `track_staging` are never used\n   --> src/linked_library.rs:351:8\n    |\n350 | impl ImportTaskGuard {\n    | -------------------- associated items in this implementation\n351 |     fn new(app: AppHandle, job: Arc<ImportJob>) -> Self {\n    |        ^^^\n...\n359 |     fn track_staging(&mut self, path: PathBuf) {\n    |        ^^^^^^^^^^^^^\n\nwarning: associated function `busy` is never used\n   --> src/linked_library.rs:726:8\n    |\n708 | impl NativeImportError {\n    | ---------------------- associated function in this implementation\n...\n726 |     fn busy() -> Self {\n    |        ^^^^\n\nwarning: field `content_hash` is never read\n   --> src/linked_library.rs:888:9\n    |\n887 |     Failed {\n    |     ------ field in this variant\n888 |         content_hash: Option<String>,\n    |         ^^^^^^^^^^^^\n    |\n    = note: `PrepareError` has a derived impl for the trait `Debug`, but this is intentionally ignored during dead code analysis\n\nwarning: function `reserve_import` is never used\n  --> src/linked_library/import.rs:43:15\n   |\n43 | pub(super) fn reserve_import(\n   |               ^^^^^^^^^^^^^^\n\nwarning: function `send_import_progress` is never used\n  --> src/linked_library/import.rs:98:15\n   |\n98 | pub(super) fn send_import_progress(\n   |               ^^^^^^^^^^^^^^^^^^^^\n\nwarning: function `cleanup_stale_staging` is never used\n   --> src/linked_library/import.rs:113:15\n    |\n113 | pub(super) fn cleanup_stale_staging(root: &Path) -> Result<(), String> {\n    |               ^^^^^^^^^^^^^^^^^^^^^\n\nwarning: function `prepare_document_from_reader` is never used\n   --> src/linked_library/import.rs:235:15\n    |\n235 | pub(super) fn prepare_document_from_reader(\n    |               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n\nwarning: `epub-reader` (lib test) generated 11 warnings (run `cargo fix --lib -p epub-reader --tests` to apply 1 suggestion)\n    Finished `test` profile [unoptimized + debuginfo] target(s) in 1m 49s\n     Running unittests src/lib.rs (.selis23-cache/v2-runs/20261128-v2-real-2/cargo-target/debug/deps/epub_reader_lib-6f9975d4cab85489)\nerror: test failed, to rerun pass `--lib`\n",
+      "passed": 434,
+      "failed": 20,
+      "pass": false
+    },
+    "tsc": {
+      "command": [
+        "/home/herenfor/.nvm/versions/node/v24.22.3/bin/node",
+        "../node_modules/typescript/bin/tsc",
+        "--noEmit"
+      ],
+      "returncode": 0,
+      "elapsed_seconds": 9.968,
+      "stdout_tail": "",
+      "stderr_tail": "",
+      "pass": true
+    },
+    "vitest": [
+      {
+        "command": [
+          "/home/herenfor/.nvm/versions/node/v24.22.3/bin/node",
+          "../node_modules/vitest/vitest.mjs",
+          "run",
+          "src/appBootstrap.test.ts"
+        ],
+        "returncode": 0,
+        "elapsed_seconds": 0.844,
+        "stdout_tail": "\n RUN  v3.2.7 /home/herenfor/projects/steward/.selis23-cache/v2-runs/20261128-v2-real-2/l1-final-retry\n\n ✓ src/appBootstrap.test.ts (4 tests) 5ms\n\n Test Files  1 passed (1)\n      Tests  4 passed (4)\n   Start at  04:43:19\n   Duration  547ms (transform 199ms, setup 0ms, collect 349ms, tests 5ms, environment 0ms, prepare 79ms)\n\n",
+        "stderr_tail": "",
+        "test_file": "src/appBootstrap.test.ts",
+        "passed": 4,
+        "failed": 0,
+        "pass": true
+      }
+    ],
+    "configs": [
+      {
+        "path": "src-tauri/tauri.ai.conf.json",
+        "valid": true
+      },
+      {
+        "path": "src-tauri/tauri.android.conf.json",
+        "valid": true
+      },
+      {
+        "path": "src-tauri/tauri.conf.json",
+        "valid": true
+      },
+      {
+        "path": "src-tauri/tauri.core.conf.json",
+        "valid": true
+      },
+      {
+        "path": "src-tauri/tauri.linux-core.conf.json",
+        "valid": true
+      },
+      {
+        "path": "src-tauri/capabilities/android-app-task.json",
+        "valid": true
+      },
+      {
+        "path": "src-tauri/capabilities/android-battery.json",
+        "valid": true
+      },
+      {
+        "path": "src-tauri/capabilities/android-external-open.json",
+        "valid": true
+      },
+      {
+        "path": "src-tauri/capabilities/android-volume-key.json",
+        "valid": true
+      },
+      {
+        "path": "src-tauri/capabilities/default.json",
+        "valid": true
+      },
+      {
+        "path": "src-tauri/capabilities/desktop-window.json",
+        "valid": true
+      },
+      {
+        "path": "src-tauri/capabilities/windows-updater.json",
+        "valid": true
+      }
+    ],
+    "pass": false
+  },
+  "module_lines": {
+    "__init__.py": 52,
+    "dag.py": 525,
+    "llm.py": 451,
+    "loop.py": 295,
+    "snapshots.py": 584,
+    "tools.py": 788,
+    "workflows.py": 400,
+    "total": 3095
+  },
+  "spec_check": {
+    "ok": true,
+    "returncode": 0,
+    "output": "docs/architecture-roadmap.md: OK\ndocs/stage-1-truth-and-snapshots.md: OK\ndocs/stage-2-warm-capsule.md: OK\ndocs/stage-3-probe-frames.md: OK\ndocs/stage-4-reactor-and-unification.md: OK\ndocs/stage-5-bonsai-and-cloud-workspaces.md: OK\ndocs/stage-6-folding-claims-and-teamwork.md: OK\ndocs/stage-6.2-agentic-tool-abi.md: OK\ndocs/stage-6.3-frictionless-ergonomics.md: OK\ndocs/benchmark-er0252-miniswe-vs-steward.md: OK\ndocs/benchmark-selis23-pi-vs-steward.md: OK\ndocs/v2-microkernel-blueprint.md: OK\n"
+  },
+  "json_path": "/home/herenfor/projects/steward/benchmarks/results/selis23-steward-v2-20261128-v2-real-2.json",
+  "l1_initial": {
+    "dir": "/home/herenfor/projects/steward/.selis23-cache/v2-runs/20261128-v2-real-2/l1-final",
+    "cargo": {
+      "command": [
+        "/home/herenfor/test/rust-toolchain/bin/cargo",
+        "test",
+        "--manifest-path",
+        "src-tauri/Cargo.toml",
+        "--lib"
+      ],
+      "returncode": 101,
+      "elapsed_seconds": 1.895,
+      "stdout_tail": "",
+      "stderr_tail": " Downloading crates ...\n  Downloaded utf16_iter v1.1.0\nerror: failed to open `/home/herenfor/.cargo/registry/cache/index.crates.io-1949cf8c6b5b557f/utf16_iter-1.1.0.crate`\n\nCaused by:\n  Read-only file system (os error 30)\n",
+      "passed": 0,
+      "failed": 0,
+      "pass": false
+    },
+    "tsc": {
+      "command": [
+        "/home/herenfor/.nvm/versions/node/v24.22.3/bin/node",
+        "../node_modules/typescript/bin/tsc",
+        "--noEmit"
+      ],
+      "returncode": 0,
+      "elapsed_seconds": 9.287,
+      "stdout_tail": "",
+      "stderr_tail": "",
+      "pass": true
+    },
+    "vitest": [
+      {
+        "command": [
+          "/home/herenfor/.nvm/versions/node/v24.22.3/bin/node",
+          "../node_modules/vitest/vitest.mjs",
+          "run",
+          "src/appBootstrap.test.ts"
+        ],
+        "returncode": 0,
+        "elapsed_seconds": 0.856,
+        "stdout_tail": "\n RUN  v3.2.7 /home/herenfor/projects/steward/.selis23-cache/v2-runs/20261128-v2-real-2/l1-final\n\n ✓ src/appBootstrap.test.ts (4 tests) 3ms\n\n Test Files  1 passed (1)\n      Tests  4 passed (4)\n   Start at  04:40:39\n   Duration  552ms (transform 219ms, setup 0ms, collect 352ms, tests 3ms, environment 0ms, prepare 82ms)\n\n",
+        "stderr_tail": "",
+        "test_file": "src/appBootstrap.test.ts",
+        "passed": 4,
+        "failed": 0,
+        "pass": true
+      }
+    ],
+    "configs": [
+      {
+        "path": "src-tauri/tauri.ai.conf.json",
+        "valid": true
+      },
+      {
+        "path": "src-tauri/tauri.android.conf.json",
+        "valid": true
+      },
+      {
+        "path": "src-tauri/tauri.conf.json",
+        "valid": true
+      },
+      {
+        "path": "src-tauri/tauri.core.conf.json",
+        "valid": true
+      },
+      {
+        "path": "src-tauri/tauri.linux-core.conf.json",
+        "valid": true
+      },
+      {
+        "path": "src-tauri/capabilities/android-app-task.json",
+        "valid": true
+      },
+      {
+        "path": "src-tauri/capabilities/android-battery.json",
+        "valid": true
+      },
+      {
+        "path": "src-tauri/capabilities/android-external-open.json",
+        "valid": true
+      },
+      {
+        "path": "src-tauri/capabilities/android-volume-key.json",
+        "valid": true
+      },
+      {
+        "path": "src-tauri/capabilities/default.json",
+        "valid": true
+      },
+      {
+        "path": "src-tauri/capabilities/desktop-window.json",
+        "valid": true
+      },
+      {
+        "path": "src-tauri/capabilities/windows-updater.json",
+        "valid": true
+      }
+    ],
+    "pass": false
+  },
+  "l1_note": "Initial L1 cargo run failed because ~/.cargo was read-only in the sandbox (failed to open registry cache .crate: Read-only file system). The cargo L1 was rerun with a writable copy of CARGO_HOME; tsc/vitest/configs are unchanged.",
+  "prewarm_initial": {
+    "command": [
+      "/home/herenfor/test/rust-toolchain/bin/cargo",
+      "test",
+      "--manifest-path",
+      "src-tauri/Cargo.toml",
+      "--lib"
+    ],
+    "returncode": 101,
+    "elapsed_seconds": 2.221,
+    "stdout_tail": "",
+    "stderr_tail": " Downloading crates ...\n  Downloaded imagesize v0.15.0\nerror: failed to open `/home/herenfor/.cargo/registry/cache/index.crates.io-1949cf8c6b5b557f/imagesize-0.15.0.crate`\n\nCaused by:\n  Read-only file system (os error 30)\n",
+    "passed": 0,
+    "failed": 0,
+    "pass": false
+  },
+  "prewarm_note": "Initial prewarm hit the same read-only ~/.cargo cache; the rerun cargo L1 result is recorded as the effective prewarm."
+}

@@ -1,3 +1,5 @@
+> **历史文档（v1）**：本文描述已退役的 `agent/` 架构、旧演示入口或旧 `ContextStore` API，仅保留设计与实验记录；当前实现请以 [`README.md`](../README.md) 和 [`v2 微内核蓝图`](v2-microkernel-blueprint.md) 为准。
+
 # Stage 6 实现与验收记录
 
 实现依据为 `docs/stage-6-folding-claims-and-teamwork.md`。未修改 `agent_runtime/`、`docs/runtime.md`、`docs/architecture-roadmap.md`、Stage 1 到 Stage 5 规格书或存量测试。
