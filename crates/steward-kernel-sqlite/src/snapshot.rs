@@ -1,0 +1,976 @@
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use flate2::Compression;
+use flate2::read::ZlibDecoder;
+use flate2::write::ZlibEncoder;
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use steward_kernel::{
+    Sha256, StoreError, is_ignored, may_reinclude, normalise_path, read_ignore_rules, sha256_hex,
+    unified_diff,
+};
+
+pub const MAX_BLOB_BYTES: u64 = 2 * 1024 * 1024;
+pub const COMPRESS_THRESHOLD: usize = 4 * 1024;
+pub const CHECKPOINT_INTERVAL: u32 = 32;
+const RACY_WINDOW_NS: u64 = 1_000_000_000;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TreeEntry {
+    pub path: String,
+    pub sha256: String,
+    pub size: u64,
+    pub mode: u32,
+    pub external: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TreeStats {
+    pub trees: u64,
+    pub tree_json_bytes: u64,
+    pub keyframes: u64,
+    pub deltas: u64,
+    pub keyframe_bytes: u64,
+    pub delta_bytes: u64,
+    pub blobs: u64,
+    pub blob_bytes: u64,
+    pub stored_bytes: u64,
+    pub cached_paths: u64,
+    pub cached_workspaces: u64,
+}
+
+#[derive(Clone, Debug)]
+struct FileMeta {
+    path: String,
+    absolute: PathBuf,
+    dev: u64,
+    ino: u64,
+    size: u64,
+    mode: u32,
+    mtime_ns: u64,
+    ctime_ns: u64,
+}
+
+impl PartialEq for FileMeta {
+    fn eq(&self, other: &Self) -> bool {
+        self.path == other.path
+            && self.dev == other.dev
+            && self.ino == other.ino
+            && self.size == other.size
+            && self.mode == other.mode
+            && self.mtime_ns == other.mtime_ns
+            && self.ctime_ns == other.ctime_ns
+    }
+}
+impl Eq for FileMeta {}
+
+pub fn ensure_schema(connection: &Connection) -> Result<(), rusqlite::Error> {
+    connection.execute_batch(
+        "CREATE TABLE IF NOT EXISTS artifact_blobs (
+            sha256 TEXT PRIMARY KEY,
+            size INTEGER NOT NULL,
+            compressed INTEGER NOT NULL DEFAULT 0,
+            content BLOB NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS artifact_trees (
+            tree_id TEXT PRIMARY KEY,
+            entries TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS workspace_stat_cache (
+            workspace TEXT NOT NULL,
+            path TEXT NOT NULL,
+            dev INTEGER NOT NULL,
+            ino INTEGER NOT NULL,
+            size INTEGER NOT NULL,
+            mode INTEGER NOT NULL,
+            mtime_ns INTEGER NOT NULL,
+            ctime_ns INTEGER NOT NULL,
+            sha256 TEXT NOT NULL,
+            captured_ns INTEGER NOT NULL,
+            PRIMARY KEY (workspace, path)
+        );
+        CREATE INDEX IF NOT EXISTS stat_cache_workspace ON workspace_stat_cache(workspace);",
+    )
+}
+
+pub(crate) fn reject_symlink_ancestors(path: &Path) -> Result<(), StoreError> {
+    for ancestor in path.ancestors() {
+        if ancestor.is_symlink() {
+            return Err(StoreError::InvalidPath(format!(
+                "symlink in workspace path: {}",
+                ancestor.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+pub fn validate_workspace(path: &Path) -> Result<PathBuf, StoreError> {
+    reject_symlink_ancestors(path)?;
+    let root = path
+        .canonicalize()
+        .map_err(|error| StoreError::Backend(error.to_string()))?;
+    if !root.is_dir() {
+        return Err(StoreError::InvalidPath(
+            "workspace must be a directory".to_owned(),
+        ));
+    }
+    Ok(root)
+}
+
+pub fn capture(
+    connection: &mut Connection,
+    workspace: &Path,
+    base_tree_id: Option<&str>,
+    protected: &[PathBuf],
+) -> Result<String, StoreError> {
+    let root = validate_workspace(workspace)?;
+    let rules = read_ignore_rules(&root);
+    let excluded = excluded_paths(connection, &root, protected)?;
+    let base_entries = match base_tree_id {
+        Some(id) => load_entries(connection, id)?,
+        None => BTreeMap::new(),
+    };
+    let tracked: HashSet<String> = base_entries.keys().cloned().collect();
+    let captured_ns = now_ns();
+    let transaction = connection.transaction().map_err(sql_error)?;
+    let cache = read_cache(&transaction, &root)?;
+    let files = scan(&root, &rules, &excluded, &tracked)?;
+    let mut entries = Vec::with_capacity(files.len());
+    let mut updates = Vec::new();
+    for file in &files {
+        let external = file.size > MAX_BLOB_BYTES;
+        let prior = cache.get(&file.path);
+        let reuse = prior.is_some_and(|cached| {
+            cfg!(unix)
+                && file_matches_cached(file, cached)
+                && file.mtime_ns.saturating_add(RACY_WINDOW_NS) < cached.captured_ns
+                && (external || blob_exists(&transaction, &cached.sha256))
+        });
+        let sha256 = if reuse {
+            prior.expect("reuse implies cache").sha256.clone()
+        } else {
+            let (hash, payload) = read_stable(&file.absolute, file)?;
+            store_blob(&transaction, &hash, payload)?;
+            updates.push((file, hash.clone(), captured_ns));
+            hash
+        };
+        entries.push(TreeEntry {
+            path: file.path.clone(),
+            sha256,
+            size: file.size,
+            mode: file.mode,
+            external,
+        });
+    }
+    if files != scan(&root, &rules, &excluded, &tracked)? {
+        return Err(StoreError::Backend(
+            "workspace changed during snapshot capture".to_owned(),
+        ));
+    }
+    let full_json = encode_keyframe(&entries);
+    let tree_id = sha256_hex(full_json.as_bytes());
+    let current_paths: HashSet<String> = entries.iter().map(|entry| entry.path.clone()).collect();
+    if !tree_exists(&transaction, &tree_id)? {
+        let base_depth = base_tree_id
+            .map(|id| tree_depth(&transaction, id))
+            .transpose()?
+            .unwrap_or(0);
+        if let Some(base) = base_tree_id.filter(|_| base_depth + 1 < CHECKPOINT_INTERVAL) {
+            let upserts = entries
+                .iter()
+                .filter(|e| base_entries.get(&e.path) != Some(*e))
+                .cloned()
+                .collect::<Vec<_>>();
+            let deletes = base_entries
+                .keys()
+                .filter(|p| !current_paths.contains(*p))
+                .map(|p| format!("\"{}\"", json_escape(p)))
+                .collect::<Vec<_>>()
+                .join(",");
+            let depth = base_depth + 1;
+            let delta = format!(
+                r#"{{"base":"{}","depth":{},"upserts":{},"deletes":[{}]}}"#,
+                json_escape(base),
+                depth,
+                encode_keyframe(&upserts),
+                deletes
+            );
+            transaction
+                .execute(
+                    "INSERT INTO artifact_trees(tree_id,entries) VALUES (?1,?2)",
+                    params![tree_id, delta],
+                )
+                .map_err(sql_error)?;
+        } else {
+            transaction
+                .execute(
+                    "INSERT INTO artifact_trees(tree_id,entries) VALUES (?1,?2)",
+                    params![tree_id, full_json],
+                )
+                .map_err(sql_error)?;
+        }
+    }
+    for (file, hash, captured) in updates {
+        transaction.execute(
+            "INSERT OR REPLACE INTO workspace_stat_cache(workspace,path,dev,ino,size,mode,mtime_ns,ctime_ns,sha256,captured_ns) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+            params![root.to_string_lossy(), file.path, file.dev, file.ino, file.size, file.mode, file.mtime_ns, file.ctime_ns, hash, captured],
+        ).map_err(sql_error)?;
+    }
+    for path in cache.keys().filter(|path| !current_paths.contains(*path)) {
+        transaction
+            .execute(
+                "DELETE FROM workspace_stat_cache WHERE workspace=?1 AND path=?2",
+                params![root.to_string_lossy(), path],
+            )
+            .map_err(sql_error)?;
+    }
+    transaction.commit().map_err(sql_error)?;
+    Ok(tree_id)
+}
+
+pub fn entries(connection: &Connection, tree_id: &str) -> Result<Vec<TreeEntry>, StoreError> {
+    Ok(load_entries(connection, tree_id)?.into_values().collect())
+}
+
+pub fn list_files(connection: &Connection, tree_id: &str) -> Result<Vec<String>, StoreError> {
+    Ok(load_entries(connection, tree_id)?.into_keys().collect())
+}
+
+pub fn read_text(connection: &Connection, tree_id: &str, path: &str) -> Result<String, StoreError> {
+    let path = normalise_path(path).map_err(StoreError::InvalidPath)?;
+    let entry = load_entries(connection, tree_id)?
+        .remove(&path)
+        .ok_or_else(|| StoreError::Backend(format!("path not in snapshot: {path}")))?;
+    if entry.external {
+        return Err(StoreError::Backend(format!(
+            "file is external (too large to store): {path}"
+        )));
+    }
+    let bytes = load_blob(connection, &entry.sha256)?;
+    String::from_utf8(bytes)
+        .map_err(|_| StoreError::Backend(format!("file is not valid UTF-8 text: {path}")))
+}
+
+pub fn changed_files(
+    connection: &Connection,
+    base: Option<&str>,
+    head: Option<&str>,
+) -> Result<Vec<String>, StoreError> {
+    if base == head {
+        return Ok(Vec::new());
+    }
+    let before = match base {
+        Some(id) => load_entries(connection, id)?,
+        None => BTreeMap::new(),
+    };
+    let after = match head {
+        Some(id) => load_entries(connection, id)?,
+        None => BTreeMap::new(),
+    };
+    Ok(before
+        .keys()
+        .chain(after.keys())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .filter(|path| before.get(*path) != after.get(*path))
+        .cloned()
+        .collect())
+}
+
+pub fn file_diff(
+    connection: &Connection,
+    base: Option<&str>,
+    head: Option<&str>,
+    path: &str,
+) -> Result<String, StoreError> {
+    let path = normalise_path(path).map_err(StoreError::InvalidPath)?;
+    let before = match base {
+        Some(id) => load_entries(connection, id)?,
+        None => BTreeMap::new(),
+    };
+    let after = match head {
+        Some(id) => load_entries(connection, id)?,
+        None => BTreeMap::new(),
+    };
+    diff_entry(connection, &path, before.get(&path), after.get(&path))
+}
+
+pub fn tree_diff(
+    connection: &Connection,
+    base: Option<&str>,
+    head: Option<&str>,
+) -> Result<String, StoreError> {
+    if base == head {
+        return Ok(String::new());
+    }
+    let before = match base {
+        Some(id) => load_entries(connection, id)?,
+        None => BTreeMap::new(),
+    };
+    let after = match head {
+        Some(id) => load_entries(connection, id)?,
+        None => BTreeMap::new(),
+    };
+    let paths: BTreeSet<String> = before.keys().chain(after.keys()).cloned().collect();
+    let mut output = String::new();
+    for path in paths {
+        if before.get(&path) != after.get(&path) {
+            output.push_str(&diff_entry(
+                connection,
+                &path,
+                before.get(&path),
+                after.get(&path),
+            )?);
+        }
+    }
+    Ok(output)
+}
+
+pub fn materialize(
+    connection: &Connection,
+    tree_id: &str,
+    target: &Path,
+    paths: &[String],
+) -> Result<Vec<String>, StoreError> {
+    reject_symlink_ancestors(target)?;
+    if target.exists() && !target.is_dir() {
+        return Err(StoreError::InvalidPath(
+            "materialize target must be a directory".to_owned(),
+        ));
+    }
+    fs::create_dir_all(target).map_err(io_error)?;
+    let selected = if paths.is_empty() {
+        None
+    } else {
+        Some(
+            paths
+                .iter()
+                .map(|path| normalise_path(path).map_err(StoreError::InvalidPath))
+                .collect::<Result<Vec<_>, _>>()?,
+        )
+    };
+    let all = load_entries(connection, tree_id)?;
+    let mut written = Vec::new();
+    for (path, entry) in all {
+        if selected.as_ref().is_some_and(|items| {
+            !items
+                .iter()
+                .any(|item| path == *item || path.starts_with(&format!("{item}/")))
+        }) {
+            continue;
+        }
+        if entry.external {
+            return Err(StoreError::Backend(format!(
+                "cannot materialize external file: {path}"
+            )));
+        }
+        let destination = safe_destination(target, &path)?;
+        let temporary = tempfile_path(&destination);
+        let data = load_blob(connection, &entry.sha256)?;
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)
+            .map_err(io_error)?;
+        let write_result = (|| {
+            file.write_all(&data).map_err(io_error)?;
+            set_mode(&temporary, entry.mode)?;
+            file.sync_all().map_err(io_error)?;
+            drop(file);
+            fs::rename(&temporary, &destination).map_err(io_error)
+        })();
+        if let Err(error) = write_result {
+            let _ = fs::remove_file(&temporary);
+            return Err(error);
+        }
+        written.push(path);
+    }
+    Ok(written)
+}
+
+pub fn tree_stats(connection: &Connection) -> Result<TreeStats, StoreError> {
+    let mut stats = TreeStats::default();
+    let row = connection.query_row("SELECT COUNT(*), COALESCE(SUM(length(CAST(entries AS BLOB))),0), COALESCE(SUM(json_type(entries)='array'),0) FROM artifact_trees", [], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?, row.get::<_, i64>(2)?))).map_err(sql_error)?;
+    stats.trees = row.0 as u64;
+    stats.tree_json_bytes = row.1 as u64;
+    stats.keyframes = row.2 as u64;
+    stats.deltas = stats.trees.saturating_sub(stats.keyframes);
+    stats.keyframe_bytes = connection.query_row("SELECT COALESCE(SUM(length(CAST(entries AS BLOB))),0) FROM artifact_trees WHERE json_type(entries)='array'", [], |row| row.get::<_, i64>(0)).map_err(sql_error)? as u64;
+    stats.delta_bytes = connection.query_row("SELECT COALESCE(SUM(length(CAST(entries AS BLOB))),0) FROM artifact_trees WHERE json_type(entries)='object'", [], |row| row.get::<_, i64>(0)).map_err(sql_error)? as u64;
+    let blobs = connection.query_row("SELECT COUNT(*),COALESCE(SUM(size),0),COALESCE(SUM(length(content)),0) FROM artifact_blobs", [], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?, row.get::<_, i64>(2)?))).map_err(sql_error)?;
+    stats.blobs = blobs.0 as u64;
+    stats.blob_bytes = blobs.1 as u64;
+    stats.stored_bytes = blobs.2 as u64;
+    let cache = connection
+        .query_row(
+            "SELECT COUNT(*),COUNT(DISTINCT workspace) FROM workspace_stat_cache",
+            [],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+        )
+        .map_err(sql_error)?;
+    stats.cached_paths = cache.0 as u64;
+    stats.cached_workspaces = cache.1 as u64;
+    Ok(stats)
+}
+
+fn load_entries(
+    connection: &Connection,
+    tree_id: &str,
+) -> Result<BTreeMap<String, TreeEntry>, StoreError> {
+    let mut layers = Vec::new();
+    let mut current = Some(tree_id.to_owned());
+    while let Some(id) = current {
+        if layers.len() >= CHECKPOINT_INTERVAL as usize {
+            return Err(StoreError::Backend("tree exceeds delta depth limit".into()));
+        }
+        let (parent, json): (Option<String>, String) = connection
+            .query_row(
+                "SELECT json_extract(entries,'$.base'),entries FROM artifact_trees WHERE tree_id=?1",
+                [&id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(sql_error)?
+            .ok_or_else(|| StoreError::Backend(format!("unknown artifact tree: {id}")))?;
+        layers.push((parent.is_some(), json));
+        current = parent;
+    }
+    let mut result = BTreeMap::new();
+    let mut deletes = connection
+        .prepare("SELECT value FROM json_each(?1,'$.deletes')")
+        .map_err(sql_error)?;
+    let mut upserts = connection.prepare("SELECT value->>'$.path',value->>'$.sha256',value->>'$.size',value->>'$.mode',coalesce(value->>'$.external',0) FROM json_each(?1,?2)").map_err(sql_error)?;
+    for (delta, json) in layers.into_iter().rev() {
+        if delta {
+            for path in deletes
+                .query_map([&json], |row| row.get::<_, String>(0))
+                .map_err(sql_error)?
+            {
+                result.remove(&path.map_err(sql_error)?);
+            }
+        }
+        let selector = if delta { "$.upserts" } else { "$" };
+        for entry in upserts
+            .query_map(params![json, selector], |row| {
+                Ok(TreeEntry {
+                    path: row.get(0)?,
+                    sha256: row.get(1)?,
+                    size: row.get(2)?,
+                    mode: row.get(3)?,
+                    external: row.get(4)?,
+                })
+            })
+            .map_err(sql_error)?
+        {
+            let entry = entry.map_err(sql_error)?;
+            result.insert(entry.path.clone(), entry);
+        }
+    }
+    Ok(result)
+}
+
+fn tree_depth(connection: &Connection, tree_id: &str) -> Result<u32, StoreError> {
+    connection
+        .query_row(
+            "SELECT coalesce(json_extract(entries,'$.depth'),0) FROM artifact_trees WHERE tree_id=?1",
+            [tree_id],
+            |row| row.get::<_, i64>(0),
+        )
+        .map(|value| value as u32)
+        .optional()
+        .map_err(sql_error)?
+        .ok_or_else(|| StoreError::Backend(format!("unknown artifact tree: {tree_id}")))
+}
+fn tree_exists(transaction: &Transaction<'_>, tree_id: &str) -> Result<bool, StoreError> {
+    transaction
+        .query_row(
+            "SELECT 1 FROM artifact_trees WHERE tree_id=?1",
+            [tree_id],
+            |_| Ok(()),
+        )
+        .optional()
+        .map(|value| value.is_some())
+        .map_err(sql_error)
+}
+
+fn encode_keyframe(entries: &[TreeEntry]) -> String {
+    let mut json = String::from("[");
+    for (index, entry) in entries.iter().enumerate() {
+        if index > 0 {
+            json.push(',');
+        }
+        json.push('{');
+        if entry.external {
+            json.push_str("\"external\":true,");
+        }
+        json.push_str(&format!(
+            "\"mode\":{},\"path\":\"{}\",\"sha256\":\"{}\",\"size\":{}",
+            entry.mode,
+            json_escape(&entry.path),
+            entry.sha256,
+            entry.size
+        ));
+        json.push('}');
+    }
+    json.push(']');
+    json
+}
+fn json_escape(value: &str) -> String {
+    let mut output = String::new();
+    for ch in value.chars() {
+        match ch {
+            '"' => output.push_str("\\\""),
+            '\\' => output.push_str("\\\\"),
+            '\n' => output.push_str("\\n"),
+            '\r' => output.push_str("\\r"),
+            '\t' => output.push_str("\\t"),
+            '\x08' => output.push_str("\\b"),
+            '\x0c' => output.push_str("\\f"),
+            c if c < ' ' => output.push_str(&format!("\\u{:04x}", c as u32)),
+            c => output.push(c),
+        }
+    }
+    output
+}
+fn diff_entry(
+    connection: &Connection,
+    path: &str,
+    before: Option<&TreeEntry>,
+    after: Option<&TreeEntry>,
+) -> Result<String, StoreError> {
+    if before.is_some_and(|left| {
+        after.is_some_and(|right| left.sha256 == right.sha256 && left.mode == right.mode)
+    }) {
+        return Ok(String::new());
+    }
+    if before.is_some_and(|left| {
+        after.is_some_and(|right| left.sha256 == right.sha256 && left.mode != right.mode)
+    }) {
+        return Ok(format!(
+            "--- base/{path}\n+++ head/{path}\n@@ mode @@\n-{:04o}\n+{:04o}\n",
+            before.unwrap().mode,
+            after.unwrap().mode
+        ));
+    }
+    let left = match before {
+        Some(entry) if entry.external => {
+            return Ok(format!(
+                "External file base/{path} changed (content not stored, sha256 {})\n",
+                entry.sha256
+            ));
+        }
+        Some(entry) => Some(load_blob(connection, &entry.sha256)?),
+        None => None,
+    };
+    let right = match after {
+        Some(entry) if entry.external => {
+            return Ok(format!(
+                "External file head/{path} changed (content not stored, sha256 {})\n",
+                entry.sha256
+            ));
+        }
+        Some(entry) => Some(load_blob(connection, &entry.sha256)?),
+        None => None,
+    };
+    Ok(unified_diff(path, left.as_deref(), right.as_deref()))
+}
+
+fn store_blob(
+    transaction: &Transaction<'_>,
+    hash: &str,
+    payload: Option<Vec<u8>>,
+) -> Result<(), StoreError> {
+    let Some(payload) = payload else {
+        return Ok(());
+    };
+    let size = payload.len();
+    let compressed = size > COMPRESS_THRESHOLD;
+    let content = if compressed {
+        let mut encoder = ZlibEncoder::new(Vec::new(), Compression::new(6));
+        encoder.write_all(&payload).map_err(io_error)?;
+        encoder.finish().map_err(io_error)?
+    } else {
+        payload
+    };
+    transaction.execute("INSERT OR IGNORE INTO artifact_blobs(sha256,size,compressed,content) VALUES (?1,?2,?3,?4)", params![hash, size as i64, i64::from(compressed), content]).map_err(sql_error)?;
+    Ok(())
+}
+fn blob_exists(connection: &Connection, hash: &str) -> bool {
+    connection
+        .query_row(
+            "SELECT 1 FROM artifact_blobs WHERE sha256=?1",
+            [hash],
+            |_| Ok(()),
+        )
+        .optional()
+        .ok()
+        .flatten()
+        .is_some()
+}
+fn load_blob(connection: &Connection, hash: &str) -> Result<Vec<u8>, StoreError> {
+    let row = connection
+        .query_row(
+            "SELECT size,compressed,content FROM artifact_blobs WHERE sha256=?1",
+            [hash],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, Option<Vec<u8>>>(2)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(sql_error)?
+        .ok_or_else(|| StoreError::Backend(format!("artifact blob is not stored: {hash}")))?;
+    let content = row
+        .2
+        .ok_or_else(|| StoreError::Backend(format!("artifact blob has no content: {hash}")))?;
+    let data = if row.1 != 0 {
+        let mut decoder = ZlibDecoder::new(content.as_slice());
+        let mut data = Vec::new();
+        decoder.read_to_end(&mut data).map_err(io_error)?;
+        data
+    } else {
+        content
+    };
+    if data.len() != row.0 as usize || sha256_hex(&data) != hash {
+        return Err(StoreError::Backend(format!(
+            "artifact blob is corrupt: {hash}"
+        )));
+    }
+    Ok(data)
+}
+
+fn read_cache(
+    connection: &Connection,
+    root: &Path,
+) -> Result<HashMap<String, CachedStat>, StoreError> {
+    let mut statement = connection.prepare("SELECT path,dev,ino,size,mode,mtime_ns,ctime_ns,sha256,captured_ns FROM workspace_stat_cache WHERE workspace=?1").map_err(sql_error)?;
+    let rows = statement
+        .query_map([root.to_string_lossy().to_string()], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                CachedStat {
+                    dev: row.get(1)?,
+                    ino: row.get(2)?,
+                    size: row.get(3)?,
+                    mode: row.get(4)?,
+                    mtime_ns: row.get(5)?,
+                    ctime_ns: row.get(6)?,
+                    sha256: row.get(7)?,
+                    captured_ns: row.get(8)?,
+                },
+            ))
+        })
+        .map_err(sql_error)?;
+    rows.collect::<Result<HashMap<_, _>, _>>()
+        .map_err(sql_error)
+}
+struct CachedStat {
+    dev: u64,
+    ino: u64,
+    size: u64,
+    mode: u32,
+    mtime_ns: u64,
+    ctime_ns: u64,
+    sha256: String,
+    captured_ns: u64,
+}
+fn file_matches_cached(file: &FileMeta, cached: &CachedStat) -> bool {
+    file.dev == cached.dev
+        && file.ino == cached.ino
+        && file.size == cached.size
+        && file.mode == cached.mode
+        && file.mtime_ns == cached.mtime_ns
+        && file.ctime_ns == cached.ctime_ns
+}
+
+fn scan(
+    root: &Path,
+    rules: &[steward_kernel::IgnoreRule],
+    excluded: &HashSet<PathBuf>,
+    tracked: &HashSet<String>,
+) -> Result<Vec<FileMeta>, StoreError> {
+    let mut files = Vec::new();
+    scan_dir(root, root, rules, excluded, tracked, &mut files)?;
+    files.sort_by(|left, right| left.path.cmp(&right.path));
+    Ok(files)
+}
+fn scan_dir(
+    root: &Path,
+    current: &Path,
+    rules: &[steward_kernel::IgnoreRule],
+    excluded: &HashSet<PathBuf>,
+    tracked: &HashSet<String>,
+    files: &mut Vec<FileMeta>,
+) -> Result<(), StoreError> {
+    let mut children: Vec<_> = fs::read_dir(current)
+        .map_err(io_error)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(io_error)?;
+    children.sort_by_key(|entry| entry.file_name());
+    for child in children {
+        let path = child.path();
+        let relative = path
+            .strip_prefix(root)
+            .map_err(|e| StoreError::InvalidPath(e.to_string()))?
+            .to_str()
+            .ok_or_else(|| StoreError::InvalidPath("workspace filename is not UTF-8".into()))?
+            .replace(std::path::MAIN_SEPARATOR, "/");
+        let metadata = fs::symlink_metadata(&path).map_err(io_error)?;
+        if metadata.file_type().is_symlink() || excluded.contains(&path) {
+            continue;
+        }
+        if metadata.is_dir() {
+            let ignored = is_ignored(&relative, rules, true) && !tracked.contains(&relative);
+            if !ignored
+                || may_reinclude(&relative, rules)
+                || tracked
+                    .iter()
+                    .any(|item| item.starts_with(&format!("{relative}/")))
+            {
+                scan_dir(root, &path, rules, excluded, tracked, files)?;
+            }
+        } else if metadata.is_file()
+            && (!is_ignored(&relative, rules, false) || tracked.contains(&relative))
+        {
+            if normalise_path(&relative).as_deref() != Ok(relative.as_str()) {
+                return Err(StoreError::InvalidPath(relative));
+            }
+            files.push(file_meta(&path, relative, &metadata)?);
+        }
+    }
+    Ok(())
+}
+fn file_meta(
+    path: &Path,
+    relative: String,
+    metadata: &fs::Metadata,
+) -> Result<FileMeta, StoreError> {
+    Ok(FileMeta {
+        path: relative,
+        absolute: path.to_owned(),
+        dev: metadata_dev(metadata),
+        ino: metadata_ino(metadata),
+        size: metadata.len(),
+        mode: metadata_mode(metadata),
+        mtime_ns: metadata_mtime(metadata),
+        ctime_ns: metadata_ctime(metadata),
+    })
+}
+fn read_stable(path: &Path, expected: &FileMeta) -> Result<(String, Option<Vec<u8>>), StoreError> {
+    let mut file = File::open(path).map_err(io_error)?;
+    let before = file.metadata().map_err(io_error)?;
+    if !same_metadata(&before, expected) {
+        return Err(StoreError::Backend(format!(
+            "workspace changed during snapshot capture: {}",
+            path.display()
+        )));
+    }
+    let mut hasher = Sha256::new();
+    let mut payload = if expected.size <= MAX_BLOB_BYTES {
+        Some(Vec::with_capacity(expected.size as usize))
+    } else {
+        None
+    };
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let count = file.read(&mut buffer).map_err(io_error)?;
+        if count == 0 {
+            break;
+        }
+        hasher.update(&buffer[..count]);
+        if let Some(data) = payload.as_mut() {
+            data.extend_from_slice(&buffer[..count]);
+        }
+    }
+    let after = fs::symlink_metadata(path).map_err(io_error)?;
+    if !same_metadata(&file.metadata().map_err(io_error)?, expected)
+        || !same_metadata(&after, expected)
+    {
+        return Err(StoreError::Backend(format!(
+            "workspace changed during snapshot capture: {}",
+            path.display()
+        )));
+    }
+    let digest = hasher.finalize();
+    let mut hash = String::with_capacity(64);
+    for byte in digest {
+        hash.push_str(&format!("{byte:02x}"));
+    }
+    Ok((hash, payload))
+}
+fn same_metadata(metadata: &fs::Metadata, expected: &FileMeta) -> bool {
+    metadata_dev(metadata) == expected.dev
+        && metadata_ino(metadata) == expected.ino
+        && metadata.len() == expected.size
+        && metadata_mode(metadata) == expected.mode
+        && metadata_mtime(metadata) == expected.mtime_ns
+        && metadata_ctime(metadata) == expected.ctime_ns
+}
+pub fn workspace_files(
+    connection: &Connection,
+    workspace: &Path,
+    protected: &[PathBuf],
+) -> Result<Vec<String>, StoreError> {
+    let root = validate_workspace(workspace)?;
+    let excluded = excluded_paths(connection, &root, protected)?;
+    let files = scan(&root, &read_ignore_rules(&root), &excluded, &HashSet::new())?;
+    Ok(files.into_iter().map(|f| f.path).collect())
+}
+
+fn excluded_paths(
+    connection: &Connection,
+    root: &Path,
+    protected: &[PathBuf],
+) -> Result<HashSet<PathBuf>, StoreError> {
+    let mut result: HashSet<_> = database_files(connection)?.into_iter().collect();
+    for item in protected {
+        result.insert(
+            if item.is_absolute() {
+                item.clone()
+            } else {
+                root.join(item)
+            }
+            .canonicalize()
+            .unwrap_or_else(|_| root.join(item)),
+        );
+    }
+    Ok(result)
+}
+
+pub fn database_files(connection: &Connection) -> Result<Vec<PathBuf>, StoreError> {
+    let mut result = BTreeSet::new();
+    for row in connection
+        .prepare("PRAGMA database_list")
+        .map_err(sql_error)?
+        .query_map([], |row| row.get::<_, String>(2))
+        .map_err(sql_error)?
+    {
+        let file = row.map_err(sql_error)?;
+        if file.is_empty() {
+            continue;
+        }
+        let path = PathBuf::from(file.clone())
+            .canonicalize()
+            .unwrap_or_else(|_| PathBuf::from(file));
+        result.insert(path.clone());
+        result.insert(PathBuf::from(format!("{}-wal", path.display())));
+        result.insert(PathBuf::from(format!("{}-shm", path.display())));
+        result.insert(PathBuf::from(format!("{}-journal", path.display())));
+    }
+    Ok(result.into_iter().collect())
+}
+fn safe_destination(root: &Path, relative: &str) -> Result<PathBuf, StoreError> {
+    let relative = normalise_path(relative).map_err(StoreError::InvalidPath)?;
+    let path = root.join(
+        relative
+            .split('/')
+            .collect::<Vec<_>>()
+            .join(std::path::MAIN_SEPARATOR_STR),
+    );
+    let mut current = root.to_owned();
+    for component in Path::new(&relative)
+        .parent()
+        .into_iter()
+        .flat_map(|path| path.components())
+    {
+        current.push(component.as_os_str());
+        if current.is_symlink() {
+            return Err(StoreError::InvalidPath(format!(
+                "refusing to traverse symlink: {relative}"
+            )));
+        }
+    }
+    if path.is_symlink() {
+        return Err(StoreError::InvalidPath(format!(
+            "refusing to materialize over symlink: {relative}"
+        )));
+    }
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(io_error)?;
+    }
+    Ok(path)
+}
+fn tempfile_path(destination: &Path) -> PathBuf {
+    destination.with_file_name(format!(".steward-{}", steward_kernel::new_id("tmp")))
+}
+fn set_mode(path: &Path, mode: u32) -> Result<(), StoreError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).map_err(io_error)?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, mode);
+    }
+    Ok(())
+}
+fn io_error(error: std::io::Error) -> StoreError {
+    StoreError::Backend(error.to_string())
+}
+fn sql_error(error: rusqlite::Error) -> StoreError {
+    StoreError::Backend(error.to_string())
+}
+fn now_ns() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos() as u64
+}
+
+#[cfg(unix)]
+fn metadata_dev(metadata: &fs::Metadata) -> u64 {
+    use std::os::unix::fs::MetadataExt;
+    metadata.dev()
+}
+#[cfg(not(unix))]
+fn metadata_dev(_: &fs::Metadata) -> u64 {
+    0
+}
+#[cfg(unix)]
+fn metadata_ino(metadata: &fs::Metadata) -> u64 {
+    use std::os::unix::fs::MetadataExt;
+    metadata.ino()
+}
+#[cfg(not(unix))]
+fn metadata_ino(_: &fs::Metadata) -> u64 {
+    0
+}
+#[cfg(unix)]
+fn metadata_mode(metadata: &fs::Metadata) -> u32 {
+    use std::os::unix::fs::MetadataExt;
+    metadata.mode() & 0o7777
+}
+#[cfg(not(unix))]
+fn metadata_mode(metadata: &fs::Metadata) -> u32 {
+    if metadata.permissions().readonly() {
+        0o444
+    } else {
+        0o666
+    }
+}
+#[cfg(unix)]
+fn metadata_mtime(metadata: &fs::Metadata) -> u64 {
+    use std::os::unix::fs::MetadataExt;
+    metadata.mtime_nsec().max(0) as u64 + metadata.mtime().max(0) as u64 * 1_000_000_000
+}
+#[cfg(not(unix))]
+fn metadata_mtime(_: &fs::Metadata) -> u64 {
+    0
+}
+#[cfg(unix)]
+fn metadata_ctime(metadata: &fs::Metadata) -> u64 {
+    use std::os::unix::fs::MetadataExt;
+    metadata.ctime_nsec().max(0) as u64 + metadata.ctime().max(0) as u64 * 1_000_000_000
+}
+#[cfg(not(unix))]
+fn metadata_ctime(_: &fs::Metadata) -> u64 {
+    0
+}

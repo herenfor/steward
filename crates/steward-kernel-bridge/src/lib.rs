@@ -1,0 +1,452 @@
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+use steward_kernel::{BranchState, Event, EventKind, EventStore, WorkspaceRef};
+use steward_kernel_sqlite::{
+    SqliteStore, SqliteStoreError, TreeEntry, changed_files, entries, file_diff, list_files,
+    materialize, read_text, tree_diff, tree_stats,
+};
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum Request {
+    Ping,
+    CreateRoot {
+        workspace: Option<String>,
+        workspace_dir: Option<String>,
+        workspace_ref: Option<String>,
+        system_prompt: Option<String>,
+    },
+    Append {
+        branch: String,
+        events: Vec<WireEvent>,
+        workspace: Option<String>,
+        supersedes: Option<String>,
+    },
+    Fork {
+        node: String,
+        carry_history: bool,
+        workspace_dir: Option<String>,
+        system_prompt: Option<String>,
+    },
+    Branch {
+        branch: String,
+    },
+    Node {
+        node: String,
+    },
+    BranchAt {
+        node: String,
+    },
+    RootWorkspace {
+        branch: String,
+    },
+    RawChain {
+        branch: String,
+    },
+    Projection {
+        branch: String,
+    },
+    YoungEvents {
+        branch: String,
+    },
+    SetState {
+        branch: String,
+        state: String,
+    },
+    RecordFold {
+        branch: String,
+        checkpoint_node: String,
+        workspace: Option<String>,
+        receipt: String,
+    },
+    Folds {
+        branch: String,
+    },
+    RecordClaim {
+        branch: String,
+        text: String,
+        paths: Vec<String>,
+    },
+    StaleClaims {
+        branch: String,
+    },
+    RecordReceipt {
+        branch: String,
+        node: String,
+        command: String,
+        exit_code: i32,
+        workspace: Option<String>,
+        output: String,
+    },
+    Receipts {
+        branch: String,
+        limit: Option<usize>,
+    },
+    EnqueueInbox {
+        branch: String,
+        content: String,
+        supersedes: bool,
+    },
+    ConsumeInbox {
+        branch: String,
+    },
+    Capture {
+        workspace_dir: String,
+        base_tree_id: Option<String>,
+        #[serde(default)]
+        protected: Vec<String>,
+    },
+    WorkspaceFiles {
+        workspace_dir: PathBuf,
+        #[serde(default)]
+        protected: Vec<PathBuf>,
+    },
+    DatabaseFiles,
+    ListFiles {
+        tree_id: String,
+    },
+    Entries {
+        tree_id: String,
+    },
+    ReadText {
+        tree_id: String,
+        path: String,
+    },
+    ChangedFiles {
+        base_tree: Option<String>,
+        head_tree: Option<String>,
+    },
+    FileDiff {
+        base_tree: Option<String>,
+        head_tree: Option<String>,
+        path: String,
+    },
+    TreeDiff {
+        base_tree: Option<String>,
+        head_tree: Option<String>,
+    },
+    Materialize {
+        tree_id: String,
+        target: String,
+        #[serde(default)]
+        paths: Vec<String>,
+    },
+    TreeStats,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct WireEvent {
+    pub kind: String,
+    pub payload: String,
+    #[serde(default = "default_version")]
+    pub version: u16,
+    pub created_ms: i64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Response {
+    pub ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub result: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+pub struct Bridge {
+    store: SqliteStore,
+}
+
+impl Bridge {
+    pub fn open(path: impl AsRef<std::path::Path>) -> Result<Self, SqliteStoreError> {
+        Ok(Self {
+            store: SqliteStore::open(path)?,
+        })
+    }
+    pub fn handle_json(&mut self, line: &str) -> Response {
+        match serde_json::from_str::<Request>(line) {
+            Ok(request) => match self.handle(request) {
+                Ok(result) => Response {
+                    ok: true,
+                    result: Some(result),
+                    error: None,
+                },
+                Err(error) => Response {
+                    ok: false,
+                    result: None,
+                    error: Some(error),
+                },
+            },
+            Err(error) => Response {
+                ok: false,
+                result: None,
+                error: Some(format!("invalid request: {error}")),
+            },
+        }
+    }
+
+    pub fn handle(&mut self, request: Request) -> Result<serde_json::Value, String> {
+        match request {
+            Request::Ping => Ok(serde_json::json!({"service":"steward-kernel","version":1})),
+            Request::CreateRoot {
+                workspace,
+                workspace_dir,
+                workspace_ref,
+                system_prompt,
+            } => {
+                let input = if let Some(path) = workspace_dir.or_else(|| {
+                    workspace
+                        .as_ref()
+                        .filter(|value| PathBuf::from(value).is_dir())
+                        .cloned()
+                }) {
+                    steward_kernel_sqlite::WorkspaceInput::Path(path.into())
+                } else if let Some(reference) = workspace_ref.or(workspace) {
+                    steward_kernel_sqlite::WorkspaceInput::Ref(WorkspaceRef::new(reference))
+                } else {
+                    steward_kernel_sqlite::WorkspaceInput::None
+                };
+                Ok(
+                    serde_json::json!({"branch": self.store.create_root_input(input, system_prompt).map_err(display_error)?}),
+                )
+            }
+            Request::Append {
+                branch,
+                events,
+                workspace,
+                supersedes,
+            } => {
+                let events = events.into_iter().map(Event::from).collect();
+                let node = self
+                    .store
+                    .append(
+                        &branch,
+                        events,
+                        workspace.map(WorkspaceRef::new),
+                        supersedes,
+                    )
+                    .map_err(display_error)?;
+                Ok(serde_json::json!({"node": node}))
+            }
+            Request::Fork {
+                node,
+                carry_history,
+                workspace_dir,
+                system_prompt,
+            } => {
+                let branch = self.store.fork_with_workspace(
+                    &node,
+                    workspace_dir.as_deref().map(std::path::Path::new),
+                    system_prompt,
+                    carry_history,
+                );
+                Ok(serde_json::json!({"branch": branch.map_err(display_error)?}))
+            }
+            Request::Branch { branch } => Ok(wire_branch(
+                &self.store.branch(&branch).map_err(display_error)?,
+            )),
+            Request::Node { node } => {
+                Ok(wire_node(&self.store.node(&node).map_err(display_error)?))
+            }
+            Request::BranchAt { node } => Ok(wire_branch(
+                &self.store.branch_at(&node).map_err(display_error)?,
+            )),
+            Request::RootWorkspace { branch } => Ok(
+                serde_json::json!({"workspace": self.store.root_workspace(&branch).map_err(display_error)?.map(|value| value.id)}),
+            ),
+            Request::RawChain { branch } => Ok(
+                serde_json::json!({"nodes": self.store.raw_chain(&branch).map_err(display_error)?.iter().map(wire_node).collect::<Vec<_>>() }),
+            ),
+            Request::Projection { branch } => Ok(
+                serde_json::json!({"events": self.store.projection(&branch).map_err(display_error)?.iter().map(wire_event).collect::<Vec<_>>() }),
+            ),
+            Request::YoungEvents { branch } => Ok(
+                serde_json::json!({"events": self.store.young_events(&branch).map_err(display_error)?.iter().map(|(node,event)| serde_json::json!({"node_id":node,"event":wire_event(event)})).collect::<Vec<_>>() }),
+            ),
+            Request::SetState { branch, state } => {
+                let state = BranchState::from_name(&state).map_err(display_error)?;
+                self.store
+                    .set_state(&branch, state)
+                    .map_err(display_error)?;
+                Ok(serde_json::json!({"state":state.as_str()}))
+            }
+            Request::RecordFold {
+                branch,
+                checkpoint_node,
+                workspace,
+                receipt,
+            } => Ok(
+                serde_json::json!({"fold_id": self.store.record_fold(&branch, &checkpoint_node, workspace.map(WorkspaceRef::new), receipt).map_err(display_error)?}),
+            ),
+            Request::Folds { branch } => Ok(
+                serde_json::json!({"folds": self.store.folds(&branch).map_err(display_error)?.iter().map(wire_fold).collect::<Vec<_>>() }),
+            ),
+            Request::RecordClaim {
+                branch,
+                text,
+                paths,
+            } => Ok(
+                serde_json::json!({"claim_id": self.store.record_claim(&branch, &text, &paths).map_err(display_error)?}),
+            ),
+            Request::StaleClaims { branch } => Ok(
+                serde_json::json!({"claims": self.store.stale_claims(&branch).map_err(display_error)?.iter().map(wire_claim).collect::<Vec<_>>() }),
+            ),
+            Request::RecordReceipt {
+                branch,
+                node,
+                command,
+                exit_code,
+                workspace,
+                output,
+            } => Ok(
+                serde_json::json!({"receipt_id": self.store.record_receipt(&branch, &node, &command, exit_code, workspace.map(WorkspaceRef::new), &output).map_err(display_error)?}),
+            ),
+            Request::Receipts { branch, limit } => Ok(
+                serde_json::json!({"receipts": self.store.receipts(&branch, limit).map_err(display_error)?.iter().map(wire_receipt).collect::<Vec<_>>() }),
+            ),
+            Request::EnqueueInbox {
+                branch,
+                content,
+                supersedes,
+            } => Ok(
+                serde_json::json!({"inbox_id": self.store.enqueue_inbox(&branch, &content, supersedes).map_err(display_error)?}),
+            ),
+            Request::ConsumeInbox { branch } => Ok(
+                serde_json::json!({"messages": self.store.consume_inbox(&branch).map_err(display_error)?.iter().map(wire_inbox).collect::<Vec<_>>() }),
+            ),
+            Request::Capture {
+                workspace_dir,
+                base_tree_id,
+                protected,
+            } => {
+                let protected = protected.into_iter().map(PathBuf::from).collect::<Vec<_>>();
+                let path = PathBuf::from(workspace_dir);
+                Ok(
+                    serde_json::json!({"tree_id": self.store.capture(&path, base_tree_id.as_deref(), &protected).map_err(display_error)?}),
+                )
+            }
+            Request::WorkspaceFiles {
+                workspace_dir,
+                protected,
+            } => Ok(
+                serde_json::json!({"files": steward_kernel_sqlite::workspace_files(self.store.connection(), &workspace_dir, &protected).map_err(display_error)?}),
+            ),
+            Request::DatabaseFiles => Ok(
+                serde_json::json!({"files": steward_kernel_sqlite::database_files(self.store.connection()).map_err(display_error)?}),
+            ),
+            Request::ListFiles { tree_id } => Ok(
+                serde_json::json!({"files": list_files(self.store.connection(), &tree_id).map_err(display_error)?}),
+            ),
+            Request::Entries { tree_id } => Ok(
+                serde_json::json!({"entries": entries(self.store.connection(), &tree_id).map_err(display_error)?.iter().map(wire_entry).collect::<Vec<_>>() }),
+            ),
+            Request::ReadText { tree_id, path } => Ok(
+                serde_json::json!({"text": read_text(self.store.connection(), &tree_id, &path).map_err(display_error)?}),
+            ),
+            Request::ChangedFiles {
+                base_tree,
+                head_tree,
+            } => Ok(
+                serde_json::json!({"files": changed_files(self.store.connection(), base_tree.as_deref(), head_tree.as_deref()).map_err(display_error)?}),
+            ),
+            Request::FileDiff {
+                base_tree,
+                head_tree,
+                path,
+            } => Ok(
+                serde_json::json!({"diff": file_diff(self.store.connection(), base_tree.as_deref(), head_tree.as_deref(), &path).map_err(display_error)?}),
+            ),
+            Request::TreeDiff {
+                base_tree,
+                head_tree,
+            } => Ok(
+                serde_json::json!({"diff": tree_diff(self.store.connection(), base_tree.as_deref(), head_tree.as_deref()).map_err(display_error)?}),
+            ),
+            Request::Materialize {
+                tree_id,
+                target,
+                paths,
+            } => {
+                let path = PathBuf::from(target);
+                Ok(
+                    serde_json::json!({"paths": materialize(self.store.connection(), &tree_id, &path, &paths).map_err(display_error)?}),
+                )
+            }
+            Request::TreeStats => {
+                let stats = tree_stats(self.store.connection()).map_err(display_error)?;
+                Ok(
+                    serde_json::json!({"trees":stats.trees,"tree_json_bytes":stats.tree_json_bytes,"keyframes":stats.keyframes,"deltas":stats.deltas,"keyframe_bytes":stats.keyframe_bytes,"delta_bytes":stats.delta_bytes,"blobs":stats.blobs,"blob_bytes":stats.blob_bytes,"stored_bytes":stats.stored_bytes,"cached_paths":stats.cached_paths,"cached_workspaces":stats.cached_workspaces}),
+                )
+            }
+        }
+    }
+}
+
+impl From<WireEvent> for Event {
+    fn from(event: WireEvent) -> Self {
+        Self {
+            kind: EventKind::from_name(event.kind),
+            payload: event.payload,
+            version: event.version,
+            created_ms: event.created_ms,
+        }
+    }
+}
+fn default_version() -> u16 {
+    1
+}
+fn display_error<E: std::fmt::Display>(error: E) -> String {
+    error.to_string()
+}
+fn wire_event(event: &Event) -> serde_json::Value {
+    serde_json::json!({"kind":event.kind.as_str(),"payload":event.payload,"version":event.version,"created_ms":event.created_ms})
+}
+fn wire_node(node: &steward_kernel::Node) -> serde_json::Value {
+    serde_json::json!({"id":node.id,"parent":node.parent,"workspace":node.workspace.as_ref().map(|value| &value.id),"supersedes":node.supersedes,"created_ms":node.created_ms,"events":node.events.iter().map(wire_event).collect::<Vec<_>>()})
+}
+fn wire_branch(branch: &steward_kernel::Branch) -> serde_json::Value {
+    serde_json::json!({"id":branch.id,"head":branch.head,"workspace":branch.workspace.as_ref().map(|w| &w.id),"workspace_root":branch.workspace_root,"system_prompt":branch.system_prompt,"state":branch.state.as_str(),"created_ms":branch.created_ms})
+}
+fn wire_fold(fold: &steward_kernel::Fold) -> serde_json::Value {
+    serde_json::json!({"id":fold.id,"branch_id":fold.branch_id,"checkpoint_node_id":fold.checkpoint_node_id,"workspace":fold.workspace.as_ref().map(|value| &value.id),"receipt":fold.receipt,"created_ms":fold.created_ms})
+}
+fn wire_claim(claim: &steward_kernel::Claim) -> serde_json::Value {
+    serde_json::json!({"id":claim.id,"branch_id":claim.branch_id,"node_id":claim.node_id,"text":claim.text,"reported":claim.reported,"created_ms":claim.created_ms,"anchors":claim.anchors.iter().map(|anchor| serde_json::json!({"path":anchor.path,"sha256":anchor.sha256})).collect::<Vec<_>>()})
+}
+fn wire_receipt(receipt: &steward_kernel::Receipt) -> serde_json::Value {
+    serde_json::json!({"id":receipt.id,"branch_id":receipt.branch_id,"node_id":receipt.node_id,"command":receipt.command,"exit_code":receipt.exit_code,"workspace":receipt.workspace.as_ref().map(|value| &value.id),"output":receipt.output,"created_ms":receipt.created_ms})
+}
+fn wire_inbox(message: &steward_kernel::InboxMessage) -> serde_json::Value {
+    serde_json::json!({"id":message.id,"branch_id":message.branch_id,"content":message.content,"supersedes":message.supersedes,"consumed":message.consumed,"created_ms":message.created_ms})
+}
+fn wire_entry(entry: &TreeEntry) -> serde_json::Value {
+    serde_json::json!({"path":entry.path,"sha256":entry.sha256,"size":entry.size,"mode":entry.mode,"external":entry.external})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn bridge_handles_core_and_bad_requests() {
+        let path =
+            std::env::temp_dir().join(format!("steward-bridge-{}.db", steward_kernel::new_id("t")));
+        let mut bridge = Bridge::open(&path).unwrap();
+        assert!(bridge.handle_json(r#"{"op":"ping"}"#).ok);
+        let root = bridge.handle_json(r#"{"op":"create_root","workspace_ref":"tree-0"}"#);
+        assert!(root.ok);
+        let branch = root.result.unwrap()["branch"].as_str().unwrap().to_owned();
+        let append = serde_json::json!({"op":"append","branch":branch,"events":[{"kind":"user_message","payload":"hello","created_ms":1}]});
+        assert!(bridge.handle_json(&append.to_string()).ok);
+        let projection =
+            bridge.handle_json(&serde_json::json!({"op":"projection","branch":branch}).to_string());
+        assert_eq!(
+            projection.result.unwrap()["events"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(!bridge.handle_json("{bad").ok);
+        let _ = std::fs::remove_file(path);
+    }
+}

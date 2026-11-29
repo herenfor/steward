@@ -1,0 +1,7 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/steward-kernel",
+    "crates/steward-kernel-sqlite",
+    "crates/steward-kernel-bridge",
+]

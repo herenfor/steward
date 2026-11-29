@@ -1,0 +1,12 @@
+[package]
+name = "steward-kernel"
+version = "0.1.0"
+edition = "2024"
+description = "The small, deterministic semantic kernel for Steward"
+license = "MIT"
+
+[lib]
+name = "steward_kernel"
+path = "src/lib.rs"
+
+[dependencies]

@@ -1,0 +1,82 @@
+# Steward Rust 内核契约 · Phase 1.1
+
+Python 或 TS 宿主决定何时调用模型、运行工具、记录证据和折叠历史。Rust 同步执行状态转换，维护因果历史、认识论账本和 Bonsai 快照。对于相同的已存历史和树，投影、差异与重放顺序确定。节点和分支使用新生成的不透明字符串 ID，记录时间使用 Unix 毫秒；相同输入创建的快照树具有相同 ID。
+
+## 工程边界
+
+| Crate | 职责 | 直接依赖 |
+| --- | --- | --- |
+| `steward-kernel` | 状态机、`EventStore`、内存实现、共享投影、路径和 ignore 规则、SHA-256、行级 diff、ID | 标准库 |
+| `steward-kernel-sqlite` | 原子写入、SQLite 读视图、账本、文件采集与恢复、内容寻址存储 | kernel、rusqlite、flate2 |
+| `steward-kernel-bridge` | JSONL 编解码和 stdin/stdout 循环 | kernel、SQLite 适配器、serde、serde_json |
+
+新事件种类由宿主命名，例如 `review.observation`。内核保留未知 `kind`、`version` 和原始字符串 `payload`。新存储后端可实现 `EventStore` 并直接复用投影规则。SQLite 使用外键、5 秒忙等待、文件库 WAL 和 SQLite JSON 函数。运行 bridge 时使用独立的 Rust 状态库。现有 Python DAG 数据库迁移和宿主切换在本阶段之外。
+
+## 因果图与视图
+
+- 节点含 `id`、`parent`、有序 `events`、`workspace`、`supersedes` 和 `created_ms`。`workspace` 是可空的树引用，`supersedes` 是审计标记。分支含 `id`、`head`、head 节点的快照引用 `workspace`、物理目录 `workspace_root`、`system_prompt`、`state` 和 `created_ms`。
+- `create_root` 从物理目录创建时先采集快照并绑定目录；显式树引用和空工作区都支持无盘创建。`append` 要求非空事件批次，在同一事务中读取当前 head、继承或覆盖工作区、插入节点并推进 head。
+- `fork` 始终继承源节点的快照。`carry_history=true` 将源节点设为 parent，默认继承最近包含源节点的分支提示词，并顺序复制截至该节点的 fold。`false` 创建无 parent、无历史 fold 的新根，仅使用显式传入的提示词。有 `workspace_dir` 时，目标须为新目录或已有空目录；物化或数据库插入失败会清理本次新建的目标目录。
+- `branch_at` 返回最近创建且包含该节点的分支。`root_workspace` 沿 parent 链返回最早节点的树引用。分支状态初始为 `READY`。`READY` 可进入 `RUNNING`、`COMPLETE`、`FAILED`，`RUNNING` 可进入 `COMPLETE`、`FAILED`、`INCOMPLETE`，`INCOMPLETE` 可恢复为 `RUNNING`。重复设置当前状态幂等。
+- `raw_chain` 按 root 到 head、节点内按事件序号还原原始链。SQLite 通过一条递归 CTE 联结事件。历史和分支查找最多沿父子关系遍历 100000 层；读取完整历史未能在上限内到达根节点时返回错误。`record_fold` 仅接受当前链上的 checkpoint 和非空白回执；fold 按整数 ID 追加。`projection` 在无 fold 时直接展开原始事件，有 fold 时保留截至最新 checkpoint 的第一条 `user_message`，再按写入顺序输出全部 `fold_receipt`，最后展开 checkpoint 后的事件。`young_events` 返回同一尾段的 `(node_id,event)`，无 fold 时覆盖整条链。
+
+## 认识论账本
+
+`record_claim` 将 1–1000 个字符的非空白陈述绑定到当前 head，并记录每个规范化路径当时的 SHA-256。路径列表须非空，文件须存在于树中。`stale_claims` 在一个事务中比较当前树，返回有文件变更或删除的 claim 并将其标为已报告；后续轮询跳过已报告项。
+
+`record_receipt` 存储宿主提供的命令、退出码、工作区和输出。缺省树引用取自指定节点。命令保留前 4000 个 Unicode 标量值，输出保留末尾 8192 个。`receipts` 按 ID 升序返回收据。省略 `limit` 或传 `null` 时返回分支的全部收据，指定数量时取最近的相应条数。空白 inbox 消息会在覆盖或写入前被拒绝。`enqueue_inbox` 的 `supersedes=true` 消费该分支此前的待处理消息。`consume_inbox` 按 ID 升序一次性取出并标记已消费。
+
+## Bonsai 快照
+
+路径使用规范化的相对 POSIX 表示。绝对路径和 `..` 会报错；采集跳过符号链接，根路径及恢复路径中发现符号链接时拒绝操作。默认排除 `.git`、`node_modules`、`target`、`__pycache__`、`.vite-temp`，以及数据库本身、SQLite 侧车和调用方的 `protected` 路径。先读取 `.gitignore` 再读取 `.stewardignore`，最后一条匹配规则决定结果。支持 `#` 注释、转义的开头标记、`!` 重包含、目录规则、锚定路径与 `*`、`?`、`**`。字符类支持 `[abc]`、`[a-z]`、`[!a-z]` 和 `[^a-z]`，匹配范围限于单个路径分量。未闭合的 `[` 解释为字面字符。已跟踪路径通过普通 ignore 规则后仍参与采集。
+
+缓存按工作区与路径记录 `dev`、`ino`、`size`、`mode`、`mtime_ns`、`ctime_ns`、`sha256` 和 `captured_ns`。Unix 上六项元数据相同、`mtime_ns + 1s < captured_ns` 且 blob 可用或条目为 external 时才复用。采集比较打开文件前后的元数据并复扫文件列表；检测到变动会回滚本次捕获。文件不超过 2 MiB 时按内容散列保存，超过 4 KiB 的正文使用 zlib。超过 2 MiB 的文件流式计算摘要，只存条目及 `external=true`。
+
+树 ID 是完整条目数组的 SHA-256。条目按路径排序，字段按键排序，使用紧凑 UTF-8 JSON，普通条目省略 `external`。无变化复用原树；首棵树和深度达到 32 时存完整数组，中间存含 `base`、`depth`、`upserts`、`deletes` 的 JSON 对象。读取时从最近 keyframe 依次应用 delta。`changed_files` 返回排序后的增删改路径。文本差异保留三行上下文，改动间超过六行公共行时拆分 hunk。文件新增或删除用 `/dev/null` 表示缺失的一侧，零字节空文件增删也会生成 hunk。Myers 回溯的编辑距离上限为 1024，超过后使用有序公共行生成可应用的差异。二进制、external 及仅权限变动分别返回说明。`materialize` 支持全量与路径前缀选择，逐文件在同目录写临时文件、设置权限、`fsync` 并原子替换。遇到 external 条目时报错；直接调用 `materialize` 时，先前已恢复的文件可能保留。
+
+## JSONL 协议 v1
+
+生产与宿主接入直接运行 `target/release/steward-kernel-bridge <sqlite-path>`，将 `<sqlite-path>` 替换为状态库路径。发布时执行一次 `cargo build --release -p steward-kernel-bridge` 即可生成该单文件程序。SQLite 已编入二进制，Linux 产物使用系统基础运行库。进程从 stdin 读取 UTF-8 JSON，每行一个请求，立即向 stdout 输出一行结果。省略可选字段或传 `null` 表示无值；可省略的数组 `protected`、`paths` 在省略时取 `[]`。注意 `record_claim.paths` 必填。
+
+```jsonl
+{"op":"ping"}
+{"ok":true,"result":{"service":"steward-kernel","version":1}}
+```
+
+错误响应形如 `{"ok":false,"error":"…"}`。解析、字段校验或单个操作失败后可在同一进程继续发送请求。下表 `?` 表示可省略，结果列给出 `result` 的字段。
+
+| op | 请求字段 | 结果 |
+| --- | --- | --- |
+| `ping` | — | `service, version` |
+| `create_root` | `workspace_dir?` 或 `workspace_ref?`，`system_prompt?`；旧字段 `workspace` 若为已有目录则采集，否则作为树引用 | `branch` |
+| `append` | `branch, events[], workspace?, supersedes?` | `node` |
+| `fork` | `node, carry_history, workspace_dir?, system_prompt?` | `branch` |
+| `branch` | `branch` | 分支对象 |
+| `node` | `node` | 单个节点对象，结构同 `raw_chain.nodes[]` |
+| `branch_at` | `node` | 分支对象 |
+| `root_workspace` | `branch` | `workspace` |
+| `raw_chain` | `branch` | `nodes[]` |
+| `projection` | `branch` | `events[]` |
+| `young_events` | `branch` | `events[]`，每项含 `node_id, event` |
+| `set_state` | `branch, state` | `state` |
+| `record_fold` | `branch, checkpoint_node, workspace?, receipt` | `fold_id` |
+| `folds` | `branch` | `folds[]` |
+| `record_claim` | `branch, text, paths[]` | `claim_id` |
+| `stale_claims` | `branch` | `claims[]`，含 `anchors[{path,sha256}]` |
+| `record_receipt` | `branch, node, command, exit_code, workspace?, output` | `receipt_id` |
+| `receipts` | `branch, limit?` | `receipts[]` |
+| `enqueue_inbox` | `branch, content, supersedes`（布尔值） | `inbox_id` |
+| `consume_inbox` | `branch` | `messages[]` |
+| `capture` | `workspace_dir, base_tree_id?, protected[]?` | `tree_id` |
+| `workspace_files` | `workspace_dir, protected[]?` | `files[]`，与首次捕获同规则的物理目录扫描，按相对 POSIX 路径排序，不创建快照 |
+| `database_files` | — | `files[]`，当前连接的磁盘库和预留的 `-wal`、`-shm`、`-journal` 绝对路径，内存库返回空数组 |
+| `list_files` | `tree_id` | `files[]` |
+| `entries` | `tree_id` | `entries[]`，含 `path, sha256, size, mode, external` |
+| `read_text` | `tree_id, path` | `text`（UTF-8） |
+| `changed_files` | `base_tree?, head_tree?` | `files[]` |
+| `file_diff` | `base_tree?, head_tree?, path` | `diff` |
+| `tree_diff` | `base_tree?, head_tree?` | `diff` |
+| `materialize` | `tree_id, target, paths[]?` | `paths[]`，已写入的相对路径 |
+| `tree_stats` | — | `trees, tree_json_bytes, keyframes, deltas, keyframe_bytes, delta_bytes, blobs, blob_bytes, stored_bytes, cached_paths, cached_workspaces` |
+
+事件含 `kind`、字符串 `payload`、整数 `created_ms` 和可省略的 `version`（默认 `1`）。比较类操作中，缺省树表示空树。`workspace` 在分支、节点和账本对象中编码为树 ID 字符串或 `null`。通过 `raw_chain` 调用可取得节点 ID，通过 `branch` 调用可取得当前 head。

@@ -23,6 +23,7 @@ steward-spill-*
 cargo-home/
 cargo-target/
 cargo-tmp/
+target/
 benchmarks/results/*.tmp
 
 # 本机设置

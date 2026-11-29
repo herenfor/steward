@@ -1,0 +1,11 @@
+[package]
+name = "steward-kernel-sqlite"
+version = "0.1.0"
+edition = "2024"
+description = "SQLite storage adapter for the Steward semantic kernel"
+license = "MIT"
+
+[dependencies]
+steward-kernel = { path = "../steward-kernel" }
+rusqlite = { version = "0.32.1", features = ["bundled"] }
+flate2 = "1.1.9"
