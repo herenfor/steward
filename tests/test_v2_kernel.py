@@ -195,6 +195,32 @@ def test_bonsai_delta_and_fork_rollback(tmp_path):
         assert not any(message.get("content") == "changed" for message in projection)
 
 
+def test_rust_kernel_bridge_integration(tmp_path):
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    lines = [f"line {index:03}\n" for index in range(1, 101)]
+    (workspace / "a.txt").write_text("".join(lines), encoding="utf-8")
+
+    with Store(tmp_path / "s.db") as store:
+        assert store.db.ping()["service"] == "steward-kernel"
+        branch = store.create_root(workspace)
+        base_tree = store.tree_id(branch)
+        store.set_state(branch, "COMPLETE")
+        with pytest.raises(ValueError):
+            store.set_state(branch, "RUNNING")
+
+        lines[2] = "line 003 changed\n"
+        lines[94] = "line 095 changed\n"
+        (workspace / "a.txt").write_text("".join(lines), encoding="utf-8")
+        head_tree = snapshots.capture(store.db, workspace, base_tree_id=base_tree)
+        diff = snapshots.tree_diff(store.db, base_tree, head_tree)
+        assert sum(line.startswith("@@") for line in diff.splitlines()) == 2
+        assert "-line 003\n+line 003 changed\n" in diff
+        assert "-line 095\n+line 095 changed\n" in diff
+        for index in range(20, 81):
+            assert f"line {index:03}" not in diff
+
+
 # ---------------------------------------------------------------------------
 # 3. Anchored claim staleness and step-boundary inbox
 # ---------------------------------------------------------------------------
@@ -538,14 +564,14 @@ def test_run_branch_convergence_hint_without_extra_user_node(tmp_path):
         result = _run(run_branch(store, branch, _ReadLoopModel(), tools,
                                  BatchRunner(2), max_steps=10))
         assert result.state == "INCOMPLETE"
-        rows = list(store.db.execute("SELECT messages FROM nodes ORDER BY created_ms"))
-        tool_texts = [message["content"] for row in rows
-                      for message in json.loads(row[0]) if message["role"] == "tool"]
+        nodes = store.raw_chain(branch)
+        tool_texts = [message["content"] for node in nodes
+                      for message in node["messages"] if message["role"] == "tool"]
         assert any("[steward: step 6/10 with no workspace edits yet" in text
                    for text in tool_texts)
         assert any("[steward: 2 step(s) remaining" in text for text in tool_texts)
         assert not any("[steward: 4 step(s) remaining" in text for text in tool_texts)
-        user_count = sum(1 for row in rows for message in json.loads(row[0])
+        user_count = sum(1 for node in nodes for message in node["messages"]
                          if message["role"] == "user")
         assert user_count == 1
 
@@ -666,9 +692,9 @@ def test_read_only_branch_gets_final_countdown(tmp_path):
         result = _run(run_branch(store, branch, _ReadLoopModel(), tools,
                                  BatchRunner(2), max_steps=8))
         assert result.state == "INCOMPLETE"
-        rows = list(store.db.execute("SELECT messages FROM nodes ORDER BY created_ms"))
-        tool_texts = [message["content"] for row in rows
-                      for message in json.loads(row[0]) if message["role"] == "tool"]
+        nodes = store.raw_chain(branch)
+        tool_texts = [message["content"] for node in nodes
+                      for message in node["messages"] if message["role"] == "tool"]
         assert any("[steward: 2 step(s) remaining — finish inspection" in text
                    for text in tool_texts)
         assert any("[steward: 1 step(s) remaining — finish inspection" in text
@@ -846,9 +872,9 @@ def test_dirty_after_last_receipt_reminds_once(tmp_path):
         result = _run(run_branch(store, branch, model, tools, BatchRunner(2),
                                  max_steps=3))
         assert result.state == "COMPLETE"
-        rows = list(store.db.execute("SELECT messages FROM nodes ORDER BY created_ms"))
-        tool_texts = [message["content"] for row in rows
-                      for message in json.loads(row[0]) if message["role"] == "tool"]
+        nodes = store.raw_chain(branch)
+        tool_texts = [message["content"] for node in nodes
+                      for message in node["messages"] if message["role"] == "tool"]
         assert sum("dirty-after-last-receipt" in text for text in tool_texts) == 1
         assert any("run the relevant tests/checks" in text for text in tool_texts)
 

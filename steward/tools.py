@@ -657,7 +657,8 @@ class Tools:
             files = snapshots.list_files(self.db, self.tree_id)
         else:
             files = [relative for relative, _ in
-                     snapshots.workspace_files(self.workspace, protected=self.protected)]
+                     snapshots.workspace_files(self.workspace, protected=self.protected,
+                                               db=self.db)]
         prefix = None if base in (None, "", ".", "./") else snapshots.normalise_path(base)
         if prefix is not None:
             files = [relative for relative in files
@@ -729,7 +730,8 @@ class Tools:
             files = snapshots.list_files(self.db, self.tree_id)
         else:
             files = [relative for relative, _ in
-                     snapshots.workspace_files(self.workspace, protected=self.protected)]
+                     snapshots.workspace_files(self.workspace, protected=self.protected,
+                                               db=self.db)]
         prefix = None if base in (None, "", ".", "./") else snapshots.normalise_path(base)
         if prefix is not None:
             files = [relative for relative in files

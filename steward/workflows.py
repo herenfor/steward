@@ -212,6 +212,9 @@ async def blind_review(store: Store, candidate_head: str, task: str, model,
     state = result.state
     text = result.text
     if verdict == "NO_VERDICT":
+        if store.branch(branch_id).state == "INCOMPLETE":
+            store.set_state(branch_id, "RUNNING")
+            state = "RUNNING"
         store.append_user(
             branch_id,
             "Step budget reached. Without calling any tools, output "

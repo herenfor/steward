@@ -1,0 +1,168 @@
+"""Thread-safe JSONL client for the prebuilt Steward Rust kernel bridge.
+
+The client deliberately owns one child process per ``Store``.  Requests are
+single-line JSON written under a lock, so concurrent read-only tools cannot
+interleave half a request or half a response.  The Rust process is synchronous
+and deterministic; no model, network, or subprocess execution happens here.
+"""
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import threading
+from pathlib import Path
+from typing import Any
+
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+_BINARY_LOCK = threading.Lock()
+_BINARY_PATH: Path | None = None
+_FALLBACK_CARGO = Path("/home/herenfor/test/rust-toolchain/bin/cargo")
+
+
+def _build_binary() -> Path:
+    cargo = shutil.which("cargo")
+    cargo_path = Path(cargo) if cargo else _FALLBACK_CARGO
+    if not cargo_path.is_file():
+        raise FileNotFoundError(
+            "steward-kernel-bridge is missing and cargo was not found; "
+            "set STEWARD_KERNEL_BIN or install the Rust toolchain"
+        )
+    result = subprocess.run(
+        [str(cargo_path), "build", "--release", "-p", "steward-kernel-bridge"],
+        cwd=_REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    binary = _REPO_ROOT / "target" / "release" / "steward-kernel-bridge"
+    if result.returncode != 0 or not binary.is_file():
+        detail = (result.stderr or result.stdout or "").strip()[-2000:]
+        raise RuntimeError(f"failed to build steward-kernel-bridge: {detail}")
+    return binary
+
+
+def resolve_binary() -> Path:
+    """Resolve the prebuilt bridge, building it once only as a last resort."""
+    global _BINARY_PATH
+    with _BINARY_LOCK:
+        if _BINARY_PATH is not None and _BINARY_PATH.is_file():
+            return _BINARY_PATH
+        configured = os.environ.get("STEWARD_KERNEL_BIN")
+        if configured:
+            binary = Path(configured).expanduser()
+            if not binary.is_file():
+                raise FileNotFoundError(f"STEWARD_KERNEL_BIN does not exist: {binary}")
+            _BINARY_PATH = binary
+            return binary
+        for candidate in (
+            _REPO_ROOT / "bin" / "steward-kernel-bridge",
+            _REPO_ROOT / "target" / "release" / "steward-kernel-bridge",
+            _REPO_ROOT / "target" / "debug" / "steward-kernel-bridge",
+        ):
+            if candidate.is_file():
+                _BINARY_PATH = candidate
+                return candidate
+        _BINARY_PATH = _build_binary()
+        return _BINARY_PATH
+
+
+def _mapped_error(message: str) -> Exception:
+    if "path not in snapshot:" in message:
+        return FileNotFoundError(message)
+    if any(marker in message for marker in (
+        "unknown node:",
+        "unknown branch:",
+        "unknown artifact tree:",
+        "artifact blob is not stored:",
+    )):
+        return KeyError(message)
+    return ValueError(message)
+
+
+class KernelBridge:
+    """One long-lived ``steward-kernel-bridge`` child process."""
+
+    def __init__(self, db_path: str | Path) -> None:
+        self.db_path = str(db_path)
+        self._lock = threading.Lock()
+        self._closed = False
+        self._process = subprocess.Popen(
+            [str(resolve_binary()), self.db_path],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            bufsize=1,
+        )
+
+    def __enter__(self) -> "KernelBridge":
+        return self
+
+    def __exit__(self, exc_type, exc, traceback) -> None:
+        self.close()
+
+    def close(self) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            process = self._process
+            try:
+                if process.stdin is not None:
+                    process.stdin.close()
+            except OSError:
+                pass
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                process.terminate()
+                try:
+                    process.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait(timeout=2)
+            for stream in (process.stdout, process.stderr):
+                try:
+                    if stream is not None:
+                        stream.close()
+                except OSError:
+                    pass
+
+    def request(self, op: str, **payload: Any) -> Any:
+        """Send one request and return its ``result`` object."""
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("kernel bridge is closed")
+            request = {"op": op, **payload}
+            line = json.dumps(request, ensure_ascii=False, separators=(",", ":")) + "\n"
+            try:
+                assert self._process.stdin is not None
+                self._process.stdin.write(line)
+                self._process.stdin.flush()
+                assert self._process.stdout is not None
+                response_line = self._process.stdout.readline()
+            except (BrokenPipeError, OSError) as exc:
+                raise RuntimeError(f"kernel bridge request failed: {exc}") from exc
+            if not response_line:
+                stderr = ""
+                if self._process.stderr is not None:
+                    stderr = self._process.stderr.read().strip()
+                raise RuntimeError(
+                    f"kernel bridge exited while handling {op!r}"
+                    + (f": {stderr[-2000:]}" if stderr else "")
+                )
+            try:
+                response = json.loads(response_line)
+            except json.JSONDecodeError as exc:
+                raise RuntimeError(
+                    f"kernel bridge returned invalid JSON for {op!r}: {response_line[:500]!r}"
+                ) from exc
+            if response.get("ok") is not True:
+                raise _mapped_error(str(response.get("error", "kernel bridge error")))
+            return response.get("result")
+
+    def ping(self) -> dict:
+        return self.request("ping")
