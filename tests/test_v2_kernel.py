@@ -1514,3 +1514,5 @@ def test_dirty_after_last_receipt_reminds_once(tmp_path):
 def test_system_prompt_allows_parallel_investigation():
     assert "parallel `read`/`glob`/`grep`" in DEFAULT_SYSTEM_PROMPT
     assert "Any file modification must go through `edit` or `write`" in DEFAULT_SYSTEM_PROMPT
+    assert "session spill file" in DEFAULT_SYSTEM_PROMPT
+    assert "Match your depth to the user's request" in DEFAULT_SYSTEM_PROMPT
