@@ -236,7 +236,7 @@ async def _execute_turn(store: Store, branch_id: str, prompt: str, resolved: dic
         store, branch_id, prompt, client, BatchRunner(4),
         baseline_tree=baseline_tree,
         review=bool(getattr(args, "review", False)),
-        max_steps=int(getattr(args, "max_steps", 60)),
+        max_steps=int(getattr(args, "max_steps", 120)),
         env=None,
         spill_dir=config.state_dir() / "spill",
         on_event=sink if getattr(args, "output", "text") != "json" else None,
@@ -772,7 +772,7 @@ def _add_run_args(parser: argparse.ArgumentParser, *, top_level: bool) -> None:
     parser.add_argument("--profile", default=None, help="Config profile name.")
     parser.add_argument("--effort", default=None,
                         help="Reasoning effort (none/minimal/low/medium/high/xhigh/max).")
-    parser.add_argument("--max-steps", type=int, default=60, dest="max_steps")
+    parser.add_argument("--max-steps", type=int, default=120, dest="max_steps")
     parser.add_argument("--no-guide", action="store_true", dest="no_guide")
     parser.add_argument("--output", choices=("text", "json", "jsonl"), default="text")
 

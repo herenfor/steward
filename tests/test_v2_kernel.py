@@ -8,6 +8,7 @@ diskless blind review plus fork repair, and SSE parsing/telemetry.
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import re
 import shutil
@@ -37,6 +38,7 @@ from steward.workflows import (
     REVIEW_SYSTEM_PROMPT,
     blind_review,
     run_probe,
+    run_turn_inplace,
     solve_with_review,
     speculative_race,
 )
@@ -697,6 +699,20 @@ class _ReadLoopModel:
             ToolCall(f"r{count}", "read", {"file_path": "a.txt"})])
 
 
+class _OffsetReadModel:
+    """Reads a different slice each step so no stall detector fires."""
+
+    def __init__(self) -> None:
+        self.steps: dict[str, int] = {}
+
+    async def complete(self, messages, tools=None, *, branch_id=None):
+        count = self.steps.get(branch_id, 0) + 1
+        self.steps[branch_id] = count
+        return ModelReply(tool_calls=[ToolCall(
+            f"r{count}", "read",
+            {"file_path": "a.txt", "offset": count, "limit": 1})])
+
+
 def test_empty_streamed_reply_is_retried_without_duplicate_side_effects():
     class Flaky(OpenAIStreamClient):
         def __init__(self) -> None:
@@ -716,24 +732,26 @@ def test_empty_streamed_reply_is_retried_without_duplicate_side_effects():
     assert reply.text == "recovered"
 
 
-def test_run_branch_convergence_hint_without_extra_user_node(tmp_path):
+def test_budget_hint_only_on_penultimate_tool_step(tmp_path):
     workspace = tmp_path / "ws"
     workspace.mkdir()
-    (workspace / "a.txt").write_text("hello\n")
+    (workspace / "a.txt").write_text(
+        "".join(f"line-{index}\n" for index in range(1, 21)), encoding="utf-8")
     with Store(tmp_path / "s.db") as store:
         branch = store.create_root(workspace)
         store.append_user(branch, "task")
         tools = Tools(db=store.db, workspace=workspace, spill_dir=tmp_path / "spill")
-        result = _run(run_branch(store, branch, _ReadLoopModel(), tools,
+        result = _run(run_branch(store, branch, _OffsetReadModel(), tools,
                                  BatchRunner(2), max_steps=10))
         assert result.state == "INCOMPLETE"
+        assert result.steps == 10
         nodes = store.raw_chain(branch)
         tool_texts = [message["content"] for node in nodes
                       for message in node["messages"] if message["role"] == "tool"]
-        assert any("[steward: step 6/10 with no workspace edits yet" in text
-                   for text in tool_texts)
-        assert any("[steward: 2 step(s) remaining" in text for text in tool_texts)
-        assert not any("[steward: 4 step(s) remaining" in text for text in tool_texts)
+        hint = "[steward: 1 tool step remaining in current lease"
+        assert sum(hint in text for text in tool_texts) == 1
+        assert not any("no workspace edits yet" in text for text in tool_texts)
+        assert not any("step(s) remaining" in text for text in tool_texts)
         user_count = sum(1 for node in nodes for message in node["messages"]
                          if message["role"] == "user")
         assert user_count == 1
@@ -761,10 +779,10 @@ def test_incomplete_branch_resumes_after_step_budget(tmp_path):
 # 8. .gitignore filtering, tracked-baseline protection and review convergence
 # ---------------------------------------------------------------------------
 
-def test_budget_exhausted_verified_branch_finalizes_without_user_node(tmp_path):
+def test_read_only_budget_closing_turn_completes_without_user_node(tmp_path):
     workspace = tmp_path / "ws"
     workspace.mkdir()
-    (workspace / "a.txt").write_text("one\n", encoding="utf-8")
+    (workspace / "a.txt").write_text("hello\n", encoding="utf-8")
 
     class Model:
         def __init__(self) -> None:
@@ -776,16 +794,16 @@ def test_budget_exhausted_verified_branch_finalizes_without_user_node(tmp_path):
             self.calls += 1
             self.last_tools = tools
             self.last_messages = messages
-            if self.calls == 1:
-                return ModelReply(tool_calls=[ToolCall("e1", "edit", {
-                    "file_path": "a.txt", "old_string": "one", "new_string": "two"})])
-            if self.calls == 2:
-                return ModelReply(tool_calls=[ToolCall("b1", "bash", {"command": "true"})])
-            return ModelReply(text="verified and complete")
+            if tools is not None:
+                return ModelReply(tool_calls=[ToolCall(
+                    f"r{self.calls}", "read", {"file_path": "a.txt"})])
+            return ModelReply(
+                text="Investigation report: a.txt contains hello.\n\n"
+                     "STEWARD_STATUS: COMPLETE")
 
     with Store(tmp_path / "s.db") as store:
         branch = store.create_root(workspace)
-        store.append_user(branch, "edit and verify")
+        store.append_user(branch, "inspect a.txt")
         tools = Tools(db=store.db, workspace=workspace, spill_dir=tmp_path / "spill")
         events: list[dict] = []
         model = Model()
@@ -794,25 +812,80 @@ def test_budget_exhausted_verified_branch_finalizes_without_user_node(tmp_path):
 
         assert result.state == "COMPLETE"
         assert result.steps == 2
-        assert result.text == "verified and complete"
+        assert result.text == "Investigation report: a.txt contains hello."
         assert model.calls == 3
         assert model.last_tools is None
         assert model.last_messages[-1]["role"] == "user"
-        assert "step budget is exhausted" in model.last_messages[-1]["content"]
-        assert (workspace / "a.txt").read_text() == "two\n"
+        assert "closing turn" in model.last_messages[-1]["content"]
+        assert "step_limit_reached" in model.last_messages[-1]["content"]
 
-        users = [message for node in store.raw_chain(branch)
-                 for message in node["messages"] if message["role"] == "user"]
+        nodes = store.raw_chain(branch)
+        users = [message for node in nodes for message in node["messages"]
+                 if message["role"] == "user"]
         assert len(users) == 1
-        finalized = [event for event in events
-                     if event.get("type") == "step.committed" and event.get("finalized")]
-        assert len(finalized) == 1
         last = store.projection(branch)[-1]
         assert last["role"] == "assistant"
-        assert last["content"] == "verified and complete"
+        assert last["content"] == "Investigation report: a.txt contains hello."
+        finalized = [event for event in events
+                     if event.get("type") == "step.committed"
+                     and event.get("finalized")]
+        assert len(finalized) == 1
+        assert finalized[0]["stop_reason"] == "step_limit_reached"
+        assert finalized[0]["state"] == "COMPLETE"
 
 
-def test_budget_exhausted_after_unverified_edit_stays_incomplete(tmp_path):
+def test_incomplete_budget_closing_turn_preserves_handoff(tmp_path):
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    (workspace / "a.txt").write_text("hello\n", encoding="utf-8")
+
+    class Model:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def complete(self, messages, tools=None, *, branch_id=None):
+            self.calls += 1
+            if tools is not None:
+                return ModelReply(tool_calls=[ToolCall(
+                    f"r{self.calls}", "read",
+                    {"file_path": "a.txt", "offset": self.calls, "limit": 1})])
+            return ModelReply(
+                text="Done: inspected part of a.txt.\n"
+                     "Remaining: finish the report and summarize.\n"
+                     "STEWARD_STATUS: INCOMPLETE")
+
+    with Store(tmp_path / "s.db") as store:
+        branch = store.create_root(workspace)
+        store.append_user(branch, "inspect a.txt")
+        tools = Tools(db=store.db, workspace=workspace, spill_dir=tmp_path / "spill")
+        events: list[dict] = []
+        model = Model()
+        result = _run(run_branch(store, branch, model, tools, BatchRunner(2),
+                                 max_steps=2, on_event=events.append))
+
+        assert result.state == "INCOMPLETE"
+        assert result.steps == 2
+        assert result.text.startswith("Done: inspected part of a.txt.")
+        assert "STEWARD_STATUS" not in result.text
+        assert model.calls == 3
+        nodes = store.raw_chain(branch)
+        last = nodes[-1]["messages"][-1]
+        assert last["role"] == "assistant"
+        assert last["content"] == (
+            "Done: inspected part of a.txt.\n"
+            "Remaining: finish the report and summarize.")
+        users = [message for node in nodes for message in node["messages"]
+                 if message["role"] == "user"]
+        assert len(users) == 1
+        finalized = [event for event in events
+                     if event.get("type") == "step.committed"
+                     and event.get("finalized")]
+        assert len(finalized) == 1
+        assert finalized[0]["state"] == "INCOMPLETE"
+        assert finalized[0]["declared_status"] == "INCOMPLETE"
+
+
+def test_kernel_vetoes_unverified_edits_even_if_model_claims_complete(tmp_path):
     workspace = tmp_path / "ws"
     workspace.mkdir()
     (workspace / "a.txt").write_text("one\n", encoding="utf-8")
@@ -825,11 +898,17 @@ def test_budget_exhausted_after_unverified_edit_stays_incomplete(tmp_path):
             self.calls += 1
             if self.calls == 1:
                 return ModelReply(tool_calls=[ToolCall("e1", "edit", {
-                    "file_path": "a.txt", "old_string": "one", "new_string": "two"})])
+                    "file_path": "a.txt", "old_string": "one",
+                    "new_string": "two"})])
             if self.calls == 2:
-                return ModelReply(tool_calls=[ToolCall("b1", "bash", {"command": "true"})])
-            return ModelReply(tool_calls=[ToolCall("e2", "edit", {
-                "file_path": "a.txt", "old_string": "two", "new_string": "three"})])
+                return ModelReply(tool_calls=[ToolCall(
+                    "b1", "bash", {"command": "true"})])
+            if self.calls == 3:
+                return ModelReply(tool_calls=[ToolCall("e2", "edit", {
+                    "file_path": "a.txt", "old_string": "two",
+                    "new_string": "three"})])
+            return ModelReply(
+                text="All done and verified.\nSTEWARD_STATUS: COMPLETE")
 
     with Store(tmp_path / "s.db") as store:
         branch = store.create_root(workspace)
@@ -842,10 +921,284 @@ def test_budget_exhausted_after_unverified_edit_stays_incomplete(tmp_path):
 
         assert result.state == "INCOMPLETE"
         assert result.steps == 3
-        assert model.calls == 3
+        assert result.text == "All done and verified."
+        assert model.calls == 4
         assert (workspace / "a.txt").read_text() == "three\n"
+        receipts = store.receipts(branch)
+        assert receipts[-1]["exit_code"] == 0
+        assert receipts[-1]["tree_id"] != result.tree_id
+        last = store.projection(branch)[-1]
+        assert last["role"] == "assistant"
+        assert last["content"] == "All done and verified."
+        finalized = [event for event in events
+                     if event.get("type") == "step.committed"
+                     and event.get("finalized")]
+        assert len(finalized) == 1
+        assert finalized[0]["state"] == "INCOMPLETE"
+        assert finalized[0]["declared_status"] == "COMPLETE"
+
+
+def test_verified_write_budget_closing_turn_completes(tmp_path):
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    (workspace / "a.txt").write_text("one\n", encoding="utf-8")
+
+    class Model:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def complete(self, messages, tools=None, *, branch_id=None):
+            self.calls += 1
+            if self.calls == 1:
+                return ModelReply(tool_calls=[ToolCall("e1", "edit", {
+                    "file_path": "a.txt", "old_string": "one",
+                    "new_string": "two"})])
+            if self.calls == 2:
+                return ModelReply(tool_calls=[ToolCall(
+                    "b1", "bash", {"command": "true"})])
+            return ModelReply(
+                text="Changed a.txt from one to two and verified it.\n"
+                     "STEWARD_STATUS: COMPLETE")
+
+    with Store(tmp_path / "s.db") as store:
+        branch = store.create_root(workspace)
+        store.append_user(branch, "edit and verify")
+        tools = Tools(db=store.db, workspace=workspace, spill_dir=tmp_path / "spill")
+        events: list[dict] = []
+        model = Model()
+        result = _run(run_branch(store, branch, model, tools, BatchRunner(2),
+                                 max_steps=2, on_event=events.append))
+
+        assert result.state == "COMPLETE"
+        assert result.steps == 2
+        assert result.text == (
+            "Changed a.txt from one to two and verified it.")
+        assert model.calls == 3
+        assert (workspace / "a.txt").read_text() == "two\n"
+        finalized = [event for event in events
+                     if event.get("type") == "step.committed"
+                     and event.get("finalized")]
+        assert len(finalized) == 1
+        assert finalized[0]["state"] == "COMPLETE"
+        assert finalized[0]["declared_status"] == "COMPLETE"
+
+
+def test_progress_damper_stops_repeated_identical_reads_early(tmp_path):
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    (workspace / "a.txt").write_text("hello\n", encoding="utf-8")
+
+    class Model:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def complete(self, messages, tools=None, *, branch_id=None):
+            self.calls += 1
+            if tools is not None:
+                return ModelReply(tool_calls=[ToolCall(
+                    "same", "read", {"file_path": "a.txt"})])
+            return ModelReply(
+                text="Stopped after repeated identical reads.\n"
+                     "STEWARD_STATUS: INCOMPLETE")
+
+    with Store(tmp_path / "s.db") as store:
+        branch = store.create_root(workspace)
+        store.append_user(branch, "inspect a.txt")
+        tools = Tools(db=store.db, workspace=workspace, spill_dir=tmp_path / "spill")
+        events: list[dict] = []
+        model = Model()
+        result = _run(run_branch(store, branch, model, tools, BatchRunner(2),
+                                 max_steps=120, on_event=events.append))
+
+        assert result.state == "INCOMPLETE"
+        assert result.steps == 4
+        assert result.steps < 120
+        assert model.calls == 5
+        assert result.tool_counts == {"read": 4}
+        nodes = store.raw_chain(branch)
+        tool_texts = [message["content"] for node in nodes
+                      for message in node["messages"] if message["role"] == "tool"]
+        assert sum("stall-detected" in text for text in tool_texts) == 1
+        assert not any("1 tool step remaining" in text for text in tool_texts)
+        assert result.text.startswith("Stopped after repeated identical reads.")
+        assert "STEWARD_STATUS" not in result.text
+        finalized = [event for event in events
+                     if event.get("type") == "step.committed"
+                     and event.get("finalized")]
+        assert len(finalized) == 1
+        assert finalized[0]["stop_reason"] == "stall_detected"
+        assert finalized[0]["state"] == "INCOMPLETE"
+
+
+def test_progress_damper_stops_snapshot_oscillation(tmp_path):
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    (workspace / "a.txt").write_text("base\n", encoding="utf-8")
+
+    class Model:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def complete(self, messages, tools=None, *, branch_id=None):
+            self.calls += 1
+            if tools is None:
+                return ModelReply(
+                    text="Stopped after oscillating snapshots.\n"
+                         "STEWARD_STATUS: INCOMPLETE")
+            content = "one\n" if self.calls % 2 else "two\n"
+            return ModelReply(tool_calls=[ToolCall(
+                f"w{self.calls}", "write",
+                {"file_path": "a.txt", "content": content})])
+
+    with Store(tmp_path / "s.db") as store:
+        branch = store.create_root(workspace)
+        store.append_user(branch, "write a.txt")
+        tools = Tools(db=store.db, workspace=workspace, spill_dir=tmp_path / "spill")
+        model = Model()
+        result = _run(run_branch(store, branch, model, tools, BatchRunner(2),
+                                 max_steps=120))
+
+        assert result.state == "INCOMPLETE"
+        assert result.steps == 6
+        assert model.calls == 7
+        nodes = store.raw_chain(branch)
+        tool_texts = [message["content"] for node in nodes
+                      for message in node["messages"] if message["role"] == "tool"]
+        assert sum("stall-detected" in text for text in tool_texts) == 1
+        assert result.text.startswith("Stopped after oscillating snapshots.")
+
+
+def test_single_revert_and_markdown_closing_status_behave_cleanly(tmp_path):
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    (workspace / "a.txt").write_text("base\n", encoding="utf-8")
+
+    # 1. A normal probe edit -> revert -> real fix must never trigger stall-detected.
+    script = ScriptedModel([
+        ModelReply(tool_calls=[ToolCall("w1", "write", {
+            "file_path": "a.txt", "content": "probe\n"})]),
+        ModelReply(tool_calls=[ToolCall("w2", "write", {
+            "file_path": "a.txt", "content": "base\n"})]),
+        ModelReply(tool_calls=[ToolCall("w3", "write", {
+            "file_path": "a.txt", "content": "fixed\n"})]),
+        ModelReply(tool_calls=[ToolCall("b1", "bash", {"command": "true"})]),
+        ModelReply(text="done"),
+    ])
+    with Store(tmp_path / "s1.db") as store:
+        branch = store.create_root(workspace)
+        store.append_user(branch, "fix a.txt")
+        tools = Tools(db=store.db, workspace=workspace, spill_dir=tmp_path / "sp1")
+        result = _run(run_branch(store, branch, script, tools, BatchRunner(2)))
+        assert result.state == "COMPLETE"
+        tool_texts = [m["content"] for node in store.raw_chain(branch)
+                      for m in node["messages"] if m["role"] == "tool"]
+        assert not any("stall-detected" in text for text in tool_texts)
+
+    # 2. Pre-edit bash receipt on root_tree must not approve a failed edit;
+    #    markdown-wrapped STEWARD_STATUS is parsed and stripped cleanly.
+    class FailedEditAfterBash:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def complete(self, messages, tools=None, *, branch_id=None):
+            self.calls += 1
+            if self.calls == 1:
+                return ModelReply(tool_calls=[ToolCall(
+                    "b1", "bash", {"command": "true"})])
+            if self.calls == 2:
+                return ModelReply(tool_calls=[ToolCall("e1", "edit", {
+                    "file_path": "a.txt", "old_string": "does-not-exist",
+                    "new_string": "x"})])
+            return ModelReply(
+                text="Claimed done.\n\n`STEWARD_STATUS: COMPLETE`",
+                reasoning="closing thought")
+
+    (workspace / "a.txt").write_text("base\n", encoding="utf-8")
+    with Store(tmp_path / "s2.db") as store:
+        branch = store.create_root(workspace)
+        store.append_user(branch, "edit a.txt")
+        tools = Tools(db=store.db, workspace=workspace, spill_dir=tmp_path / "sp2")
+        events: list[dict] = []
+        result = _run(run_branch(store, branch, FailedEditAfterBash(), tools,
+                                 BatchRunner(2), max_steps=2, on_event=events.append))
+        assert result.state == "INCOMPLETE"
+        assert result.text == "Claimed done."
+        finalized = [e for e in events if e.get("finalized")]
+        assert finalized[0]["declared_status"] == "COMPLETE"
+        assert finalized[0]["state"] == "INCOMPLETE"
+        last_msg = store.raw_chain(branch)[-1]["messages"][-1]
+        assert last_msg["reasoning_content"] == "closing thought"
+
+
+def test_progress_damper_stops_repeated_tool_errors(tmp_path):
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    (workspace / "a.txt").write_text("hello\n", encoding="utf-8")
+
+    class Model:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def complete(self, messages, tools=None, *, branch_id=None):
+            self.calls += 1
+            if tools is None:
+                return ModelReply(
+                    text="Stopped after repeated tool errors.\n"
+                         "STEWARD_STATUS: INCOMPLETE")
+            return ModelReply(tool_calls=[ToolCall(
+                f"r{self.calls}", "read",
+                {"file_path": f"missing-{self.calls}.txt"})])
+
+    with Store(tmp_path / "s.db") as store:
+        branch = store.create_root(workspace)
+        store.append_user(branch, "inspect missing files")
+        tools = Tools(db=store.db, workspace=workspace, spill_dir=tmp_path / "spill")
+        model = Model()
+        result = _run(run_branch(store, branch, model, tools, BatchRunner(2),
+                                 max_steps=120))
+
+        assert result.state == "INCOMPLETE"
+        assert result.steps == 5
+        assert model.calls == 6
+        nodes = store.raw_chain(branch)
+        tool_texts = [message["content"] for node in nodes
+                      for message in node["messages"] if message["role"] == "tool"]
+        assert sum("stall-detected" in text for text in tool_texts) == 1
+        assert result.text.startswith("Stopped after repeated tool errors.")
+
+
+def test_empty_closing_reply_is_incomplete_without_empty_node(tmp_path):
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    (workspace / "a.txt").write_text("hello\n", encoding="utf-8")
+    with Store(tmp_path / "s.db") as store:
+        branch = store.create_root(workspace)
+        store.append_user(branch, "inspect")
+        tools = Tools(db=store.db, workspace=workspace, spill_dir=tmp_path / "spill")
+        model = _ReadLoopModel()
+        events: list[dict] = []
+        before = len(store.raw_chain(branch))
+        result = _run(run_branch(store, branch, model, tools, BatchRunner(2),
+                                 max_steps=1, on_event=events.append))
+
+        assert result.state == "INCOMPLETE"
+        assert result.steps == 1
+        assert result.text == ""
+        assert model.steps[branch] == 2
+        nodes = store.raw_chain(branch)
+        assert len(nodes) == before + 1
+        assert [message["role"] for message in nodes[-1]["messages"]] == [
+            "assistant", "tool"]
         assert not [event for event in events
-                    if event.get("type") == "step.committed" and event.get("finalized")]
+                    if event.get("type") == "step.committed"
+                    and event.get("finalized")]
+
+
+def test_default_step_budgets_are_120():
+    assert inspect.signature(run_branch).parameters["max_steps"].default == 120
+    assert inspect.signature(run_turn_inplace).parameters["max_steps"].default == 120
+    assert inspect.signature(solve_with_review).parameters[
+        "author_max_steps"].default == 120
 
 
 def test_gitignore_filtering_and_tracked_baseline(tmp_path):
@@ -911,7 +1264,9 @@ def test_blind_review_file_cap_and_forced_verdict(tmp_path):
             if tools is not None:
                 return ModelReply(tool_calls=[
                     ToolCall(f"r{len(self.calls)}", "read", {"file_path": "small.txt"})])
-            return ModelReply(text="VERDICT: APPROVED\nThe change is acceptable.")
+            return ModelReply(
+                text="VERDICT: APPROVED\nThe change is acceptable.\n"
+                     "STEWARD_STATUS: COMPLETE")
 
     workspace = tmp_path / "ws"
     workspace.mkdir()
@@ -945,29 +1300,31 @@ def test_blind_review_file_cap_and_forced_verdict(tmp_path):
         assert "Changed files (2): big.txt, small.txt" in user_text
         assert "... [file diff truncated; use read on big.txt if needed]" in user_text
         assert "+small change" in user_text
-        assert "Step budget reached." in user_text
+        assert "Step budget reached." not in user_text
 
 
-def test_read_only_branch_gets_final_countdown(tmp_path):
+def test_read_only_budget_hint_is_neutral(tmp_path):
     workspace = tmp_path / "ws"
     workspace.mkdir()
-    (workspace / "a.txt").write_text("hello\n", encoding="utf-8")
+    (workspace / "a.txt").write_text(
+        "".join(f"line-{index}\n" for index in range(1, 11)), encoding="utf-8")
     with Store(tmp_path / "s.db") as store:
         branch = store.create_root(workspace)
         store.append_user(branch, "inspect")
         tools = Tools(db=store.db, workspace=None, tree_id=store.tree_id(branch),
                       spill_dir=tmp_path / "spill")
-        result = _run(run_branch(store, branch, _ReadLoopModel(), tools,
-                                 BatchRunner(2), max_steps=8))
+        result = _run(run_branch(store, branch, _OffsetReadModel(), tools,
+                                 BatchRunner(2), max_steps=4))
         assert result.state == "INCOMPLETE"
+        assert result.steps == 4
         nodes = store.raw_chain(branch)
         tool_texts = [message["content"] for node in nodes
                       for message in node["messages"] if message["role"] == "tool"]
-        assert any("[steward: 2 step(s) remaining — finish inspection" in text
-                   for text in tool_texts)
-        assert any("[steward: 1 step(s) remaining — finish inspection" in text
-                   for text in tool_texts)
+        hint = "[steward: 1 tool step remaining in current lease"
+        assert sum(hint in text for text in tool_texts) == 1
+        assert not any("finish inspection" in text for text in tool_texts)
         assert not any("complete verification" in text for text in tool_texts)
+        assert not any("stall-detected" in text for text in tool_texts)
 
 
 # ---------------------------------------------------------------------------

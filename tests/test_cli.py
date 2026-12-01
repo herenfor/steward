@@ -359,3 +359,8 @@ def test_config_check_uses_local_models_endpoint(isolated_home, capsys):
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_cli_default_max_steps_is_120():
+    assert cli._parser().parse_args([]).max_steps == 120
+    assert cli._parser().parse_args(["run", "hello"]).max_steps == 120

@@ -265,7 +265,7 @@ def _repair_workspace(author_workspace: Path | None) -> Path:
 
 async def solve_with_review(store: Store, base_node: str, task: str, model,
                             runner: BatchRunner, *, workspace: str | Path,
-                            author_max_steps: int = 60, review_max_steps: int = 8,
+                            author_max_steps: int = 120, review_max_steps: int = 8,
                             repair_max_steps: int = 25, probe_goal: str | None = None,
                             author_effort: str | None = None,
                             review_effort: str | None = None,
@@ -403,7 +403,7 @@ async def run_turn_inplace(
     *,
     baseline_tree: str | None = None,
     review: bool = False,
-    max_steps: int = 60,
+    max_steps: int = 120,
     review_max_steps: int = 8,
     repair_max_steps: int = 25,
     env: dict[str, str] | None = None,
@@ -505,7 +505,7 @@ async def run_turn_inplace(
 
 async def speculative_race(store: Store, base_node: str, task: str, model,
                            runner: BatchRunner, *, workspaces: list[str | Path],
-                           strategies: list[str] | None = None, max_steps: int = 60,
+                           strategies: list[str] | None = None, max_steps: int = 120,
                            env: dict[str, str] | None = None,
                            spill_dir: str | Path | None = None,
                            cleanup_losers: bool = False) -> RaceResult:

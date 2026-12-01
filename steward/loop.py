@@ -33,12 +33,78 @@ FOLD_HIGH_WATER_BYTES = 280_000
 FOLD_MIN_RECLAIM_BYTES = 32_000
 HALT_STATES = frozenset({"COMPLETE", "FAILED"})
 _EXIT_CODE = re.compile(r"\[exit code: (-?\d+)\]\s*$")
+_STATUS_LINE = re.compile(
+    r"^[ \t`*_]*STEWARD_STATUS:[ \t`*_]*(COMPLETE|INCOMPLETE)[ \t`*_.]*$")
 _DIRTY_REMINDED: set[str] = set()
-_FINALIZE_PROMPT = (
-    "[steward: the step budget is exhausted after a verified workspace change. "
-    "Do not call tools. Return a concise final summary of what changed and what "
-    "was verified. If anything remains unfinished, state it explicitly.]"
+_ONE_STEP_HINT = (
+    "[steward: 1 tool step remaining in current lease — run any final check if "
+    "needed; a tool-free closing summary turn will follow automatically if the "
+    "tool budget ends.]"
 )
+_STALL_HINT = (
+    "[steward: stall-detected — recent tool calls repeated identical observations, "
+    "oscillated between prior workspace snapshots, or failed repeatedly without "
+    "new progress. If you already have enough evidence, answer now without tools; "
+    "otherwise change strategy.]"
+)
+_CLEAN = {"edit", "write"}
+
+
+def _closing_prompt(stop_reason: str, has_changes: bool,
+                    verified_on_current_tree: bool) -> str:
+    verified_label = str(verified_on_current_tree) if has_changes else "n/a"
+    return (
+        "[steward: closing turn — the tool loop has stopped "
+        f"({stop_reason}); tool use is disabled. Kernel ledger: "
+        f"has_changes={has_changes}; "
+        f"verified_on_current_tree={verified_label}. "
+        "If the user's request is fully answered or completed (for example a "
+        "read-only investigation has enough evidence, or code changes are "
+        "verified), return the complete final report or delivery summary. If the "
+        "task is unfinished, verification failed, or you are blocked, return a "
+        "clear stage handoff: what is done, what just happened, the blocker, and "
+        "what remains. End with one final line exactly "
+        "STEWARD_STATUS: COMPLETE or STEWARD_STATUS: INCOMPLETE. Do not call tools.]"
+    )
+
+
+def _split_closing_status(text: str) -> tuple[str, str | None]:
+    """Strip a trailing status line and return ``(body, declared_status)``."""
+    lines = text.rstrip().splitlines()
+    if not lines:
+        return "", None
+    if (len(lines) >= 3 and lines[-1].strip() == "```"
+            and lines[-3].strip().startswith("```")):
+        fenced = _STATUS_LINE.fullmatch(lines[-2])
+        if fenced is not None:
+            return "\n".join(lines[:-3]).rstrip(), fenced.group(1)
+    match = _STATUS_LINE.fullmatch(lines[-1])
+    if match is None:
+        return text.strip(), None
+    return "\n".join(lines[:-1]).rstrip(), match.group(1)
+
+
+def _append_tool_hint(tool_messages: list[dict], hint: str) -> None:
+    if not tool_messages:
+        return
+    content = tool_messages[-1].get("content")
+    text = content if isinstance(content, str) else str(content or "")
+    tool_messages[-1]["content"] = text + "\n\n" + hint
+
+
+def _canonical_arguments(arguments) -> str:
+    try:
+        return json.dumps(arguments, ensure_ascii=False, sort_keys=True,
+                          separators=(",", ":"))
+    except (TypeError, ValueError):
+        return repr(arguments)
+
+
+def _tool_result_failed(text: str) -> bool:
+    if text.lstrip().startswith("Error:"):
+        return True
+    code = _exit_code(text)
+    return code is not None and code != 0
 
 
 def _emit(on_event: Callable[[dict], None] | None, event: dict) -> None:
@@ -73,6 +139,71 @@ class RunResult:
     error: str | None
     folded: int
     tool_counts: dict[str, int]
+
+
+@dataclass
+class _ProgressTracker:
+    """Zero-marginal-progress detector owned by one ``run_branch`` call."""
+
+    seen_steps: set[tuple[str | None, tuple[tuple[str, str], ...]]] = field(
+        default_factory=set)
+    seen_trees: set[str] = field(default_factory=set)
+    tree_revisits: int = 0
+    error_streak: int = 0
+    stall_warned: bool = False
+    stalls_after_warning: int = 0
+    stop_requested: bool = False
+
+    def observe(self, *, prev_tree: str | None, new_tree: str | None,
+                signatures: tuple[tuple[str, str], ...],
+                tool_messages: list[dict]) -> None:
+        if self.stop_requested:
+            return
+
+        duplicate = False
+        if signatures:
+            key = (prev_tree, signatures)
+            duplicate = key in self.seen_steps
+            self.seen_steps.add(key)
+
+        if prev_tree is not None:
+            self.seen_trees.add(prev_tree)
+        cycle = False
+        if new_tree is not None and new_tree != prev_tree:
+            if new_tree in self.seen_trees:
+                self.tree_revisits += 1
+                cycle = self.tree_revisits >= 2
+            else:
+                self.tree_revisits = 0
+                self.seen_trees.add(new_tree)
+
+        results = [str(message.get("content", "")) for message in tool_messages]
+        all_failed = bool(results) and all(_tool_result_failed(text)
+                                           for text in results)
+        unchanged = new_tree == prev_tree
+        if unchanged and all_failed:
+            self.error_streak += 1
+        else:
+            self.error_streak = 0
+        error_stall = unchanged and all_failed and self.error_streak >= 3
+
+        if not (duplicate or cycle or error_stall):
+            self.stalls_after_warning = 0
+            return
+        if not self.stall_warned:
+            self.stall_warned = True
+            self.stalls_after_warning = 0
+            _append_tool_hint(tool_messages, _STALL_HINT)
+            return
+        self.stalls_after_warning += 1
+        if self.stalls_after_warning >= 2:
+            self.stop_requested = True
+
+
+@dataclass(frozen=True)
+class _ClosingOutcome:
+    text: str
+    state: str
 
 
 def _assistant_message(reply) -> dict:
@@ -191,6 +322,7 @@ async def step(store: Store, branch_id: str, model, tools: Tools, runner: BatchR
                default_system_prompt: str | None = DEFAULT_SYSTEM_PROMPT,
                step_index: int | None = None,
                max_steps: int | None = None,
+               _progress: _ProgressTracker | None = None,
                on_event: Callable[[dict], None] | None = None) -> StepResult:
     """Advance exactly one model turn."""
     branch = store.branch(branch_id)
@@ -300,36 +432,23 @@ async def step(store: Store, branch_id: str, model, tools: Tools, runner: BatchR
             dirty_hint = ("[steward: dirty-after-last-receipt — workspace changed after "
                           "the last successful bash receipt; run the relevant tests/checks "
                           "now, then summarize.]")
-    if dirty_hint and tool_messages:
-        _DIRTY_REMINDED.add(branch_id)
-        tool_messages[-1]["content"] = (
-            str(tool_messages[-1].get("content", "")) + "\n\n" + dirty_hint)
+            _DIRTY_REMINDED.add(branch_id)
 
-    if tool_messages and step_index is not None and max_steps is not None:
-        hints: list[str] = []
-        if (tools.workspace is not None and max_steps >= 10
-                and step_index >= int(max_steps * 0.6)
-                and new_tree == store.root_tree(branch_id)):
-            hints.append(
-                f"[steward: step {step_index}/{max_steps} with no workspace edits yet — "
-                "stop reading external crates, apply your fix in the repository now, "
-                "and run verification checks.]")
-        if max_steps >= 3:
-            remaining = max_steps - step_index
-            warn_window = 2 if max_steps <= 12 else 5
-            if 0 < remaining <= warn_window:
-                if tools.workspace is None:
-                    hints.append(
-                        f"[steward: {remaining} step(s) remaining — finish inspection "
-                        "and output your final verdict/answer without further tool calls "
-                        "before the step limit.]")
-                else:
-                    hints.append(
-                        f"[steward: {remaining} step(s) remaining — complete "
-                        "verification and reply with a concise summary before the step limit.]")
-        if hints:
-            tool_messages[-1]["content"] = (
-                str(tool_messages[-1].get("content", "")) + "\n\n" + "\n\n".join(hints))
+    if tool_messages:
+        if dirty_hint:
+            _append_tool_hint(tool_messages, dirty_hint)
+        if (step_index is not None and max_steps is not None
+                and max_steps >= 4 and max_steps - step_index == 1):
+            _append_tool_hint(tool_messages, _ONE_STEP_HINT)
+        if _progress is not None:
+            _progress.observe(
+                prev_tree=base_tree,
+                new_tree=new_tree,
+                signatures=tuple(
+                    (call.name, _canonical_arguments(call.arguments))
+                    for call in reply.tool_calls),
+                tool_messages=tool_messages,
+            )
 
     node_id = store.append_node(branch_id, [assistant, *tool_messages], tree_id=new_tree)
     for call, text, rc in bash_results:
@@ -345,44 +464,76 @@ async def step(store: Store, branch_id: str, model, tools: Tools, runner: BatchR
     return StepResult(branch_id, node_id, new_tree, "RUNNING", reply.text, tool_names, folded)
 
 
-async def _finalize_after_budget(store: Store, branch_id: str, model, tools: Tools,
-                                 default_system_prompt: str | None,
-                                 on_event: Callable[[dict], None] | None) -> str | None:
-    """Turn a verified-but-unsummarized branch into COMPLETE without tools.
+def _closing_ledger(store: Store, branch_id: str, tools: Tools,
+                    wrote_workspace: bool) -> tuple[bool, bool, bool]:
+    """Return ``(has_changes, verified_on_current_tree, kernel_allows_complete)``."""
+    branch = store.branch(branch_id)
+    tree_id = branch.tree_id
+    root_tree = store.root_tree(branch_id)
+    has_changes = tree_id != root_tree
+    receipts = store.receipts(branch_id, limit=1)
+    latest = receipts[-1] if receipts else None
+    verified = bool(has_changes
+                    and latest is not None
+                    and latest.get("exit_code") == 0
+                    and latest.get("tree_id") == tree_id)
 
-    The caller is responsible for checking that the loop exhausted its budget.
-    No user message is persisted; the finalization prompt exists only in the
+    if not has_changes:
+        kernel_allows = not wrote_workspace
+    elif "bash" in tools.allowed:
+        kernel_allows = verified
+    else:
+        kernel_allows = True
+    return has_changes, verified, kernel_allows
+
+
+async def _closing_turn(store: Store, branch_id: str, model, tools: Tools,
+                        default_system_prompt: str | None,
+                        on_event: Callable[[dict], None] | None, *,
+                        stop_reason: str,
+                        wrote_workspace: bool) -> _ClosingOutcome | None:
+    """Give any stopped tool loop one tool-free closing turn.
+
+    No user message is persisted; the closing instruction exists only in the
     projection copy passed to this one completion.
     """
     branch = store.branch(branch_id)
-    if branch.state != "RUNNING" or tools.workspace is None:
+    if branch.state != "RUNNING":
         return None
     tree_id = branch.tree_id
-    if tree_id is None or tree_id == store.root_tree(branch_id):
-        return None
-    receipts = store.receipts(branch_id, limit=1)
-    if not receipts or receipts[-1].get("exit_code") != 0:
-        return None
-    if receipts[-1].get("tree_id") != tree_id:
-        return None
+    has_changes, verified, kernel_allows = _closing_ledger(
+        store, branch_id, tools, wrote_workspace)
 
     messages = store.projection(branch_id, default_system_prompt=default_system_prompt)
-    messages.append({"role": "user", "content": _FINALIZE_PROMPT})
+    messages.append({"role": "user", "content": _closing_prompt(
+        stop_reason, has_changes, verified)})
     reply = await model.complete(messages, tools=None, branch_id=branch_id)
-    text = reply.text.strip() if isinstance(reply.text, str) else ""
-    if not text:
-        return None
-    node_id = store.append_node(branch_id, [{"role": "assistant", "content": text}],
-                                tree_id=tree_id)
-    store.set_state(branch_id, "COMPLETE")
+    raw = reply.text if isinstance(reply.text, str) else ""
+    summary, declared = _split_closing_status(raw)
+    summary = summary.strip()
+
+    if not summary:
+        final_state = "INCOMPLETE"
+        store.set_state(branch_id, final_state)
+        return _ClosingOutcome("", final_state)
+
+    final_state = ("COMPLETE" if declared == "COMPLETE" and kernel_allows
+                   else "INCOMPLETE")
+    assistant: dict = {"role": "assistant", "content": summary}
+    reasoning = getattr(reply, "reasoning", "")
+    if isinstance(reasoning, str) and reasoning:
+        assistant["reasoning_content"] = reasoning
+    node_id = store.append_node(branch_id, [assistant], tree_id=tree_id)
+    store.set_state(branch_id, final_state)
     _emit(on_event, {"type": "step.committed", "branch_id": branch_id,
                      "node_id": node_id, "tree_id": tree_id, "folded": False,
-                     "finalized": True})
-    return text
+                     "finalized": True, "stop_reason": stop_reason,
+                     "state": final_state, "declared_status": declared})
+    return _ClosingOutcome(summary, final_state)
 
 
 async def run_branch(store: Store, branch_id: str, model, tools: Tools, runner: BatchRunner, *,
-                     max_steps: int = 50,
+                     max_steps: int = 120,
                      default_system_prompt: str | None = DEFAULT_SYSTEM_PROMPT,
                      on_event: Callable[[dict], None] | None = None) -> RunResult:
     """Run a branch until the model stops, a failure occurs, or the budget ends."""
@@ -393,6 +544,10 @@ async def run_branch(store: Store, branch_id: str, model, tools: Tools, runner: 
     error: str | None = None
     folded = 0
     counts: Counter[str] = Counter()
+    progress = _ProgressTracker()
+    root_tree = store.root_tree(branch_id)
+    wrote_workspace = False
+    stop_reason: str | None = None
     while steps < max_steps:
         branch = store.branch(branch_id)
         if branch.state in HALT_STATES:
@@ -401,7 +556,7 @@ async def run_branch(store: Store, branch_id: str, model, tools: Tools, runner: 
             result = await step(store, branch_id, model, tools, runner,
                                 default_system_prompt=default_system_prompt,
                                 step_index=steps + 1, max_steps=max_steps,
-                                on_event=on_event)
+                                _progress=progress, on_event=on_event)
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001 - a failed branch is data, not a crash
@@ -416,21 +571,35 @@ async def run_branch(store: Store, branch_id: str, model, tools: Tools, runner: 
             text = result.text
         folded += int(result.folded)
         counts.update(result.tool_calls)
+        wrote_workspace = (
+            wrote_workspace
+            or (result.tree_id != root_tree)
+            or any(name in _CLEAN and name in tools.allowed
+                   for name in result.tool_calls)
+        )
         if result.state != "RUNNING":
             break
+        if progress.stop_requested:
+            stop_reason = "stall_detected"
+            break
+
     branch = store.branch(branch_id)
-    if branch.state == "RUNNING" and steps == max_steps:
-        try:
-            final_text = await _finalize_after_budget(
-                store, branch_id, model, tools, default_system_prompt, on_event)
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:  # noqa: BLE001 - finalization is best-effort
-            error = f"{type(exc).__name__}: {exc}"
-        else:
-            if final_text is not None:
-                text = final_text
-        branch = store.branch(branch_id)
+    if branch.state == "RUNNING":
+        if stop_reason is None and steps == max_steps:
+            stop_reason = "step_limit_reached"
+        if stop_reason is not None:
+            try:
+                outcome = await _closing_turn(
+                    store, branch_id, model, tools, default_system_prompt, on_event,
+                    stop_reason=stop_reason, wrote_workspace=wrote_workspace)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - closing is best-effort
+                error = f"{type(exc).__name__}: {exc}"
+            else:
+                if outcome is not None and outcome.text:
+                    text = outcome.text
+            branch = store.branch(branch_id)
     if branch.state == "RUNNING":
         store.set_state(branch_id, "INCOMPLETE")
         branch = store.branch(branch_id)

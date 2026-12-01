@@ -20,7 +20,10 @@ htmlcov/
 /spill/
 /artifacts/
 /examples/
+/notes/
+/test-runs/
 .steward-demo-state/
+.steward-*-state*/
 steward-spill-*
 .steward-cache/
 cargo-home/
