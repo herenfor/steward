@@ -69,11 +69,22 @@ def new_session_id() -> str:
 
 def ensure_state_dir() -> None:
     for path in (state_dir(), sessions_dir()):
-        path.mkdir(parents=True, exist_ok=True)
+        try:
+            path.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            raise PermissionError(
+                f"state directory {path} is not writable; set STEWARD_HOME "
+                "or XDG_STATE_HOME to a writable path"
+            ) from exc
         try:
             os.chmod(path, 0o700)
         except OSError:
             pass
+        if not path.is_dir() or not os.access(path, os.W_OK):
+            raise PermissionError(
+                f"state directory {path} is not writable; set STEWARD_HOME "
+                "or XDG_STATE_HOME to a writable path"
+            )
 
 
 def _atomic_write(path: Path, data: str, mode: int = 0o600) -> None:
@@ -156,7 +167,7 @@ def _open_url(request: Request, timeout: float):
 
 def list_remote_models(base_url: str, api_key: str = "", timeout: float = 10.0) -> list[str]:
     url = normalise_base_url(base_url) + "/models"
-    headers = {"Accept": "application/json"}
+    headers = {"Accept": "application/json", "User-Agent": "steward-v2/1.0"}
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
     request = Request(url, headers=headers, method="GET")

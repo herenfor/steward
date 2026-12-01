@@ -17,6 +17,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import time
 from collections import Counter
 from dataclasses import dataclass, field
 from typing import Callable
@@ -33,10 +34,16 @@ FOLD_MIN_RECLAIM_BYTES = 32_000
 HALT_STATES = frozenset({"COMPLETE", "FAILED"})
 _EXIT_CODE = re.compile(r"\[exit code: (-?\d+)\]\s*$")
 _DIRTY_REMINDED: set[str] = set()
+_FINALIZE_PROMPT = (
+    "[steward: the step budget is exhausted after a verified workspace change. "
+    "Do not call tools. Return a concise final summary of what changed and what "
+    "was verified. If anything remains unfinished, state it explicitly.]"
+)
 
 
 def _emit(on_event: Callable[[dict], None] | None, event: dict) -> None:
     """Best-effort event hook; telemetry must never break the agent loop."""
+    event.setdefault("ts_ms", int(time.time() * 1000))
     if on_event is None:
         return
     try:
@@ -119,16 +126,23 @@ def _fold_receipt(store: Store, branch_id: str, tree_id: str | None,
     base_tree = folds[-1]["tree_id"] if folds and folds[-1].get("tree_id") else store.root_tree(branch_id)
     changed = (snapshots.changed_files(store.db, base_tree, tree_id)
                if base_tree and tree_id else [])
-    receipts = store.receipts(branch_id, limit=5)
+    receipts = store.receipts(branch_id, limit=6)
     last_note = ""
+    last_reasoning = ""
     instructions: list[str] = []
     for _node_id, message in young:
-        if message.get("role") == "assistant" and isinstance(message.get("content"), str):
-            if message["content"].strip():
-                last_note = message["content"].strip()
+        if message.get("role") == "assistant":
+            content = message.get("content")
+            if isinstance(content, str) and content.strip():
+                last_note = content.strip()
+            reasoning = message.get("reasoning_content")
+            if isinstance(reasoning, str) and reasoning.strip():
+                last_reasoning = reasoning.strip()
         if (message.get("role") == "user" and isinstance(message.get("content"), str)
                 and message != kept_task and message["content"].strip()):
             instructions.append(" ".join(message["content"].splitlines()).strip())
+    if not last_note and last_reasoning:
+        last_note = last_reasoning[-240:]
     folded_count = len(young) - (1 if kept_task is not None and kept_task in [m for _, m in young] else 0)
     parts = [f"[Earlier work folded: {folded_count} messages"]
     if changed:
@@ -137,15 +151,15 @@ def _fold_receipt(store: Store, branch_id: str, tree_id: str | None,
     else:
         parts.append("files changed: none")
     if receipts:
-        commands = "; ".join(f"{row['command'][:80]} -> {row['exit_code']}"
-                             for row in receipts[-3:])
+        commands = "; ".join(f"{row['command'][:120]} -> {row['exit_code']}"
+                             for row in receipts[-6:])
         parts.append(f"commands: {commands}")
     if instructions:
         parts.append("instructions: " + " | ".join(item[:160] for item in instructions[-3:]))
     if last_note:
         parts.append(f"last note: {last_note[:240]}")
     receipt = " ".join(("; ".join(parts) + "]").splitlines())
-    return receipt[:800]
+    return receipt[:2000]
 
 
 def _maybe_fold(store: Store, branch_id: str, head_id: str, tree_id: str | None,
@@ -331,6 +345,42 @@ async def step(store: Store, branch_id: str, model, tools: Tools, runner: BatchR
     return StepResult(branch_id, node_id, new_tree, "RUNNING", reply.text, tool_names, folded)
 
 
+async def _finalize_after_budget(store: Store, branch_id: str, model, tools: Tools,
+                                 default_system_prompt: str | None,
+                                 on_event: Callable[[dict], None] | None) -> str | None:
+    """Turn a verified-but-unsummarized branch into COMPLETE without tools.
+
+    The caller is responsible for checking that the loop exhausted its budget.
+    No user message is persisted; the finalization prompt exists only in the
+    projection copy passed to this one completion.
+    """
+    branch = store.branch(branch_id)
+    if branch.state != "RUNNING" or tools.workspace is None:
+        return None
+    tree_id = branch.tree_id
+    if tree_id is None or tree_id == store.root_tree(branch_id):
+        return None
+    receipts = store.receipts(branch_id, limit=1)
+    if not receipts or receipts[-1].get("exit_code") != 0:
+        return None
+    if receipts[-1].get("tree_id") != tree_id:
+        return None
+
+    messages = store.projection(branch_id, default_system_prompt=default_system_prompt)
+    messages.append({"role": "user", "content": _FINALIZE_PROMPT})
+    reply = await model.complete(messages, tools=None, branch_id=branch_id)
+    text = reply.text.strip() if isinstance(reply.text, str) else ""
+    if not text:
+        return None
+    node_id = store.append_node(branch_id, [{"role": "assistant", "content": text}],
+                                tree_id=tree_id)
+    store.set_state(branch_id, "COMPLETE")
+    _emit(on_event, {"type": "step.committed", "branch_id": branch_id,
+                     "node_id": node_id, "tree_id": tree_id, "folded": False,
+                     "finalized": True})
+    return text
+
+
 async def run_branch(store: Store, branch_id: str, model, tools: Tools, runner: BatchRunner, *,
                      max_steps: int = 50,
                      default_system_prompt: str | None = DEFAULT_SYSTEM_PROMPT,
@@ -369,6 +419,18 @@ async def run_branch(store: Store, branch_id: str, model, tools: Tools, runner: 
         if result.state != "RUNNING":
             break
     branch = store.branch(branch_id)
+    if branch.state == "RUNNING" and steps == max_steps:
+        try:
+            final_text = await _finalize_after_budget(
+                store, branch_id, model, tools, default_system_prompt, on_event)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - finalization is best-effort
+            error = f"{type(exc).__name__}: {exc}"
+        else:
+            if final_text is not None:
+                text = final_text
+        branch = store.branch(branch_id)
     if branch.state == "RUNNING":
         store.set_state(branch_id, "INCOMPLETE")
         branch = store.branch(branch_id)

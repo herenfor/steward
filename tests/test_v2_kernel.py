@@ -11,7 +11,9 @@ import asyncio
 import json
 import re
 import shutil
+import threading
 import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
@@ -20,6 +22,7 @@ from agent_runtime.batch import BatchRunner, TaskSpec
 from steward import Store, Tools, snapshots
 from steward.llm import (
     ModelReply,
+    ModelResponseError,
     ModelTransportError,
     OpenAIStreamClient,
     RequestRecord,
@@ -28,7 +31,7 @@ from steward.llm import (
     VALID_REASONING_EFFORTS,
     _clean_messages,
 )
-from steward.loop import run_branch, step
+from steward.loop import _fold_receipt, run_branch, step
 from steward.tools import DEFAULT_SYSTEM_PROMPT, Invocation
 from steward.workflows import (
     REVIEW_SYSTEM_PROMPT,
@@ -366,6 +369,34 @@ def test_high_water_folds_pin_prefix(tmp_path):
         assert receipts[0]["content"] == pinned
 
 
+def test_fold_receipt_density_and_reasoning_fallback(tmp_path):
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    (workspace / "a.txt").write_text("one\n", encoding="utf-8")
+    with Store(tmp_path / "s.db") as store:
+        branch = store.create_root(workspace)
+        base_tree = store.tree_id(branch)
+        (workspace / "a.txt").write_text("two\n", encoding="utf-8")
+        tree = snapshots.capture(store.db, workspace, base_tree_id=base_tree)
+        head = store.branch(branch).head_id
+        for index in range(7):
+            store.record_receipt(branch, head, f"cmd-{index}", 0, tree, "ok")
+
+        reasoning = "R" * 300
+        receipt = _fold_receipt(
+            store, branch, tree,
+            [(head, {"role": "assistant", "content": None,
+                     "reasoning_content": reasoning})],
+            None)
+
+        assert "\n" not in receipt
+        assert len(receipt) <= 2000
+        assert "cmd-0" not in receipt
+        assert "cmd-6" in receipt
+        assert receipt.count(" -> 0") == 6
+        assert "R" * 240 in receipt
+
+
 # ---------------------------------------------------------------------------
 # 5. Diskless blind review after deleting the author directory, then repair
 # ---------------------------------------------------------------------------
@@ -587,6 +618,74 @@ def test_sse_reasoning_heartbeat_prevents_idle_stall():
     assert "r0" not in reply.text
 
 
+def test_sse_premature_eof_is_retried_and_attempts_are_telemetried():
+    def event(payload: dict) -> bytes:
+        return b"data: " + json.dumps(payload, separators=(",", ":")).encode() + b"\n\n"
+
+    partial = event({"choices": [{"index": 0, "delta": {"content": "partial"},
+                                  "finish_reason": None}]})
+    complete = b"".join([
+        event({"choices": [{"index": 0, "delta": {"content": "complete"},
+                            "finish_reason": "stop"}]}),
+        event({"choices": [], "usage": {
+            "prompt_tokens": 12, "completion_tokens": 3, "total_tokens": 15}}),
+        b"data: [DONE]\n\n",
+    ])
+
+    class Handler(BaseHTTPRequestHandler):
+        requests = 0
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            self.rfile.read(length)
+            type(self).requests += 1
+            body = partial if type(self).requests == 1 else complete
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(body)
+            self.wfile.flush()
+            self.close_connection = True
+
+        def log_message(self, *_args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        telemetry = Telemetry()
+        client = OpenAIStreamClient(
+            f"http://127.0.0.1:{server.server_address[1]}/v1", "fake-model",
+            timeout=5.0, idle_timeout=5.0, max_retries=1, telemetry=telemetry)
+        reply = _run(client.complete([{"role": "user", "content": "go"}],
+                                     branch_id="b"))
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+    assert Handler.requests == 2
+    assert reply.text == "complete"
+    summary = telemetry.summary()
+    assert summary["attempts"] == 2
+    assert summary["failed_attempts"] == 1
+    assert summary["retries"] == 1
+    assert "prematurely" in summary["last_error"]
+    failed, success = telemetry.attempts
+    assert not failed.ok
+    assert failed.error_type == "ModelTransportError"
+    assert failed.retryable is True
+    assert failed.ttft_ms is not None
+    assert failed.http_status is None
+    assert success.ok
+    assert success.http_status == 200
+    assert success.finish_reason == "stop"
+    assert success.ttft_ms is not None
+
+
 class _ReadLoopModel:
     def __init__(self) -> None:
         self.steps: dict[str, int] = {}
@@ -596,6 +695,25 @@ class _ReadLoopModel:
         self.steps[branch_id] = count
         return ModelReply(tool_calls=[
             ToolCall(f"r{count}", "read", {"file_path": "a.txt"})])
+
+
+def test_empty_streamed_reply_is_retried_without_duplicate_side_effects():
+    class Flaky(OpenAIStreamClient):
+        def __init__(self) -> None:
+            super().__init__("http://example.invalid", "deepseek-flash",
+                             max_retries=1)
+            self.calls = 0
+
+        def _stream_once(self, payload, on_delta=None):
+            self.calls += 1
+            if self.calls == 1:
+                raise ModelResponseError("empty streamed reply")
+            return ModelReply(text="recovered")
+
+    client = Flaky()
+    reply = _run(client.complete([{"role": "user", "content": "hello"}]))
+    assert client.calls == 2
+    assert reply.text == "recovered"
 
 
 def test_run_branch_convergence_hint_without_extra_user_node(tmp_path):
@@ -642,6 +760,93 @@ def test_incomplete_branch_resumes_after_step_budget(tmp_path):
 # ---------------------------------------------------------------------------
 # 8. .gitignore filtering, tracked-baseline protection and review convergence
 # ---------------------------------------------------------------------------
+
+def test_budget_exhausted_verified_branch_finalizes_without_user_node(tmp_path):
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    (workspace / "a.txt").write_text("one\n", encoding="utf-8")
+
+    class Model:
+        def __init__(self) -> None:
+            self.calls = 0
+            self.last_tools = None
+            self.last_messages: list[dict] = []
+
+        async def complete(self, messages, tools=None, *, branch_id=None):
+            self.calls += 1
+            self.last_tools = tools
+            self.last_messages = messages
+            if self.calls == 1:
+                return ModelReply(tool_calls=[ToolCall("e1", "edit", {
+                    "file_path": "a.txt", "old_string": "one", "new_string": "two"})])
+            if self.calls == 2:
+                return ModelReply(tool_calls=[ToolCall("b1", "bash", {"command": "true"})])
+            return ModelReply(text="verified and complete")
+
+    with Store(tmp_path / "s.db") as store:
+        branch = store.create_root(workspace)
+        store.append_user(branch, "edit and verify")
+        tools = Tools(db=store.db, workspace=workspace, spill_dir=tmp_path / "spill")
+        events: list[dict] = []
+        model = Model()
+        result = _run(run_branch(store, branch, model, tools, BatchRunner(2),
+                                 max_steps=2, on_event=events.append))
+
+        assert result.state == "COMPLETE"
+        assert result.steps == 2
+        assert result.text == "verified and complete"
+        assert model.calls == 3
+        assert model.last_tools is None
+        assert model.last_messages[-1]["role"] == "user"
+        assert "step budget is exhausted" in model.last_messages[-1]["content"]
+        assert (workspace / "a.txt").read_text() == "two\n"
+
+        users = [message for node in store.raw_chain(branch)
+                 for message in node["messages"] if message["role"] == "user"]
+        assert len(users) == 1
+        finalized = [event for event in events
+                     if event.get("type") == "step.committed" and event.get("finalized")]
+        assert len(finalized) == 1
+        last = store.projection(branch)[-1]
+        assert last["role"] == "assistant"
+        assert last["content"] == "verified and complete"
+
+
+def test_budget_exhausted_after_unverified_edit_stays_incomplete(tmp_path):
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    (workspace / "a.txt").write_text("one\n", encoding="utf-8")
+
+    class Model:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def complete(self, messages, tools=None, *, branch_id=None):
+            self.calls += 1
+            if self.calls == 1:
+                return ModelReply(tool_calls=[ToolCall("e1", "edit", {
+                    "file_path": "a.txt", "old_string": "one", "new_string": "two"})])
+            if self.calls == 2:
+                return ModelReply(tool_calls=[ToolCall("b1", "bash", {"command": "true"})])
+            return ModelReply(tool_calls=[ToolCall("e2", "edit", {
+                "file_path": "a.txt", "old_string": "two", "new_string": "three"})])
+
+    with Store(tmp_path / "s.db") as store:
+        branch = store.create_root(workspace)
+        store.append_user(branch, "edit, verify, then edit again")
+        tools = Tools(db=store.db, workspace=workspace, spill_dir=tmp_path / "spill")
+        events: list[dict] = []
+        model = Model()
+        result = _run(run_branch(store, branch, model, tools, BatchRunner(2),
+                                 max_steps=3, on_event=events.append))
+
+        assert result.state == "INCOMPLETE"
+        assert result.steps == 3
+        assert model.calls == 3
+        assert (workspace / "a.txt").read_text() == "three\n"
+        assert not [event for event in events
+                    if event.get("type") == "step.committed" and event.get("finalized")]
+
 
 def test_gitignore_filtering_and_tracked_baseline(tmp_path):
     workspace = tmp_path / "ws"
@@ -768,6 +973,13 @@ def test_read_only_branch_gets_final_countdown(tmp_path):
 # ---------------------------------------------------------------------------
 # 9. Reasoning effort, edit fallbacks/preview and dirty-after-receipt reminder
 # ---------------------------------------------------------------------------
+
+def test_openai_client_default_stream_timeout_is_relaxed():
+    client = OpenAIStreamClient("http://example.invalid", "deepseek-flash")
+    assert client.timeout == 900.0
+    assert client.idle_timeout == 60.0
+    assert min(client.timeout, client.idle_timeout) == 60.0
+
 
 def test_reasoning_effort_payload_view_and_telemetry():
     class Capturing(OpenAIStreamClient):

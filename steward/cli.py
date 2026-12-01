@@ -142,6 +142,7 @@ def _make_sink(args):
     output = getattr(args, "output", "text")
 
     def sink(event: dict) -> None:
+        event.setdefault("ts_ms", int(time.time() * 1000))
         if output == "jsonl":
             row = {"schema": "steward.event.v1", **event}
             print(json.dumps(row, ensure_ascii=False), flush=True)
@@ -172,10 +173,21 @@ def _telemetry_payload(telemetry: Telemetry) -> dict:
     return summary
 
 
+_RUN_TELEMETRY_KEYS = (
+    "calls", "attempts", "failed_attempts", "retries", "last_error",
+    "prompt_tokens", "cached_tokens", "uncached_tokens", "cache_hit_rate",
+    "append_only_rate", "completion_tokens",
+)
+
+
+def _run_telemetry(telemetry: Telemetry) -> dict:
+    summary = _telemetry_payload(telemetry)
+    return {key: summary.get(key) for key in _RUN_TELEMETRY_KEYS}
+
+
 def _record_run(*, session_id: str, branch_id: str, cwd: Path, resolved: dict,
                 review_enabled: bool, result, telemetry: Telemetry,
                 elapsed_ms: float) -> None:
-    telemetry_row = _telemetry_payload(telemetry)
     review = _review_payload(result.review) if result.review is not None else None
     config.append_run({
         "session_id": session_id,
@@ -187,19 +199,12 @@ def _record_run(*, session_id: str, branch_id: str, cwd: Path, resolved: dict,
         "state": result.state,
         "steps": result.steps,
         "elapsed_ms": round(elapsed_ms, 3),
+        "error": result.error,
         "folded": result.folded,
         "tool_counts": result.tool_counts,
         "files_changed": result.files_changed,
         "review_verdict": review["verdict"] if review else None,
-        "telemetry": {
-            "calls": telemetry_row["calls"],
-            "prompt_tokens": telemetry_row["prompt_tokens"],
-            "cached_tokens": telemetry_row["cached_tokens"],
-            "uncached_tokens": telemetry_row["uncached_tokens"],
-            "cache_hit_rate": telemetry_row["cache_hit_rate"],
-            "append_only_rate": telemetry_row["append_only_rate"],
-            "completion_tokens": telemetry_row["completion_tokens"],
-        },
+        "telemetry": _run_telemetry(telemetry),
     })
 
 
@@ -214,6 +219,7 @@ def _result_payload(*, session_id: str, result, elapsed_ms: float,
         "state": result.state,
         "steps": result.steps,
         "text": result.text,
+        "error": result.error,
         "files_changed": result.files_changed,
         "review": _review_payload(result.review),
         "telemetry": _telemetry_payload(telemetry),
@@ -239,7 +245,12 @@ async def _execute_turn(store: Store, branch_id: str, prompt: str, resolved: dic
 
 
 def _cmd_run(args) -> int:
-    prompt = getattr(args, "prompt", None)
+    positional = getattr(args, "prompt", None)
+    option = getattr(args, "prompt_option", None)
+    if positional is not None and option is not None and positional != option:
+        print("steward run: positional prompt and --prompt differ", file=sys.stderr)
+        return 2
+    prompt = option if option is not None else positional
     if prompt is None and not sys.stdin.isatty():
         prompt = sys.stdin.read().strip()
     if not isinstance(prompt, str) or not prompt.strip():
@@ -276,6 +287,8 @@ def _cmd_run(args) -> int:
         sink({"type": "turn.completed", "session_id": session_id,
               "branch_id": result.branch_id, "state": result.state,
               "steps": result.steps, "files_changed": result.files_changed})
+        if result.error:
+            print(f"steward: run failed: {result.error}", file=sys.stderr)
         if args.output == "json":
             print(json.dumps(_result_payload(session_id=session_id, result=result,
                                              elapsed_ms=elapsed_ms, telemetry=telemetry),
@@ -294,9 +307,7 @@ def _cmd_run(args) -> int:
                 "review_enabled": bool(args.review), "state": "FAILED",
                 "steps": 0, "elapsed_ms": round(elapsed_ms, 3), "folded": 0,
                 "tool_counts": {}, "files_changed": [], "review_verdict": None,
-                "telemetry": {"calls": 0, "prompt_tokens": 0, "cached_tokens": 0,
-                              "uncached_tokens": 0, "cache_hit_rate": 0.0,
-                              "append_only_rate": None, "completion_tokens": 0},
+                "telemetry": _run_telemetry(telemetry),
                 "error": f"{type(exc).__name__}: {exc}",
             })
         except Exception:  # noqa: BLE001 - never mask the original error
@@ -746,7 +757,10 @@ def _add_run_args(parser: argparse.ArgumentParser, *, top_level: bool) -> None:
     if top_level:
         parser.add_argument("-p", "--prompt", help="Prompt text for a one-shot run.")
     else:
-        parser.add_argument("prompt", nargs="?", help="Prompt text.")
+        parser.add_argument("prompt", nargs="?", default=argparse.SUPPRESS,
+                            help="Prompt text.")
+        parser.add_argument("-p", "--prompt", dest="prompt_option", default=None,
+                            help="Prompt text (alias for the positional prompt).")
     parser.add_argument("--cwd", default=None, help="Workspace directory.")
     parser.add_argument("-c", "--continue", dest="continue_", action="store_true",
                         help="Continue the most recent session for this workspace.")

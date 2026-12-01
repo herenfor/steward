@@ -18,6 +18,9 @@ htmlcov/
 *.log
 /traces/
 /spill/
+/artifacts/
+/examples/
+.steward-demo-state/
 steward-spill-*
 .steward-cache/
 cargo-home/

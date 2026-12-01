@@ -13,7 +13,7 @@ import pytest
 
 import steward.cli as cli
 from steward import Store
-from steward.config import config_path, runs_path
+from steward.config import config_path, ensure_state_dir, runs_path
 from steward.llm import ModelReply, ToolCall
 from steward.tools import Tools
 
@@ -119,6 +119,11 @@ class WriteModel:
         return ModelReply(text="written")
 
 
+class FailingModel:
+    async def complete(self, messages, tools=None, *, branch_id=None, **kwargs):
+        raise RuntimeError("provider unavailable")
+
+
 def test_config_permissions_mask_and_base_url(isolated_home, capsys):
     _configure()
     capsys.readouterr()
@@ -136,6 +141,12 @@ def test_config_permissions_mask_and_base_url(isolated_home, capsys):
     shown = capsys.readouterr().out
     assert "sk-secret1234" not in shown
     assert "sk-...1234" in shown
+
+
+def test_ensure_state_dir_rejects_nonwritable_state_dir(isolated_home, monkeypatch):
+    monkeypatch.setattr("steward.config.os.access", lambda _path, _mode: False)
+    with pytest.raises(PermissionError, match="not writable.*STEWARD_HOME"):
+        ensure_state_dir()
 
 
 def test_run_continue_injects_guide_and_records_stats(isolated_home, tmp_path,
@@ -170,6 +181,51 @@ def test_run_continue_injects_guide_and_records_stats(isolated_home, tmp_path,
     recorded = runs_path().read_text(encoding="utf-8")
     assert "sk-secret1234" not in recorded
     assert '"calls"' in recorded
+    telemetry = json.loads(recorded.splitlines()[-1])["telemetry"]
+    assert telemetry["attempts"] == 0
+    assert telemetry["failed_attempts"] == 0
+    assert telemetry["retries"] == 0
+    assert telemetry["last_error"] is None
+
+
+def test_run_accepts_prompt_flag_after_subcommand(isolated_home, tmp_path,
+                                                  monkeypatch, capsys):
+    _configure()
+    workspace = tmp_path / "work"
+    workspace.mkdir()
+    _install_model(monkeypatch, TextModel(["from flag"]))
+
+    assert cli.main(["run", "--cwd", str(workspace), "-p", "hello",
+                     "--output", "json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["state"] == "COMPLETE"
+    assert payload["text"] == "from flag"
+
+
+def test_run_reads_prompt_from_non_tty_stdin(isolated_home, tmp_path,
+                                             monkeypatch, capsys):
+    _configure()
+    workspace = tmp_path / "work"
+    workspace.mkdir()
+    _install_model(monkeypatch, TextModel(["from stdin"]))
+    monkeypatch.setattr("sys.stdin", io.StringIO("read this prompt"))
+
+    assert cli.main(["run", "--cwd", str(workspace), "--output", "json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["state"] == "COMPLETE"
+    assert payload["text"] == "from stdin"
+
+
+def test_run_rejects_conflicting_positional_and_flag_prompts(isolated_home, tmp_path,
+                                                             capsys):
+    _configure()
+    workspace = tmp_path / "work"
+    workspace.mkdir()
+
+    assert cli.main(["run", "--cwd", str(workspace), "positional",
+                     "-p", "flag"]) == 2
+    captured = capsys.readouterr()
+    assert "differ" in captured.err
 
 
 def test_run_review_repair_json(isolated_home, tmp_path, monkeypatch, capsys):
@@ -199,10 +255,30 @@ def test_run_jsonl_event_stream(isolated_home, tmp_path, monkeypatch, capsys):
     rows = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
     assert rows
     assert all(row["schema"] == "steward.event.v1" for row in rows)
+    assert all(isinstance(row.get("ts_ms"), int) for row in rows)
     kinds = [row["type"] for row in rows]
     for expected in ("session.started", "step.started", "tool.started",
                      "tool.finished", "step.committed", "turn.completed"):
         assert expected in kinds
+
+
+def test_run_failure_surfaces_error_and_records_it(isolated_home, tmp_path,
+                                                   monkeypatch, capsys):
+    _configure()
+    workspace = tmp_path / "work"
+    workspace.mkdir()
+    _install_model(monkeypatch, FailingModel())
+
+    assert cli.main(["run", "fail", "--cwd", str(workspace),
+                     "--output", "json"]) == 1
+    captured = capsys.readouterr()
+    payload = json.loads(captured.out)
+    assert payload["state"] == "FAILED"
+    assert payload["error"] == "RuntimeError: provider unavailable"
+    assert "provider unavailable" in captured.err
+    record = json.loads(runs_path().read_text(encoding="utf-8").splitlines()[-1])
+    assert record["state"] == "FAILED"
+    assert record["error"] == "RuntimeError: provider unavailable"
 
 
 def test_undo_restores_baseline_and_preserves_ignored_dirs(isolated_home, tmp_path,

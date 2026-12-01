@@ -14,8 +14,12 @@ from agent_runtime.task_state import Cleanup, TaskState
 
 def run_with_store(db_path, specs, max_concurrency=4):
     """带数据库跑一批命令，跑完返回报告。"""
-    runner = BatchRunner(max_concurrency, store=open_store(db_path))
-    return asyncio.run(asyncio.wait_for(runner.run(specs), 10))
+    db = open_store(db_path)
+    try:
+        runner = BatchRunner(max_concurrency, store=db)
+        return asyncio.run(asyncio.wait_for(runner.run(specs), 10))
+    finally:
+        db.close()
 
 
 def row(db_path, task_id):
@@ -72,7 +76,8 @@ def test_failed_row(tmp_path):
 
 def test_queued_cancel_row(tmp_path):
     db_path = tmp_path / "tasks.db"
-    runner = BatchRunner(max_concurrency=1, store=open_store(db_path))
+    db = open_store(db_path)
+    runner = BatchRunner(max_concurrency=1, store=db)
     specs = [
         CommandSpec("running", ["sleep", "5"], timeout=10),
         CommandSpec("queued", ["true"], timeout=5),
@@ -85,19 +90,23 @@ def test_queued_cancel_row(tmp_path):
         with pytest.raises(asyncio.CancelledError):
             await t
 
-    asyncio.run(asyncio.wait_for(scenario(), 10))
-    r = row(db_path, "queued")
-    print(r)
-    assert r is None
-    assert runner.records["queued"].state is TaskState.CANCELLED
-    assert runner.records["queued"].cleanup is Cleanup.NOT_STARTED
+    try:
+        asyncio.run(asyncio.wait_for(scenario(), 10))
+        r = row(db_path, "queued")
+        print(r)
+        assert r is None
+        assert runner.records["queued"].state is TaskState.CANCELLED
+        assert runner.records["queued"].cleanup is Cleanup.NOT_STARTED
+    finally:
+        db.close()
 
 
 # ---------- 场景 ⑤：运行中被取消 ----------
 
 def test_running_cancel_row(tmp_path):
     db_path = tmp_path / "tasks.db"
-    runner = BatchRunner(max_concurrency=4, store=open_store(db_path))
+    db = open_store(db_path)
+    runner = BatchRunner(max_concurrency=4, store=db)
 
     async def scenario():
         t = asyncio.create_task(runner.run([CommandSpec("run", ["sleep", "5"], timeout=10)]))
@@ -106,7 +115,10 @@ def test_running_cancel_row(tmp_path):
         with pytest.raises(asyncio.CancelledError):
             await t
 
-    asyncio.run(asyncio.wait_for(scenario(), 10))
-    r = row(db_path, "run")
-    print(r)
-    # TODO（用户写）：运行中被取消的任务，这一行的 state / returncode / cleanup / pgid 分别是什么？
+    try:
+        asyncio.run(asyncio.wait_for(scenario(), 10))
+        r = row(db_path, "run")
+        print(r)
+        # TODO（用户写）：运行中被取消的任务，这一行的 state / returncode / cleanup / pgid 分别是什么？
+    finally:
+        db.close()

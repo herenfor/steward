@@ -47,9 +47,11 @@ def _integer(value: Any) -> int:
 class ModelTransportError(RuntimeError):
     """A request failed before a complete reply was assembled."""
 
-    def __init__(self, message: str, *, retryable: bool = True) -> None:
+    def __init__(self, message: str, *, retryable: bool = True,
+                 ttft_ms: float | None = None) -> None:
         super().__init__(message)
         self.retryable = retryable
+        self.ttft_ms = ttft_ms
 
 
 class ModelHTTPError(ModelTransportError):
@@ -101,6 +103,22 @@ class ModelReply:
     usage: Usage = field(default_factory=Usage)
     finish_reason: str | None = None
     reasoning: str = ""
+    ttft_ms: float | None = None
+
+
+@dataclass
+class AttemptRecord:
+    branch_id: str | None
+    attempt: int
+    ok: bool
+    elapsed_ms: float
+    ttft_ms: float | None = None
+    finish_reason: str | None = None
+    http_status: int | None = None
+    error_type: str | None = None
+    error: str | None = None
+    retryable: bool = False
+    reasoning_effort: str | None = None
 
 
 @dataclass
@@ -126,7 +144,11 @@ class Telemetry:
 
     def __init__(self) -> None:
         self.records: list[RequestRecord] = []
+        self.attempts: list[AttemptRecord] = []
         self._last: dict[str, list[dict]] = {}
+
+    def observe_attempt(self, record: AttemptRecord) -> None:
+        self.attempts.append(record)
 
     def observe(self, branch_id: str | None, messages: list[dict], record: RequestRecord) -> None:
         key = branch_id or ""
@@ -152,8 +174,19 @@ class Telemetry:
         completion = sum(record.completion_tokens for record in self.records)
         compared = [record for record in self.records if record.append_only is not None]
         append_only = sum(1 for record in compared if record.append_only)
+        failed = [attempt for attempt in self.attempts if not attempt.ok]
+        last_failure = failed[-1] if failed else None
+        last_error = None
+        if last_failure is not None:
+            last_error = (f"{last_failure.error_type}: {last_failure.error}"
+                          if last_failure.error_type and last_failure.error
+                          else last_failure.error or last_failure.error_type)
         return {
             "requests": len(self.records),
+            "attempts": len(self.attempts),
+            "failed_attempts": len(failed),
+            "retries": sum(1 for attempt in self.attempts if attempt.attempt > 1),
+            "last_error": last_error,
             "prompt_tokens": prompt,
             "cached_tokens": cached,
             "uncached_tokens": sum(record.uncached_tokens for record in self.records),
@@ -227,7 +260,7 @@ class OpenAIStreamClient:
     """Minimal OpenAI-compatible streaming client built on the standard library."""
 
     def __init__(self, base_url: str, model: str, *, api_key: str = "",
-                 timeout: float = 180.0, idle_timeout: float = 60.0,
+                 timeout: float = 900.0, idle_timeout: float = 60.0,
                  max_retries: int = 2, telemetry: Telemetry | None = None,
                  user_agent: str = "steward-v2/1.0",
                  reasoning_effort: str | None = None) -> None:
@@ -286,11 +319,66 @@ class OpenAIStreamClient:
                 else:
                     reply = await asyncio.to_thread(self._stream_once, payload, on_delta)
             except ModelTransportError as exc:
+                elapsed_ms = (time.monotonic() - started) * 1000.0
+                self.telemetry.observe_attempt(AttemptRecord(
+                    branch_id=branch_id,
+                    attempt=attempts,
+                    ok=False,
+                    elapsed_ms=elapsed_ms,
+                    ttft_ms=getattr(exc, "ttft_ms", None),
+                    http_status=getattr(exc, "status", None),
+                    error_type=type(exc).__name__,
+                    error=str(exc),
+                    retryable=exc.retryable,
+                    reasoning_effort=effort,
+                ))
                 if not exc.retryable or attempts > self.max_retries:
                     raise
                 await asyncio.sleep(min(2.0, 0.5 * attempts))
                 continue
+            except ModelResponseError as exc:
+                elapsed_ms = (time.monotonic() - started) * 1000.0
+                retryable = str(exc) == "empty streamed reply"
+                self.telemetry.observe_attempt(AttemptRecord(
+                    branch_id=branch_id,
+                    attempt=attempts,
+                    ok=False,
+                    elapsed_ms=elapsed_ms,
+                    error_type=type(exc).__name__,
+                    error=str(exc),
+                    retryable=retryable,
+                    reasoning_effort=effort,
+                ))
+                # Providers occasionally end a stream with usage only.  An empty
+                # reply has no side effects, so retry it like a transport blip.
+                if not retryable or attempts > self.max_retries:
+                    raise
+                await asyncio.sleep(min(2.0, 0.5 * attempts))
+                continue
+            except Exception as exc:
+                elapsed_ms = (time.monotonic() - started) * 1000.0
+                self.telemetry.observe_attempt(AttemptRecord(
+                    branch_id=branch_id,
+                    attempt=attempts,
+                    ok=False,
+                    elapsed_ms=elapsed_ms,
+                    error_type=type(exc).__name__,
+                    error=str(exc),
+                    retryable=False,
+                    reasoning_effort=effort,
+                ))
+                raise
             elapsed_ms = (time.monotonic() - started) * 1000.0
+            self.telemetry.observe_attempt(AttemptRecord(
+                branch_id=branch_id,
+                attempt=attempts,
+                ok=True,
+                elapsed_ms=elapsed_ms,
+                ttft_ms=reply.ttft_ms,
+                finish_reason=reply.finish_reason,
+                http_status=200,
+                reasoning_effort=effort,
+            ))
             record = RequestRecord(
                 branch_id=branch_id,
                 prompt_tokens=reply.usage.prompt_tokens,
@@ -362,10 +450,18 @@ class OpenAIStreamClient:
         data_lines: list[str] = []
         started = time.monotonic()
         last_activity = started
+        saw_done = False
+        first_chunk_at: float | None = None
+
+        def ttft_ms() -> float | None:
+            if first_chunk_at is None:
+                return None
+            return (first_chunk_at - started) * 1000.0
 
         def handle(data: str) -> bool:
-            nonlocal usage, finish_reason, last_activity
+            nonlocal usage, finish_reason, last_activity, saw_done, first_chunk_at
             if data.strip() == "[DONE]":
+                saw_done = True
                 return True
             try:
                 chunk = json.loads(data, parse_constant=_reject_constant)
@@ -377,6 +473,8 @@ class OpenAIStreamClient:
                 error = chunk["error"]
                 message = error.get("message") if isinstance(error, dict) else str(error)
                 raise ModelResponseError(f"provider error: {message}")
+            if first_chunk_at is None:
+                first_chunk_at = time.monotonic()
             activity = False
             if isinstance(chunk.get("usage"), dict):
                 usage = Usage.from_payload(chunk["usage"])
@@ -437,9 +535,11 @@ class OpenAIStreamClient:
         for raw_line in response:
             now = time.monotonic()
             if now - started > self.timeout:
-                raise ModelTransportError("model stream exceeded total timeout")
+                raise ModelTransportError("model stream exceeded total timeout",
+                                          ttft_ms=ttft_ms())
             if now - last_activity > self.idle_timeout:
-                raise ModelTransportError("model stream stalled: no content activity")
+                raise ModelTransportError("model stream stalled: no content activity",
+                                          ttft_ms=ttft_ms())
             line = raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
             if not line:
                 if data_lines:
@@ -458,6 +558,10 @@ class OpenAIStreamClient:
 
         if finish_reason == "length":
             raise ModelResponseError("model output was truncated (finish_reason=length)")
+        if not saw_done and finish_reason is None:
+            raise ModelTransportError(
+                "SSE stream ended prematurely before [DONE] or finish_reason",
+                retryable=True, ttft_ms=ttft_ms())
         calls: list[ToolCall] = []
         for index in sorted(tool_calls):
             entry = tool_calls[index]
@@ -478,7 +582,8 @@ class OpenAIStreamClient:
         text = "".join(content)
         if not text and not calls:
             raise ModelResponseError("empty streamed reply")
-        return ModelReply(text, calls, usage, finish_reason, "".join(reasoning_parts))
+        return ModelReply(text, calls, usage, finish_reason, "".join(reasoning_parts),
+                          ttft_ms=ttft_ms())
 
     def _parse_nonstream(self, raw: bytes,
                          on_delta: Callable[[str, str], None] | None = None) -> ModelReply:
