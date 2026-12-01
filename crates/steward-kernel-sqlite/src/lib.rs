@@ -153,6 +153,30 @@ impl SqliteStore {
         result
     }
 
+    pub fn fork_in_place(
+        &mut self,
+        node: &NodeId,
+        workspace_root: &Path,
+        system_prompt: Option<String>,
+        carry_history: bool,
+    ) -> Result<BranchId, SqliteStoreError> {
+        let source = self.node(node)?;
+        let source_branch = carry_history.then(|| self.branch_at(node)).transpose()?;
+        let prompt = system_prompt.or_else(|| {
+            source_branch
+                .as_ref()
+                .and_then(|branch| branch.system_prompt.clone())
+        });
+        let root = snapshot::validate_workspace(workspace_root)?;
+        self.insert_fork(
+            &source,
+            Some(root.to_string_lossy().into_owned()),
+            prompt,
+            carry_history,
+            source_branch.as_ref().map(|branch| branch.id.as_str()),
+        )
+    }
+
     pub fn record_claim(
         &mut self,
         branch: &BranchId,

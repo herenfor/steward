@@ -35,6 +35,7 @@ from steward.workflows import (
     blind_review,
     run_probe,
     solve_with_review,
+    speculative_race,
 )
 
 
@@ -219,6 +220,45 @@ def test_rust_kernel_bridge_integration(tmp_path):
         assert "-line 095\n+line 095 changed\n" in diff
         for index in range(20, 81):
             assert f"line {index:03}" not in diff
+
+
+class _RaceModel:
+    def __init__(self) -> None:
+        self.order: list[str] = []
+        self.counts: dict[str, int] = {}
+
+    async def complete(self, messages, tools=None, *, branch_id=None):
+        if branch_id not in self.order:
+            self.order.append(branch_id)
+        position = self.order.index(branch_id)
+        count = self.counts.get(branch_id, 0)
+        self.counts[branch_id] = count + 1
+        if position == 1 and count == 0:
+            await asyncio.sleep(0.5)
+        if count == 0:
+            return ModelReply(tool_calls=[ToolCall(f"edit-{branch_id[-4:]}", "edit", {
+                "file_path": "a.txt", "old_string": "base",
+                "new_string": branch_id[-4:],
+            })])
+        return ModelReply(text="done")
+
+
+def test_speculative_race_parks_cancelled_losers_incomplete(tmp_path):
+    base = tmp_path / "base"
+    base.mkdir()
+    (base / "a.txt").write_text("base\n", encoding="utf-8")
+    with Store(tmp_path / "s.db") as store:
+        branch = store.create_root(base)
+        node = store.branch(branch).head_id
+        result = _run(speculative_race(
+            store, node, "change a.txt", _RaceModel(), BatchRunner(2),
+            workspaces=[tmp_path / "w1", tmp_path / "w2"], max_steps=3,
+            spill_dir=tmp_path / "spill",
+        ))
+        assert result.winner_branch is not None
+        states = {getattr(item, "state", None) for item in result.results.values()}
+        assert "INCOMPLETE" in states
+        assert "RUNNING" not in states
 
 
 # ---------------------------------------------------------------------------
@@ -424,6 +464,11 @@ def test_sse_stream_parsing_and_reasoning_stripping():
                                 timeout=1.0, idle_timeout=1.0, max_retries=0)
     reply = client._parse_sse(FakeResponse())
     assert reply.text == "Hello"
+    deltas: list[tuple[str, str]] = []
+    client._parse_sse(FakeResponse(), lambda kind, chunk: deltas.append((kind, chunk)))
+    assert ("text", "Hel") in deltas
+    assert ("text", "lo") in deltas
+    assert ("reasoning", "SECRET") in deltas
     assert [(call.call_id, call.name, call.arguments) for call in reply.tool_calls] == [
         ("call_a", "read", {"file_path": "a.txt"}),
         ("call_b", "glob", {"pattern": "*.py"}),
@@ -574,6 +619,24 @@ def test_run_branch_convergence_hint_without_extra_user_node(tmp_path):
         user_count = sum(1 for node in nodes for message in node["messages"]
                          if message["role"] == "user")
         assert user_count == 1
+
+
+def test_incomplete_branch_resumes_after_step_budget(tmp_path):
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    (workspace / "a.txt").write_text("hello\n", encoding="utf-8")
+    with Store(tmp_path / "s.db") as store:
+        branch = store.create_root(workspace)
+        store.append_user(branch, "task")
+        tools = Tools(db=store.db, workspace=workspace, spill_dir=tmp_path / "spill")
+        first = _run(run_branch(store, branch, _ReadLoopModel(), tools,
+                                BatchRunner(2), max_steps=1))
+        assert first.state == "INCOMPLETE"
+        second = _run(run_branch(store, branch,
+                                 ScriptedModel([ModelReply(text="continued")]),
+                                 tools, BatchRunner(2), max_steps=1))
+        assert second.state == "COMPLETE"
+        assert store.branch(branch).state == "COMPLETE"
 
 
 # ---------------------------------------------------------------------------

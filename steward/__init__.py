@@ -29,12 +29,14 @@ from .snapshots import (
 )
 from .tools import DEFAULT_SYSTEM_PROMPT, Invocation, Tools
 from .workflows import (
+    InplaceResult,
     ProbeResult,
     RaceResult,
     ReviewResult,
     SolveResult,
     blind_review,
     run_probe,
+    run_turn_inplace,
     solve_with_review,
     speculative_race,
 )
@@ -48,5 +50,6 @@ __all__ = [
     "RequestRecord", "ModelTransportError", "ModelHTTPError", "ModelResponseError",
     "step", "run_branch", "StepResult", "RunResult",
     "run_probe", "blind_review", "solve_with_review", "speculative_race",
-    "ProbeResult", "ReviewResult", "SolveResult", "RaceResult",
+    "run_turn_inplace", "ProbeResult", "ReviewResult", "SolveResult", "RaceResult",
+    "InplaceResult",
 ]

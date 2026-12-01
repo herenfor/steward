@@ -184,7 +184,11 @@ impl BranchState {
                     Self::Running,
                     Self::Complete | Self::Failed | Self::Incomplete
                 )
-                | (Self::Incomplete, Self::Running)
+                | (
+                    Self::Incomplete,
+                    Self::Running | Self::Complete | Self::Failed
+                )
+                | (Self::Complete, Self::Ready)
         )
     }
     pub fn as_str(self) -> &'static str {
@@ -231,3 +235,18 @@ impl fmt::Display for ModelError {
     }
 }
 impl std::error::Error for ModelError {}
+
+#[cfg(test)]
+mod tests {
+    use super::BranchState;
+
+    #[test]
+    fn multi_turn_and_terminal_transitions_are_explicit() {
+        assert!(BranchState::Complete.can_transition_to(BranchState::Ready));
+        assert!(!BranchState::Complete.can_transition_to(BranchState::Running));
+        assert!(BranchState::Incomplete.can_transition_to(BranchState::Complete));
+        assert!(BranchState::Incomplete.can_transition_to(BranchState::Failed));
+        assert!(!BranchState::Failed.can_transition_to(BranchState::Ready));
+        assert!(!BranchState::Failed.can_transition_to(BranchState::Running));
+    }
+}

@@ -92,6 +92,21 @@ class RaceResult:
     cleaned: list[str]
 
 
+@dataclass
+class InplaceResult:
+    branch_id: str
+    head_id: str
+    tree_id: str | None
+    state: str
+    steps: int
+    text: str
+    error: str | None
+    folded: int
+    tool_counts: dict[str, int]
+    files_changed: list[str]
+    review: ReviewResult | None
+
+
 def _spill_dir(value: str | Path | None) -> Path:
     path = Path(value).resolve() if value is not None else Path(
         tempfile.mkdtemp(prefix="steward-spill-"))
@@ -379,6 +394,115 @@ async def solve_with_review(store: Store, base_node: str, task: str, model,
     )
 
 
+async def run_turn_inplace(
+    store: Store,
+    branch_id: str,
+    prompt: str | None,
+    model,
+    runner: BatchRunner,
+    *,
+    baseline_tree: str | None = None,
+    review: bool = False,
+    max_steps: int = 60,
+    review_max_steps: int = 8,
+    repair_max_steps: int = 25,
+    env: dict[str, str] | None = None,
+    spill_dir: str | Path | None = None,
+    review_effort: str | None = None,
+    repair_effort: str | None = None,
+    default_system_prompt: str = DEFAULT_SYSTEM_PROMPT,
+    on_event=None,
+) -> InplaceResult:
+    """Run a turn on an already-bound physical workspace; optionally review/repair."""
+    branch = store.branch(branch_id)
+    if branch.workspace is None:
+        raise ValueError("run_turn_inplace requires a physical workspace branch")
+    workspace = branch.workspace
+    baseline = baseline_tree if baseline_tree is not None else store.root_tree(branch_id)
+    task = prompt or "Review the current workspace changes."
+    spill = _spill_dir(spill_dir)
+
+    if prompt is not None:
+        if not isinstance(prompt, str) or not prompt.strip():
+            raise ValueError("prompt must be non-empty text")
+        store.append_user(branch_id, prompt)
+
+    author_tools = _tools_for(store, workspace, store.tree_id(branch_id), env=env,
+                              spill_dir=spill)
+    author = await loop.run_branch(
+        store, branch_id, model, author_tools, runner,
+        max_steps=max_steps, default_system_prompt=default_system_prompt,
+        on_event=on_event,
+    )
+    steps = author.steps
+    folded = author.folded
+    text = author.text
+    error = author.error
+    state = author.state
+    tool_counts = dict(author.tool_counts)
+
+    final_tree = store.tree_id(branch_id)
+    files_changed = (snapshots.changed_files(store.db, baseline, final_tree)
+                     if baseline and final_tree else [])
+    review_result: ReviewResult | None = None
+    if review:
+        if not files_changed or final_tree is None:
+            review_result = ReviewResult(
+                None, "NO_DIFF", "no file changes", "", 0, "SKIPPED", None, True)
+        else:
+            review_result = await blind_review(
+                store, store.branch(branch_id).head_id, task,
+                _stage_model(model, review_effort), runner,
+                baseline_tree=baseline, max_steps=review_max_steps,
+                spill_dir=spill, env=env,
+            )
+        if review_result.verdict == "NEEDS_FIX":
+            reason = review_result.reason[-4000:] or review_result.text[-4000:]
+            store.append_user(
+                branch_id,
+                f"Original task:\n{task}\n\n"
+                f"An independent review found problems with the current candidate:\n"
+                f"{reason}\n\nFix only these problems, keep existing behavior, "
+                "add or update tests, and run the relevant checks.",
+            )
+            repair_tools = _tools_for(store, workspace, store.tree_id(branch_id),
+                                      env=env, spill_dir=spill)
+            repaired = await loop.run_branch(
+                store, branch_id, _stage_model(model, repair_effort),
+                repair_tools, runner, max_steps=repair_max_steps,
+                default_system_prompt=default_system_prompt,
+                on_event=on_event,
+            )
+            steps += repaired.steps
+            folded += repaired.folded
+            if repaired.text:
+                text = repaired.text
+            if repaired.error:
+                error = repaired.error
+            state = repaired.state
+            tool_counts = dict(tool_counts)
+            for name, count in repaired.tool_counts.items():
+                tool_counts[name] = tool_counts.get(name, 0) + count
+            final_tree = store.tree_id(branch_id)
+            files_changed = (snapshots.changed_files(store.db, baseline, final_tree)
+                             if baseline and final_tree else [])
+
+    final_branch = store.branch(branch_id)
+    return InplaceResult(
+        branch_id=branch_id,
+        head_id=final_branch.head_id,
+        tree_id=final_branch.tree_id,
+        state=final_branch.state,
+        steps=steps,
+        text=text,
+        error=error,
+        folded=folded,
+        tool_counts=tool_counts,
+        files_changed=files_changed,
+        review=review_result,
+    )
+
+
 async def speculative_race(store: Store, base_node: str, task: str, model,
                            runner: BatchRunner, *, workspaces: list[str | Path],
                            strategies: list[str] | None = None, max_steps: int = 60,
@@ -456,7 +580,12 @@ async def speculative_race(store: Store, base_node: str, task: str, model,
         if branch == winner:
             continue
         if store.branch(branch).state == "RUNNING":
-            store.set_state(branch, "READY")
+            store.set_state(branch, "INCOMPLETE")
+        results.setdefault(
+            branch,
+            loop.RunResult(branch, store.branch(branch).state, 0, "",
+                           store.tree_id(branch), "cancelled", 0, {}),
+        )
         if cleanup_losers:
             workspace = store.branch(branch).workspace
             if workspace is not None:

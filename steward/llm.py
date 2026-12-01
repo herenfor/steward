@@ -20,9 +20,10 @@ import http.client
 import json
 import time
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Callable
 from urllib.error import HTTPError, URLError
-from urllib.request import Request, urlopen
+from urllib.parse import urlparse
+from urllib.request import ProxyHandler, Request, build_opener, urlopen
 
 
 def _reject_constant(value: str) -> None:
@@ -257,7 +258,8 @@ class OpenAIStreamClient:
 
     async def complete(self, messages: list[dict], tools: list[dict] | None = None, *,
                        branch_id: str | None = None,
-                       reasoning_effort: str | None | object = _UNSET) -> ModelReply:
+                       reasoning_effort: str | None | object = _UNSET,
+                       on_delta: Callable[[str, str], None] | None = None) -> ModelReply:
         effort = self.reasoning_effort if reasoning_effort is _UNSET else reasoning_effort
         effort = _validate_effort(effort)  # type: ignore[arg-type]
         cleaned = _clean_messages(messages)
@@ -279,7 +281,10 @@ class OpenAIStreamClient:
             attempts += 1
             started = time.monotonic()
             try:
-                reply = await asyncio.to_thread(self._stream_once, payload)
+                if on_delta is None:
+                    reply = await asyncio.to_thread(self._stream_once, payload)
+                else:
+                    reply = await asyncio.to_thread(self._stream_once, payload, on_delta)
             except ModelTransportError as exc:
                 if not exc.retryable or attempts > self.max_retries:
                     raise
@@ -315,14 +320,22 @@ class OpenAIStreamClient:
             headers["Authorization"] = f"Bearer {self.api_key}"
         return headers
 
-    def _stream_once(self, payload: dict) -> ModelReply:
+    def _stream_once(self, payload: dict,
+                     on_delta: Callable[[str, str], None] | None = None) -> ModelReply:
         body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         request = Request(self.url, body, self._headers(), method="POST")
         socket_timeout = min(self.timeout, self.idle_timeout)
         try:
-            response = urlopen(request, timeout=socket_timeout)
+            host = (urlparse(request.full_url).hostname or "").lower()
+            if host in {"127.0.0.1", "localhost", "::1"}:
+                response = build_opener(ProxyHandler({})).open(request, timeout=socket_timeout)
+            else:
+                response = urlopen(request, timeout=socket_timeout)
         except HTTPError as exc:
-            raw = exc.read()[:4000]
+            try:
+                raw = exc.read()[:4000]
+            finally:
+                exc.close()
             message = raw.decode("utf-8", errors="replace")
             retryable = exc.code in {408, 409, 425, 429} or exc.code >= 500
             raise ModelHTTPError(f"model HTTP {exc.code}: {message}",
@@ -334,12 +347,13 @@ class OpenAIStreamClient:
             with response:
                 content_type = response.headers.get("Content-Type", "")
                 if "text/event-stream" not in content_type.lower():
-                    return self._parse_nonstream(response.read())
-                return self._parse_sse(response)
+                    return self._parse_nonstream(response.read(), on_delta)
+                return self._parse_sse(response, on_delta)
         except (http.client.HTTPException, OSError, TimeoutError) as exc:
             raise ModelTransportError(f"model stream broke: {exc}") from None
 
-    def _parse_sse(self, response) -> ModelReply:
+    def _parse_sse(self, response,
+                   on_delta: Callable[[str, str], None] | None = None) -> ModelReply:
         content: list[str] = []
         reasoning_parts: list[str] = []
         tool_calls: dict[int, dict] = {}
@@ -381,12 +395,16 @@ class OpenAIStreamClient:
                 text = delta.get("content")
                 if isinstance(text, str) and text:
                     content.append(text)
+                    if on_delta is not None:
+                        on_delta("text", text)
                     activity = True
                 reasoning_piece = delta.get("reasoning_content")
                 if not isinstance(reasoning_piece, str) or not reasoning_piece:
                     reasoning_piece = delta.get("reasoning")
                 if isinstance(reasoning_piece, str) and reasoning_piece:
                     reasoning_parts.append(reasoning_piece)
+                    if on_delta is not None:
+                        on_delta("reasoning", reasoning_piece)
                     activity = True
                 calls = delta.get("tool_calls")
                 if isinstance(calls, list):
@@ -462,7 +480,8 @@ class OpenAIStreamClient:
             raise ModelResponseError("empty streamed reply")
         return ModelReply(text, calls, usage, finish_reason, "".join(reasoning_parts))
 
-    def _parse_nonstream(self, raw: bytes) -> ModelReply:
+    def _parse_nonstream(self, raw: bytes,
+                         on_delta: Callable[[str, str], None] | None = None) -> ModelReply:
         try:
             payload = json.loads(raw.decode("utf-8"), parse_constant=_reject_constant)
         except (ValueError, UnicodeDecodeError) as exc:
@@ -510,6 +529,11 @@ class OpenAIStreamClient:
             reasoning = message.get("reasoning")
         if not isinstance(reasoning, str):
             reasoning = ""
+        if on_delta is not None:
+            if reasoning:
+                on_delta("reasoning", reasoning)
+            if text:
+                on_delta("text", text)
         return ModelReply(text, calls, Usage.from_payload(payload.get("usage")), finish, reasoning)
 
 
@@ -523,12 +547,13 @@ class _EffortView:
 
     async def complete(self, messages: list[dict], tools: list[dict] | None = None, *,
                        branch_id: str | None = None,
-                       reasoning_effort: str | None | object = _UNSET) -> ModelReply:
+                       reasoning_effort: str | None | object = _UNSET,
+                       on_delta: Callable[[str, str], None] | None = None) -> ModelReply:
         if reasoning_effort is _UNSET:
             reasoning_effort = self.reasoning_effort
         return await self._client.complete(
             messages, tools=tools, branch_id=branch_id,
-            reasoning_effort=reasoning_effort)
+            reasoning_effort=reasoning_effort, on_delta=on_delta)
 
     def with_effort(self, reasoning_effort: str | None) -> "_EffortView":
         return self._client.with_effort(reasoning_effort)

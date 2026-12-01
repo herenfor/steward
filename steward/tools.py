@@ -36,6 +36,13 @@ DEFAULT_SYSTEM_PROMPT = """You are a pragmatic software engineer working in the 
 
 TOOL_NAMES = ("read", "edit", "write", "glob", "grep", "bash")
 EXCLUSIVE_TOOLS = frozenset({"edit", "write", "bash"})
+SENSITIVE_ENV_KEYS = frozenset({
+    "STEWARD_API_KEY",
+    "OPENAI_API_KEY",
+    "NEARTOKEN_API_KEY",
+    "DEEPSEEK_API_KEY",
+    "ANTHROPIC_API_KEY",
+})
 
 MAX_READ_LINES = 2000
 MAX_READ_BYTES = 50_000
@@ -306,7 +313,14 @@ class Tools:
         argv = [sys.executable, "-c", _CHDIR_EXEC, str(self.workspace),
                 "bash", "-lc", script, "steward-bash", str(spill), str(script_path)]
         env = dict(os.environ)
+        for key in SENSITIVE_ENV_KEYS:
+            if key not in self.env:
+                env.pop(key, None)
         env.update(self.env)
+        if "GIT_PAGER" not in self.env:
+            env["GIT_PAGER"] = "cat"
+        if "PAGER" not in self.env:
+            env["PAGER"] = "cat"
         env["STEWARD_WORKSPACE"] = str(self.workspace)
         env["PWD"] = str(self.workspace)
         spec = CommandSpec(task_id, argv, timeout_ms / 1000.0, env=env, grace=2.0)

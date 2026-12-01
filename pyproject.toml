@@ -4,6 +4,9 @@ version = "0.1.0"
 description = "一个长跑 Agent 的执行骨架：模型循环 + 可验证的工具执行层 + 事件记录"
 requires-python = ">=3.12"
 
+[project.scripts]
+steward = "steward.cli:main"
+
 [tool.pytest.ini_options]
 pythonpath = ["."]
 testpaths = ["tests"]

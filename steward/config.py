@@ -1,0 +1,370 @@
+"""Standard configuration, session locations, and the append-only flight recorder."""
+from __future__ import annotations
+
+import json
+import os
+import re
+import tempfile
+import time
+import uuid
+from collections import Counter
+from pathlib import Path
+from typing import Any
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlparse
+from urllib.request import ProxyHandler, Request, build_opener, urlopen
+
+VALID_EFFORTS = frozenset({"minimal", "low", "medium", "high", "xhigh", "max"})
+_CONFIG_NAME = "config.json"
+_SESSION_ID = re.compile(r"[A-Za-z0-9_.-]{1,120}")
+_SECRET_KEYS = frozenset({
+    "api_key", "apikey", "authorization", "password", "secret", "token",
+})
+
+
+def _home_override() -> Path | None:
+    value = os.environ.get("STEWARD_HOME")
+    return Path(value).expanduser() if value else None
+
+
+def config_path() -> Path:
+    home = _home_override()
+    if home is not None:
+        return home / _CONFIG_NAME
+    base = os.environ.get("XDG_CONFIG_HOME")
+    root = Path(base).expanduser() if base else Path.home() / ".config"
+    return root / "steward" / _CONFIG_NAME
+
+
+def state_dir() -> Path:
+    home = _home_override()
+    if home is not None:
+        return home / "state"
+    base = os.environ.get("XDG_STATE_HOME")
+    root = Path(base).expanduser() if base else Path.home() / ".local" / "state"
+    return root / "steward"
+
+
+def sessions_dir() -> Path:
+    return state_dir() / "sessions"
+
+
+def index_path() -> Path:
+    return sessions_dir() / "index.json"
+
+
+def runs_path() -> Path:
+    return state_dir() / "runs.jsonl"
+
+
+def session_db_path(session_id: str) -> Path:
+    if not isinstance(session_id, str) or not _SESSION_ID.fullmatch(session_id):
+        raise ValueError(f"invalid session id: {session_id!r}")
+    return sessions_dir() / f"{session_id}.db"
+
+
+def new_session_id() -> str:
+    return time.strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:8]
+
+
+def ensure_state_dir() -> None:
+    for path in (state_dir(), sessions_dir()):
+        path.mkdir(parents=True, exist_ok=True)
+        try:
+            os.chmod(path, 0o700)
+        except OSError:
+            pass
+
+
+def _atomic_write(path: Path, data: str, mode: int = 0o600) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temporary = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.chmod(temporary, mode)
+        os.replace(temporary, path)
+    except BaseException:
+        try:
+            os.unlink(temporary)
+        except OSError:
+            pass
+        raise
+
+
+def load_config() -> dict:
+    path = config_path()
+    if not path.exists():
+        return {"default_profile": "default", "profiles": {}}
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"cannot read config {path}: {exc}") from exc
+    if not isinstance(value, dict):
+        raise ValueError("config root must be a JSON object")
+    profiles = value.get("profiles")
+    if profiles is None:
+        profiles = {}
+    if not isinstance(profiles, dict):
+        raise ValueError("config profiles must be a JSON object")
+    value["profiles"] = profiles
+    value.setdefault("default_profile", "default")
+    return value
+
+
+def save_config(config: dict) -> Path:
+    if not isinstance(config, dict):
+        raise ValueError("config must be a JSON object")
+    profiles = config.get("profiles")
+    if not isinstance(profiles, dict):
+        raise ValueError("config profiles must be a JSON object")
+    path = config_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    _atomic_write(path, json.dumps(config, ensure_ascii=False, indent=2) + "\n", 0o600)
+    return path
+
+
+def normalise_base_url(base_url: str) -> str:
+    if not isinstance(base_url, str) or not base_url.strip():
+        raise ValueError("base_url must be non-empty text")
+    text = base_url.strip().rstrip("/")
+    suffix = "/chat/completions"
+    if text.endswith(suffix):
+        text = text[:-len(suffix)].rstrip("/")
+    text = re.sub(r"(?:/v1)+$", "/v1", text)
+    if not text.startswith(("http://", "https://")):
+        raise ValueError("base_url must start with http:// or https://")
+    return text
+
+
+def mask_api_key(api_key: str | None) -> str:
+    if not api_key:
+        return "***"
+    if len(api_key) <= 8:
+        return "*" * len(api_key)
+    return f"{api_key[:3]}...{api_key[-4:]}"
+
+
+def _open_url(request: Request, timeout: float):
+    host = (urlparse(request.full_url).hostname or "").lower()
+    if host in {"127.0.0.1", "localhost", "::1"}:
+        return build_opener(ProxyHandler({})).open(request, timeout=timeout)
+    return urlopen(request, timeout=timeout)
+
+
+def list_remote_models(base_url: str, api_key: str = "", timeout: float = 10.0) -> list[str]:
+    url = normalise_base_url(base_url) + "/models"
+    headers = {"Accept": "application/json"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    request = Request(url, headers=headers, method="GET")
+    try:
+        with _open_url(request, timeout=timeout) as response:
+            payload = json.loads(response.read().decode("utf-8"))
+    except HTTPError as exc:
+        code = exc.code
+        exc.close()
+        raise RuntimeError(f"models request failed: HTTP {code}") from None
+    except (URLError, TimeoutError, OSError) as exc:
+        raise RuntimeError(f"models request failed: {exc}") from None
+    except ValueError as exc:
+        raise RuntimeError(f"models response is not valid JSON: {exc}") from exc
+    items = payload.get("data") if isinstance(payload, dict) else None
+    if not isinstance(items, list):
+        raise RuntimeError("models response has no data list")
+    models = []
+    for item in items:
+        if isinstance(item, dict) and isinstance(item.get("id"), str):
+            models.append(item["id"])
+    return sorted(set(models))
+
+
+def _first_env(names: tuple[str, ...]) -> str | None:
+    for name in names:
+        value = os.environ.get(name)
+        if value:
+            return value
+    return None
+
+
+def _resolve_effort(value: Any) -> str | None:
+    if value is None or value == "" or value == "none":
+        return None
+    if value not in VALID_EFFORTS:
+        raise ValueError(f"invalid reasoning_effort: {value!r}")
+    return value
+
+
+def resolve_profile(config: dict | None = None, profile: str | None = None,
+                    overrides: dict | None = None) -> dict:
+    cfg = config if config is not None else load_config()
+    overrides = overrides or {}
+    name = profile or cfg.get("default_profile") or "default"
+    profiles = cfg.get("profiles") or {}
+    selected = profiles.get(name)
+    if not isinstance(selected, dict):
+        selected = {}
+
+    def pick(cli_key: str, env_names: tuple[str, ...], cfg_key: str,
+             default: Any = None) -> Any:
+        value = overrides.get(cli_key)
+        if value is not None and value != "":
+            return value
+        env_value = _first_env(env_names)
+        if env_value is not None:
+            return env_value
+        value = selected.get(cfg_key, default)
+        return value
+
+    base_url = pick("base_url", ("STEWARD_BASE_URL", "OPENAI_BASE_URL"), "base_url", "")
+    api_key = pick("api_key", ("STEWARD_API_KEY", "OPENAI_API_KEY", "NEARTOKEN_API_KEY"),
+                   "api_key", "")
+    model = pick("model", ("STEWARD_MODEL", "OPENAI_MODEL"), "model", "")
+    effort = pick("effort", ("STEWARD_EFFORT",), "reasoning_effort", None)
+    resolved = {
+        "profile": name,
+        "base_url": normalise_base_url(base_url) if base_url else "",
+        "api_key": str(api_key or ""),
+        "model": str(model or ""),
+        "reasoning_effort": _resolve_effort(effort),
+    }
+    return resolved
+
+
+def load_workspace_guide(workspace: str | Path, *, enabled: bool = True,
+                         max_bytes: int = 16 * 1024) -> str:
+    if not enabled:
+        return ""
+    root = Path(workspace)
+    for name in ("AGENTS.md", "CLAUDE.md"):
+        path = root / name
+        try:
+            if path.is_symlink() or not path.is_file():
+                continue
+            data = path.read_bytes()[:max_bytes]
+        except OSError:
+            continue
+        text = data.decode("utf-8", errors="replace").strip()
+        if text:
+            return f"Workspace guide ({name}):\n{text}"
+    return ""
+
+
+def load_index() -> dict:
+    path = index_path()
+    if not path.exists():
+        return {}
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+def save_index(index: dict) -> None:
+    if not isinstance(index, dict):
+        raise ValueError("session index must be a JSON object")
+    ensure_state_dir()
+    _atomic_write(index_path(), json.dumps(index, ensure_ascii=False, indent=2) + "\n", 0o600)
+
+
+def update_session_index(workspace: str | Path, entry: dict) -> None:
+    index = load_index()
+    index[str(Path(workspace).resolve())] = entry
+    save_index(index)
+
+
+def lookup_session(workspace: str | Path) -> dict | None:
+    entry = load_index().get(str(Path(workspace).resolve()))
+    return entry if isinstance(entry, dict) else None
+
+
+def _sanitize(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {
+            key: _sanitize(item)
+            for key, item in value.items()
+            if str(key).lower() not in _SECRET_KEYS
+        }
+    if isinstance(value, list):
+        return [_sanitize(item) for item in value]
+    return value
+
+
+def append_run(record: dict) -> None:
+    """Append one flight-recorder line; secret-looking keys are dropped."""
+    if not isinstance(record, dict):
+        raise ValueError("run record must be a JSON object")
+    ensure_state_dir()
+    row = _sanitize(record)
+    row.setdefault("timestamp", time.strftime("%Y-%m-%dT%H:%M:%S%z"))
+    line = json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n"
+    path = runs_path()
+    with path.open("a", encoding="utf-8") as stream:
+        stream.write(line)
+        stream.flush()
+        os.fsync(stream.fileno())
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+
+
+def read_runs() -> list[dict]:
+    path = runs_path()
+    if not path.exists():
+        return []
+    rows = []
+    try:
+        for line in path.read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            try:
+                value = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(value, dict):
+                rows.append(value)
+    except OSError:
+        return []
+    return rows
+
+
+def summarise_runs() -> dict:
+    rows = read_runs()
+    total = len(rows)
+    completed = sum(1 for row in rows if row.get("state") == "COMPLETE")
+    steps = [row.get("steps", 0) for row in rows if isinstance(row.get("steps"), int)]
+    prompt = sum((row.get("telemetry") or {}).get("prompt_tokens", 0)
+                 for row in rows if isinstance(row.get("telemetry"), dict))
+    cached = sum((row.get("telemetry") or {}).get("cached_tokens", 0)
+                 for row in rows if isinstance(row.get("telemetry"), dict))
+    completion = sum((row.get("telemetry") or {}).get("completion_tokens", 0)
+                     for row in rows if isinstance(row.get("telemetry"), dict))
+    append_rates = [
+        row["telemetry"].get("append_only_rate")
+        for row in rows
+        if isinstance(row.get("telemetry"), dict)
+        and isinstance(row["telemetry"].get("append_only_rate"), (int, float))
+    ]
+    vetoes = Counter(row.get("review_verdict") for row in rows
+                     if row.get("review_verdict"))
+    return {
+        "total_runs": total,
+        "completed": completed,
+        "completion_rate": round(completed / total, 4) if total else 0.0,
+        "average_steps": round(sum(steps) / len(steps), 2) if steps else 0.0,
+        "total_prompt_tokens": prompt,
+        "total_completion_tokens": completion,
+        "total_tokens": prompt + completion,
+        "total_cached_tokens": cached,
+        "cache_hit_rate": round(cached / prompt, 4) if prompt else 0.0,
+        "average_append_only_rate": (
+            round(sum(append_rates) / len(append_rates), 4) if append_rates else None
+        ),
+        "total_folds": sum(row.get("folded", 0) for row in rows
+                           if isinstance(row.get("folded"), int)),
+        "review_verdicts": dict(vetoes),
+    }

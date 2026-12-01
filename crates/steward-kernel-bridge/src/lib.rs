@@ -29,6 +29,12 @@ pub enum Request {
         workspace_dir: Option<String>,
         system_prompt: Option<String>,
     },
+    ForkInPlace {
+        node: String,
+        carry_history: bool,
+        workspace_root: String,
+        system_prompt: Option<String>,
+    },
     Branch {
         branch: String,
     },
@@ -237,6 +243,20 @@ impl Bridge {
                 let branch = self.store.fork_with_workspace(
                     &node,
                     workspace_dir.as_deref().map(std::path::Path::new),
+                    system_prompt,
+                    carry_history,
+                );
+                Ok(serde_json::json!({"branch": branch.map_err(display_error)?}))
+            }
+            Request::ForkInPlace {
+                node,
+                carry_history,
+                workspace_root,
+                system_prompt,
+            } => {
+                let branch = self.store.fork_in_place(
+                    &node,
+                    std::path::Path::new(&workspace_root),
                     system_prompt,
                     carry_history,
                 );

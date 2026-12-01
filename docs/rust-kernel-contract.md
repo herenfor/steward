@@ -17,7 +17,7 @@ Python 或 TS 宿主决定何时调用模型、运行工具、记录证据和折
 - 节点含 `id`、`parent`、有序 `events`、`workspace`、`supersedes` 和 `created_ms`。`workspace` 是可空的树引用，`supersedes` 是审计标记。分支含 `id`、`head`、head 节点的快照引用 `workspace`、物理目录 `workspace_root`、`system_prompt`、`state` 和 `created_ms`。
 - `create_root` 从物理目录创建时先采集快照并绑定目录；显式树引用和空工作区都支持无盘创建。`append` 要求非空事件批次，在同一事务中读取当前 head、继承或覆盖工作区、插入节点并推进 head。
 - `fork` 始终继承源节点的快照。`carry_history=true` 将源节点设为 parent，默认继承最近包含源节点的分支提示词，并顺序复制截至该节点的 fold。`false` 创建无 parent、无历史 fold 的新根，仅使用显式传入的提示词。有 `workspace_dir` 时，目标须为新目录或已有空目录；物化或数据库插入失败会清理本次新建的目标目录。
-- `branch_at` 返回最近创建且包含该节点的分支。`root_workspace` 沿 parent 链返回最早节点的树引用。分支状态初始为 `READY`。`READY` 可进入 `RUNNING`、`COMPLETE`、`FAILED`，`RUNNING` 可进入 `COMPLETE`、`FAILED`、`INCOMPLETE`，`INCOMPLETE` 可恢复为 `RUNNING`。重复设置当前状态幂等。
+- `branch_at` 返回最近创建且包含该节点的分支。`root_workspace` 沿 parent 链返回最早节点的树引用。分支状态初始为 `READY`。`READY` 可进入 `RUNNING`、`COMPLETE`、`FAILED`；`RUNNING` 可进入 `COMPLETE`、`FAILED`、`INCOMPLETE`；`INCOMPLETE` 可恢复为 `RUNNING`，也可收口为 `COMPLETE` 或 `FAILED`；`COMPLETE` 可在追加下一轮用户指令前回到 `READY`，但不得直接跳到 `RUNNING`；`FAILED` 是严格不可逆终态。重复设置当前状态幂等。
 - `raw_chain` 按 root 到 head、节点内按事件序号还原原始链。SQLite 通过一条递归 CTE 联结事件。历史和分支查找最多沿父子关系遍历 100000 层；读取完整历史未能在上限内到达根节点时返回错误。`record_fold` 仅接受当前链上的 checkpoint 和非空白回执；fold 按整数 ID 追加。`projection` 在无 fold 时直接展开原始事件，有 fold 时保留截至最新 checkpoint 的第一条 `user_message`，再按写入顺序输出全部 `fold_receipt`，最后展开 checkpoint 后的事件。`young_events` 返回同一尾段的 `(node_id,event)`，无 fold 时覆盖整条链。
 
 ## 认识论账本
@@ -51,6 +51,7 @@ Python 或 TS 宿主决定何时调用模型、运行工具、记录证据和折
 | `create_root` | `workspace_dir?` 或 `workspace_ref?`，`system_prompt?`；旧字段 `workspace` 若为已有目录则采集，否则作为树引用 | `branch` |
 | `append` | `branch, events[], workspace?, supersedes?` | `node` |
 | `fork` | `node, carry_history, workspace_dir?, system_prompt?` | `branch` |
+| `fork_in_place` | `node, carry_history, workspace_root, system_prompt?` | `branch`，绑定已存在的非空物理工作区，不物化、不清空 |
 | `branch` | `branch` | 分支对象 |
 | `node` | `node` | 单个节点对象，结构同 `raw_chain.nodes[]` |
 | `branch_at` | `node` | 分支对象 |

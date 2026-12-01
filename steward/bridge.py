@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import os
+import selectors
 import shutil
 import subprocess
 import threading
@@ -29,12 +30,17 @@ def _build_binary() -> Path:
             "steward-kernel-bridge is missing and cargo was not found; "
             "set STEWARD_KERNEL_BIN or install the Rust toolchain"
         )
+    environment = dict(os.environ)
+    environment["PATH"] = (
+        str(cargo_path.parent) + os.pathsep + environment.get("PATH", "")
+    )
     result = subprocess.run(
         [str(cargo_path), "build", "--release", "-p", "steward-kernel-bridge"],
         cwd=_REPO_ROOT,
         capture_output=True,
         text=True,
         check=False,
+        env=environment,
     )
     binary = _REPO_ROOT / "target" / "release" / "steward-kernel-bridge"
     if result.returncode != 0 or not binary.is_file():
@@ -84,8 +90,11 @@ def _mapped_error(message: str) -> Exception:
 class KernelBridge:
     """One long-lived ``steward-kernel-bridge`` child process."""
 
-    def __init__(self, db_path: str | Path) -> None:
+    def __init__(self, db_path: str | Path, *, timeout: float = 30.0) -> None:
+        if timeout <= 0:
+            raise ValueError("bridge timeout must be positive")
         self.db_path = str(db_path)
+        self.timeout = float(timeout)
         self._lock = threading.Lock()
         self._closed = False
         self._process = subprocess.Popen(
@@ -104,17 +113,19 @@ class KernelBridge:
     def __exit__(self, exc_type, exc, traceback) -> None:
         self.close()
 
-    def close(self) -> None:
-        with self._lock:
-            if self._closed:
-                return
-            self._closed = True
-            process = self._process
+    def _stop_process(self, *, force: bool) -> None:
+        process = self._process
+        try:
+            if process.stdin is not None:
+                process.stdin.close()
+        except OSError:
+            pass
+        if force:
             try:
-                if process.stdin is not None:
-                    process.stdin.close()
+                process.kill()
             except OSError:
                 pass
+        else:
             try:
                 process.wait(timeout=5)
             except subprocess.TimeoutExpired:
@@ -124,15 +135,30 @@ class KernelBridge:
                 except subprocess.TimeoutExpired:
                     process.kill()
                     process.wait(timeout=2)
-            for stream in (process.stdout, process.stderr):
-                try:
-                    if stream is not None:
-                        stream.close()
-                except OSError:
-                    pass
+        if force:
+            try:
+                process.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                pass
+        for stream in (process.stdout, process.stderr):
+            try:
+                if stream is not None:
+                    stream.close()
+            except OSError:
+                pass
 
-    def request(self, op: str, **payload: Any) -> Any:
+    def close(self) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            self._stop_process(force=False)
+
+    def request(self, op: str, *, timeout: float | None = None, **payload: Any) -> Any:
         """Send one request and return its ``result`` object."""
+        wait_seconds = self.timeout if timeout is None else float(timeout)
+        if wait_seconds <= 0:
+            raise ValueError("bridge request timeout must be positive")
         with self._lock:
             if self._closed:
                 raise RuntimeError("kernel bridge is closed")
@@ -143,7 +169,16 @@ class KernelBridge:
                 self._process.stdin.write(line)
                 self._process.stdin.flush()
                 assert self._process.stdout is not None
+                with selectors.DefaultSelector() as selector:
+                    selector.register(self._process.stdout, selectors.EVENT_READ)
+                    if not selector.select(wait_seconds):
+                        self._closed = True
+                        self._stop_process(force=True)
+                        raise TimeoutError(
+                            f"kernel bridge timed out after {wait_seconds:g}s handling {op!r}")
                 response_line = self._process.stdout.readline()
+            except TimeoutError:
+                raise
             except (BrokenPipeError, OSError) as exc:
                 raise RuntimeError(f"kernel bridge request failed: {exc}") from exc
             if not response_line:

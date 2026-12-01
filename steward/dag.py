@@ -159,6 +159,18 @@ class Store:
             system_prompt=system_prompt,
         )["branch"]
 
+    def fork_in_place(self, node_id: str, workspace: str | Path, *,
+                      system_prompt: str | None = None,
+                      carry_history: bool = True) -> str:
+        """Fork a historical node while binding the existing non-empty workspace."""
+        return self._kernel().request(
+            "fork_in_place",
+            node=node_id,
+            workspace_root=str(Path(workspace).resolve()),
+            system_prompt=system_prompt,
+            carry_history=carry_history,
+        )["branch"]
+
     def append_node(self, branch_id: str, messages: list[dict], *,
                     tree_id: str | None = None, supersedes: str | None = None) -> str:
         """Append one immutable node and move the branch head in one transaction."""
@@ -178,6 +190,8 @@ class Store:
                     tree_id: str | None = None) -> str:
         if not isinstance(content, str) or not content.strip():
             raise ValueError("user message must be non-empty text")
+        if self.branch(branch_id).state == "COMPLETE":
+            self.set_state(branch_id, "READY")
         return self.append_node(branch_id, [{"role": "user", "content": content}],
                                 tree_id=tree_id)
 

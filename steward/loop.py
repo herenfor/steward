@@ -19,18 +19,30 @@ import json
 import re
 from collections import Counter
 from dataclasses import dataclass, field
+from typing import Callable
 
 from agent_runtime.batch import BatchRunner, TaskSpec
 from agent_runtime.task_state import TaskRecord
 
 from . import snapshots
-from .dag import FINAL_STATES, Store
+from .dag import Store
 from .tools import DEFAULT_SYSTEM_PROMPT, Invocation, Tools
 
 FOLD_HIGH_WATER_BYTES = 280_000
 FOLD_MIN_RECLAIM_BYTES = 32_000
+HALT_STATES = frozenset({"COMPLETE", "FAILED"})
 _EXIT_CODE = re.compile(r"\[exit code: (-?\d+)\]\s*$")
 _DIRTY_REMINDED: set[str] = set()
+
+
+def _emit(on_event: Callable[[dict], None] | None, event: dict) -> None:
+    """Best-effort event hook; telemetry must never break the agent loop."""
+    if on_event is None:
+        return
+    try:
+        on_event(event)
+    except Exception:  # noqa: BLE001 - observational hook is non-invasive
+        pass
 
 
 @dataclass
@@ -164,12 +176,15 @@ def _maybe_fold(store: Store, branch_id: str, head_id: str, tree_id: str | None,
 async def step(store: Store, branch_id: str, model, tools: Tools, runner: BatchRunner, *,
                default_system_prompt: str | None = DEFAULT_SYSTEM_PROMPT,
                step_index: int | None = None,
-               max_steps: int | None = None) -> StepResult:
+               max_steps: int | None = None,
+               on_event: Callable[[dict], None] | None = None) -> StepResult:
     """Advance exactly one model turn."""
     branch = store.branch(branch_id)
-    if branch.state in FINAL_STATES:
+    if branch.state in HALT_STATES:
         return StepResult(branch_id, branch.head_id, branch.tree_id, branch.state, "")
     store.set_state(branch_id, "RUNNING")
+    _emit(on_event, {"type": "step.started", "branch_id": branch_id,
+                     "step": step_index})
     _absorb_boundary(store, branch_id)
     branch = store.branch(branch_id)
     messages = store.projection(branch_id, default_system_prompt=default_system_prompt)
@@ -180,6 +195,8 @@ async def step(store: Store, branch_id: str, model, tools: Tools, runner: BatchR
     if not reply.tool_calls:
         node_id = store.append_node(branch_id, [assistant], tree_id=branch.tree_id)
         store.set_state(branch_id, "COMPLETE")
+        _emit(on_event, {"type": "step.committed", "branch_id": branch_id,
+                         "node_id": node_id, "tree_id": branch.tree_id, "folded": False})
         return StepResult(branch_id, node_id, branch.tree_id, "COMPLETE", reply.text)
 
     invocations: list[tuple[object, Invocation]] = []
@@ -210,6 +227,10 @@ async def step(store: Store, branch_id: str, model, tools: Tools, runner: BatchR
     last_write_index = -1
     last_success_bash_index = -1
     for segment in segments:
+        for call, _invocation in segment:
+            _emit(on_event, {"type": "tool.started", "branch_id": branch_id,
+                             "call_id": call.call_id, "name": call.name,
+                             "arguments": call.arguments})
         records: list[TaskRecord] | None
         batch_error: str | None = None
         try:
@@ -230,6 +251,9 @@ async def step(store: Store, branch_id: str, model, tools: Tools, runner: BatchR
                 text = batch_error or "Error: tool batch produced no record"
             tool_messages.append({"role": "tool", "tool_call_id": call.call_id, "content": text})
             tool_names.append(call.name)
+            _emit(on_event, {"type": "tool.finished", "branch_id": branch_id,
+                             "call_id": call.call_id, "name": call.name,
+                             "preview": text[:500]})
             if call.name in {"edit", "write"}:
                 last_write_index = len(tool_names) - 1
             if call.name == "bash":
@@ -302,12 +326,15 @@ async def step(store: Store, branch_id: str, model, tools: Tools, runner: BatchR
         folded = _maybe_fold(store, branch_id, node_id, new_tree, default_system_prompt)
     except Exception:  # noqa: BLE001 - folding is an optimization, never a step failure
         folded = False
+    _emit(on_event, {"type": "step.committed", "branch_id": branch_id,
+                     "node_id": node_id, "tree_id": new_tree, "folded": folded})
     return StepResult(branch_id, node_id, new_tree, "RUNNING", reply.text, tool_names, folded)
 
 
 async def run_branch(store: Store, branch_id: str, model, tools: Tools, runner: BatchRunner, *,
                      max_steps: int = 50,
-                     default_system_prompt: str | None = DEFAULT_SYSTEM_PROMPT) -> RunResult:
+                     default_system_prompt: str | None = DEFAULT_SYSTEM_PROMPT,
+                     on_event: Callable[[dict], None] | None = None) -> RunResult:
     """Run a branch until the model stops, a failure occurs, or the budget ends."""
     if type(max_steps) is not int or max_steps < 1:
         raise ValueError("max_steps must be a positive integer")
@@ -318,12 +345,13 @@ async def run_branch(store: Store, branch_id: str, model, tools: Tools, runner: 
     counts: Counter[str] = Counter()
     while steps < max_steps:
         branch = store.branch(branch_id)
-        if branch.state in FINAL_STATES:
+        if branch.state in HALT_STATES:
             break
         try:
             result = await step(store, branch_id, model, tools, runner,
                                 default_system_prompt=default_system_prompt,
-                                step_index=steps + 1, max_steps=max_steps)
+                                step_index=steps + 1, max_steps=max_steps,
+                                on_event=on_event)
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001 - a failed branch is data, not a crash
