@@ -1515,3 +1515,401 @@ def test_system_prompt_allows_parallel_investigation():
     assert "parallel `read`/`glob`/`grep`" in DEFAULT_SYSTEM_PROMPT
     assert "Any file modification must go through `edit` or `write`" in DEFAULT_SYSTEM_PROMPT
     assert "session spill file" in DEFAULT_SYSTEM_PROMPT
+
+
+# ---------------------------------------------------------------------------
+# 10. Part 2 runtime mechanics: non-zero receipts, hot-tail folding, leases
+# ---------------------------------------------------------------------------
+
+def test_nonzero_bash_receipt_recorded_and_blocks_verification(tmp_path):
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    (workspace / "a.txt").write_text("one\n", encoding="utf-8")
+
+    class Model:
+        def __init__(self) -> None:
+            self.calls = 0
+            self.closing_prompt = ""
+
+        async def complete(self, messages, tools=None, *, branch_id=None):
+            self.calls += 1
+            if tools is None:
+                self.closing_prompt = str(messages[-1].get("content", ""))
+                return ModelReply(text="Claiming done.\nSTEWARD_STATUS: COMPLETE")
+            if self.calls == 1:
+                return ModelReply(tool_calls=[ToolCall("e1", "edit", {
+                    "file_path": "a.txt", "old_string": "one", "new_string": "two"})])
+            return ModelReply(tool_calls=[ToolCall("b1", "bash", {"command": "exit 1"})])
+
+    with Store(tmp_path / "s.db") as store:
+        branch = store.create_root(workspace)
+        store.append_user(branch, "edit then fail test")
+        tools = Tools(db=store.db, workspace=workspace, spill_dir=tmp_path / "spill")
+        model = Model()
+        result = _run(run_branch(store, branch, model, tools, BatchRunner(2), max_steps=2))
+
+        assert result.state == "INCOMPLETE"
+        assert result.steps == 2
+        receipts = store.receipts(branch)
+        assert len(receipts) == 1
+        assert receipts[0]["command"] == "exit 1"
+        assert receipts[0]["exit_code"] == 1
+        assert receipts[0]["tree_id"] == result.tree_id
+        assert "verified_on_current_tree=False" in model.closing_prompt
+        assert "last_bash_exit=1" in model.closing_prompt
+
+
+def test_dirty_reminder_multi_cycle_and_failed_bash_does_not_clear(tmp_path):
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    (workspace / "a.txt").write_text("v0\n", encoding="utf-8")
+
+    with Store(tmp_path / "s.db") as store:
+        branch = store.create_root(workspace)
+        store.append_user(branch, "multi-cycle edits and checks")
+        tools = Tools(db=store.db, workspace=workspace, spill_dir=tmp_path / "spill")
+        model = ScriptedModel([
+            # Cycle 1: edit -> dirty reminder #1
+            ModelReply(tool_calls=[ToolCall("e1", "edit", {
+                "file_path": "a.txt", "old_string": "v0", "new_string": "v1"})]),
+            # Same unverified cycle: no duplicate reminder
+            ModelReply(tool_calls=[ToolCall("e2", "edit", {
+                "file_path": "a.txt", "old_string": "v1", "new_string": "v2"})]),
+            # Failing bash: recorded as exit_code=1, does NOT reset cycle
+            ModelReply(tool_calls=[ToolCall("b1", "bash", {"command": "exit 1"})]),
+            # Still same cycle: no duplicate reminder
+            ModelReply(tool_calls=[ToolCall("e3", "edit", {
+                "file_path": "a.txt", "old_string": "v2", "new_string": "v3"})]),
+            # Passing bash: records exit_code=0 and closes cycle 1
+            ModelReply(tool_calls=[ToolCall("b2", "bash", {"command": "true"})]),
+            # Cycle 2: new edit after verified tree -> dirty reminder #2
+            ModelReply(tool_calls=[ToolCall("e4", "edit", {
+                "file_path": "a.txt", "old_string": "v3", "new_string": "v4"})]),
+            # Same cycle 2: no duplicate reminder
+            ModelReply(tool_calls=[ToolCall("e5", "edit", {
+                "file_path": "a.txt", "old_string": "v4", "new_string": "v5"})]),
+            ModelReply(text="finished"),
+        ])
+        result = _run(run_branch(store, branch, model, tools, BatchRunner(2), max_steps=12))
+        assert result.state == "COMPLETE"
+
+        nodes = store.raw_chain(branch)
+        tool_nodes = [
+            [m["content"] for m in node["messages"] if m["role"] == "tool"]
+            for node in nodes
+            if any(m["role"] == "tool" for m in node["messages"])
+        ]
+        reminded_steps = [
+            idx + 1 for idx, texts in enumerate(tool_nodes)
+            if any("dirty-after-last-receipt" in t for t in texts)
+        ]
+        assert reminded_steps == [1, 6]
+
+        receipts = store.receipts(branch)
+        assert [(r["command"], r["exit_code"]) for r in receipts] == [
+            ("exit 1", 1),
+            ("true", 0),
+        ]
+
+
+def test_adaptive_hot_tail_folding_and_read_unchanged_stubs(tmp_path):
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    (workspace / "modified.txt").write_text("before\n", encoding="utf-8")
+    files = []
+    for idx in range(15):
+        name = f"chunk_{idx:02d}.txt"
+        body = "".join(f"marker-{idx:02d}-line-{line:03d}-" + ("z" * 24) + "\n"
+                       for line in range(460))
+        (workspace / name).write_text(body, encoding="utf-8")
+        files.append(name)
+
+    spill_dir = tmp_path / "spill"
+    spill_dir.mkdir()
+    spill_file = spill_dir / "external.log"
+    spill_file.write_text("spill-output\n", encoding="utf-8")
+
+    class MediumReader:
+        def __init__(self) -> None:
+            self.step_no = 0
+
+        async def complete(self, messages, tools=None, *, branch_id=None):
+            self.step_no += 1
+            if self.step_no == 1:
+                return ModelReply(
+                    reasoning="Inspecting modified file and spill log first",
+                    tool_calls=[
+                        ToolCall("m-edit", "edit", {
+                            "file_path": "modified.txt",
+                            "old_string": "before",
+                            "new_string": "after",
+                        }),
+                        ToolCall("m-read", "read", {"file_path": "modified.txt"}),
+                        ToolCall("s-read", "read", {"file_path": str(spill_file)}),
+                    ],
+                )
+            file_idx = self.step_no - 2
+            if file_idx < len(files):
+                return ModelReply(tool_calls=[ToolCall(
+                    f"r-{file_idx}", "read", {"file_path": files[file_idx]})])
+            return ModelReply(text="all chunks read")
+
+    with Store(tmp_path / "s.db") as store:
+        branch = store.create_root(workspace)
+        store.append_user(branch, "read all medium chunks")
+        tools = Tools(db=store.db, workspace=workspace, spill_dir=spill_dir)
+        model = MediumReader()
+        runner = BatchRunner(4)
+
+        fold_step = None
+        head_at_fold = None
+        for idx in range(1, 17):
+            res = _run(step(store, branch, model, tools, runner, step_index=idx, max_steps=20))
+            if res.folded:
+                fold_step = idx
+                head_at_fold = res.head_id
+                break
+
+        assert fold_step is not None, "expected adaptive fold to trigger once context crossed 280 KB"
+        folds = store.folds(branch)
+        assert len(folds) == 1
+        fold = folds[0]
+        # Hot-tail preservation: checkpoint must anchor strictly earlier than head_id!
+        assert fold["checkpoint_node_id"] != head_at_fold
+        receipt = fold["receipt"]
+        assert "\n" not in receipt
+        assert len(receipt) <= 2000
+        assert receipt.startswith("[Earlier work folded:")
+        assert "files changed: modified.txt" in receipt
+        assert "read unchanged: chunk_00.txt" in receipt
+        assert "modified.txt" not in receipt.split("read unchanged:", 1)[1].split(";", 1)[0]
+        assert str(spill_file) not in receipt
+
+        # Projection keeps initial user task, fold receipt, AND recent hot-tail tool results unfurled!
+        projection = store.projection(branch, default_system_prompt=DEFAULT_SYSTEM_PROMPT)
+        assert projection[1]["content"] == "read all medium chunks"
+        assert any(str(m.get("content", "")).startswith("[Earlier work folded:")
+                   for m in projection)
+        tail_tool_msgs = [m for m in projection if m.get("role") == "tool"]
+        assert len(tail_tool_msgs) >= 2
+        latest_marker = f"marker-{fold_step - 2:02d}-"
+        assert any(latest_marker in str(m.get("content", "")) for m in tail_tool_msgs)
+
+
+def test_lease_read_only_converges_at_step_25(tmp_path):
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    (workspace / "a.txt").write_text(
+        "".join(f"line-{i}\n" for i in range(1, 60)), encoding="utf-8")
+
+    class ReadOnlyModel:
+        def __init__(self) -> None:
+            self.tool_steps = 0
+            self.checkpoint_prompts: list[str] = []
+
+        async def complete(self, messages, tools=None, *, branch_id=None):
+            if tools is None:
+                self.checkpoint_prompts.append(str(messages[-1].get("content", "")))
+                return ModelReply(text="Investigation complete.\nSTEWARD_STATUS: COMPLETE")
+            assert messages[-1]["role"] != "assistant"
+            self.tool_steps += 1
+            return ModelReply(tool_calls=[ToolCall(
+                f"r{self.tool_steps}", "read",
+                {"file_path": "a.txt", "offset": self.tool_steps, "limit": 1})])
+
+    with Store(tmp_path / "s.db") as store:
+        branch = store.create_root(workspace)
+        store.append_user(branch, "explore a.txt")
+        tools = Tools(db=store.db, workspace=workspace, spill_dir=tmp_path / "spill")
+        events: list[dict] = []
+        model = ReadOnlyModel()
+        result = _run(run_branch(store, branch, model, tools, BatchRunner(2),
+                                 max_steps=120, on_event=events.append))
+
+        assert result.state == "COMPLETE"
+        assert result.steps == 25
+        assert result.text == "Investigation complete."
+        assert "STEWARD_STATUS" not in result.text
+        assert len(model.checkpoint_prompts) == 1
+        assert "steps_used=25/120" in model.checkpoint_prompts[0]
+        assert "mode=read_only" in model.checkpoint_prompts[0]
+
+        nodes = store.raw_chain(branch)
+        users = [m for node in nodes for m in node["messages"] if m["role"] == "user"]
+        assert len(users) == 1
+        finalized = [e for e in events
+                     if e.get("type") == "step.committed" and e.get("finalized")]
+        assert len(finalized) == 1
+        assert finalized[0]["stop_reason"] == "lease_checkpoint"
+        assert finalized[0]["state"] == "COMPLETE"
+
+
+def test_lease_edit_upgrades_to_50_and_renews_cleanly(tmp_path):
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    (workspace / "a.txt").write_text(
+        "".join(f"line-{i}\n" for i in range(1, 80)), encoding="utf-8")
+
+    class EditAndRenewModel:
+        def __init__(self) -> None:
+            self.tool_steps = 0
+            self.checkpoints: list[tuple[int, str]] = []
+            self.step51_last_msg: dict | None = None
+            self.step52_last_msg: dict | None = None
+
+        async def complete(self, messages, tools=None, *, branch_id=None):
+            if tools is None:
+                self.checkpoints.append((self.tool_steps, str(messages[-1].get("content", ""))))
+                return ModelReply(
+                    text="Phase 1 done; fixing tests next.\nSTEWARD_STATUS: RENEW")
+            assert messages[-1]["role"] != "assistant"
+            self.tool_steps += 1
+            if self.tool_steps == 1:
+                return ModelReply(tool_calls=[ToolCall(
+                    "r1", "read", {"file_path": "a.txt", "offset": 1, "limit": 1})])
+            if self.tool_steps == 2:
+                return ModelReply(tool_calls=[ToolCall("e2", "edit", {
+                    "file_path": "a.txt", "old_string": "line-1", "new_string": "line-1-fixed"})])
+            if self.tool_steps <= 50:
+                return ModelReply(tool_calls=[ToolCall(
+                    f"r{self.tool_steps}", "read",
+                    {"file_path": "a.txt", "offset": self.tool_steps, "limit": 1})])
+            if self.tool_steps == 51:
+                self.step51_last_msg = dict(messages[-1])
+                return ModelReply(tool_calls=[ToolCall("b51", "bash", {"command": "true"})])
+            self.step52_last_msg = dict(messages[-1])
+            return ModelReply(text="Fixed and verified.")
+
+    with Store(tmp_path / "s.db") as store:
+        branch = store.create_root(workspace)
+        store.append_user(branch, "edit and run long fix")
+        tools = Tools(db=store.db, workspace=workspace, spill_dir=tmp_path / "spill")
+        events: list[dict] = []
+        model = EditAndRenewModel()
+        result = _run(run_branch(store, branch, model, tools, BatchRunner(2),
+                                 max_steps=70, on_event=events.append))
+
+        assert result.state == "COMPLETE"
+        assert result.steps == 52
+        assert result.text == "Fixed and verified."
+        # Automatic upgrade skipped step 25 checkpoint and paused at step 50.
+        assert len(model.checkpoints) == 1
+        assert model.checkpoints[0][0] == 50
+        assert "steps_used=50/70" in model.checkpoints[0][1]
+        assert "mode=workspace_modified" in model.checkpoints[0][1]
+
+        # Renewal hint delivered transiently on step 51's tool message only.
+        assert model.step51_last_msg is not None
+        assert model.step51_last_msg["role"] == "tool"
+        assert "lease renewed" in model.step51_last_msg["content"]
+        assert "Phase 1 done; fixing tests next." in model.step51_last_msg["content"]
+        assert model.step52_last_msg is not None
+        assert model.step52_last_msg["role"] == "tool"
+        assert "lease renewed" not in model.step52_last_msg["content"]
+
+        # Zero fake user nodes in store; lease.renewed event emitted.
+        nodes = store.raw_chain(branch)
+        users = [m for node in nodes for m in node["messages"] if m["role"] == "user"]
+        assert len(users) == 1
+        renewed = [e for e in events if e.get("type") == "lease.renewed"]
+        assert len(renewed) == 1
+        assert renewed[0]["steps"] == 50
+        assert renewed[0]["lease_limit"] == 70
+        assert renewed[0]["reason"] == "renewed"
+
+
+def test_lease_rejects_unverified_complete_and_grants_verify_extension(tmp_path):
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    (workspace / "a.txt").write_text(
+        "".join(f"line-{i}\n" for i in range(1, 80)), encoding="utf-8")
+
+    class PrematureCompleteModel:
+        def __init__(self) -> None:
+            self.tool_steps = 0
+            self.step51_last_msg: dict | None = None
+
+        async def complete(self, messages, tools=None, *, branch_id=None):
+            if tools is None:
+                return ModelReply(text="Done without running tests.\nSTEWARD_STATUS: COMPLETE")
+            assert messages[-1]["role"] != "assistant"
+            self.tool_steps += 1
+            if self.tool_steps == 1:
+                return ModelReply(tool_calls=[ToolCall("e1", "edit", {
+                    "file_path": "a.txt", "old_string": "line-1", "new_string": "line-1-new"})])
+            if self.tool_steps <= 50:
+                return ModelReply(tool_calls=[ToolCall(
+                    f"r{self.tool_steps}", "read",
+                    {"file_path": "a.txt", "offset": self.tool_steps, "limit": 1})])
+            if self.tool_steps == 51:
+                self.step51_last_msg = dict(messages[-1])
+                return ModelReply(tool_calls=[ToolCall("b51", "bash", {"command": "true"})])
+            return ModelReply(text="Verified after extension.")
+
+    with Store(tmp_path / "s.db") as store:
+        branch = store.create_root(workspace)
+        store.append_user(branch, "patch and verify")
+        tools = Tools(db=store.db, workspace=workspace, spill_dir=tmp_path / "spill")
+        events: list[dict] = []
+        model = PrematureCompleteModel()
+        result = _run(run_branch(store, branch, model, tools, BatchRunner(2),
+                                 max_steps=70, on_event=events.append))
+
+        assert result.state == "COMPLETE"
+        assert result.steps == 52
+        assert result.text == "Verified after extension."
+        assert model.step51_last_msg is not None
+        assert model.step51_last_msg["role"] == "tool"
+        assert "rejected by kernel" in model.step51_last_msg["content"]
+        assert "verified_on_current_tree=False" in model.step51_last_msg["content"]
+
+        renewed = [e for e in events if e.get("type") == "lease.renewed"]
+        assert len(renewed) == 1
+        assert renewed[0]["steps"] == 50
+        assert renewed[0]["lease_limit"] == 60
+        assert renewed[0]["reason"] == "unverified_complete_rejected"
+
+        nodes = store.raw_chain(branch)
+        users = [m for node in nodes for m in node["messages"] if m["role"] == "user"]
+        assert len(users) == 1
+
+
+def test_lease_checkpoint_incomplete_handoff_stops_cleanly(tmp_path):
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    (workspace / "a.txt").write_text(
+        "".join(f"line-{i}\n" for i in range(1, 40)), encoding="utf-8")
+
+    class BlockedModel:
+        def __init__(self) -> None:
+            self.tool_steps = 0
+
+        async def complete(self, messages, tools=None, *, branch_id=None):
+            if tools is None:
+                return ModelReply(
+                    text="Blocked on missing API credential.\nSTEWARD_STATUS: INCOMPLETE")
+            self.tool_steps += 1
+            return ModelReply(tool_calls=[ToolCall(
+                f"r{self.tool_steps}", "read",
+                {"file_path": "a.txt", "offset": self.tool_steps, "limit": 1})])
+
+    with Store(tmp_path / "s.db") as store:
+        branch = store.create_root(workspace)
+        store.append_user(branch, "check external service")
+        tools = Tools(db=store.db, workspace=workspace, spill_dir=tmp_path / "spill")
+        events: list[dict] = []
+        result = _run(run_branch(store, branch, BlockedModel(), tools, BatchRunner(2),
+                                 max_steps=120, on_event=events.append))
+
+        assert result.state == "INCOMPLETE"
+        assert result.steps == 25
+        assert result.text == "Blocked on missing API credential."
+        nodes = store.raw_chain(branch)
+        users = [m for node in nodes for m in node["messages"] if m["role"] == "user"]
+        assert len(users) == 1
+        finalized = [e for e in events
+                     if e.get("type") == "step.committed" and e.get("finalized")]
+        assert len(finalized) == 1
+        assert finalized[0]["stop_reason"] == "lease_checkpoint"
+        assert finalized[0]["state"] == "INCOMPLETE"
+        assert finalized[0]["declared_status"] == "INCOMPLETE"

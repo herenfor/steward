@@ -31,11 +31,19 @@ from .tools import DEFAULT_SYSTEM_PROMPT, Invocation, Tools
 
 FOLD_HIGH_WATER_BYTES = 280_000
 FOLD_MIN_RECLAIM_BYTES = 32_000
+FOLD_HOT_TAIL_NODES = 4
+FOLD_MAX_TAIL_BYTES = 120_000
+EXPLORE_LEASE_STEPS = 25
+EDIT_INITIAL_LEASE_STEPS = 50
+LEASE_RENEWAL_STEPS = 35
+UNVERIFIED_VERIFY_LEASE_STEPS = 10
 HALT_STATES = frozenset({"COMPLETE", "FAILED"})
 _EXIT_CODE = re.compile(r"\[exit code: (-?\d+)\]\s*$")
 _STATUS_LINE = re.compile(
     r"^[ \t`*_]*STEWARD_STATUS:[ \t`*_]*(COMPLETE|INCOMPLETE)[ \t`*_.]*$")
-_DIRTY_REMINDED: set[str] = set()
+_LEASE_STATUS_LINE = re.compile(
+    r"^[ \t`*_]*STEWARD_STATUS:[ \t`*_]*(COMPLETE|RENEW|INCOMPLETE)[ \t`*_.]*$")
+_DIRTY_REMINDED_CYCLE: dict[str, int] = {}
 _ONE_STEP_HINT = (
     "[steward: 1 tool step remaining in current lease — run any final check if "
     "needed; a tool-free closing summary turn will follow automatically if the "
@@ -51,13 +59,20 @@ _CLEAN = {"edit", "write"}
 
 
 def _closing_prompt(stop_reason: str, has_changes: bool,
-                    verified_on_current_tree: bool) -> str:
+                    verified_on_current_tree: bool, *,
+                    last_bash_exit: int | None = None) -> str:
     verified_label = str(verified_on_current_tree) if has_changes else "n/a"
+    exit_note = (
+        f"; last_bash_exit={last_bash_exit}"
+        if has_changes and not verified_on_current_tree
+        and last_bash_exit is not None and last_bash_exit != 0
+        else ""
+    )
     return (
         "[steward: closing turn — the tool loop has stopped "
         f"({stop_reason}); tool use is disabled. Kernel ledger: "
         f"has_changes={has_changes}; "
-        f"verified_on_current_tree={verified_label}. "
+        f"verified_on_current_tree={verified_label}{exit_note}. "
         "If the user's request is fully answered or completed (for example a "
         "read-only investigation has enough evidence, or code changes are "
         "verified), return the complete final report or delivery summary. If the "
@@ -68,20 +83,59 @@ def _closing_prompt(stop_reason: str, has_changes: bool,
     )
 
 
-def _split_closing_status(text: str) -> tuple[str, str | None]:
-    """Strip a trailing status line and return ``(body, declared_status)``."""
+def _lease_checkpoint_prompt(steps: int, max_steps: int, wrote_workspace: bool,
+                             has_changes: bool, verified_on_current_tree: bool, *,
+                             last_bash_exit: int | None = None) -> str:
+    mode = "workspace_modified" if wrote_workspace else "read_only"
+    verified_label = str(verified_on_current_tree) if has_changes else "n/a"
+    exit_note = (
+        f"; last_bash_exit={last_bash_exit}"
+        if has_changes and not verified_on_current_tree
+        and last_bash_exit is not None and last_bash_exit != 0
+        else ""
+    )
+    return (
+        "[steward: lease checkpoint — tool use is temporarily paused for a "
+        f"stage review. Kernel ledger: steps_used={steps}/{max_steps}; "
+        f"mode={mode}; has_changes={has_changes}; "
+        f"verified_on_current_tree={verified_label}{exit_note}. "
+        "End with exactly one final line choosing one of:\n"
+        "- STEWARD_STATUS: COMPLETE — task is fully answered (read-only) or "
+        "fixed and verified on the current tree; output the complete final "
+        "delivery summary above this line.\n"
+        "- STEWARD_STATUS: RENEW — genuine multi-step work remains; output a "
+        "concise stage checkpoint (what is confirmed/done + concrete plan for "
+        "the next lease window) above this line.\n"
+        "- STEWARD_STATUS: INCOMPLETE — blocked by an external requirement or "
+        "user decision needed; output a clear handoff summary above this line.\n"
+        "Do not call tools.]"
+    )
+
+
+def _split_status_line(text: str, pattern: re.Pattern[str]) -> tuple[str, str | None]:
+    """Strip a trailing status line matching ``pattern`` and return ``(body, status)``."""
     lines = text.rstrip().splitlines()
     if not lines:
         return "", None
     if (len(lines) >= 3 and lines[-1].strip() == "```"
             and lines[-3].strip().startswith("```")):
-        fenced = _STATUS_LINE.fullmatch(lines[-2])
+        fenced = pattern.fullmatch(lines[-2])
         if fenced is not None:
             return "\n".join(lines[:-3]).rstrip(), fenced.group(1)
-    match = _STATUS_LINE.fullmatch(lines[-1])
+    match = pattern.fullmatch(lines[-1])
     if match is None:
         return text.strip(), None
     return "\n".join(lines[:-1]).rstrip(), match.group(1)
+
+
+def _split_closing_status(text: str) -> tuple[str, str | None]:
+    """Strip a trailing status line and return ``(body, declared_status)``."""
+    return _split_status_line(text, _STATUS_LINE)
+
+
+def _split_lease_status(text: str) -> tuple[str, str | None]:
+    """Strip a trailing lease status line (COMPLETE/RENEW/INCOMPLETE)."""
+    return _split_status_line(text, _LEASE_STATUS_LINE)
 
 
 def _append_tool_hint(tool_messages: list[dict], hint: str) -> None:
@@ -206,6 +260,15 @@ class _ClosingOutcome:
     state: str
 
 
+@dataclass(frozen=True)
+class _LeaseOutcome:
+    action: str  # "stop" | "renew"
+    text: str = ""
+    state: str | None = None
+    lease_limit: int | None = None
+    hint: str | None = None
+
+
 def _assistant_message(reply) -> dict:
     message: dict = {"role": "assistant", "content": reply.text or None}
     reasoning = getattr(reply, "reasoning", "")
@@ -251,12 +314,63 @@ def _serialized_bytes(message: dict) -> int:
     return len(json.dumps(message, ensure_ascii=False).encode("utf-8"))
 
 
+def _extract_read_paths(young: list[tuple[str, dict]]) -> list[str]:
+    paths: list[str] = []
+    seen: set[str] = set()
+    for _node_id, message in young:
+        if message.get("role") != "assistant":
+            continue
+        for call in message.get("tool_calls") or []:
+            if not isinstance(call, dict):
+                continue
+            fn = call.get("function")
+            if not isinstance(fn, dict) or fn.get("name") != "read":
+                continue
+            raw_args = fn.get("arguments")
+            if isinstance(raw_args, dict):
+                args = raw_args
+            elif isinstance(raw_args, str):
+                try:
+                    args = json.loads(raw_args)
+                except ValueError:
+                    continue
+            else:
+                continue
+            if not isinstance(args, dict):
+                continue
+            raw_path = args.get("file_path")
+            if not isinstance(raw_path, str) or not raw_path.strip():
+                continue
+            stripped = raw_path.strip()
+            if stripped.startswith("/") or stripped.startswith("\\"):
+                continue
+            try:
+                norm = snapshots.normalise_path(stripped)
+            except ValueError:
+                continue
+            if norm not in seen:
+                seen.add(norm)
+                paths.append(norm)
+    return paths
+
+
+def _join_fold_segments(segments: list[str]) -> str:
+    return " ".join(("; ".join(segments) + "]").splitlines())
+
+
 def _fold_receipt(store: Store, branch_id: str, tree_id: str | None,
                   young: list[tuple[str, dict]], kept_task: dict | None) -> str:
     folds = store.folds(branch_id)
     base_tree = folds[-1]["tree_id"] if folds and folds[-1].get("tree_id") else store.root_tree(branch_id)
     changed = (snapshots.changed_files(store.db, base_tree, tree_id)
                if base_tree and tree_id else [])
+    read_paths = _extract_read_paths(young)
+    read_unchanged: list[str] = []
+    if read_paths and tree_id is not None:
+        present = set(snapshots.list_files(store.db, tree_id))
+        changed_set = set(changed)
+        read_unchanged = [p for p in read_paths if p in present and p not in changed_set]
+
     receipts = store.receipts(branch_id, limit=6)
     last_note = ""
     last_reasoning = ""
@@ -275,22 +389,56 @@ def _fold_receipt(store: Store, branch_id: str, tree_id: str | None,
     if not last_note and last_reasoning:
         last_note = last_reasoning[-240:]
     folded_count = len(young) - (1 if kept_task is not None and kept_task in [m for _, m in young] else 0)
-    parts = [f"[Earlier work folded: {folded_count} messages"]
-    if changed:
-        shown = ", ".join(changed[:8])
-        parts.append(f"files changed: {shown}" + (" ..." if len(changed) > 8 else ""))
-    else:
-        parts.append("files changed: none")
-    if receipts:
-        commands = "; ".join(f"{row['command'][:120]} -> {row['exit_code']}"
-                             for row in receipts[-6:])
-        parts.append(f"commands: {commands}")
-    if instructions:
-        parts.append("instructions: " + " | ".join(item[:160] for item in instructions[-3:]))
-    if last_note:
-        parts.append(f"last note: {last_note[:240]}")
-    receipt = " ".join(("; ".join(parts) + "]").splitlines())
-    return receipt[:2000]
+    header = f"[Earlier work folded: {folded_count} messages"
+
+    def _build(*, max_files: int, max_reads: int, cmd_cap: int,
+               instr_cap: int, max_instr: int) -> str:
+        parts = [header]
+        if changed:
+            shown = ", ".join(changed[:max_files])
+            parts.append(f"files changed: {shown}" + (" ..." if len(changed) > max_files else ""))
+        else:
+            parts.append("files changed: none")
+        if read_unchanged and max_reads > 0:
+            shown_reads = ", ".join(read_unchanged[:max_reads])
+            parts.append(
+                f"read unchanged: {shown_reads}"
+                + (" ..." if len(read_unchanged) > max_reads else "")
+            )
+        if receipts:
+            commands = "; ".join(f"{row['command'][:cmd_cap]} -> {row['exit_code']}"
+                                 for row in receipts[-6:])
+            parts.append(f"commands: {commands}")
+        if instructions and max_instr > 0 and instr_cap > 0:
+            parts.append(
+                "instructions: "
+                + " | ".join(item[:instr_cap] for item in instructions[-max_instr:])
+            )
+        if last_note:
+            parts.append(f"last note: {last_note[:240]}")
+        return _join_fold_segments(parts)
+
+    budgets = (
+        (8, 6, 120, 160, 3),
+        (8, 6, 120, 80, 2),
+        (8, 4, 120, 40, 1),
+        (8, 3, 120, 0, 0),
+        (8, 0, 120, 0, 0),
+        (8, 0, 60, 0, 0),
+        (4, 0, 32, 0, 0),
+    )
+    receipt = ""
+    for max_files, max_reads, cmd_cap, instr_cap, max_instr in budgets:
+        receipt = _build(
+            max_files=max_files,
+            max_reads=max_reads,
+            cmd_cap=cmd_cap,
+            instr_cap=instr_cap,
+            max_instr=max_instr,
+        )
+        if len(receipt) <= 2000:
+            return receipt
+    return receipt[:1999] + "]"
 
 
 def _maybe_fold(store: Store, branch_id: str, head_id: str, tree_id: str | None,
@@ -306,16 +454,38 @@ def _maybe_fold(store: Store, branch_id: str, head_id: str, tree_id: str | None,
                       if message.get("role") == "user"
                       and not str(message.get("content", "")).startswith("[Earlier work folded:")),
                      None)
-    young_messages = [message for _node_id, message in young]
-    reclaimable = sum(_serialized_bytes(message) for message in young_messages)
-    if kept_task is not None and kept_task in young_messages:
-        reclaimable -= _serialized_bytes(kept_task)
-    receipt = _fold_receipt(store, branch_id, tree_id, young, kept_task)
-    reclaimable -= len(receipt.encode("utf-8"))
-    if reclaimable < FOLD_MIN_RECLAIM_BYTES:
-        return False
-    store.record_fold(branch_id, head_id, tree_id, receipt)
-    return True
+
+    node_groups: list[tuple[str, list[dict]]] = []
+    for node_id, message in young:
+        if node_groups and node_groups[-1][0] == node_id:
+            node_groups[-1][1].append(message)
+        else:
+            node_groups.append((node_id, [message]))
+
+    max_tail = min(FOLD_HOT_TAIL_NODES, len(node_groups) - 1)
+    kept_task_bytes = _serialized_bytes(kept_task) if kept_task is not None else 0
+    for tail_count in range(max_tail, -1, -1):
+        split_at = len(node_groups) - tail_count
+        fold_groups = node_groups[:split_at]
+        tail_groups = node_groups[split_at:]
+        tail_bytes = sum(_serialized_bytes(m) for _nid, msgs in tail_groups for m in msgs)
+        if tail_bytes > FOLD_MAX_TAIL_BYTES:
+            continue
+        checkpoint_node_id = fold_groups[-1][0]
+        checkpoint_tree_id = (
+            tree_id if tail_count == 0 else store.node(checkpoint_node_id)["tree_id"]
+        )
+        fold_slice = [(nid, m) for nid, msgs in fold_groups for m in msgs]
+        fold_slice_msgs = [m for _nid, m in fold_slice]
+        receipt = _fold_receipt(store, branch_id, checkpoint_tree_id, fold_slice, kept_task)
+        reclaimable = sum(_serialized_bytes(m) for m in fold_slice_msgs)
+        if kept_task is not None and kept_task in fold_slice_msgs:
+            reclaimable -= kept_task_bytes
+        reclaimable -= len(receipt.encode("utf-8"))
+        if reclaimable >= FOLD_MIN_RECLAIM_BYTES:
+            store.record_fold(branch_id, checkpoint_node_id, checkpoint_tree_id, receipt)
+            return True
+    return False
 
 
 async def step(store: Store, branch_id: str, model, tools: Tools, runner: BatchRunner, *,
@@ -323,6 +493,7 @@ async def step(store: Store, branch_id: str, model, tools: Tools, runner: BatchR
                step_index: int | None = None,
                max_steps: int | None = None,
                _progress: _ProgressTracker | None = None,
+               _lease_hint: str | None = None,
                on_event: Callable[[dict], None] | None = None) -> StepResult:
     """Advance exactly one model turn."""
     branch = store.branch(branch_id)
@@ -334,6 +505,12 @@ async def step(store: Store, branch_id: str, model, tools: Tools, runner: BatchR
     _absorb_boundary(store, branch_id)
     branch = store.branch(branch_id)
     messages = store.projection(branch_id, default_system_prompt=default_system_prompt)
+    if _lease_hint and messages and messages[-1].get("role") in {"tool", "user"}:
+        last_msg = messages[-1]
+        messages[-1] = {
+            **last_msg,
+            "content": str(last_msg.get("content") or "") + "\n\n" + _lease_hint,
+        }
     tools.tree_id = branch.tree_id
 
     reply = await model.complete(messages, tools=tools.definitions(), branch_id=branch_id)
@@ -424,15 +601,17 @@ async def step(store: Store, branch_id: str, model, tools: Tools, runner: BatchR
         new_tree = base_tree
 
     dirty_hint = ""
-    if (tools.workspace is not None and branch_id not in _DIRTY_REMINDED
+    if (tools.workspace is not None
             and last_write_index >= 0 and last_success_bash_index < last_write_index):
-        receipts = store.receipts(branch_id, limit=1)
-        last_tree = receipts[-1]["tree_id"] if receipts else None
-        if new_tree != last_tree:
+        recent = store.receipts(branch_id, limit=50)
+        last_ok = next((r for r in reversed(recent) if r.get("exit_code") == 0), None)
+        last_ok_id = int(last_ok["id"]) if last_ok is not None else 0
+        last_ok_tree = last_ok["tree_id"] if last_ok is not None else None
+        if new_tree != last_ok_tree and _DIRTY_REMINDED_CYCLE.get(branch_id) != last_ok_id:
             dirty_hint = ("[steward: dirty-after-last-receipt — workspace changed after "
                           "the last successful bash receipt; run the relevant tests/checks "
                           "now, then summarize.]")
-            _DIRTY_REMINDED.add(branch_id)
+            _DIRTY_REMINDED_CYCLE[branch_id] = last_ok_id
 
     if tool_messages:
         if dirty_hint:
@@ -452,9 +631,8 @@ async def step(store: Store, branch_id: str, model, tools: Tools, runner: BatchR
 
     node_id = store.append_node(branch_id, [assistant, *tool_messages], tree_id=new_tree)
     for call, text, rc in bash_results:
-        if rc == 0:
-            command = str(call.arguments.get("command", ""))
-            store.record_receipt(branch_id, node_id, command, rc, new_tree, text)
+        command = str(call.arguments.get("command", ""))
+        store.record_receipt(branch_id, node_id, command, rc, new_tree, text)
     try:
         folded = _maybe_fold(store, branch_id, node_id, new_tree, default_system_prompt)
     except Exception:  # noqa: BLE001 - folding is an optimization, never a step failure
@@ -487,6 +665,18 @@ def _closing_ledger(store: Store, branch_id: str, tools: Tools,
     return has_changes, verified, kernel_allows
 
 
+def _latest_tree_bash_exit(store: Store, branch_id: str,
+                           tree_id: str | None) -> int | None:
+    if tree_id is None:
+        return None
+    receipts = store.receipts(branch_id, limit=1)
+    latest = receipts[-1] if receipts else None
+    if latest is not None and latest.get("tree_id") == tree_id:
+        code = latest.get("exit_code")
+        return int(code) if isinstance(code, int) else None
+    return None
+
+
 async def _closing_turn(store: Store, branch_id: str, model, tools: Tools,
                         default_system_prompt: str | None,
                         on_event: Callable[[dict], None] | None, *,
@@ -503,10 +693,12 @@ async def _closing_turn(store: Store, branch_id: str, model, tools: Tools,
     tree_id = branch.tree_id
     has_changes, verified, kernel_allows = _closing_ledger(
         store, branch_id, tools, wrote_workspace)
+    last_bash_exit = (_latest_tree_bash_exit(store, branch_id, tree_id)
+                      if has_changes else None)
 
     messages = store.projection(branch_id, default_system_prompt=default_system_prompt)
     messages.append({"role": "user", "content": _closing_prompt(
-        stop_reason, has_changes, verified)})
+        stop_reason, has_changes, verified, last_bash_exit=last_bash_exit)})
     reply = await model.complete(messages, tools=None, branch_id=branch_id)
     raw = reply.text if isinstance(reply.text, str) else ""
     summary, declared = _split_closing_status(raw)
@@ -532,6 +724,99 @@ async def _closing_turn(store: Store, branch_id: str, model, tools: Tools,
     return _ClosingOutcome(summary, final_state)
 
 
+async def _lease_checkpoint(store: Store, branch_id: str, model, tools: Tools,
+                            default_system_prompt: str | None,
+                            on_event: Callable[[dict], None] | None, *,
+                            steps: int,
+                            max_steps: int,
+                            wrote_workspace: bool) -> _LeaseOutcome:
+    """Mid-run stage review at a segmented lease boundary.
+
+    Never persists a synthetic user message into ``store``.  Returns either a
+    terminal ``stop`` outcome (after persisting the finalized assistant summary)
+    or a ``renew`` outcome carrying a transient hint for the next tool step.
+    """
+    branch = store.branch(branch_id)
+    tree_id = branch.tree_id
+    has_changes, verified, kernel_allows = _closing_ledger(
+        store, branch_id, tools, wrote_workspace)
+    last_bash_exit = (_latest_tree_bash_exit(store, branch_id, tree_id)
+                      if has_changes else None)
+
+    messages = store.projection(branch_id, default_system_prompt=default_system_prompt)
+    messages.append({"role": "user", "content": _lease_checkpoint_prompt(
+        steps, max_steps, wrote_workspace, has_changes, verified,
+        last_bash_exit=last_bash_exit)})
+    reply = await model.complete(messages, tools=None, branch_id=branch_id)
+    raw = reply.text if isinstance(reply.text, str) else ""
+    summary, declared = _split_lease_status(raw)
+    summary = summary.strip()
+
+    def _persist_terminal(final_state: str, declared_status: str) -> None:
+        assistant: dict = {"role": "assistant", "content": summary}
+        reasoning = getattr(reply, "reasoning", "")
+        if isinstance(reasoning, str) and reasoning:
+            assistant["reasoning_content"] = reasoning
+        node_id = store.append_node(branch_id, [assistant], tree_id=tree_id)
+        store.set_state(branch_id, final_state)
+        _emit(on_event, {
+            "type": "step.committed",
+            "branch_id": branch_id,
+            "node_id": node_id,
+            "tree_id": tree_id,
+            "folded": False,
+            "finalized": True,
+            "stop_reason": "lease_checkpoint",
+            "state": final_state,
+            "declared_status": declared_status,
+        })
+
+    if declared == "COMPLETE" and kernel_allows and summary:
+        _persist_terminal("COMPLETE", "COMPLETE")
+        return _LeaseOutcome(action="stop", text=summary, state="COMPLETE")
+
+    if declared == "INCOMPLETE":
+        if summary:
+            _persist_terminal("INCOMPLETE", "INCOMPLETE")
+        else:
+            store.set_state(branch_id, "INCOMPLETE")
+        return _LeaseOutcome(action="stop", text=summary, state="INCOMPLETE")
+
+    if declared == "COMPLETE" and not kernel_allows:
+        new_limit = min(max_steps, steps + UNVERIFIED_VERIFY_LEASE_STEPS)
+        hint = (
+            f"[steward: lease checkpoint ({steps}/{max_steps} steps) — "
+            "STEWARD_STATUS: COMPLETE was rejected by kernel because workspace "
+            "has unverified changes (verified_on_current_tree=False). "
+            f"Lease extended to step {new_limit}; run verification tests/checks now.]"
+        )
+        _emit(on_event, {
+            "type": "lease.renewed",
+            "branch_id": branch_id,
+            "steps": steps,
+            "lease_limit": new_limit,
+            "reason": "unverified_complete_rejected",
+        })
+        return _LeaseOutcome(action="renew", lease_limit=new_limit, hint=hint)
+
+    new_limit = min(max_steps, steps + LEASE_RENEWAL_STEPS)
+    note = " ".join(summary.split())[:800]
+    hint = (
+        f"[steward: lease renewed ({steps}/{max_steps} steps used; "
+        f"next checkpoint at step {new_limit})."
+        + (f" Stage plan: {note}]" if note else " Proceed with next stage.]")
+    )
+    _emit(on_event, {
+        "type": "lease.renewed",
+        "branch_id": branch_id,
+        "steps": steps,
+        "lease_limit": new_limit,
+        "reason": "renewed",
+        "note": note[:300],
+    })
+    return _LeaseOutcome(action="renew", lease_limit=new_limit, hint=hint)
+
+
 async def run_branch(store: Store, branch_id: str, model, tools: Tools, runner: BatchRunner, *,
                      max_steps: int = 120,
                      default_system_prompt: str | None = DEFAULT_SYSTEM_PROMPT,
@@ -548,15 +833,21 @@ async def run_branch(store: Store, branch_id: str, model, tools: Tools, runner: 
     root_tree = store.root_tree(branch_id)
     wrote_workspace = False
     stop_reason: str | None = None
+    lease_limit = min(max_steps, EXPLORE_LEASE_STEPS)
+    lease_renewals = 0
+    pending_lease_hint: str | None = None
     while steps < max_steps:
         branch = store.branch(branch_id)
         if branch.state in HALT_STATES:
             break
+        lease_hint = pending_lease_hint
+        pending_lease_hint = None
         try:
             result = await step(store, branch_id, model, tools, runner,
                                 default_system_prompt=default_system_prompt,
                                 step_index=steps + 1, max_steps=max_steps,
-                                _progress=progress, on_event=on_event)
+                                _progress=progress, _lease_hint=lease_hint,
+                                on_event=on_event)
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001 - a failed branch is data, not a crash
@@ -577,11 +868,32 @@ async def run_branch(store: Store, branch_id: str, model, tools: Tools, runner: 
             or any(name in _CLEAN and name in tools.allowed
                    for name in result.tool_calls)
         )
+        if (wrote_workspace and lease_renewals == 0
+                and lease_limit < min(max_steps, EDIT_INITIAL_LEASE_STEPS)):
+            lease_limit = min(max_steps, EDIT_INITIAL_LEASE_STEPS)
         if result.state != "RUNNING":
             break
         if progress.stop_requested:
             stop_reason = "stall_detected"
             break
+        if steps >= lease_limit and steps < max_steps:
+            try:
+                outcome = await _lease_checkpoint(
+                    store, branch_id, model, tools, default_system_prompt, on_event,
+                    steps=steps, max_steps=max_steps, wrote_workspace=wrote_workspace)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - checkpoint is best-effort
+                error = f"{type(exc).__name__}: {exc}"
+                break
+            if outcome.action == "stop":
+                if outcome.text:
+                    text = outcome.text
+                break
+            lease_renewals += 1
+            if outcome.lease_limit is not None:
+                lease_limit = outcome.lease_limit
+            pending_lease_hint = outcome.hint
 
     branch = store.branch(branch_id)
     if branch.state == "RUNNING":
