@@ -684,3 +684,431 @@ def test_tty_heartbeat_safety_and_model_compat(isolated_home, tmp_path, monkeypa
 
     compat_client = OneArgClient("http://example.invalid", "m")
     assert asyncio.run(compat_client.complete([{"role": "user", "content": "hi"}])).text == "compat"
+
+
+def test_kernel_bridge_survives_foreground_sigint_and_revives_failed_branch(
+    isolated_home, tmp_path, monkeypatch, capsys
+):
+    import signal
+    import subprocess
+    import sys
+
+    # 1. Real POSIX process-group SIGINT: child runs in its own pgrp; KernelBridge
+    # uses start_new_session=True so SIGINT to the foreground pgrp interrupts Python
+    # WITHOUT killing steward-kernel-bridge!
+    repo_root = Path(__file__).resolve().parent.parent
+    db_path = tmp_path / "sigint.db"
+    ws = tmp_path / "ws_sig"
+    ws.mkdir()
+    (ws / "a.txt").write_text("hi\n", encoding="utf-8")
+    ready_file = tmp_path / "ready"
+    script = f"""
+import os, sys, time
+sys.path.insert(0, {str(repo_root)!r})
+from pathlib import Path
+from steward import Store
+with Store({str(db_path)!r}) as store:
+    b = store.create_root({str(ws)!r})
+    store.set_state(b, "RUNNING")
+    assert os.getpgid(store.db._process.pid) != os.getpgid(os.getpid())
+    Path({str(ready_file)!r}).write_text(b, encoding="utf-8")
+    try:
+        time.sleep(10)
+    except KeyboardInterrupt:
+        assert store.is_alive(), "bridge died on foreground SIGINT!"
+        store.set_state(b, "INCOMPLETE")
+        sys.exit(130)
+sys.exit(1)
+"""
+    proc = subprocess.Popen(
+        [sys.executable, "-c", script],
+        start_new_session=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        deadline = 5.0
+        waited = 0.0
+        while not ready_file.exists() and waited < deadline:
+            import time
+            time.sleep(0.05)
+            waited += 0.05
+        assert ready_file.exists(), proc.stderr.read() if proc.stderr else "not ready"
+        branch_id = ready_file.read_text(encoding="utf-8").strip()
+        os.killpg(os.getpgid(proc.pid), signal.SIGINT)
+        out, err = proc.communicate(timeout=5)
+        assert proc.returncode == 130, f"stdout={out!r} stderr={err!r}"
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=2)
+
+    with Store(db_path) as store:
+        assert store.branch(branch_id).state == "INCOMPLETE"
+
+    # 2. FAILED -> READY revival via `steward run -c`!
+    _configure()
+    capsys.readouterr()
+    work = tmp_path / "revive"
+    work.mkdir()
+    (work / "a.txt").write_text("ok\n", encoding="utf-8")
+    _install_model(monkeypatch, FailingModel())
+    assert cli.main(["run", "first try", "--cwd", str(work), "--output", "json"]) == 1
+    first = json.loads(capsys.readouterr().out)
+    assert first["state"] == "FAILED"
+
+    _install_model(monkeypatch, TextModel(["revived answer"]))
+    assert cli.main(["run", "-c", "-p", "retry", "--cwd", str(work), "--output", "json"]) == 0
+    second = json.loads(capsys.readouterr().out)
+    assert second["session_id"] == first["session_id"]
+    assert second["branch_id"] == first["branch_id"]
+    assert second["state"] == "COMPLETE"
+    assert second["steps"] == 1
+    assert second["text"] == "revived answer"
+
+
+def test_scoped_ctrl_c_and_session_cwd_mismatch_guard(isolated_home, tmp_path,
+                                                      monkeypatch, capsys):
+    from steward.config import session_db_path
+
+    _configure()
+    capsys.readouterr()
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "a.txt").write_text("one\n", encoding="utf-8")
+    other = tmp_path / "other"
+    other.mkdir()
+
+    _install_model(monkeypatch, TextModel(["turn 1"]))
+    assert cli.main(["run", "init", "--cwd", str(ws), "--output", "json"]) == 0
+    first = json.loads(capsys.readouterr().out)
+    sid = first["session_id"]
+
+    # --session + mismatched --cwd must be rejected in both `run` and `trace`.
+    assert cli.main(["run", "--session", sid, "--cwd", str(other), "-p", "wrong"]) == 1
+    assert "belongs to" in capsys.readouterr().err
+    assert cli.main(["trace", "--session", sid, "--cwd", str(other)]) == 1
+    assert "belongs to" in capsys.readouterr().err
+
+    # Unrelated RUNNING branch created before turn must NOT be clobbered on Ctrl-C!
+    with Store(session_db_path(sid)) as store:
+        unrelated = store.fork(first["head_id"], workspace=None, carry_history=False)
+        store.set_state(unrelated, "RUNNING")
+
+    concurrently_created = []
+
+    class InterruptNow:
+        async def complete(self, messages, tools=None, *, branch_id=None, **kwargs):
+            with Store(session_db_path(sid)) as other_store:
+                separate = other_store.fork(first["head_id"], carry_history=False)
+                other_store.set_state(separate, "RUNNING")
+                concurrently_created.append(separate)
+            raise KeyboardInterrupt()
+
+    _install_model(monkeypatch, InterruptNow())
+    assert cli.main(["run", "-c", "-p", "interrupt", "--cwd", str(ws)]) == 130
+    capsys.readouterr()
+
+    with Store(session_db_path(sid)) as store:
+        assert store.branch(first["branch_id"]).state == "INCOMPLETE"
+        assert store.branch(unrelated).state == "RUNNING"
+        assert store.branch(concurrently_created[0]).state == "RUNNING"
+
+
+def test_race_continue_syncs_live_disk_edits_and_no_share_deps(
+    isolated_home, tmp_path, monkeypatch, capsys
+):
+    _configure()
+    capsys.readouterr()
+    ws = tmp_path / "repo"
+    ws.mkdir()
+    (ws / "a.py").write_text("A = 1\n", encoding="utf-8")
+    (ws / "b.py").write_text("B = 1\n", encoding="utf-8")
+    (ws / "node_modules" / "pkg").mkdir(parents=True)
+    (ws / "node_modules" / "pkg" / "x.js").write_text("1\n", encoding="utf-8")
+
+    # Turn 1 establishes the session.
+    _install_model(monkeypatch, TextModel(["initial"]))
+    assert cli.main(["run", "start", "--cwd", str(ws), "--output", "json"]) == 0
+    capsys.readouterr()
+
+    # User edits a.py externally on disk BEFORE `steward race -c`.
+    (ws / "a.py").write_text("A = 999  # user edit\n", encoding="utf-8")
+
+    class LiveSyncRaceModel:
+        def __init__(self) -> None:
+            self.counts: dict[str, int] = {}
+
+        async def complete(self, messages, tools=None, *, branch_id=None, **kwargs):
+            count = self.counts.get(branch_id, 0) + 1
+            self.counts[branch_id] = count
+            user_text = next((str(m.get("content", "")) for m in reversed(messages)
+                              if m.get("role") == "user"), "")
+            if "Strategy: win" in user_text:
+                if count == 1:
+                    return ModelReply(tool_calls=[
+                        ToolCall("e-b", "edit", {
+                            "file_path": "b.py", "old_string": "B = 1", "new_string": "B = 2"}),
+                        ToolCall("b-ok", "bash", {
+                            "command": (
+                                "python3 -c \""
+                                "import pathlib; "
+                                "assert '999' in pathlib.Path('a.py').read_text(); "
+                                "assert not pathlib.Path('node_modules').exists()\""
+                            ),
+                        }),
+                    ])
+                (ws / "a.py").write_text("A = 1000  # editor during race\n", encoding="utf-8")
+                (ws / "new.py").write_text("NEW = 1\n", encoding="utf-8")
+                return ModelReply(text="winner kept user a.py and updated b.py")
+            import asyncio
+            await asyncio.sleep(1.0)
+            return ModelReply(text="slow")
+
+    _install_model(monkeypatch, LiveSyncRaceModel())
+    assert cli.main([
+        "race", "-c", "update b.py", "--cwd", str(ws),
+        "--strategy", "win", "--strategy", "lose",
+        "--no-share-deps", "--output", "json",
+    ]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["state"] == "COMPLETE"
+    assert (ws / "a.py").read_text(encoding="utf-8") == "A = 1000  # editor during race\n"
+    assert (ws / "b.py").read_text(encoding="utf-8") == "B = 2\n"
+
+    from steward.config import session_db_path
+    from steward import snapshots
+
+    winning = next(candidate for candidate in payload["candidates"] if candidate["winner"])
+    assert payload["tree_id"] != winning["tree_id"]
+    assert payload["verification"] == "unknown"
+    assert payload["files_changed"] == ["a.py", "b.py", "new.py"]
+    with Store(session_db_path(payload["session_id"])) as store:
+        assert payload["tree_id"] == store.tree_id(payload["branch_id"])
+        assert snapshots.read_text(store.db, payload["tree_id"], "new.py") == "NEW = 1\n"
+    record = json.loads(runs_path().read_text().splitlines()[-1])
+    assert record["tree_id"] == payload["tree_id"]
+    assert record["files_changed"] == payload["files_changed"]
+
+
+def test_safe_unlink_blocks_symlink_parents_prunes_dirs_and_venv_default_ignore(
+    isolated_home, tmp_path
+):
+    from steward import snapshots
+
+    # 1. Symlinked ancestor directory must never be traversed by _safe_unlink!
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    secret = outside / "secret.txt"
+    secret.write_text("do not delete\n", encoding="utf-8")
+    (ws / "link_dir").symlink_to(outside, target_is_directory=True)
+
+    cli._safe_unlink(ws, "link_dir/secret.txt")
+    assert secret.exists() and secret.read_text(encoding="utf-8") == "do not delete\n"
+
+    # 2. Pruning empty parent directories lets dir `pkg/a.txt` become regular file `pkg`!
+    (ws / "pkg").mkdir()
+    (ws / "pkg" / "a.txt").write_text("inside\n", encoding="utf-8")
+    # Also create a .venv directory with NO .gitignore to verify default ignore.
+    (ws / ".venv" / "bin").mkdir(parents=True)
+    (ws / ".venv" / "bin" / "python").write_text("py\n", encoding="utf-8")
+
+    with Store(tmp_path / "s.db") as store:
+        t1 = snapshots.capture(store.db, ws)
+        files_t1 = snapshots.list_files(store.db, t1)
+        assert "pkg/a.txt" in files_t1
+        assert not any(f.startswith(".venv") for f in files_t1)
+
+        # Build target tree t2 where `pkg` is a regular file instead of a directory.
+        ws2 = tmp_path / "ws2"
+        ws2.mkdir()
+        (ws2 / "pkg").write_text("now a regular file\n", encoding="utf-8")
+        t2 = snapshots.capture(store.db, ws2)
+
+        # Simulate undo/race sync from t1 -> t2 onto ws:
+        current = {e["path"] for e in snapshots.entries(store.db, t1)}
+        wanted = {e["path"] for e in snapshots.entries(store.db, t2)}
+        for rel in sorted(current - wanted, reverse=True):
+            cli._safe_unlink(ws, rel)
+        assert not (ws / "pkg").exists()
+        snapshots.materialize(store.db, t2, ws)
+        assert (ws / "pkg").is_file()
+        assert (ws / "pkg").read_text(encoding="utf-8") == "now a regular file\n"
+        # .venv untouched!
+        assert (ws / ".venv" / "bin" / "python").is_file()
+
+
+def test_tty_waiting_heartbeat_when_no_deltas_arrive(monkeypatch):
+    import time
+
+    class FakeTTY(io.StringIO):
+        def isatty(self) -> bool:
+            return True
+
+    tty = FakeTTY()
+    monkeypatch.setattr("sys.stderr", tty)
+    progress = cli._TTYProgress(enabled=True, min_interval=0.01, tick_interval=0.05)
+    try:
+        progress.emit_event({"type": "step.started", "step": 2}, "[step 2]")
+        time.sleep(0.14)
+        progress.clear()
+    finally:
+        progress.clear()
+    val = tty.getvalue()
+    assert "waiting for model" in val
+    assert "step 2" in val
+    assert progress._ticker is None
+
+
+def test_interrupt_while_bridge_response_pending_reopens_cleanly(tmp_path, monkeypatch):
+    import selectors
+    import signal
+
+    with Store(tmp_path / "sigint-rpc.db") as store:
+        branch = store.create_root(tmp_path)
+        store.start_running(branch)
+        old = store.db
+        select = selectors.DefaultSelector.select
+
+        def interrupt_after_readiness(selector, timeout):
+            ready = select(selector, timeout)
+            assert ready
+            signal.raise_signal(signal.SIGINT)
+            return ready
+
+        with monkeypatch.context() as patch:
+            patch.setattr(selectors.DefaultSelector, "select", interrupt_after_readiness)
+            with pytest.raises(KeyboardInterrupt):
+                store.branches()
+
+        assert not old.is_alive()
+        cli._mark_running_incomplete(store)
+        assert store.db is not old
+        assert store.branch(branch).state == "INCOMPLETE"
+        assert store.db.ping()
+
+
+@pytest.mark.parametrize("new_turn", [False, True])
+def test_interrupted_lease_rejection_survives_default_continue(tmp_path, monkeypatch, capsys,
+                                                              new_turn):
+    from steward import loop
+
+    _configure()
+    workspace = tmp_path / "work"
+    workspace.mkdir()
+    (workspace / "file.txt").write_text("old")
+    monkeypatch.setattr(loop, "EXPLORE_LEASE_STEPS", 1)
+    monkeypatch.setattr(loop, "EDIT_INITIAL_LEASE_STEPS", 1)
+    check = "grep -qx new file.txt"
+
+    class RejectThenInterrupt:
+        def __init__(self):
+            self.tool_calls = 0
+
+        async def complete(self, messages, tools=None, **kwargs):
+            if tools is None:
+                return ModelReply(text="Ready.\nSTEWARD_STATUS: COMPLETE")
+            self.tool_calls += 1
+            if self.tool_calls == 1:
+                return ModelReply(tool_calls=[ToolCall(
+                    "edit", "edit", {"file_path": "file.txt", "old_string": "old", "new_string": "new"}
+                )])
+            raise KeyboardInterrupt
+
+    _install_model(monkeypatch, RejectThenInterrupt())
+    assert cli.main(["run", "first task", "--cwd", str(workspace), "--check", check]) == 130
+    capsys.readouterr()
+    monkeypatch.chdir(workspace)
+    assert cli.main(["status", "--output", "json"]) == 0
+    interrupted = json.loads(capsys.readouterr().out)
+    assert interrupted["state"] == "INCOMPLETE"
+    assert interrupted["verification_required"] is True
+
+    model = TextModel(["done"])
+    _install_model(monkeypatch, model)
+    args = ["run", "-c", "continue the task", "--output", "json"]
+    if new_turn:
+        args.append("--new-turn")
+    assert cli.main(args) == (0 if new_turn else 1)
+    resumed = json.loads(capsys.readouterr().out)
+    assert resumed["state"] == ("COMPLETE" if new_turn else "INCOMPLETE")
+
+    if not new_turn:
+        class VerifyThenFinish:
+            async def complete(self, messages, tools=None, **kwargs):
+                if tools is None:
+                    return ModelReply(text="Verified.\nSTEWARD_STATUS: COMPLETE")
+                assert any(check in str(message.get("content")) for message in messages)
+                return ModelReply(tool_calls=[ToolCall("check", "bash", {"command": check})])
+
+        _install_model(monkeypatch, VerifyThenFinish())
+        assert cli.main(["run", "-c", "verify", "--output", "json"]) == 0
+        assert json.loads(capsys.readouterr().out)["state"] == "COMPLETE"
+
+    assert cli.main(["status", "--output", "json"]) == 0
+    assert json.loads(capsys.readouterr().out)["verification_required"] is False
+
+
+class _RaceEditWithoutChecks:
+    def __init__(self):
+        self.seen = set()
+
+    async def complete(self, messages, tools=None, *, branch_id=None):
+        if branch_id not in self.seen:
+            self.seen.add(branch_id)
+            return ModelReply(tool_calls=[
+                ToolCall("edit", "edit", {
+                    "file_path": "file.txt", "old_string": "old", "new_string": "candidate"
+                }),
+                ToolCall("status", "bash", {"command": "true"}),
+            ])
+        return ModelReply(text="candidate ready")
+
+
+def test_race_without_required_checks_does_not_publish(tmp_path, monkeypatch, capsys):
+    _configure()
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (workspace / "file.txt").write_text("old")
+    _install_model(monkeypatch, _RaceEditWithoutChecks())
+
+    assert cli.main(["race", "edit", "--cwd", str(workspace), "-n", "2",
+                     "--check", "test -s file.txt", "--output", "json"]) == 1
+    payload = json.loads(capsys.readouterr().out)
+
+    assert payload["winner_branch"] is None
+    assert "passed every configured verification command" in payload["error"]
+    assert all(candidate["verification"] == "unknown" for candidate in payload["candidates"])
+    assert (workspace / "file.txt").read_text() == "old"
+
+
+def test_race_cli_reports_recovery_path_when_editor_saves_before_rollback(
+    tmp_path, monkeypatch, capsys
+):
+    _configure()
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    host_file = workspace / "file.txt"
+    host_file.write_text("old")
+    _install_model(monkeypatch, TextModel(["initialized"]))
+    assert cli.main(["run", "init", "--cwd", str(workspace), "--output", "json"]) == 0
+    initial = json.loads(capsys.readouterr().out)
+
+    def save_then_fail(_workspace, _entry):
+        assert host_file.read_text() == "candidate"
+        host_file.write_text("editor save")
+        raise OSError("injected session index failure")
+
+    _install_model(monkeypatch, _RaceEditWithoutChecks())
+    monkeypatch.setattr(cli.config, "update_session_index", save_then_fail)
+    assert cli.main(["race", "-c", "edit", "--cwd", str(workspace), "-n", "2"]) == 1
+
+    journal, = tmp_path.glob(".steward-race-apply-*")
+    error = capsys.readouterr().err
+    assert str(journal) in error
+    assert "injected session index failure" in error
+    assert host_file.read_text() == "editor save"
+    assert cli.config.lookup_session(workspace)["branch_id"] == initial["branch_id"]

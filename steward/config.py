@@ -234,12 +234,20 @@ def resolve_profile(config: dict | None = None, profile: str | None = None,
                    "api_key", "")
     model = pick("model", ("STEWARD_MODEL", "OPENAI_MODEL"), "model", "")
     effort = pick("effort", ("STEWARD_EFFORT",), "reasoning_effort", None)
+    commands = overrides.get("verification_commands")
+    if commands is None:
+        commands = selected.get("verification_commands", [])
+    if (not isinstance(commands, (list, tuple))
+            or any(not isinstance(command, str) or not command.strip() or len(command) >= 4000
+                   for command in commands)):
+        raise ValueError("verification_commands must list exact shell commands of 1–3999 characters")
     resolved = {
         "profile": name,
         "base_url": normalise_base_url(base_url) if base_url else "",
         "api_key": str(api_key or ""),
         "model": str(model or ""),
         "reasoning_effort": _resolve_effort(effort),
+        "verification_commands": tuple(dict.fromkeys(commands)),
     }
     return resolved
 

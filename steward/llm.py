@@ -31,6 +31,7 @@ def _reject_constant(value: str) -> None:
 
 
 VALID_REASONING_EFFORTS = frozenset({"minimal", "low", "medium", "high", "xhigh", "max"})
+VALID_REASONING_MODES = frozenset({"active_turn", "none", "all"})
 _UNSET = object()
 
 
@@ -38,6 +39,12 @@ def _validate_effort(effort: str | None) -> str | None:
     if effort is not None and effort not in VALID_REASONING_EFFORTS:
         raise ValueError(f"invalid reasoning_effort: {effort!r}")
     return effort
+
+
+def _validate_reasoning_mode(mode: str) -> str:
+    if mode not in VALID_REASONING_MODES:
+        raise ValueError(f"invalid reasoning_mode: {mode!r}")
+    return mode
 
 
 def _integer(value: Any) -> int:
@@ -71,6 +78,7 @@ class Usage:
     uncached_tokens: int = 0
     completion_tokens: int = 0
     total_tokens: int = 0
+    reasoning_tokens: int = 0
 
     @classmethod
     def from_payload(cls, payload: Any) -> "Usage":
@@ -86,7 +94,12 @@ class Usage:
             cached = _integer(payload.get("prompt_cache_hit_tokens"))
         cached = min(cached, prompt)
         total = _integer(payload.get("total_tokens")) or prompt + completion
-        return cls(prompt, cached, max(0, prompt - cached), completion, total)
+        comp_details = payload.get("completion_tokens_details")
+        reasoning_tokens = (
+            _integer(comp_details.get("reasoning_tokens"))
+            if isinstance(comp_details, dict) else 0
+        )
+        return cls(prompt, cached, max(0, prompt - cached), completion, total, reasoning_tokens)
 
 
 @dataclass
@@ -137,6 +150,7 @@ class RequestRecord:
     tool_calls: int = 0
     reasoning_chars: int = 0
     reasoning_effort: str | None = None
+    reasoning_tokens: int = 0
 
 
 class Telemetry:
@@ -203,17 +217,25 @@ class Telemetry:
             ),
             "tool_calls": sum(record.tool_calls for record in self.records),
             "reasoning_chars": sum(record.reasoning_chars for record in self.records),
+            "reasoning_tokens": sum(record.reasoning_tokens for record in self.records),
         }
 
 
-def _clean_messages(messages: list[dict]) -> list[dict]:
-    """Keep reasoning_content only for the active user turn.
+def _clean_messages(messages: list[dict], *,
+                    reasoning_mode: str = "active_turn",
+                    _fill_missing_reasoning: bool = False) -> list[dict]:
+    """Normalize outbound chat messages with adaptive ``reasoning_content`` rules.
 
-    DeepSeek thinking + tool-call turns need the assistant's reasoning_content
-    replayed while the same user turn is still in flight.  Historical turns
-    (before the last user message, including fold receipts) are stripped so
-    the append-only prefix stays stable and old reasoning does not leak.
+    ``active_turn`` (default): keeps ``reasoning_content`` only on assistant
+    tool-call messages after the last user message so DeepSeek thinking turns
+    preserve in-flight plans without breaking the append-only prefix.
+    ``none``: strips ``reasoning_content`` from every message for strict
+    non-CoT OpenAI-schema endpoints.
+    ``all``: preserves string ``reasoning_content`` on all historical assistant
+    messages (filling ``""`` on assistant tool-call turns only after a provider
+    explicitly reported ``missing reasoning_content``).
     """
+    _validate_reasoning_mode(reasoning_mode)
     if not isinstance(messages, list):
         raise ValueError("messages must be a list")
     last_user_idx = -1
@@ -226,17 +248,28 @@ def _clean_messages(messages: list[dict]) -> list[dict]:
             raise ValueError("each message must be a JSON object")
         item = {key: value for key, value in message.items() if key != "reasoning"}
         reasoning = message.get("reasoning_content")
-        active_tool_call = (
-            last_user_idx >= 0
-            and index > last_user_idx
-            and message.get("role") == "assistant"
-            and bool(message.get("tool_calls"))
-            and isinstance(reasoning, str)
-        )
-        if active_tool_call:
-            item["reasoning_content"] = reasoning
-        else:
+        role = message.get("role")
+        if reasoning_mode == "none":
             item.pop("reasoning_content", None)
+        elif reasoning_mode == "all":
+            if role == "assistant" and isinstance(reasoning, str):
+                item["reasoning_content"] = reasoning
+            elif role == "assistant" and bool(message.get("tool_calls")) and _fill_missing_reasoning:
+                item["reasoning_content"] = ""
+            else:
+                item.pop("reasoning_content", None)
+        else:
+            active_tool_call = (
+                last_user_idx >= 0
+                and index > last_user_idx
+                and role == "assistant"
+                and bool(message.get("tool_calls"))
+                and isinstance(reasoning, str)
+            )
+            if active_tool_call:
+                item["reasoning_content"] = reasoning
+            else:
+                item.pop("reasoning_content", None)
         if "tool_calls" in item:
             calls = []
             for call in item.get("tool_calls") or []:
@@ -260,11 +293,12 @@ class OpenAIStreamClient:
     """Minimal OpenAI-compatible streaming client built on the standard library."""
 
     def __init__(self, base_url: str, model: str, *, api_key: str = "",
-                 timeout: float = 900.0, idle_timeout: float = 60.0,
+                 timeout: float = 900.0, idle_timeout: float = 180.0,
                  max_retries: int = 2, telemetry: Telemetry | None = None,
                  user_agent: str = "steward-v2/1.0",
                  reasoning_effort: str | None = None,
-                 on_delta: Callable[[str, str], None] | None = None) -> None:
+                 on_delta: Callable[[str, str], None] | None = None,
+                 reasoning_mode: str = "active_turn") -> None:
         if not isinstance(base_url, str) or not base_url.startswith(("http://", "https://")):
             raise ValueError("base_url must be an HTTP(S) URL")
         if not isinstance(model, str) or not model.strip():
@@ -286,6 +320,8 @@ class OpenAIStreamClient:
         self.user_agent = user_agent
         self.reasoning_effort = _validate_effort(reasoning_effort)
         self.on_delta = on_delta
+        self._reasoning_mode = _validate_reasoning_mode(reasoning_mode)
+        self._fill_missing_reasoning = False
 
     def with_effort(self, reasoning_effort: str | None) -> "_EffortView":
         """Return a lightweight view sharing this client's telemetry ledger."""
@@ -297,7 +333,12 @@ class OpenAIStreamClient:
                        on_delta: Callable[[str, str], None] | None = None) -> ModelReply:
         effort = self.reasoning_effort if reasoning_effort is _UNSET else reasoning_effort
         effort = _validate_effort(effort)  # type: ignore[arg-type]
-        cleaned = _clean_messages(messages)
+        sent_reasoning = (self._reasoning_mode, self._fill_missing_reasoning)
+        cleaned = _clean_messages(
+            messages,
+            reasoning_mode=sent_reasoning[0],
+            _fill_missing_reasoning=sent_reasoning[1],
+        )
         definitions = sorted(tools or [], key=lambda item: item.get("function", {}).get("name", ""))
         payload: dict[str, Any] = {
             "model": self.model,
@@ -312,6 +353,7 @@ class OpenAIStreamClient:
             payload["tool_choice"] = "auto"
 
         attempts = 0
+        negotiated_reasoning = False
         while True:
             attempts += 1
             started = time.monotonic()
@@ -335,6 +377,21 @@ class OpenAIStreamClient:
                     retryable=exc.retryable,
                     reasoning_effort=effort,
                 ))
+                if isinstance(exc, ModelHTTPError) and exc.status == 400 and not negotiated_reasoning:
+                    detail = str(exc).lower()
+                    if "reasoning_content" in detail:
+                        requires_replay = ("missing" in detail or "must be passed back" in detail)
+                        negotiated = ("all", True) if requires_replay else ("none", False)
+                        if negotiated != sent_reasoning:
+                            self._reasoning_mode, self._fill_missing_reasoning = negotiated
+                            sent_reasoning = negotiated
+                            cleaned = _clean_messages(
+                                messages, reasoning_mode=negotiated[0],
+                                _fill_missing_reasoning=negotiated[1])
+                            payload = {**payload, "messages": cleaned}
+                            negotiated_reasoning = True
+                            attempts -= 1
+                            continue
                 if not exc.retryable or attempts > self.max_retries:
                     raise
                 await asyncio.sleep(min(2.0, 0.5 * attempts))
@@ -395,6 +452,7 @@ class OpenAIStreamClient:
                 tool_calls=len(reply.tool_calls),
                 reasoning_chars=len(reply.reasoning),
                 reasoning_effort=effort,
+                reasoning_tokens=reply.usage.reasoning_tokens,
             )
             self.telemetry.observe(branch_id, cleaned, record)
             return reply

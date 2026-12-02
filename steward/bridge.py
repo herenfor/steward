@@ -105,7 +105,12 @@ class KernelBridge:
             text=True,
             encoding="utf-8",
             bufsize=1,
+            start_new_session=True,
         )
+
+    def is_alive(self) -> bool:
+        with self._lock:
+            return not self._closed and self._process.poll() is None
 
     def __enter__(self) -> "KernelBridge":
         return self
@@ -115,17 +120,17 @@ class KernelBridge:
 
     def _stop_process(self, *, force: bool) -> None:
         process = self._process
-        try:
-            if process.stdin is not None:
-                process.stdin.close()
-        except OSError:
-            pass
         if force:
             try:
                 process.kill()
             except OSError:
                 pass
-        else:
+        try:
+            if process.stdin is not None:
+                process.stdin.close()
+        except OSError:
+            pass
+        if not force:
             try:
                 process.wait(timeout=5)
             except subprocess.TimeoutExpired:
@@ -177,9 +182,17 @@ class KernelBridge:
                         raise TimeoutError(
                             f"kernel bridge timed out after {wait_seconds:g}s handling {op!r}")
                 response_line = self._process.stdout.readline()
+            except KeyboardInterrupt:
+                # A response to an interrupted request can still be in the pipe.
+                # Dispose of that conversation before any recovery RPC.
+                self._closed = True
+                self._stop_process(force=True)
+                raise
             except TimeoutError:
                 raise
-            except (BrokenPipeError, OSError) as exc:
+            except OSError as exc:
+                self._closed = True
+                self._stop_process(force=True)
                 raise RuntimeError(f"kernel bridge request failed: {exc}") from exc
             if not response_line:
                 stderr = ""

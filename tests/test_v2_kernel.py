@@ -241,10 +241,13 @@ class _RaceModel:
         if position == 1 and count == 0:
             await asyncio.sleep(0.5)
         if count == 0:
-            return ModelReply(tool_calls=[ToolCall(f"edit-{branch_id[-4:]}", "edit", {
-                "file_path": "a.txt", "old_string": "base",
-                "new_string": branch_id[-4:],
-            })])
+            return ModelReply(tool_calls=[
+                ToolCall(f"edit-{branch_id[-4:]}", "edit", {
+                    "file_path": "a.txt", "old_string": "base",
+                    "new_string": branch_id[-4:],
+                }),
+                ToolCall(f"bash-{branch_id[-4:]}", "bash", {"command": "true"}),
+            ])
         return ModelReply(text="done")
 
 
@@ -258,7 +261,7 @@ def test_speculative_race_parks_cancelled_losers_incomplete(tmp_path):
         result = _run(speculative_race(
             store, node, "change a.txt", _RaceModel(), BatchRunner(2),
             workspaces=[tmp_path / "w1", tmp_path / "w2"], max_steps=3,
-            spill_dir=tmp_path / "spill",
+            spill_dir=tmp_path / "spill", verification_commands=("true",),
         ))
         assert result.winner_branch is not None
         states = {getattr(item, "state", None) for item in result.results.values()}
@@ -1334,8 +1337,8 @@ def test_read_only_budget_hint_is_neutral(tmp_path):
 def test_openai_client_default_stream_timeout_is_relaxed():
     client = OpenAIStreamClient("http://example.invalid", "deepseek-flash")
     assert client.timeout == 900.0
-    assert client.idle_timeout == 60.0
-    assert min(client.timeout, client.idle_timeout) == 60.0
+    assert client.idle_timeout == 180.0
+    assert min(client.timeout, client.idle_timeout) == 180.0
 
 
 def test_reasoning_effort_payload_view_and_telemetry():
@@ -1769,7 +1772,7 @@ def test_lease_edit_upgrades_to_50_and_renews_cleanly(tmp_path):
                     "r1", "read", {"file_path": "a.txt", "offset": 1, "limit": 1})])
             if self.tool_steps == 2:
                 return ModelReply(tool_calls=[ToolCall("e2", "edit", {
-                    "file_path": "a.txt", "old_string": "line-1", "new_string": "line-1-fixed"})])
+                    "file_path": "a.txt", "old_string": "line-1\n", "new_string": "line-1-fixed\n"})])
             if self.tool_steps <= 50:
                 return ModelReply(tool_calls=[ToolCall(
                     f"r{self.tool_steps}", "read",
@@ -1836,7 +1839,7 @@ def test_lease_rejects_unverified_complete_and_grants_verify_extension(tmp_path)
             self.tool_steps += 1
             if self.tool_steps == 1:
                 return ModelReply(tool_calls=[ToolCall("e1", "edit", {
-                    "file_path": "a.txt", "old_string": "line-1", "new_string": "line-1-new"})])
+                    "file_path": "a.txt", "old_string": "line-1\n", "new_string": "line-1-new\n"})])
             if self.tool_steps <= 50:
                 return ModelReply(tool_calls=[ToolCall(
                     f"r{self.tool_steps}", "read",
@@ -1913,3 +1916,532 @@ def test_lease_checkpoint_incomplete_handoff_stops_cleanly(tmp_path):
         assert finalized[0]["stop_reason"] == "lease_checkpoint"
         assert finalized[0]["state"] == "INCOMPLETE"
         assert finalized[0]["declared_status"] == "INCOMPLETE"
+
+
+# ---------------------------------------------------------------------------
+# 11. Part 3 hardening regression tests
+# ---------------------------------------------------------------------------
+
+def test_option_b_lease_rejection_locks_plaintext_complete(tmp_path):
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    (workspace / "a.txt").write_text(
+        "".join(f"line-{i}\n" for i in range(1, 80)), encoding="utf-8")
+
+    class EscapeAttemptModel:
+        def __init__(self) -> None:
+            self.tool_steps = 0
+
+        async def complete(self, messages, tools=None, *, branch_id=None):
+            if tools is None:
+                return ModelReply(text="Done.\nSTEWARD_STATUS: COMPLETE")
+            self.tool_steps += 1
+            if self.tool_steps == 1:
+                return ModelReply(tool_calls=[ToolCall("e1", "edit", {
+                    "file_path": "a.txt", "old_string": "line-1\n", "new_string": "line-1-mod\n"})])
+            if self.tool_steps <= 50:
+                return ModelReply(tool_calls=[ToolCall(
+                    f"r{self.tool_steps}", "read",
+                    {"file_path": "a.txt", "offset": self.tool_steps, "limit": 1})])
+            # Step 51 tries to escape via plain text without running bash!
+            return ModelReply(text="done without tests")
+
+    with Store(tmp_path / "s.db") as store:
+        branch = store.create_root(workspace)
+        store.append_user(branch, "patch and try to escape")
+        tools = Tools(db=store.db, workspace=workspace, spill_dir=tmp_path / "spill")
+        events: list[dict] = []
+        result = _run(run_branch(store, branch, EscapeAttemptModel(), tools, BatchRunner(2),
+                                 max_steps=70, on_event=events.append))
+
+        assert result.state == "INCOMPLETE"
+        assert result.steps == 51
+        assert result.text == "done without tests"
+        assert "line-1-mod\n" in (workspace / "a.txt").read_text(encoding="utf-8")
+        finalized = [e for e in events
+                     if e.get("type") == "step.committed" and e.get("finalized")]
+        assert len(finalized) == 1
+        assert finalized[0]["stop_reason"] == "unverified_complete_rejected"
+        assert finalized[0]["state"] == "INCOMPLETE"
+
+
+def test_speculative_race_prefers_verified_and_rejects_zero_diff(tmp_path):
+    base = tmp_path / "base"
+    base.mkdir()
+    (base / "a.txt").write_text("base\n", encoding="utf-8")
+
+    class VerifiedVsFastUnverified:
+        def __init__(self) -> None:
+            self.counts: dict[str, int] = {}
+
+        async def complete(self, messages, tools=None, *, branch_id=None):
+            count = self.counts.get(branch_id, 0) + 1
+            self.counts[branch_id] = count
+            user_text = next((str(m.get("content", "")) for m in messages
+                              if m.get("role") == "user"), "")
+            if "Strategy: fast-unverified" in user_text:
+                if count == 1:
+                    return ModelReply(tool_calls=[ToolCall("e-fast", "edit", {
+                        "file_path": "a.txt", "old_string": "base", "new_string": "fast"})])
+                return ModelReply(text="fast done without bash")
+            # Slower verified candidate
+            if count == 1:
+                await asyncio.sleep(0.15)
+                return ModelReply(tool_calls=[
+                    ToolCall("e-ver", "edit", {
+                        "file_path": "a.txt", "old_string": "base", "new_string": "verified"}),
+                    ToolCall("b-ver", "bash", {"command": "true"}),
+                ])
+            return ModelReply(text="verified done")
+
+    with Store(tmp_path / "s.db") as store:
+        branch = store.create_root(base)
+        node = store.branch(branch).head_id
+        race = _run(speculative_race(
+            store, node, "update a.txt", VerifiedVsFastUnverified(), BatchRunner(4),
+            workspaces=[tmp_path / "w1", tmp_path / "w2"],
+            strategies=["fast-unverified", "slow-verified"],
+            max_steps=4, spill_dir=tmp_path / "spill", verification_commands=("true",),
+        ))
+        assert race.winner_branch is not None
+        assert "+verified\n" in race.winner_diff
+        assert "+fast\n" not in race.winner_diff
+
+    # Zero-diff candidates must never be selected as winner.
+    class NoDiffModel:
+        async def complete(self, messages, tools=None, *, branch_id=None):
+            return ModelReply(text="nothing changed")
+
+    with Store(tmp_path / "s2.db") as store:
+        branch = store.create_root(base)
+        node = store.branch(branch).head_id
+        race = _run(speculative_race(
+            store, node, "do nothing", NoDiffModel(), BatchRunner(2),
+            workspaces=[tmp_path / "z1", tmp_path / "z2"],
+            max_steps=3, spill_dir=tmp_path / "spill2",
+        ))
+        assert race.winner_branch is None
+        assert race.winner_tree is None
+
+
+def test_same_step_bash_before_edit_binds_receipt_to_base_tree(tmp_path):
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    (workspace / "a.txt").write_text("one\n", encoding="utf-8")
+
+    class BashThenEditModel:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def complete(self, messages, tools=None, *, branch_id=None):
+            self.calls += 1
+            if tools is None:
+                return ModelReply(text="Done.\nSTEWARD_STATUS: COMPLETE")
+            return ModelReply(tool_calls=[
+                ToolCall("b1", "bash", {"command": "true"}),
+                ToolCall("e1", "edit", {
+                    "file_path": "a.txt", "old_string": "one", "new_string": "two"}),
+            ])
+
+    with Store(tmp_path / "s.db") as store:
+        branch = store.create_root(workspace)
+        base_tree = store.tree_id(branch)
+        store.append_user(branch, "run bash then edit in one step")
+        tools = Tools(db=store.db, workspace=workspace, spill_dir=tmp_path / "spill")
+        result = _run(run_branch(store, branch, BashThenEditModel(), tools, BatchRunner(2),
+                                 max_steps=1))
+
+        assert result.state == "INCOMPLETE"
+        assert result.tree_id != base_tree
+        receipts = store.receipts(branch, limit=None)
+        assert len(receipts) == 1
+        assert receipts[0]["command"] == "true"
+        assert receipts[0]["exit_code"] == 0
+        assert receipts[0]["tree_id"] == base_tree
+        assert receipts[0]["tree_id"] != result.tree_id
+
+
+def test_configured_verification_preserves_exact_shell_text_and_ignores_other_receipts(tmp_path):
+    import shlex
+    import subprocess
+
+    from steward.loop import _tree_verification_state
+
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    file = workspace / "a.txt"
+    file.write_text("candidate", encoding="utf-8")
+    subprocess.run(["git", "init", "-q", workspace], check=True)
+    flag = tmp_path / "pass.flag"
+    flag.write_text("a b", encoding="utf-8")
+    command = f"test \"$(cat {shlex.quote(str(flag))})\" = 'a  b'"
+    different = command.replace("a  b", "a b")
+    second_check = "test -s a.txt"
+    checks = (command, second_check)
+
+    with Store(tmp_path / "s.db") as store:
+        branch = store.create_root(workspace)
+        store.append_user(branch, "verify")
+        tree = store.tree_id(branch)
+        tools = Tools(db=store.db, workspace=workspace, spill_dir=tmp_path / "spill",
+                      verification_commands=checks)
+        runner = BatchRunner(2)
+
+        def shell(num, text):
+            reply = ModelReply(tool_calls=[ToolCall(str(num), "bash", {"command": text})])
+            _run(step(store, branch, ScriptedModel([reply]), tools, runner))
+            return _tree_verification_state(store, branch, tree, checks)
+
+        assert shell(1, "git status --porcelain") == ("unknown", None)
+        assert shell(2, command) == ("failed", 1)
+        assert shell(3, different) == ("failed", 1)
+        assert shell(4, "git status --porcelain") == ("failed", 1)
+        flag.write_text("a  b", encoding="utf-8")
+        assert shell(5, command) == ("unknown", None)
+        assert shell(6, second_check) == ("passed", 0)
+        assert shell(7, "grep no-such-match a.txt") == ("passed", 0)
+        assert _tree_verification_state(store, branch, tree) == ("unknown", None)
+        assert [(r["command"], r["exit_code"]) for r in store.receipts(branch)] == [
+            ("git status --porcelain", 0), (command, 1), (different, 0),
+            ("git status --porcelain", 0), (command, 0), (second_check, 0),
+            ("grep no-such-match a.txt", 1),
+        ]
+
+
+def test_multi_turn_base_tree_and_fork_receipt_inheritance(tmp_path):
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    (workspace / "a.txt").write_text(
+        "".join(f"line-{i}\n" for i in range(1, 50)), encoding="utf-8")
+
+    class Turn1Model:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def complete(self, messages, tools=None, *, branch_id=None):
+            self.calls += 1
+            if self.calls == 1:
+                return ModelReply(tool_calls=[
+                    ToolCall("e1", "edit", {
+                        "file_path": "a.txt", "old_string": "line-1\n", "new_string": "line-1-v2\n"}),
+                    ToolCall("b1", "bash", {"command": "true"}),
+                ])
+            return ModelReply(text="Turn 1 done.")
+
+    class Turn2ReadOnlyModel:
+        def __init__(self) -> None:
+            self.reads = 0
+            self.checkpoint_prompt = ""
+
+        async def complete(self, messages, tools=None, *, branch_id=None):
+            if tools is None:
+                self.checkpoint_prompt = str(messages[-1].get("content", ""))
+                return ModelReply(text="Turn 2 read-only answer.\nSTEWARD_STATUS: COMPLETE")
+            self.reads += 1
+            return ModelReply(tool_calls=[ToolCall(
+                f"r{self.reads}", "read",
+                {"file_path": "a.txt", "offset": self.reads, "limit": 1})])
+
+    with Store(tmp_path / "s.db") as store:
+        branch = store.create_root(workspace)
+        runner = BatchRunner(2)
+        t1 = _run(run_turn_inplace(
+            store, branch, "edit and verify", Turn1Model(), runner,
+            max_steps=10, spill_dir=tmp_path / "spill",
+        ))
+        assert t1.state == "COMPLETE"
+        assert len(store.receipts(branch, limit=None)) == 1
+
+        # Verify carry_history=True fork inherits receipts while carry_history=False does not.
+        head = store.branch(branch).head_id
+        carried = store.fork_in_place(head, workspace, carry_history=True)
+        carried_receipts = store.receipts(carried, limit=None)
+        assert len(carried_receipts) == 1
+        assert carried_receipts[0]["command"] == "true"
+        assert carried_receipts[0]["exit_code"] == 0
+
+        blind = store.fork(head, workspace=None, carry_history=False)
+        assert store.receipts(blind, limit=None) == []
+
+        # External user edit before Turn 2 + Turn 2 read-only question uses 25-step lease!
+        (workspace / "user_edit.txt").write_text("saved by user\n", encoding="utf-8")
+        t2_model = Turn2ReadOnlyModel()
+        t2 = _run(run_turn_inplace(
+            store, carried, "inspect a.txt", t2_model, runner,
+            max_steps=120, spill_dir=tmp_path / "spill",
+        ))
+        assert t2.state == "COMPLETE"
+        assert t2.steps == 25
+        assert t2.text == "Turn 2 read-only answer."
+        assert "mode=read_only" in t2_model.checkpoint_prompt
+        assert "has_changes=False" in t2_model.checkpoint_prompt
+
+
+def test_multi_generation_fold_scopes_receipts_and_reclaims_repeated_prompt(tmp_path):
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    files = []
+    for idx in range(15):
+        name = f"m_{idx:02d}.txt"
+        body = "".join(f"item-{idx:02d}-{line:03d}-" + ("q" * 24) + "\n" for line in range(460))
+        (workspace / name).write_text(body, encoding="utf-8")
+        files.append(name)
+
+    class ScopedReceiptReader:
+        def __init__(self) -> None:
+            self.step_no = 0
+
+        async def complete(self, messages, tools=None, *, branch_id=None):
+            self.step_no += 1
+            if self.step_no == 1:
+                return ModelReply(tool_calls=[
+                    ToolCall("b-early", "bash", {"command": "echo early-cmd"}),
+                    ToolCall("r-0", "read", {"file_path": files[0]}),
+                ])
+            if self.step_no <= 11:
+                return ModelReply(tool_calls=[ToolCall(
+                    f"r-{self.step_no - 1}", "read", {"file_path": files[self.step_no - 1]})])
+            if self.step_no == 12:
+                return ModelReply(tool_calls=[
+                    ToolCall("b-tail", "bash", {"command": "echo hot-tail-cmd"}),
+                    ToolCall("r-11", "read", {"file_path": files[11]}),
+                ])
+            return ModelReply(tool_calls=[ToolCall(
+                f"r-{self.step_no - 1}", "read", {"file_path": files[min(self.step_no - 1, 14)]})])
+
+    with Store(tmp_path / "s.db") as store:
+        branch = store.create_root(workspace)
+        store.append_user(branch, "read everything")
+        tools = Tools(db=store.db, workspace=workspace, spill_dir=tmp_path / "spill")
+        model = ScopedReceiptReader()
+        runner = BatchRunner(4)
+
+        folded = False
+        for idx in range(1, 16):
+            res = _run(step(store, branch, model, tools, runner, step_index=idx, max_steps=20))
+            if res.folded:
+                folded = True
+                break
+        assert folded is True
+        fold_receipt = store.folds(branch)[0]["receipt"]
+        assert "echo early-cmd -> 0" in fold_receipt
+        # Hot-tail command on step 12 must NOT leak into the older pinned fold receipt!
+        assert "echo hot-tail-cmd" not in fold_receipt
+
+    # Generation 2: repeated identical user prompt is genuinely reclaimed!
+    from steward.loop import _maybe_fold
+    with Store(tmp_path / "s2.db") as store:
+        branch = store.create_root(workspace)
+        big_prompt = "repeat-prompt " + ("P" * 40_000)
+        store.append_user(branch, big_prompt)
+        n1 = store.append_node(branch, [{"role": "assistant", "content": "A" * 260_000}])
+        assert _maybe_fold(store, branch, n1, store.tree_id(branch), DEFAULT_SYSTEM_PROMPT) is True
+        # Second generation with the exact same big_prompt (>32KB) and small reply:
+        # Must NOT subtract kept_task_bytes again in generation 2!
+        store.append_user(branch, big_prompt)
+        n2 = store.append_node(branch, [{"role": "assistant", "content": "B" * 240_000}])
+        assert _maybe_fold(store, branch, n2, store.tree_id(branch), DEFAULT_SYSTEM_PROMPT) is True
+        assert len(store.folds(branch)) == 2
+
+
+def test_hidden_cot_reasoning_tokens_and_auto_400_negotiation():
+    from steward.llm import ModelHTTPError, Usage, _clean_messages
+
+    # 1. Usage extracts completion_tokens_details.reasoning_tokens when reasoning_content is absent.
+    usage = Usage.from_payload({
+        "prompt_tokens": 500,
+        "completion_tokens": 220,
+        "total_tokens": 720,
+        "prompt_tokens_details": {"cached_tokens": 400},
+        "completion_tokens_details": {"reasoning_tokens": 180},
+    })
+    assert usage.reasoning_tokens == 180
+    assert usage.cached_tokens == 400
+
+    # 2. Auto-fallback to reasoning_mode="none" on HTTP 400 unknown parameter: reasoning_content.
+    messages = [
+        {"role": "user", "content": "turn 1"},
+        {
+            "role": "assistant", "content": None, "reasoning_content": "old-cot",
+            "tool_calls": [{"id": "c1", "type": "function",
+                            "function": {"name": "read", "arguments": "{}"}}],
+        },
+        {"role": "tool", "tool_call_id": "c1", "content": "ok"},
+        {"role": "user", "content": "turn 2"},
+        {
+            "role": "assistant", "content": None, "reasoning_content": "active-cot",
+            "tool_calls": [{"id": "c2", "type": "function",
+                            "function": {"name": "read", "arguments": "{}"}}],
+        },
+        {"role": "tool", "tool_call_id": "c2", "content": "ok"},
+    ]
+
+    class StrictNonCoTClient(OpenAIStreamClient):
+        def __init__(self, **kwargs):
+            super().__init__("http://example.invalid", "gpt-5", max_retries=0, **kwargs)
+            self.seen_payloads: list[dict] = []
+
+        def _stream_once(self, payload):
+            self.seen_payloads.append(payload)
+            if any("reasoning_content" in m for m in payload["messages"]):
+                raise ModelHTTPError(
+                    "model HTTP 400: unknown parameter: reasoning_content",
+                    status=400, retryable=False,
+                )
+            return ModelReply(text="ok-noncot", usage=usage)
+
+    tel1 = Telemetry()
+    c1 = StrictNonCoTClient(telemetry=tel1)
+    r1 = _run(c1.complete(messages))
+    assert r1.text == "ok-noncot"
+    assert len(c1.seen_payloads) == 2
+    assert any("reasoning_content" in m for m in c1.seen_payloads[0]["messages"])
+    assert not any("reasoning_content" in m for m in c1.seen_payloads[1]["messages"])
+    assert c1._reasoning_mode == "none"
+    assert tel1.summary()["reasoning_tokens"] == 180
+
+    # 3. Auto-fallback to reasoning_mode="all" on HTTP 400 missing reasoning_content.
+    mixed_messages = [
+        {"role": "user", "content": "turn 1"},
+        {
+            "role": "assistant", "content": None, "reasoning_content": "hist-cot",
+            "tool_calls": [{"id": "c1", "type": "function",
+                            "function": {"name": "read", "arguments": "{}"}}],
+        },
+        {"role": "tool", "tool_call_id": "c1", "content": "ok"},
+        {
+            "role": "assistant", "content": None,
+            "tool_calls": [{"id": "c1b", "type": "function",
+                            "function": {"name": "read", "arguments": "{}"}}],
+        },
+        {"role": "tool", "tool_call_id": "c1b", "content": "ok"},
+        {"role": "user", "content": "turn 2"},
+    ]
+
+    class StrictFullCoTClient(OpenAIStreamClient):
+        def __init__(self, **kwargs):
+            super().__init__("http://example.invalid", "thinking-strict", max_retries=0, **kwargs)
+            self.seen_payloads: list[dict] = []
+
+        def _stream_once(self, payload):
+            self.seen_payloads.append(payload)
+            for msg in payload["messages"]:
+                if msg.get("role") == "assistant" and msg.get("tool_calls"):
+                    if "reasoning_content" not in msg:
+                        raise ModelHTTPError(
+                            "model HTTP 400: missing reasoning_content on assistant tool call",
+                            status=400, retryable=False,
+                        )
+            return ModelReply(text="ok-fullcot", usage=usage)
+
+    c2 = StrictFullCoTClient()
+    r2 = _run(c2.complete(mixed_messages))
+    assert r2.text == "ok-fullcot"
+    assert len(c2.seen_payloads) == 2
+    assert c2._reasoning_mode == "all"
+    second_msgs = c2.seen_payloads[1]["messages"]
+    assert second_msgs[1]["reasoning_content"] == "hist-cot"
+    assert second_msgs[3]["reasoning_content"] == ""
+
+    # Direct _clean_messages modes preserve default 1-arg contract.
+    assert "reasoning_content" not in _clean_messages(messages, reasoning_mode="none")[4]
+    assert _clean_messages(messages, reasoning_mode="all")[1]["reasoning_content"] == "old-cot"
+    assert _clean_messages(messages)[4]["reasoning_content"] == "active-cot"
+    assert "reasoning_content" not in _clean_messages(messages)[1]
+
+
+def test_concurrent_deepseek_reasoning_replay_negotiates_each_sent_payload():
+    import threading
+    from steward.llm import ModelHTTPError
+
+    branches = ["left", "right", "center"]
+    barrier = threading.Barrier(len(branches))
+    histories = {}
+    for branch in branches:
+        histories[branch] = [
+            {"role": "user", "content": branch},
+            {"role": "assistant", "content": None, "reasoning_content": branch + "-cot",
+             "tool_calls": [{"id": branch, "type": "function",
+                             "function": {"name": "read", "arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": branch, "content": "read"},
+            {"role": "user", "content": "next turn"},
+        ]
+
+    class DeepSeek(OpenAIStreamClient):
+        def __init__(self):
+            super().__init__("https://example.invalid/v1", "deepseek", max_retries=0)
+            self.attempts = {branch: [] for branch in branches}
+
+        def _stream_once(self, payload):
+            messages = payload["messages"]
+            branch = messages[0]["content"]
+            history = messages[1]
+            self.attempts[branch].append(history.get("reasoning_content"))
+            if "reasoning_content" not in history:
+                barrier.wait(timeout=5)
+                raise ModelHTTPError(
+                    "HTTP 400: The reasoning_content in the thinking mode must be passed back to the API.",
+                    status=400, retryable=False)
+            return ModelReply(text=branch)
+
+    client = DeepSeek()
+
+    async def complete():
+        return await asyncio.gather(*(
+            client.complete(histories[branch], branch_id=branch) for branch in branches
+        ))
+
+    assert [reply.text for reply in _run(complete())] == branches
+    assert client.attempts == {branch: [None, branch + "-cot"] for branch in branches}
+
+
+def test_race_excludes_venv_previously_tracked_in_legacy_snapshot(tmp_path):
+    import contextlib
+    import hashlib
+    import json
+    import sqlite3
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (workspace / "source.txt").write_text("base")
+    (workspace / ".venv").mkdir()
+    (workspace / ".venv" / "legacy").write_text("base")
+    db_path = tmp_path / "legacy.db"
+    with Store(db_path) as store:
+        branch = store.create_root(workspace)
+        root = store.branch(branch)
+
+    # Simulate a keyframe produced before .venv was a default ignore.
+    with contextlib.closing(sqlite3.connect(db_path)) as sqlite, sqlite:
+        encoded, = sqlite.execute("SELECT entries FROM artifact_trees WHERE tree_id=?",
+                                  (root.tree_id,)).fetchone()
+        source, = json.loads(encoded)
+        legacy = {**source, "path": ".venv/legacy"}
+        encoded = json.dumps([legacy, source], separators=(",", ":"))
+        legacy_id = hashlib.sha256(encoded.encode()).hexdigest()
+        sqlite.execute("INSERT INTO artifact_trees(tree_id,entries) VALUES (?,?)", (legacy_id, encoded))
+        sqlite.execute("UPDATE nodes SET workspace_id=? WHERE id=?", (legacy_id, root.head_id))
+
+    class EditModel:
+        def __init__(self):
+            self.seen = set()
+
+        async def complete(self, messages, tools=None, *, branch_id=None):
+            if branch_id not in self.seen:
+                self.seen.add(branch_id)
+                return ModelReply(tool_calls=[ToolCall(
+                    "edit", "edit", {"file_path": "source.txt", "old_string": "base", "new_string": "changed"}
+                )])
+            return ModelReply(text="edited")
+
+    with Store(db_path) as store:
+        assert ".venv/legacy" in snapshots.list_files(store.db, legacy_id)
+        live = snapshots.capture(store.db, workspace, base_tree_id=legacy_id)
+        assert snapshots.list_files(store.db, live) == ["source.txt"]
+        paths = [tmp_path / "candidate-left", tmp_path / "candidate-right"]
+        race = _run(speculative_race(store, root.head_id, "edit", EditModel(), BatchRunner(2),
+                                     workspaces=paths, max_steps=3))
+        assert race.winner_tree is not None
+        assert snapshots.list_files(store.db, race.winner_tree) == ["source.txt"]
+        assert all(not (path / ".venv").exists() for path in paths)
+        assert (workspace / ".venv" / "legacy").read_text() == "base"

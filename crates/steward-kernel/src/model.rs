@@ -148,6 +148,8 @@ pub struct Claim {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Receipt {
     pub id: ReceiptId,
+    pub execution_id: ReceiptId,
+    pub execution_branch_id: BranchId,
     pub branch_id: BranchId,
     pub node_id: NodeId,
     pub command: String,
@@ -188,7 +190,7 @@ impl BranchState {
                     Self::Incomplete,
                     Self::Running | Self::Complete | Self::Failed
                 )
-                | (Self::Complete, Self::Ready)
+                | (Self::Complete | Self::Failed, Self::Ready)
         )
     }
     pub fn as_str(self) -> &'static str {
@@ -246,7 +248,7 @@ mod tests {
         assert!(!BranchState::Complete.can_transition_to(BranchState::Running));
         assert!(BranchState::Incomplete.can_transition_to(BranchState::Complete));
         assert!(BranchState::Incomplete.can_transition_to(BranchState::Failed));
-        assert!(!BranchState::Failed.can_transition_to(BranchState::Ready));
+        assert!(BranchState::Failed.can_transition_to(BranchState::Ready));
         assert!(!BranchState::Failed.can_transition_to(BranchState::Running));
     }
 }

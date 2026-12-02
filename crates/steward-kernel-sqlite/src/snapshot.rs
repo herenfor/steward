@@ -232,6 +232,29 @@ pub fn capture(
     Ok(tree_id)
 }
 
+pub(crate) fn without_venv(connection: &Connection, tree_id: &str) -> Result<String, StoreError> {
+    let entries = load_entries(connection, tree_id)?;
+    if !entries
+        .keys()
+        .any(|path| path.split('/').any(|part| part == ".venv"))
+    {
+        return Ok(tree_id.to_owned());
+    }
+    let filtered: Vec<_> = entries
+        .into_values()
+        .filter(|entry| !entry.path.split('/').any(|part| part == ".venv"))
+        .collect();
+    let json = encode_keyframe(&filtered);
+    let id = sha256_hex(json.as_bytes());
+    connection
+        .execute(
+            "INSERT OR IGNORE INTO artifact_trees(tree_id,entries) VALUES (?1,?2)",
+            params![id, json],
+        )
+        .map_err(sql_error)?;
+    Ok(id)
+}
+
 pub fn entries(connection: &Connection, tree_id: &str) -> Result<Vec<TreeEntry>, StoreError> {
     Ok(load_entries(connection, tree_id)?.into_values().collect())
 }
@@ -722,8 +745,14 @@ fn scan_dir(
             .to_str()
             .ok_or_else(|| StoreError::InvalidPath("workspace filename is not UTF-8".into()))?
             .replace(std::path::MAIN_SEPARATOR, "/");
+        if child.file_name() == ".venv"
+            || relative.starts_with(".steward-race-apply-")
+            || excluded.contains(&path)
+        {
+            continue;
+        }
         let metadata = fs::symlink_metadata(&path).map_err(io_error)?;
-        if metadata.file_type().is_symlink() || excluded.contains(&path) {
+        if metadata.file_type().is_symlink() {
             continue;
         }
         if metadata.is_dir() {

@@ -19,6 +19,7 @@ from agent_runtime.batch import BatchRunner
 from . import config, snapshots, trace
 from .dag import Store
 from .llm import OpenAIStreamClient, Telemetry
+from .race_apply import apply_winner
 from .tools import DEFAULT_SYSTEM_PROMPT
 from .workflows import ReviewResult, blind_review, run_turn_inplace, speculative_race
 
@@ -52,6 +53,7 @@ def _resolved_for_run(args) -> dict:
             "api_key": getattr(args, "api_key", None),
             "model": getattr(args, "model", None),
             "effort": getattr(args, "effort", None),
+            "verification_commands": getattr(args, "verification_commands", None),
         },
     )
 
@@ -94,7 +96,13 @@ def _open_session(args, resolved: dict) -> tuple[Store, str, dict, Path]:
         found = _find_session_entry(session_id)
         if found is not None:
             stored_cwd, entry = found
-            if getattr(args, "cwd", None) is None:
+            explicit_cwd = getattr(args, "cwd", None)
+            if explicit_cwd is not None:
+                if stored_cwd.resolve() != Path(explicit_cwd).expanduser().resolve():
+                    raise ValueError(
+                        f"session {session_id} belongs to {stored_cwd}, not {explicit_cwd}"
+                    )
+            else:
                 cwd = stored_cwd
     elif getattr(args, "continue_", False):
         entry = config.lookup_session(cwd)
@@ -160,17 +168,22 @@ def _progress_enabled(args) -> bool:
 class _TTYProgress:
     """Thread-safe transient stderr heartbeat; silent off-TTY and in JSON modes."""
 
-    def __init__(self, *, enabled: bool, min_interval: float = 0.12) -> None:
+    def __init__(self, *, enabled: bool, min_interval: float = 0.12,
+                 tick_interval: float = 0.5) -> None:
         self.enabled = enabled
         self._min_interval = min_interval
+        self._tick_interval = tick_interval
         self._lock = threading.Lock()
         self._dirty = False
+        self._waiting = False
         self._step = 0
         self._step_started = time.monotonic()
         self._reasoning_chars = 0
         self._text_chars = 0
         self._last_kind = ""
         self._last_draw = 0.0
+        self._stop_event = threading.Event()
+        self._ticker: threading.Thread | None = None
 
     def _clear_locked(self) -> None:
         if self._dirty:
@@ -178,17 +191,48 @@ class _TTYProgress:
             sys.stderr.flush()
             self._dirty = False
 
+    def _ensure_ticker_locked(self) -> None:
+        if not self.enabled or self._ticker is not None:
+            return
+        self._stop_event.clear()
+        self._ticker = threading.Thread(
+            target=self._tick_loop, name="steward-tty-heartbeat", daemon=True)
+        self._ticker.start()
+
+    def _tick_loop(self) -> None:
+        while not self._stop_event.wait(self._tick_interval):
+            with self._lock:
+                if not self.enabled or not self._waiting:
+                    continue
+                if self._reasoning_chars > 0 or self._text_chars > 0:
+                    continue
+                elapsed = max(0.0, time.monotonic() - self._step_started)
+                step_label = f"step {self._step}" if self._step else "step 1"
+                status = f"  ⋯ {step_label} · waiting for model ({elapsed:.1f}s)"
+                sys.stderr.write(f"\r\x1b[2K{status}")
+                sys.stderr.flush()
+                self._dirty = True
+                self._last_draw = time.monotonic()
+
     def clear(self) -> None:
         if not self.enabled:
             return
         with self._lock:
+            self._waiting = False
             self._clear_locked()
+            ticker = self._ticker
+            self._ticker = None
+            if ticker is not None:
+                self._stop_event.set()
+        if ticker is not None and ticker is not threading.current_thread():
+            ticker.join(timeout=1.0)
 
     def emit_event(self, event: dict, line: str) -> None:
         with self._lock:
             if self.enabled:
                 self._clear_locked()
-                if event.get("type") == "step.started":
+                kind = event.get("type")
+                if kind == "step.started":
                     step_no = event.get("step")
                     self._step = int(step_no) if isinstance(step_no, int) else self._step + 1
                     self._step_started = time.monotonic()
@@ -196,6 +240,10 @@ class _TTYProgress:
                     self._text_chars = 0
                     self._last_kind = ""
                     self._last_draw = 0.0
+                    self._waiting = True
+                    self._ensure_ticker_locked()
+                elif kind in {"tool.started", "step.committed", "turn.completed", "review.finished"}:
+                    self._waiting = False
             print(line, file=sys.stderr, flush=True)
 
     def on_delta(self, kind: str, chunk: str) -> None:
@@ -252,14 +300,16 @@ def _make_sink(args, progress: _TTYProgress | None = None):
 
 def _mark_running_incomplete(store: Store) -> None:
     try:
-        for branch in store.branches():
-            if branch.state == "RUNNING":
-                try:
-                    store.set_state(branch.branch_id, "INCOMPLETE")
-                except Exception:  # noqa: BLE001
-                    pass
-    except Exception:  # noqa: BLE001
-        pass
+        store.reconnect()
+    except Exception:  # noqa: BLE001 - report interruption even if the store is unavailable
+        return
+    for branch_id in store.running_here:
+        try:
+            if store.branch(branch_id).state == "RUNNING":
+                store.set_state(branch_id, "INCOMPLETE")
+        except Exception:  # noqa: BLE001 - recover remaining owned branches
+            pass
+    store.running_here.clear()
 
 
 def _resolve_prompt(args, command_name: str) -> tuple[str | None, int]:
@@ -324,7 +374,7 @@ def _telemetry_payload(telemetry: Telemetry) -> dict:
 _RUN_TELEMETRY_KEYS = (
     "calls", "attempts", "failed_attempts", "retries", "last_error",
     "prompt_tokens", "cached_tokens", "uncached_tokens", "cache_hit_rate",
-    "append_only_rate", "completion_tokens",
+    "append_only_rate", "completion_tokens", "reasoning_tokens",
 )
 
 
@@ -378,7 +428,8 @@ def _result_payload(*, session_id: str, result, elapsed_ms: float,
 async def _execute_turn(store: Store, branch_id: str, prompt: str, resolved: dict,
                         telemetry: Telemetry, args, sink,
                         baseline_tree: str | None = None,
-                        progress: _TTYProgress | None = None) -> tuple[Any, Path]:
+                        progress: _TTYProgress | None = None, *,
+                        new_turn: bool = False) -> tuple[Any, Path]:
     cwd = Path(store.branch(branch_id).workspace or _cwd(args)).resolve()
     client = _make_model(resolved, telemetry)
     _attach_progress(client, progress)
@@ -390,6 +441,8 @@ async def _execute_turn(store: Store, branch_id: str, prompt: str, resolved: dic
         env=None,
         spill_dir=config.state_dir() / "spill",
         on_event=sink if getattr(args, "output", "text") != "json" else None,
+        verification_commands=resolved.get("verification_commands", ()),
+        new_turn=new_turn,
     )
     return result, cwd
 
@@ -422,7 +475,8 @@ def _cmd_run(args) -> int:
               "model": resolved.get("model"), "review": bool(args.review)})
         result, cwd = asyncio.run(
             _execute_turn(store, branch_id, prompt, resolved, telemetry, args, sink,
-                          baseline_tree=entry.get("base_tree"), progress=progress))
+                          baseline_tree=entry.get("base_tree"), progress=progress,
+                          new_turn=args.new_turn))
         progress.clear()
         elapsed_ms = (time.monotonic() - started) * 1000.0
         entry["branch_id"] = result.branch_id
@@ -544,6 +598,21 @@ def _cmd_race(args) -> int:
         base_branch = store.branch(branch_id)
         base_node = base_branch.head_id
         baseline_tree = entry.get("base_tree") or base_branch.tree_id
+        if baseline_tree is not None:
+            baseline_tree = snapshots.race_base(store.db, baseline_tree)
+        verification_commands = resolved.get("verification_commands", ())
+        pending_verification, _, locked_commands = store.verification_lock(branch_id)
+        if pending_verification:
+            verification_commands = locked_commands or verification_commands
+            if not verification_commands:
+                raise ValueError(
+                    "the pending task requires verification; supply --check for the race "
+                    "or start an independent session"
+                )
+        live_tree = snapshots.capture(
+            store.db, cwd, base_tree_id=base_branch.tree_id,
+            protected=snapshots.database_files(store.db),
+        )
         workspaces = [race_root / f"c{i}" for i in range(n)]
 
         def _link_heavy_deps(candidate_ws: Path) -> None:
@@ -553,6 +622,7 @@ def _cmd_race(args) -> int:
                 if src.is_dir() and not dst.exists() and not dst.is_symlink():
                     dst.symlink_to(src.resolve(), target_is_directory=True)
 
+        share_deps = not bool(getattr(args, "no_share_deps", False))
         sink({"type": "session.started", "session_id": session_id,
               "branch_id": branch_id, "cwd": str(cwd),
               "model": resolved.get("model"), "mode": "race", "candidates": n})
@@ -566,8 +636,10 @@ def _cmd_race(args) -> int:
             env=None,
             spill_dir=config.state_dir() / "spill",
             cleanup_losers=True,
-            setup_workspace=_link_heavy_deps,
+            setup_workspace=_link_heavy_deps if share_deps else None,
             on_event=sink if args.output != "json" else None,
+            base_tree=live_tree,
+            verification_commands=verification_commands,
         ))
         progress.clear()
         elapsed_ms = (time.monotonic() - started) * 1000.0
@@ -575,28 +647,27 @@ def _cmd_race(args) -> int:
         active_branch = branch_id
         winner_result = race.results.get(race.winner_branch) if race.winner_branch else None
         materialized = False
-        if race.winner_branch and race.winner_tree:
-            current_tree = store.branch(branch_id).tree_id
-            if current_tree is not None:
-                current = {item["path"]: item
-                           for item in snapshots.entries(store.db, current_tree)}
-                wanted = {item["path"]: item
-                          for item in snapshots.entries(store.db, race.winner_tree)}
-                for relative in sorted(current.keys() - wanted.keys(), reverse=True):
-                    _safe_unlink(cwd, relative)
-            snapshots.materialize(store.db, race.winner_tree, cwd)
+        final_tree = store.tree_id(active_branch)
+        if race.winner_branch and race.winner_tree and race.winner_tree != live_tree:
             winner_branch_obj = store.branch(race.winner_branch)
-            active_branch = store.fork_in_place(
-                winner_branch_obj.head_id, cwd,
-                system_prompt=base_branch.system_prompt,
-                carry_history=True,
-            )
-            if winner_branch_obj.state == "COMPLETE":
-                store.set_state(active_branch, "COMPLETE")
-            entry["branch_id"] = active_branch
-            entry["updated_ms"] = int(time.time() * 1000)
-            config.update_session_index(cwd, entry)
-            materialized = True
+
+            def publish(merged_tree: str) -> None:
+                nonlocal active_branch, materialized
+                merged_branch = store.fork_in_place(
+                    winner_branch_obj.head_id, cwd,
+                    system_prompt=base_branch.system_prompt,
+                    carry_history=True, tree_id=merged_tree,
+                )
+                if winner_branch_obj.state == "COMPLETE":
+                    store.set_state(merged_branch, "COMPLETE")
+                updated_entry = {**entry, "branch_id": merged_branch,
+                                 "updated_ms": int(time.time() * 1000)}
+                config.update_session_index(cwd, updated_entry)
+                entry.update(updated_entry)
+                active_branch = merged_branch
+                materialized = True
+
+            final_tree = apply_winner(store.db, cwd, live_tree, race.winner_tree, publish)
 
         if materialized:
             final_state = store.branch(active_branch).state
@@ -606,7 +677,6 @@ def _cmd_race(args) -> int:
                 "FAILED" if cand_states and all(s == "FAILED" for s in cand_states)
                 else "INCOMPLETE"
             )
-        final_tree = race.winner_tree if materialized else store.tree_id(active_branch)
         files_changed = (snapshots.changed_files(store.db, baseline_tree, final_tree)
                          if baseline_tree and final_tree else [])
         total_steps = sum(int(getattr(r, "steps", 0) or 0) for r in race.results.values())
@@ -626,16 +696,21 @@ def _cmd_race(args) -> int:
                 "state": getattr(cand_res, "state", store.branch(cand_branch).state),
                 "steps": int(getattr(cand_res, "steps", 0) or 0),
                 "tree_id": cand_tree,
+                "verification": race.verification.get(cand_branch, "unknown"),
                 "files_changed": cand_files,
                 "error": getattr(cand_res, "error", None),
                 "tool_counts": cand_tools,
             })
 
         winner_text = getattr(winner_result, "text", "") if winner_result is not None else ""
-        winner_error = (
-            getattr(winner_result, "error", None)
-            if winner_result is not None else "no complete candidate"
-        )
+        winner_verification = race.verification.get(race.winner_branch, "unknown")
+        active_verification = winner_verification if final_tree == race.winner_tree else "unknown"
+        if winner_result is not None:
+            winner_error = getattr(winner_result, "error", None)
+        elif verification_commands:
+            winner_error = "no complete candidate passed every configured verification command"
+        else:
+            winner_error = "no complete candidate"
         config.append_run({
             "session_id": session_id,
             "branch_id": active_branch,
@@ -643,6 +718,9 @@ def _cmd_race(args) -> int:
             "mode": "race",
             "candidates": n,
             "winner_branch": race.winner_branch,
+            "tree_id": final_tree,
+            "verification": active_verification,
+            "winner_verification": winner_verification,
             "model": resolved.get("model"),
             "reasoning_effort": resolved.get("reasoning_effort"),
             "review_enabled": False,
@@ -667,8 +745,11 @@ def _cmd_race(args) -> int:
                 "session_id": session_id,
                 "branch_id": active_branch,
                 "winner_branch": race.winner_branch,
-                "tree_id": race.winner_tree,
+                "tree_id": final_tree,
+                "verification": active_verification,
+                "winner_verification": winner_verification,
                 "state": final_state,
+                "error": winner_error,
                 "candidates": candidates_payload,
                 "files_changed": files_changed,
                 "text": winner_text,
@@ -678,14 +759,22 @@ def _cmd_race(args) -> int:
         elif args.output == "text":
             print(
                 f"steward race: winner={race.winner_branch or 'none'} "
-                f"state={final_state} candidates={n} files_changed={len(files_changed)}",
+                f"state={final_state} verification={active_verification} "
+                f"candidates={n} files_changed={len(files_changed)}",
                 file=sys.stderr,
             )
+            if winner_error:
+                print(f"steward: {winner_error}", file=sys.stderr)
             if winner_text:
                 print(winner_text)
         return 0 if (materialized and final_state == "COMPLETE") else 1
-    except KeyboardInterrupt:
+    except KeyboardInterrupt as exc:
         progress.clear()
+        for note in getattr(exc, "__notes__", ()):
+            print(f"steward: {note}", file=sys.stderr)
+        if entry.get("branch_id") != branch_id:
+            print(f"steward: interrupted after applying winner {entry['branch_id']}", file=sys.stderr)
+            return 130
         elapsed_ms = (time.monotonic() - started) * 1000.0
         _mark_running_incomplete(store)
         try:
@@ -694,6 +783,13 @@ def _cmd_race(args) -> int:
         except Exception:  # noqa: BLE001
             pass
         try:
+            baseline = entry.get("base_tree")
+            curr_tree = store.tree_id(branch_id)
+            changed = (snapshots.changed_files(store.db, baseline, curr_tree)
+                       if baseline and curr_tree else [])
+        except Exception:  # noqa: BLE001
+            changed = []
+        try:
             config.append_run({
                 "session_id": session_id, "branch_id": branch_id, "cwd": str(cwd),
                 "mode": "race", "candidates": n, "winner_branch": None,
@@ -701,7 +797,7 @@ def _cmd_race(args) -> int:
                 "reasoning_effort": resolved.get("reasoning_effort"),
                 "review_enabled": False, "state": "INCOMPLETE",
                 "steps": steps_seen[0], "elapsed_ms": round(elapsed_ms, 3), "folded": 0,
-                "tool_counts": {}, "files_changed": [], "review_verdict": None,
+                "tool_counts": {}, "files_changed": changed, "review_verdict": None,
                 "telemetry": _run_telemetry(telemetry),
                 "error": "KeyboardInterrupt",
             })
@@ -731,6 +827,8 @@ def _cmd_race(args) -> int:
         except Exception:  # noqa: BLE001
             pass
         print(f"steward: {type(exc).__name__}: {exc}", file=sys.stderr)
+        for note in getattr(exc, "__notes__", ()):
+            print(f"steward: {note}", file=sys.stderr)
         return 1
     finally:
         progress.clear()
@@ -855,6 +953,13 @@ def _open_existing(args) -> tuple[Store, str, dict, Path]:
             ]
             chosen = primary[-1] if primary else branches[-1]
             ws = Path(chosen.workspace) if chosen.workspace is not None else _cwd(args)
+            explicit_cwd = getattr(args, "cwd", None)
+            if chosen.workspace is not None and explicit_cwd is not None:
+                if ws.resolve() != Path(explicit_cwd).expanduser().resolve():
+                    store.close()
+                    raise ValueError(
+                        f"session {session_id} belongs to {ws}, not {explicit_cwd}"
+                    )
             root_chain = store.raw_chain(branches[0].branch_id)
             entry = {
                 "session_id": session_id,
@@ -873,6 +978,12 @@ def _open_existing(args) -> tuple[Store, str, dict, Path]:
             raise ValueError("no session for this workspace; run `steward run` first")
     else:
         cwd, entry = found
+        explicit_cwd = getattr(args, "cwd", None)
+        if explicit_cwd is not None:
+            if cwd.resolve() != Path(explicit_cwd).expanduser().resolve():
+                raise ValueError(
+                    f"session {session_id} belongs to {cwd}, not {explicit_cwd}"
+                )
     sid = entry.get("session_id")
     if not isinstance(sid, str):
         raise ValueError("session index has no session_id")
@@ -926,6 +1037,10 @@ def _cmd_review(args) -> int:
         else:
             print(f"{review.verdict}: {review.reason}")
         return 0 if review.verdict == "APPROVED" else 1
+    except KeyboardInterrupt:
+        _mark_running_incomplete(store)
+        print("steward: review interrupted", file=sys.stderr)
+        return 130
     finally:
         store.close()
 
@@ -955,6 +1070,7 @@ def _status_payload(store: Store, branch_id: str, entry: dict) -> dict:
     baseline = entry.get("base_tree")
     files = (snapshots.changed_files(store.db, baseline, branch.tree_id)
              if baseline and branch.tree_id else [])
+    verification_required, _, _ = store.verification_lock(branch_id)
     return {
         "session_id": entry.get("session_id"),
         "branch_id": branch_id,
@@ -962,6 +1078,7 @@ def _status_payload(store: Store, branch_id: str, entry: dict) -> dict:
         "tree_id": branch.tree_id,
         "workspace": str(branch.workspace) if branch.workspace else None,
         "state": branch.state,
+        "verification_required": verification_required,
         "base_tree": baseline,
         "files_changed": files,
         "receipts": store.receipts(branch_id, limit=5),
@@ -982,6 +1099,8 @@ def _cmd_status(args) -> int:
             print(f"session: {payload['session_id']}")
             print(f"branch: {payload['branch_id']}")
             print(f"head: {payload['head_id']}")
+            if payload["verification_required"]:
+                print("Verification is still required for the pending task.")
             print(f"tree: {payload['tree_id']}")
             print(f"state: {payload['state']}")
             print(f"workspace: {payload['workspace']}")
@@ -1013,15 +1132,31 @@ def _cmd_sessions(args) -> int:
 
 def _safe_unlink(workspace: Path, relative: str) -> None:
     pure = PurePosixPath(snapshots.normalise_path(relative))
-    if any(part in snapshots.DEFAULT_IGNORES or part == ".venv" for part in pure.parts):
+    if any(part in snapshots.DEFAULT_IGNORES for part in pure.parts):
         return
-    path = workspace.joinpath(*pure.parts)
+    cur = workspace
+    for part in pure.parts[:-1]:
+        cur = cur / part
+        if cur.is_symlink():
+            return
+    path = cur / pure.parts[-1]
     try:
         if path.is_dir() and not path.is_symlink():
             return
         path.unlink(missing_ok=True)
     except OSError:
         return
+    parent = path.parent
+    while parent != workspace:
+        try:
+            if not parent.is_dir() or parent.is_symlink():
+                break
+            if next(parent.iterdir(), None) is not None:
+                break
+            parent.rmdir()
+        except OSError:
+            break
+        parent = parent.parent
 
 
 def _undo_in_store(store: Store, branch_id: str, entry: dict, target: str | None,
@@ -1159,13 +1294,18 @@ def _cmd_repl(args) -> int:
             text = line.strip()
             if not text:
                 continue
-            if text.startswith("/"):
+            new_turn = text.startswith("/new ")
+            if new_turn:
+                text = text.removeprefix("/new ").strip()
+                if not text:
+                    continue
+            if text.startswith("/") and not new_turn:
                 command, _, rest = text.partition(" ")
                 if command in {"/exit", "/quit"}:
                     break
                 if command == "/help":
                     print("/review /diff /status /undo /effort <level|none> "
-                          "/model <id> /help /exit")
+                          "/model <id> /new <prompt> /help /exit")
                 elif command == "/diff":
                     current = store.tree_id(branch_id)
                     baseline = entry.get("base_tree")
@@ -1176,9 +1316,13 @@ def _cmd_repl(args) -> int:
                     payload = _status_payload(store, branch_id, entry)
                     print(json.dumps(payload, ensure_ascii=False, default=str))
                 elif command == "/review":
+                    store.running_here.clear()
                     try:
                         review = _review_in_store(store, branch_id, entry, resolved)
                         print(f"{review.verdict}: {review.reason}")
+                    except KeyboardInterrupt:
+                        _mark_running_incomplete(store)
+                        print("review interrupted", file=sys.stderr)
                     except Exception as exc:  # noqa: BLE001
                         print(f"review failed: {exc}", file=sys.stderr)
                 elif command == "/undo":
@@ -1203,11 +1347,15 @@ def _cmd_repl(args) -> int:
                 else:
                     print("unknown command; /help", file=sys.stderr)
                 continue
+            if not store.is_alive():
+                store = _open_store(config.session_db_path(entry["session_id"]))
             started = time.monotonic()
+            store.running_here.clear()
             try:
                 result, cwd = asyncio.run(
                     _execute_turn(store, branch_id, text, resolved, telemetry, args, sink,
-                                  baseline_tree=entry.get("base_tree"), progress=progress))
+                                  baseline_tree=entry.get("base_tree"), progress=progress,
+                                  new_turn=new_turn))
                 progress.clear()
             except KeyboardInterrupt:
                 progress.clear()
@@ -1216,6 +1364,8 @@ def _cmd_repl(args) -> int:
                 continue
             except Exception as exc:  # noqa: BLE001
                 progress.clear()
+                if not store.is_alive():
+                    store = _open_store(config.session_db_path(entry["session_id"]))
                 print(f"steward: {type(exc).__name__}: {exc}", file=sys.stderr)
                 continue
             elapsed_ms = (time.monotonic() - started) * 1000.0
@@ -1249,6 +1399,10 @@ def _add_run_args(parser: argparse.ArgumentParser, *, top_level: bool,
     parser.add_argument("--session", default=None, help="Session id.")
     if include_review:
         parser.add_argument("--review", action="store_true", help="Run blind review and repair.")
+        parser.add_argument("--new-turn", action="store_true",
+                            help="Start an independent task in this session.")
+    parser.add_argument("--check", action="append", dest="verification_commands",
+                        help="Exact shell command required for verification. Repeat for multiple checks.")
     parser.add_argument("--base-url", default=None, help="Override OpenAI-compatible base URL.")
     parser.add_argument("--api-key", default=None, help="Override API key.")
     parser.add_argument("--model", default=None, help="Override model id.")
@@ -1287,6 +1441,9 @@ def _parser() -> argparse.ArgumentParser:
     race_parser.add_argument(
         "--strategy", action="append", dest="strategies", default=None,
         help="Repeatable strategy hint for each candidate.")
+    race_parser.add_argument(
+        "--no-share-deps", action="store_true", dest="no_share_deps",
+        help="Do not symlink node_modules/.venv into candidate workspaces.")
 
     trace_parser = sub.add_parser(
         "trace", help="Inspect causal graph or export a single-file offline HTML report.")

@@ -287,3 +287,94 @@ def test_trace_historical_session_after_workspace_reindexed(isolated_home, tmp_p
     hist = json.loads(capsys.readouterr().out)
     assert hist["session"]["session_id"] == first_sid
     assert any("first session" in (n.get("user_text") or "") for n in hist["nodes"])
+
+
+def test_trace_reasoning_tokens_unlimited_receipts_and_diff_budget_skip(tmp_path, monkeypatch):
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "big.txt").write_text("v0\n", encoding="utf-8")
+
+    # 1. Unlimited receipts (> 200) and tree_diff skip once MAX_TOTAL_DIFF_BYTES is exhausted.
+    with Store(tmp_path / "many.db") as store:
+        branch_id = store.create_root(ws, "sys")
+        head = store.branch(branch_id).head_id
+        for idx in range(205):
+            store.record_receipt(branch_id, head, f"cmd-{idx}", 0, store.tree_id(branch_id), "ok")
+
+        # Create 3 mutated nodes with tiny budget cap to prove tree_diff RPC is skipped after exhaustion.
+        for step_no in range(1, 4):
+            (ws / "big.txt").write_text(f"step-{step_no}-" + ("X" * 300) + "\n", encoding="utf-8")
+            new_tree = snapshots.capture(store.db, ws, base_tree_id=store.tree_id(branch_id))
+            store.append_node(branch_id, [{"role": "assistant", "content": f"s{step_no}"}],
+                              tree_id=new_tree)
+
+        diff_calls: list[tuple[str | None, str | None]] = []
+        real_tree_diff = snapshots.tree_diff
+
+        def spy_tree_diff(db, base_tree, head_tree):
+            diff_calls.append((base_tree, head_tree))
+            return real_tree_diff(db, base_tree, head_tree)
+
+        monkeypatch.setattr(trace, "MAX_TOTAL_DIFF_BYTES", 200)
+        monkeypatch.setattr(snapshots, "tree_diff", spy_tree_diff)
+
+        runs_file = tmp_path / "runs.jsonl"
+        runs_file.write_text(
+            json.dumps({
+                "session_id": "s-think",
+                "telemetry": {
+                    "calls": 2, "prompt_tokens": 1000, "cached_tokens": 500,
+                    "completion_tokens": 300, "reasoning_tokens": 210, "retries": 0,
+                },
+            }) + "\n",
+            encoding="utf-8",
+        )
+
+        payload = trace.build_session_trace(
+            store, active_branch_id=branch_id,
+            entry={"session_id": "s-think", "base_tree": store.root_tree(branch_id)},
+            runs_path=runs_file,
+        )
+
+    assert payload["summary"]["receipt_count"] == 205
+    assert payload["summary"]["telemetry"]["reasoning_tokens"] == 210
+    # 1 call for node 1 (exhausts 200B budget) + 1 call for session_diff; nodes 2 & 3 skipped!
+    assert len(diff_calls) == 2
+    mutated = [n for n in payload["nodes"] if n["changed_files"]]
+    assert len(mutated) == 3
+    assert all(n["diff_truncated"] is True for n in mutated)
+
+    text_out = trace.render_trace_text(payload)
+    assert "reasoning=210" in text_out
+    html_out = trace.render_trace_html(payload)
+    assert "reasoning_tokens" in html_out
+
+
+def test_trace_receipt_inheritance_deduplicates_execution_across_old_database(tmp_path):
+    import contextlib
+    import sqlite3
+    from steward import trace
+
+    db_path = tmp_path / "old-receipts.db"
+    with Store(db_path) as store:
+        branch = store.create_root(tmp_path)
+        node = store.append_user(branch, "original task")
+        tree = store.tree_id(branch)
+        first = store.record_receipt(branch, node, "same check", 0, tree)
+        second = store.record_receipt(branch, node, "same check", 0, tree)
+    with contextlib.closing(sqlite3.connect(db_path)) as sqlite, sqlite:
+        sqlite.execute("ALTER TABLE receipts DROP COLUMN origin_id")
+        sqlite.execute("UPDATE receipts SET created_ms=42")
+
+    with Store(db_path) as store:
+        fork = store.fork(node, carry_history=True)
+        grandchild = store.fork(store.branch(fork).head_id, carry_history=True)
+        leaf_receipts = store.receipts(grandchild)
+        assert [receipt["execution_id"] for receipt in leaf_receipts] == [first, second]
+        assert all(receipt["execution_branch_id"] == branch for receipt in leaf_receipts)
+        payload = trace.build_session_trace(store, active_branch_id=grandchild)
+        node_payload = next(item for item in payload["nodes"] if item["id"] == node)
+
+    assert payload["summary"]["receipt_count"] == 2
+    assert [receipt["id"] for receipt in node_payload["receipts"]] == [first, second]
+    assert all(receipt["branch_id"] == branch for receipt in node_payload["receipts"])

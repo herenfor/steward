@@ -171,7 +171,8 @@ class Tools:
 
     def __init__(self, *, db, workspace: str | Path | None = None, tree_id: str | None = None,
                  spill_dir: str | Path | None = None, env: dict[str, str] | None = None,
-                 protected: Iterable[str | Path] = (), allowed: Iterable[str] | None = None) -> None:
+                 protected: Iterable[str | Path] = (), allowed: Iterable[str] | None = None,
+                 verification_commands: Iterable[str] = ()) -> None:
         self.db = db
         self.tree_id = tree_id
         self.workspace: Path | None = None
@@ -190,6 +191,10 @@ class Tools:
         self.protected = {Path(path).resolve() for path in protected}
         self.protected.update(snapshots.database_files(db))
         self.allowed = frozenset(allowed) if allowed is not None else frozenset(TOOL_NAMES)
+        self.verification_commands = tuple(dict.fromkeys(verification_commands))
+        if any(not isinstance(command, str) or not command.strip() or len(command) >= 4000
+               for command in self.verification_commands):
+            raise ValueError("verification commands must be 1–3999 characters of shell text")
         unknown = self.allowed - set(TOOL_NAMES)
         if unknown:
             raise ValueError(f"unknown tools: {sorted(unknown)}")

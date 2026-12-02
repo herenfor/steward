@@ -25,6 +25,7 @@ CREATE TABLE IF NOT EXISTS branches (id TEXT PRIMARY KEY, head_id TEXT NOT NULL 
 CREATE TABLE IF NOT EXISTS folds (id INTEGER PRIMARY KEY AUTOINCREMENT, branch_id TEXT NOT NULL REFERENCES branches(id), checkpoint_node_id TEXT NOT NULL REFERENCES nodes(id), workspace_id TEXT, receipt TEXT NOT NULL, created_ms INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS claims (id TEXT PRIMARY KEY, branch_id TEXT NOT NULL REFERENCES branches(id), node_id TEXT NOT NULL REFERENCES nodes(id), text TEXT NOT NULL, anchors TEXT NOT NULL, reported INTEGER NOT NULL DEFAULT 0, created_ms INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS receipts (id INTEGER PRIMARY KEY AUTOINCREMENT, branch_id TEXT NOT NULL REFERENCES branches(id), node_id TEXT NOT NULL REFERENCES nodes(id), command TEXT NOT NULL, exit_code INTEGER NOT NULL, workspace_id TEXT, output TEXT NOT NULL DEFAULT '', created_ms INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS verification_locks (branch_id TEXT PRIMARY KEY REFERENCES branches(id), baseline_tree_id TEXT, commands TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS inbox (id INTEGER PRIMARY KEY AUTOINCREMENT, branch_id TEXT NOT NULL REFERENCES branches(id), content TEXT NOT NULL, supersedes INTEGER NOT NULL DEFAULT 0, consumed INTEGER NOT NULL DEFAULT 0, created_ms INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS nodes_parent ON nodes(parent);
 CREATE INDEX IF NOT EXISTS branches_created ON branches(created_ms, id);
@@ -61,6 +62,18 @@ impl SqliteStore {
         connection.execute_batch("PRAGMA journal_mode=WAL;")?;
         connection.execute_batch(SCHEMA)?;
         snapshot::ensure_schema(&connection)?;
+        let migration = connection.transaction()?;
+        let has_origin: bool = migration.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('receipts') WHERE name='origin_id')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !has_origin {
+            migration.execute_batch(
+                "ALTER TABLE receipts ADD COLUMN origin_id INTEGER REFERENCES receipts(id)",
+            )?;
+        }
+        migration.commit()?;
         Ok(Self { connection })
     }
 
@@ -160,7 +173,22 @@ impl SqliteStore {
         system_prompt: Option<String>,
         carry_history: bool,
     ) -> Result<BranchId, SqliteStoreError> {
-        let source = self.node(node)?;
+        self.fork_in_place_with_snapshot(node, workspace_root, system_prompt, carry_history, None)
+    }
+
+    pub fn fork_in_place_with_snapshot(
+        &mut self,
+        node: &NodeId,
+        workspace_root: &Path,
+        system_prompt: Option<String>,
+        carry_history: bool,
+        workspace: Option<WorkspaceRef>,
+    ) -> Result<BranchId, SqliteStoreError> {
+        let mut source = self.node(node)?;
+        if let Some(workspace) = workspace {
+            snapshot::entries(&self.connection, &workspace.id)?;
+            source.workspace = Some(workspace);
+        }
         let source_branch = carry_history.then(|| self.branch_at(node)).transpose()?;
         let prompt = system_prompt.or_else(|| {
             source_branch
@@ -285,7 +313,12 @@ impl SqliteStore {
         branch: &BranchId,
         limit: Option<usize>,
     ) -> Result<Vec<Receipt>, SqliteStoreError> {
-        let mut statement = self.connection.prepare("SELECT id,node_id,command,exit_code,workspace_id,output,created_ms FROM (SELECT * FROM receipts WHERE branch_id=?1 ORDER BY id DESC LIMIT ?2) ORDER BY id ASC")?;
+        let mut statement = self.connection.prepare(
+            "SELECT r.id,r.node_id,r.command,r.exit_code,r.workspace_id,r.output,r.created_ms,
+                    coalesce(origin.id,r.id),coalesce(origin.branch_id,r.branch_id)
+             FROM (SELECT * FROM receipts WHERE branch_id=?1 ORDER BY id DESC LIMIT ?2) r
+             LEFT JOIN receipts origin ON origin.id=r.origin_id ORDER BY r.id ASC",
+        )?;
         let rows = statement.query_map(
             params![
                 branch,
@@ -301,11 +334,54 @@ impl SqliteStore {
                     workspace: row.get::<_, Option<String>>(4)?.map(WorkspaceRef::new),
                     output: row.get(5)?,
                     created_ms: row.get(6)?,
+                    execution_id: row.get(7)?,
+                    execution_branch_id: row.get(8)?,
                 })
             },
         )?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
+    pub fn verification_lock(
+        &self,
+        branch: &BranchId,
+    ) -> Result<Option<(Option<String>, String)>, SqliteStoreError> {
+        Ok(self
+            .connection
+            .query_row(
+                "SELECT baseline_tree_id, commands FROM verification_locks WHERE branch_id=?1",
+                [branch],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?)
+    }
+
+    pub fn require_verification(
+        &mut self,
+        branch: &BranchId,
+        baseline: Option<&str>,
+        commands: &str,
+    ) -> Result<(), SqliteStoreError> {
+        self.connection.execute(
+            "INSERT INTO verification_locks(branch_id,baseline_tree_id,commands) VALUES (?1,?2,?3)
+             ON CONFLICT(branch_id) DO UPDATE SET commands=excluded.commands
+             WHERE verification_locks.commands='[]'",
+            params![branch, baseline, commands],
+        )?;
+        Ok(())
+    }
+
+    pub fn clear_verification(&mut self, branch: &BranchId) -> Result<(), SqliteStoreError> {
+        self.connection.execute(
+            "DELETE FROM verification_locks WHERE branch_id=?1",
+            [branch],
+        )?;
+        Ok(())
+    }
+
+    pub fn race_base(&self, tree: &str) -> Result<String, SqliteStoreError> {
+        Ok(snapshot::without_venv(&self.connection, tree)?)
+    }
+
     pub fn enqueue_inbox(
         &mut self,
         branch: &BranchId,
@@ -437,6 +513,9 @@ impl SqliteStore {
             transaction.execute("WITH RECURSIVE ancestors(id,depth) AS (
                 VALUES (?1,0) UNION ALL SELECT n.parent,a.depth+1 FROM nodes n JOIN ancestors a ON n.id=a.id
                 WHERE n.parent IS NOT NULL AND a.depth < 100000) INSERT INTO folds(branch_id,checkpoint_node_id,workspace_id,receipt,created_ms) SELECT ?2,checkpoint_node_id,workspace_id,receipt,created_ms FROM folds WHERE branch_id=?3 AND checkpoint_node_id IN (SELECT id FROM ancestors) ORDER BY id", params![source.id,branch_id,parent_branch])?;
+            transaction.execute("WITH RECURSIVE ancestors(id,depth) AS (
+                VALUES (?1,0) UNION ALL SELECT n.parent,a.depth+1 FROM nodes n JOIN ancestors a ON n.id=a.id
+                WHERE n.parent IS NOT NULL AND a.depth < 100000) INSERT INTO receipts(branch_id,node_id,command,exit_code,workspace_id,output,created_ms,origin_id) SELECT ?2,node_id,command,exit_code,workspace_id,output,created_ms,coalesce(origin_id,id) FROM receipts WHERE branch_id=?3 AND node_id IN (SELECT id FROM ancestors) ORDER BY id", params![source.id,branch_id,parent_branch])?;
         }
         transaction.commit()?;
         Ok(branch_id)
@@ -640,6 +719,12 @@ impl EventStore for SqliteStore {
             "UPDATE branches SET state=?1 WHERE id=?2",
             params![state.as_str(), branch],
         )?;
+        if state == BranchState::Complete {
+            transaction.execute(
+                "DELETE FROM verification_locks WHERE branch_id=?1",
+                [branch],
+            )?;
+        }
         transaction.commit()?;
         Ok(())
     }

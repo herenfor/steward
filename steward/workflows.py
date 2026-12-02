@@ -91,6 +91,7 @@ class RaceResult:
     winner_diff: str
     results: dict[str, object]
     cleaned: list[str]
+    verification: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass
@@ -117,7 +118,8 @@ def _spill_dir(value: str | Path | None) -> Path:
 
 def _tools_for(store: Store, workspace: str | Path | None, tree_id: str | None, *,
                allowed: tuple[str, ...] | None = None, env: dict[str, str] | None = None,
-               spill_dir: Path | None = None) -> Tools:
+               spill_dir: Path | None = None,
+               verification_commands: tuple[str, ...] = ()) -> Tools:
     return Tools(
         db=store.db,
         workspace=workspace,
@@ -126,6 +128,7 @@ def _tools_for(store: Store, workspace: str | Path | None, tree_id: str | None, 
         env=env,
         protected=snapshots.database_files(store.db),
         allowed=allowed,
+        verification_commands=verification_commands,
     )
 
 
@@ -413,6 +416,8 @@ async def run_turn_inplace(
     repair_effort: str | None = None,
     default_system_prompt: str = DEFAULT_SYSTEM_PROMPT,
     on_event=None,
+    verification_commands: tuple[str, ...] = (),
+    new_turn: bool = False,
 ) -> InplaceResult:
     """Run a turn on an already-bound physical workspace; optionally review/repair."""
     branch = store.branch(branch_id)
@@ -426,10 +431,16 @@ async def run_turn_inplace(
     if prompt is not None:
         if not isinstance(prompt, str) or not prompt.strip():
             raise ValueError("prompt must be non-empty text")
-        store.append_user(branch_id, prompt)
+        live_tree = snapshots.capture(
+            store.db, workspace, base_tree_id=branch.tree_id,
+            protected=snapshots.database_files(store.db),
+        )
+        store.append_user(branch_id, prompt, tree_id=live_tree)
+        if new_turn:
+            store.clear_verification(branch_id)
 
     author_tools = _tools_for(store, workspace, store.tree_id(branch_id), env=env,
-                              spill_dir=spill)
+                              spill_dir=spill, verification_commands=verification_commands)
     author = await loop.run_branch(
         store, branch_id, model, author_tools, runner,
         max_steps=max_steps, default_system_prompt=default_system_prompt,
@@ -467,7 +478,8 @@ async def run_turn_inplace(
                 "add or update tests, and run the relevant checks.",
             )
             repair_tools = _tools_for(store, workspace, store.tree_id(branch_id),
-                                      env=env, spill_dir=spill)
+                                      env=env, spill_dir=spill,
+                                      verification_commands=verification_commands)
             repaired = await loop.run_branch(
                 store, branch_id, _stage_model(model, repair_effort),
                 repair_tools, runner, max_steps=repair_max_steps,
@@ -511,8 +523,10 @@ async def speculative_race(store: Store, base_node: str, task: str, model,
                            spill_dir: str | Path | None = None,
                            cleanup_losers: bool = False,
                            setup_workspace: Callable[[Path], None] | None = None,
-                           on_event: Callable[[dict], None] | None = None) -> RaceResult:
-    """Run isolated candidate workspaces concurrently; first complete non-empty diff wins."""
+                           on_event: Callable[[dict], None] | None = None,
+                           base_tree: str | None = None,
+                           verification_commands: tuple[str, ...] = ()) -> RaceResult:
+    """Run isolated candidate workspaces concurrently; first verified non-empty diff wins."""
     paths = [Path(workspace) for workspace in workspaces]
     if len(paths) < 2:
         raise ValueError("speculative_race needs at least two workspaces")
@@ -526,19 +540,36 @@ async def speculative_race(store: Store, base_node: str, task: str, model,
         labels = [""] * len(paths)
     if type(max_steps) is not int or max_steps < 1:
         raise ValueError("max_steps must be a positive integer")
-    base_tree = store.node(base_node)["tree_id"]
+    node_tree = store.node(base_node)["tree_id"]
+    resolved_base_tree = node_tree if base_tree is None else base_tree
+    if resolved_base_tree is not None:
+        resolved_base_tree = snapshots.race_base(store.db, resolved_base_tree)
     spill = _spill_dir(spill_dir)
     tasks: dict[asyncio.Task, str] = {}
     for index, (path, label) in enumerate(zip(paths, labels)):
-        branch = store.fork(base_node, workspace=path,
-                            system_prompt=DEFAULT_SYSTEM_PROMPT, carry_history=True)
-        bound_ws = store.branch(branch).workspace or Path(path).resolve()
-        if setup_workspace is not None and bound_ws is not None:
-            setup_workspace(bound_ws)
         text = task + (f"\n\nStrategy: {label}" if label else "")
-        store.append_user(branch, text)
+        if resolved_base_tree is not None and resolved_base_tree != node_tree:
+            if path.exists() and any(path.iterdir()):
+                raise ValueError("fork workspace must be empty")
+            path.mkdir(parents=True, exist_ok=True)
+            snapshots.materialize(store.db, resolved_base_tree, path)
+            branch = store.fork_in_place(base_node, path,
+                                         system_prompt=DEFAULT_SYSTEM_PROMPT,
+                                         carry_history=True)
+            bound_ws = store.branch(branch).workspace or Path(path).resolve()
+            if setup_workspace is not None and bound_ws is not None:
+                setup_workspace(bound_ws)
+            store.append_user(branch, text, tree_id=resolved_base_tree)
+        else:
+            branch = store.fork(base_node, workspace=path,
+                                system_prompt=DEFAULT_SYSTEM_PROMPT, carry_history=True)
+            bound_ws = store.branch(branch).workspace or Path(path).resolve()
+            if setup_workspace is not None and bound_ws is not None:
+                setup_workspace(bound_ws)
+            store.append_user(branch, text)
         tools = _tools_for(store, store.branch(branch).workspace, store.tree_id(branch),
-                           env=env, spill_dir=spill)
+                           env=env, spill_dir=spill,
+                           verification_commands=verification_commands)
         candidate_on_event = None
         if on_event is not None:
             def _wrap_event(event: dict, _idx: int = index, _bid: str = branch) -> None:
@@ -554,6 +585,7 @@ async def speculative_race(store: Store, base_node: str, task: str, model,
         tasks[asyncio.create_task(coroutine)] = branch
 
     results: dict[str, object] = {}
+    verification: dict[str, str] = {}
     winner: str | None = None
     pending = set(tasks)
     try:
@@ -571,11 +603,15 @@ async def speculative_race(store: Store, base_node: str, task: str, model,
                     store.set_state(branch, "FAILED")
                 results[branch] = result
                 if result.state == "COMPLETE" and result.tree_id:
-                    diff = (snapshots.tree_diff(store.db, base_tree, result.tree_id)
-                            if base_tree else "")
-                    if diff.strip():
+                    changed = (
+                        snapshots.changed_files(store.db, resolved_base_tree, result.tree_id)
+                        if resolved_base_tree else []
+                    )
+                    ver_status, _ = loop._tree_verification_state(
+                        store, branch, result.tree_id, verification_commands)
+                    verification[branch] = ver_status
+                    if changed and ver_status == "passed" and winner is None:
                         winner = branch
-                        break
     except (asyncio.CancelledError, KeyboardInterrupt):
         for task in tasks:
             if not task.done():
@@ -583,14 +619,19 @@ async def speculative_race(store: Store, base_node: str, task: str, model,
         await asyncio.gather(*tasks.keys(), return_exceptions=True)
         raise
 
-    if winner is None:
-        candidates = [branch for branch, result in results.items()
-                      if getattr(result, "state", None) == "COMPLETE"
-                      and getattr(result, "tree_id", None)]
-        if candidates:
-            winner = max(candidates, key=lambda branch: len(
-                snapshots.changed_files(store.db, base_tree, store.tree_id(branch))
-                if base_tree else []))
+    if winner is None and not verification_commands:
+        ranked: list[tuple[int, str]] = []
+        for branch, result in results.items():
+            if getattr(result, "state", None) != "COMPLETE":
+                continue
+            tree = getattr(result, "tree_id", None)
+            if not tree or not resolved_base_tree:
+                continue
+            changed = snapshots.changed_files(store.db, resolved_base_tree, tree)
+            if changed:
+                ranked.append((len(changed), branch))
+        if ranked:
+            winner = max(ranked, key=lambda item: item[0])[1]
 
     for task, branch in tasks.items():
         if branch != winner and not task.done():
@@ -614,6 +655,6 @@ async def speculative_race(store: Store, base_node: str, task: str, model,
                 shutil.rmtree(workspace, ignore_errors=True)
                 cleaned.append(str(workspace))
     winner_tree = store.tree_id(winner) if winner else None
-    winner_diff = (snapshots.tree_diff(store.db, base_tree, winner_tree)
-                   if winner and base_tree and winner_tree else "")
-    return RaceResult(winner, winner_tree, winner_diff, results, cleaned)
+    winner_diff = (snapshots.tree_diff(store.db, resolved_base_tree, winner_tree)
+                   if winner and resolved_base_tree and winner_tree else "")
+    return RaceResult(winner, winner_tree, winner_diff, results, cleaned, verification)

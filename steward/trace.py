@@ -236,6 +236,7 @@ def _aggregate_telemetry(runs: list[dict]) -> dict[str, Any]:
     cached_tokens = 0
     uncached_tokens = 0
     completion_tokens = 0
+    reasoning_tokens = 0
     elapsed_ms = 0.0
     for row in runs:
         if isinstance(row.get("elapsed_ms"), (int, float)):
@@ -251,6 +252,7 @@ def _aggregate_telemetry(runs: list[dict]) -> dict[str, Any]:
         cached_tokens += int(telemetry.get("cached_tokens") or 0)
         uncached_tokens += int(telemetry.get("uncached_tokens") or 0)
         completion_tokens += int(telemetry.get("completion_tokens") or 0)
+        reasoning_tokens += int(telemetry.get("reasoning_tokens") or 0)
     return {
         "runs": len(runs),
         "calls": calls,
@@ -261,6 +263,7 @@ def _aggregate_telemetry(runs: list[dict]) -> dict[str, Any]:
         "cached_tokens": cached_tokens,
         "uncached_tokens": uncached_tokens,
         "completion_tokens": completion_tokens,
+        "reasoning_tokens": reasoning_tokens,
         "total_tokens": prompt_tokens + completion_tokens,
         "cache_hit_rate": round(cached_tokens / prompt_tokens, 4) if prompt_tokens else 0.0,
         "elapsed_ms": round(elapsed_ms, 3),
@@ -335,7 +338,7 @@ def build_session_trace(
         chains_by_branch[bid] = chain
         roles_by_branch[bid] = _classify_branch(branch, chain, active_branch_id)
         folds = store.folds(bid)
-        receipts = store.receipts(bid, limit=200)
+        receipts = store.receipts(bid, limit=None)
         folds_by_branch[bid] = folds
         receipts_by_branch[bid] = receipts
 
@@ -359,13 +362,17 @@ def build_session_trace(
             nid = receipt.get("node_id")
             if not nid:
                 continue
-            rid = receipt.get("id")
+            rid = receipt.get("execution_id", receipt.get("id"))
             seen_ids = seen_receipt_ids.setdefault(nid, set())
             if rid is not None and rid in seen_ids:
                 continue
             if rid is not None:
                 seen_ids.add(rid)
-            node_receipts.setdefault(nid, []).append(receipt)
+            node_receipts.setdefault(nid, []).append({
+                **receipt,
+                "id": rid,
+                "branch_id": receipt.get("execution_branch_id", receipt.get("branch_id")),
+            })
 
         for fold in folds:
             nid = fold.get("checkpoint_node_id")
@@ -488,18 +495,21 @@ def build_session_trace(
         diff_truncated = False
         if parent_tree and node_tree and parent_tree != node_tree:
             changed_files = snapshots.changed_files(store.db, parent_tree, node_tree)
-            raw_diff = snapshots.tree_diff(store.db, parent_tree, node_tree)
-            if raw_diff:
-                remaining = MAX_TOTAL_DIFF_BYTES - total_diff_bytes
-                if remaining <= 0:
-                    diff_text = _DIFF_TRUNCATED_NOTICE.lstrip("\n")
-                    diff_truncated = True
-                else:
+            remaining = MAX_TOTAL_DIFF_BYTES - total_diff_bytes
+            if remaining <= 0:
+                diff_text = _DIFF_TRUNCATED_NOTICE.lstrip("\n")
+                diff_truncated = True
+            else:
+                raw_diff = snapshots.tree_diff(store.db, parent_tree, node_tree)
+                if raw_diff:
                     limit = min(MAX_NODE_DIFF_BYTES, remaining)
                     diff_text, used_bytes, diff_truncated = _truncate_utf8(
                         raw_diff, limit, _DIFF_TRUNCATED_NOTICE
                     )
-                    total_diff_bytes += used_bytes
+                    if diff_truncated and remaining <= MAX_NODE_DIFF_BYTES:
+                        total_diff_bytes = MAX_TOTAL_DIFF_BYTES
+                    else:
+                        total_diff_bytes += used_bytes
 
         parsed = _parse_node_messages(raw.get("messages", []))
         att_node, att_tree = attached_by_node.get(nid, (None, None))
@@ -667,7 +677,9 @@ def render_trace_text(trace: dict[str, Any], *, html_path: str | Path | None = N
         f"prompt={telemetry.get('prompt_tokens', 0):,} "
         f"cached={telemetry.get('cached_tokens', 0):,} "
         f"({float(telemetry.get('cache_hit_rate', 0.0)):.1%} hit) "
-        f"completion={telemetry.get('completion_tokens', 0):,}",
+        f"completion={telemetry.get('completion_tokens', 0):,}"
+        + (f" reasoning={telemetry.get('reasoning_tokens', 0):,}"
+           if telemetry.get("reasoning_tokens") else ""),
     ]
     if html_path is not None:
         lines.append(f"html: {html_path}")
@@ -1696,9 +1708,12 @@ details.drawer[open] > summary { border-bottom: 1px solid var(--border); }
     ]));
 
     var retries = Number(tel.retries || 0);
+    var reasoningToks = Number(tel.reasoning_tokens || 0);
+    var tokSummary = fmtNum(tel.prompt_tokens) + " in / " + fmtNum(tel.completion_tokens) + " out" +
+      (reasoningToks > 0 ? (" (" + fmtNum(reasoningToks) + " think)") : "");
     var cachePill = h("div", { className: "metric-pill", title: "Prompt / Cached / Completion tokens across session runs" }, [
       h("span", { text: "Tokens" }),
-      h("strong", { text: fmtNum(tel.prompt_tokens) + " in / " + fmtNum(tel.completion_tokens) + " out" }),
+      h("strong", { text: tokSummary }),
       h("span", { className: "cache-bar" }, [
         h("span", { className: "cache-fill", style: "width:" + Math.max(0, Math.min(100, hitPct)) + "%" })
       ]),

@@ -92,6 +92,7 @@ class Store:
     def __init__(self, path: str | Path) -> None:
         self.path = str(path)
         self.db: KernelBridge | None = None
+        self.running_here: set[str] = set()
 
     def __enter__(self) -> "Store":
         self.db = KernelBridge(self.path)
@@ -104,6 +105,14 @@ class Store:
         if self.db is not None:
             self.db.close()
             self.db = None
+
+    def is_alive(self) -> bool:
+        return self.db is not None and self.db.is_alive()
+
+    def reconnect(self) -> None:
+        if not self.is_alive():
+            self.close()
+            self.db = KernelBridge(self.path)
 
     def _kernel(self) -> KernelBridge:
         if self.db is None:
@@ -131,6 +140,24 @@ class Store:
         if state not in VALID_STATES:
             raise ValueError(f"invalid branch state: {state}")
         self._kernel().request("set_state", branch=branch_id, state=state)
+
+    def start_running(self, branch_id: str) -> None:
+        # Register the target before the state RPC. An interrupt can arrive
+        # after SQLite commits the change but before its reply is received.
+        self.running_here.add(branch_id)
+        self.set_state(branch_id, "RUNNING")
+
+    def verification_lock(self, branch_id: str) -> tuple[bool, str | None, tuple[str, ...]]:
+        result = self._kernel().request("verification_lock", branch=branch_id)
+        return result["required"], result.get("baseline"), tuple(result["commands"])
+
+    def require_verification(self, branch_id: str, baseline: str | None,
+                             commands: tuple[str, ...]) -> None:
+        self._kernel().request("require_verification", branch=branch_id, baseline=baseline,
+                               commands=commands)
+
+    def clear_verification(self, branch_id: str) -> None:
+        self._kernel().request("clear_verification", branch=branch_id)
 
     def create_root(self, workspace: str | Path | None,
                     system_prompt: str | None = None) -> str:
@@ -166,7 +193,8 @@ class Store:
 
     def fork_in_place(self, node_id: str, workspace: str | Path, *,
                       system_prompt: str | None = None,
-                      carry_history: bool = True) -> str:
+                      carry_history: bool = True,
+                      tree_id: str | None = None) -> str:
         """Fork a historical node while binding the existing non-empty workspace."""
         return self._kernel().request(
             "fork_in_place",
@@ -174,6 +202,7 @@ class Store:
             workspace_root=str(Path(workspace).resolve()),
             system_prompt=system_prompt,
             carry_history=carry_history,
+            workspace=tree_id,
         )["branch"]
 
     def append_node(self, branch_id: str, messages: list[dict], *,
@@ -195,7 +224,7 @@ class Store:
                     tree_id: str | None = None) -> str:
         if not isinstance(content, str) or not content.strip():
             raise ValueError("user message must be non-empty text")
-        if self.branch(branch_id).state == "COMPLETE":
+        if self.branch(branch_id).state in {"COMPLETE", "FAILED"}:
             self.set_state(branch_id, "READY")
         return self.append_node(branch_id, [{"role": "user", "content": content}],
                                 tree_id=tree_id)
@@ -302,6 +331,8 @@ class Store:
             "receipts", branch=branch_id, limit=limit)["receipts"]
         return [{
             "id": receipt["id"],
+            "execution_id": receipt.get("execution_id", receipt["id"]),
+            "execution_branch_id": receipt.get("execution_branch_id", receipt["branch_id"]),
             "branch_id": receipt["branch_id"],
             "node_id": receipt["node_id"],
             "command": receipt["command"],

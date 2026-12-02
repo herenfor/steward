@@ -48,7 +48,7 @@ pub fn is_ignored(relative: &str, rules: &[IgnoreRule], is_dir: bool) -> bool {
     if parts.iter().any(|part| {
         matches!(
             *part,
-            ".git" | "node_modules" | "target" | "__pycache__" | ".vite-temp"
+            ".git" | "node_modules" | "target" | "__pycache__" | ".vite-temp" | ".venv"
         )
     }) {
         return true;
@@ -229,6 +229,7 @@ mod tests {
         let rules = parse_rules(["generated/", "!generated/v[12]/keep"].map(str::to_owned));
         assert!(may_reinclude("generated/v1", &rules));
         assert!(!is_ignored("generated/v1/keep", &rules, false));
+        assert!(is_ignored(".venv/bin/python", &[], false));
     }
     #[test]
     fn directories_negation_and_literal_markers() {

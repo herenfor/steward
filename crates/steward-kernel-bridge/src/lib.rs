@@ -34,6 +34,22 @@ pub enum Request {
         carry_history: bool,
         workspace_root: String,
         system_prompt: Option<String>,
+        workspace: Option<String>,
+    },
+    VerificationLock {
+        branch: String,
+    },
+    RequireVerification {
+        branch: String,
+        baseline: Option<String>,
+        #[serde(default)]
+        commands: Vec<String>,
+    },
+    ClearVerification {
+        branch: String,
+    },
+    RaceBase {
+        tree_id: String,
     },
     Branch {
         branch: String,
@@ -254,15 +270,56 @@ impl Bridge {
                 carry_history,
                 workspace_root,
                 system_prompt,
+                workspace,
             } => {
-                let branch = self.store.fork_in_place(
+                let branch = self.store.fork_in_place_with_snapshot(
                     &node,
                     std::path::Path::new(&workspace_root),
                     system_prompt,
                     carry_history,
+                    workspace.map(WorkspaceRef::new),
                 );
                 Ok(serde_json::json!({"branch": branch.map_err(display_error)?}))
             }
+            Request::VerificationLock { branch } => {
+                let lock = self
+                    .store
+                    .verification_lock(&branch)
+                    .map_err(display_error)?;
+                match lock {
+                    Some((baseline, encoded)) => {
+                        let commands: Vec<String> =
+                            serde_json::from_str(&encoded).map_err(display_error)?;
+                        Ok(
+                            serde_json::json!({"required":true,"baseline":baseline,"commands":commands}),
+                        )
+                    }
+                    None => Ok(serde_json::json!({"required":false,"commands":[]})),
+                }
+            }
+            Request::RequireVerification {
+                branch,
+                baseline,
+                commands,
+            } => {
+                self.store
+                    .require_verification(
+                        &branch,
+                        baseline.as_deref(),
+                        &serde_json::to_string(&commands).map_err(display_error)?,
+                    )
+                    .map_err(display_error)?;
+                Ok(serde_json::json!({}))
+            }
+            Request::ClearVerification { branch } => {
+                self.store
+                    .clear_verification(&branch)
+                    .map_err(display_error)?;
+                Ok(serde_json::json!({}))
+            }
+            Request::RaceBase { tree_id } => Ok(
+                serde_json::json!({"tree_id": self.store.race_base(&tree_id).map_err(display_error)?}),
+            ),
             Request::Branch { branch } => Ok(wire_branch(
                 &self.store.branch(&branch).map_err(display_error)?,
             )),
@@ -441,7 +498,7 @@ fn wire_claim(claim: &steward_kernel::Claim) -> serde_json::Value {
     serde_json::json!({"id":claim.id,"branch_id":claim.branch_id,"node_id":claim.node_id,"text":claim.text,"reported":claim.reported,"created_ms":claim.created_ms,"anchors":claim.anchors.iter().map(|anchor| serde_json::json!({"path":anchor.path,"sha256":anchor.sha256})).collect::<Vec<_>>()})
 }
 fn wire_receipt(receipt: &steward_kernel::Receipt) -> serde_json::Value {
-    serde_json::json!({"id":receipt.id,"branch_id":receipt.branch_id,"node_id":receipt.node_id,"command":receipt.command,"exit_code":receipt.exit_code,"workspace":receipt.workspace.as_ref().map(|value| &value.id),"output":receipt.output,"created_ms":receipt.created_ms})
+    serde_json::json!({"id":receipt.id,"execution_id":receipt.execution_id,"execution_branch_id":receipt.execution_branch_id,"branch_id":receipt.branch_id,"node_id":receipt.node_id,"command":receipt.command,"exit_code":receipt.exit_code,"workspace":receipt.workspace.as_ref().map(|value| &value.id),"output":receipt.output,"created_ms":receipt.created_ms})
 }
 fn wire_inbox(message: &steward_kernel::InboxMessage) -> serde_json::Value {
     serde_json::json!({"id":message.id,"branch_id":message.branch_id,"content":message.content,"supersedes":message.supersedes,"consumed":message.consumed,"created_ms":message.created_ms})
@@ -465,19 +522,34 @@ mod tests {
         let append = serde_json::json!({"op":"append","branch":branch,"events":[{"kind":"user_message","payload":"hello","created_ms":1}]});
         let appended = bridge.handle_json(&append.to_string());
         assert!(appended.ok);
-        let node = appended.result.unwrap()["node"].as_str().unwrap().to_owned();
+        let node = appended.result.unwrap()["node"]
+            .as_str()
+            .unwrap()
+            .to_owned();
         let forked = bridge.handle_json(
             &serde_json::json!({"op":"fork","node":node,"carry_history":false,"system_prompt":"reviewer"}).to_string(),
         );
         assert!(forked.ok);
-        let fork_branch = forked.result.unwrap()["branch"].as_str().unwrap().to_owned();
+        let fork_branch = forked.result.unwrap()["branch"]
+            .as_str()
+            .unwrap()
+            .to_owned();
         let listed = bridge.handle_json(r#"{"op":"branches"}"#);
         assert!(listed.ok);
-        let listed_branches = listed.result.unwrap()["branches"].as_array().unwrap().clone();
+        let listed_branches = listed.result.unwrap()["branches"]
+            .as_array()
+            .unwrap()
+            .clone();
         assert_eq!(listed_branches.len(), 2);
         assert_eq!(listed_branches[0]["id"].as_str(), Some(branch.as_str()));
-        assert_eq!(listed_branches[1]["id"].as_str(), Some(fork_branch.as_str()));
-        assert_eq!(listed_branches[1]["system_prompt"].as_str(), Some("reviewer"));
+        assert_eq!(
+            listed_branches[1]["id"].as_str(),
+            Some(fork_branch.as_str())
+        );
+        assert_eq!(
+            listed_branches[1]["system_prompt"].as_str(),
+            Some("reviewer")
+        );
         let projection =
             bridge.handle_json(&serde_json::json!({"op":"projection","branch":branch}).to_string());
         assert_eq!(

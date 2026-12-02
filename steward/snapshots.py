@@ -16,7 +16,7 @@ from typing import Iterable, Sequence
 
 from .bridge import KernelBridge
 
-DEFAULT_IGNORES = frozenset({".git", "node_modules", "target", "__pycache__", ".vite-temp"})
+DEFAULT_IGNORES = frozenset({".git", "node_modules", "target", "__pycache__", ".vite-temp", ".venv"})
 
 
 def normalise_path(path: str) -> str:
@@ -262,6 +262,11 @@ def capture(db: KernelBridge, workspace: str | os.PathLike[str], *,
         protected=[str(Path(path)) for path in protected],
     )
     return result["tree_id"]
+
+
+def race_base(db: KernelBridge, tree_id: str) -> str:
+    """Filter legacy virtual environments from an immutable race baseline."""
+    return db.request("race_base", tree_id=tree_id)["tree_id"]
 
 
 def entries(db: KernelBridge, tree_id: str) -> list[dict]:
