@@ -27,6 +27,7 @@ class Branch:
     system_prompt: str | None
     state: str
     tree_id: str | None
+    created_ms: int | None = None
 
 
 def _event(message: dict, created_ms: int) -> dict:
@@ -81,6 +82,7 @@ def _branch(branch: dict) -> Branch:
         system_prompt=branch.get("system_prompt"),
         state=branch["state"],
         tree_id=branch.get("workspace"),
+        created_ms=branch.get("created_ms"),
     )
 
 
@@ -115,6 +117,9 @@ class Store:
 
     def branch(self, branch_id: str) -> Branch:
         return _branch(self._kernel().request("branch", branch=branch_id))
+
+    def branches(self) -> list[Branch]:
+        return [_branch(item) for item in self._kernel().request("branches")["branches"]]
 
     def branch_at(self, node_id: str) -> Branch:
         return _branch(self._kernel().request("branch_at", node=node_id))

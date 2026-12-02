@@ -358,6 +358,27 @@ impl SqliteStore {
             })
             .collect())
     }
+    pub fn branches(&self) -> Result<Vec<Branch>, SqliteStoreError> {
+        let mut statement = self.connection.prepare(
+            "SELECT b.id, b.head_id, b.workspace_root, b.system_prompt, b.state, b.created_ms, n.workspace_id
+             FROM branches b JOIN nodes n ON n.id = b.head_id
+             ORDER BY b.created_ms ASC, b.rowid ASC",
+        )?;
+        let rows = statement.query_map([], |row| {
+            let state: String = row.get(4)?;
+            Ok(Branch {
+                id: row.get(0)?,
+                head: row.get(1)?,
+                workspace_root: row.get(2)?,
+                system_prompt: row.get(3)?,
+                state: BranchState::from_name(&state).map_err(|_| rusqlite::Error::InvalidQuery)?,
+                created_ms: row.get(5)?,
+                workspace: row.get::<_, Option<String>>(6)?.map(WorkspaceRef::new),
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
     pub fn capture(
         &mut self,
         workspace: &Path,

@@ -263,7 +263,8 @@ class OpenAIStreamClient:
                  timeout: float = 900.0, idle_timeout: float = 60.0,
                  max_retries: int = 2, telemetry: Telemetry | None = None,
                  user_agent: str = "steward-v2/1.0",
-                 reasoning_effort: str | None = None) -> None:
+                 reasoning_effort: str | None = None,
+                 on_delta: Callable[[str, str], None] | None = None) -> None:
         if not isinstance(base_url, str) or not base_url.startswith(("http://", "https://")):
             raise ValueError("base_url must be an HTTP(S) URL")
         if not isinstance(model, str) or not model.strip():
@@ -284,6 +285,7 @@ class OpenAIStreamClient:
         self.telemetry = telemetry if telemetry is not None else Telemetry()
         self.user_agent = user_agent
         self.reasoning_effort = _validate_effort(reasoning_effort)
+        self.on_delta = on_delta
 
     def with_effort(self, reasoning_effort: str | None) -> "_EffortView":
         """Return a lightweight view sharing this client's telemetry ledger."""
@@ -314,10 +316,11 @@ class OpenAIStreamClient:
             attempts += 1
             started = time.monotonic()
             try:
-                if on_delta is None:
+                callback = self.on_delta if on_delta is None else on_delta
+                if callback is None:
                     reply = await asyncio.to_thread(self._stream_once, payload)
                 else:
-                    reply = await asyncio.to_thread(self._stream_once, payload, on_delta)
+                    reply = await asyncio.to_thread(self._stream_once, payload, callback)
             except ModelTransportError as exc:
                 elapsed_ms = (time.monotonic() - started) * 1000.0
                 self.telemetry.observe_attempt(AttemptRecord(

@@ -17,6 +17,7 @@ import shutil
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Callable
 
 from agent_runtime.batch import BatchRunner
 
@@ -508,7 +509,9 @@ async def speculative_race(store: Store, base_node: str, task: str, model,
                            strategies: list[str] | None = None, max_steps: int = 120,
                            env: dict[str, str] | None = None,
                            spill_dir: str | Path | None = None,
-                           cleanup_losers: bool = False) -> RaceResult:
+                           cleanup_losers: bool = False,
+                           setup_workspace: Callable[[Path], None] | None = None,
+                           on_event: Callable[[dict], None] | None = None) -> RaceResult:
     """Run isolated candidate workspaces concurrently; first complete non-empty diff wins."""
     paths = [Path(workspace) for workspace in workspaces]
     if len(paths) < 2:
@@ -526,40 +529,59 @@ async def speculative_race(store: Store, base_node: str, task: str, model,
     base_tree = store.node(base_node)["tree_id"]
     spill = _spill_dir(spill_dir)
     tasks: dict[asyncio.Task, str] = {}
-    for path, label in zip(paths, labels):
+    for index, (path, label) in enumerate(zip(paths, labels)):
         branch = store.fork(base_node, workspace=path,
                             system_prompt=DEFAULT_SYSTEM_PROMPT, carry_history=True)
+        bound_ws = store.branch(branch).workspace or Path(path).resolve()
+        if setup_workspace is not None and bound_ws is not None:
+            setup_workspace(bound_ws)
         text = task + (f"\n\nStrategy: {label}" if label else "")
         store.append_user(branch, text)
         tools = _tools_for(store, store.branch(branch).workspace, store.tree_id(branch),
                            env=env, spill_dir=spill)
+        candidate_on_event = None
+        if on_event is not None:
+            def _wrap_event(event: dict, _idx: int = index, _bid: str = branch) -> None:
+                wrapped = dict(event)
+                wrapped["candidate"] = _idx
+                wrapped.setdefault("branch_id", _bid)
+                on_event(wrapped)
+            candidate_on_event = _wrap_event
         coroutine = loop.run_branch(store, branch, model, tools, runner,
                                     max_steps=max_steps,
-                                    default_system_prompt=DEFAULT_SYSTEM_PROMPT)
+                                    default_system_prompt=DEFAULT_SYSTEM_PROMPT,
+                                    on_event=candidate_on_event)
         tasks[asyncio.create_task(coroutine)] = branch
 
     results: dict[str, object] = {}
     winner: str | None = None
     pending = set(tasks)
-    while pending and winner is None:
-        done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
-        for finished in done:
-            branch = tasks[finished]
-            try:
-                result = finished.result()
-            except asyncio.CancelledError:
-                continue
-            except Exception as exc:  # noqa: BLE001 - a failed candidate is data
-                result = loop.RunResult(branch, "FAILED", 0, "", store.tree_id(branch),
-                                        f"{type(exc).__name__}: {exc}", 0, {})
-                store.set_state(branch, "FAILED")
-            results[branch] = result
-            if result.state == "COMPLETE" and result.tree_id:
-                diff = (snapshots.tree_diff(store.db, base_tree, result.tree_id)
-                        if base_tree else "")
-                if diff.strip():
-                    winner = branch
-                    break
+    try:
+        while pending and winner is None:
+            done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+            for finished in done:
+                branch = tasks[finished]
+                try:
+                    result = finished.result()
+                except asyncio.CancelledError:
+                    continue
+                except Exception as exc:  # noqa: BLE001 - a failed candidate is data
+                    result = loop.RunResult(branch, "FAILED", 0, "", store.tree_id(branch),
+                                            f"{type(exc).__name__}: {exc}", 0, {})
+                    store.set_state(branch, "FAILED")
+                results[branch] = result
+                if result.state == "COMPLETE" and result.tree_id:
+                    diff = (snapshots.tree_diff(store.db, base_tree, result.tree_id)
+                            if base_tree else "")
+                    if diff.strip():
+                        winner = branch
+                        break
+    except (asyncio.CancelledError, KeyboardInterrupt):
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*tasks.keys(), return_exceptions=True)
+        raise
 
     if winner is None:
         candidates = [branch for branch, result in results.items()

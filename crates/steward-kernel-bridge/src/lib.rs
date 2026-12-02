@@ -38,6 +38,7 @@ pub enum Request {
     Branch {
         branch: String,
     },
+    Branches,
     Node {
         node: String,
     },
@@ -265,6 +266,12 @@ impl Bridge {
             Request::Branch { branch } => Ok(wire_branch(
                 &self.store.branch(&branch).map_err(display_error)?,
             )),
+            Request::Branches => Ok(serde_json::json!({
+                "branches": self.store.branches().map_err(display_error)?
+                    .iter()
+                    .map(wire_branch)
+                    .collect::<Vec<_>>()
+            })),
             Request::Node { node } => {
                 Ok(wire_node(&self.store.node(&node).map_err(display_error)?))
             }
@@ -456,7 +463,21 @@ mod tests {
         assert!(root.ok);
         let branch = root.result.unwrap()["branch"].as_str().unwrap().to_owned();
         let append = serde_json::json!({"op":"append","branch":branch,"events":[{"kind":"user_message","payload":"hello","created_ms":1}]});
-        assert!(bridge.handle_json(&append.to_string()).ok);
+        let appended = bridge.handle_json(&append.to_string());
+        assert!(appended.ok);
+        let node = appended.result.unwrap()["node"].as_str().unwrap().to_owned();
+        let forked = bridge.handle_json(
+            &serde_json::json!({"op":"fork","node":node,"carry_history":false,"system_prompt":"reviewer"}).to_string(),
+        );
+        assert!(forked.ok);
+        let fork_branch = forked.result.unwrap()["branch"].as_str().unwrap().to_owned();
+        let listed = bridge.handle_json(r#"{"op":"branches"}"#);
+        assert!(listed.ok);
+        let listed_branches = listed.result.unwrap()["branches"].as_array().unwrap().clone();
+        assert_eq!(listed_branches.len(), 2);
+        assert_eq!(listed_branches[0]["id"].as_str(), Some(branch.as_str()));
+        assert_eq!(listed_branches[1]["id"].as_str(), Some(fork_branch.as_str()));
+        assert_eq!(listed_branches[1]["system_prompt"].as_str(), Some("reviewer"));
         let projection =
             bridge.handle_json(&serde_json::json!({"op":"projection","branch":branch}).to_string());
         assert_eq!(

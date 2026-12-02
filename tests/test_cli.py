@@ -364,3 +364,323 @@ def test_config_check_uses_local_models_endpoint(isolated_home, capsys):
 def test_cli_default_max_steps_is_120():
     assert cli._parser().parse_args([]).max_steps == 120
     assert cli._parser().parse_args(["run", "hello"]).max_steps == 120
+
+
+def test_race_symlinks_materialization_cleanup_and_status(isolated_home, tmp_path,
+                                                          monkeypatch, capsys):
+    _configure()
+    capsys.readouterr()
+
+    workspace = tmp_path / "repo"
+    workspace.mkdir()
+    (workspace / ".gitignore").write_text(".venv/\n", encoding="utf-8")
+    (workspace / ".git").mkdir()
+    (workspace / ".git" / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+    (workspace / "target").mkdir()
+    (workspace / "target" / "artifact.bin").write_text("bin\n", encoding="utf-8")
+    (workspace / "node_modules" / "pkg").mkdir(parents=True)
+    (workspace / "node_modules" / "pkg" / "dep.js").write_text("export const DEP = 42;\n", encoding="utf-8")
+    (workspace / ".venv" / "bin").mkdir(parents=True)
+    (workspace / ".venv" / "bin" / "marker").write_text("venv-ok\n", encoding="utf-8")
+    (workspace / "app.py").write_text('VERSION = "old"\n', encoding="utf-8")
+    (workspace / "obsolete.txt").write_text("remove me\n", encoding="utf-8")
+
+    # Track the candidate workspaces observed during the race so we verify cleanup!
+    seen_workspaces: list[Path] = []
+
+    class RaceFakeModel:
+        def __init__(self) -> None:
+            self.counts: dict[str, int] = {}
+
+        async def complete(self, messages, tools=None, *, branch_id=None, **kwargs):
+            count = self.counts.get(branch_id, 0) + 1
+            self.counts[branch_id] = count
+            user_text = next(
+                (str(m.get("content", "")) for m in messages if m.get("role") == "user"),
+                "",
+            )
+            # Candidate 1 ("Test-first verification") finishes fast after verifying
+            # zero-copy symlinks, editing app.py, and deleting obsolete.txt.
+            if "Test-first verification" in user_text:
+                if count == 1:
+                    return ModelReply(tool_calls=[
+                        ToolCall("c-check", "bash", {
+                            "command": (
+                                "python3 -c \""
+                                "import os, pathlib; "
+                                "assert pathlib.Path('node_modules').is_symlink(); "
+                                "assert 'DEP = 42' in pathlib.Path('node_modules/pkg/dep.js').read_text(); "
+                                "assert pathlib.Path('.venv').is_symlink(); "
+                                "assert not pathlib.Path('.git').exists(); "
+                                "assert not pathlib.Path('target').exists(); "
+                                "pathlib.Path('obsolete.txt').unlink(); "
+                                "print('WS=' + os.getcwd())\""
+                            ),
+                        }),
+                        ToolCall("c-edit", "edit", {
+                            "file_path": "app.py",
+                            "old_string": '"old"',
+                            "new_string": '"winner"',
+                        }),
+                    ])
+                # Record observed candidate workspace path from bash output
+                for m in messages:
+                    if m.get("role") == "tool" and "WS=" in str(m.get("content", "")):
+                        for line in str(m["content"]).splitlines():
+                            if line.startswith("WS="):
+                                seen_workspaces.append(Path(line[3:].strip()))
+                return ModelReply(text="winner finished cleanly")
+
+            # Other candidates pause so candidate 1 deterministically wins and they get cancelled.
+            import asyncio
+            await asyncio.sleep(2.0)
+            return ModelReply(text="slow loser")
+
+    _install_model(monkeypatch, RaceFakeModel())
+
+    assert cli.main([
+        "race", "upgrade version and remove obsolete",
+        "-n", "3", "--cwd", str(workspace), "--output", "json",
+    ]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["schema"] == "steward.race.v1"
+    assert payload["state"] == "COMPLETE"
+    assert payload["winner_branch"] is not None
+    assert payload["branch_id"] != payload["winner_branch"]
+    assert payload["tree_id"] is not None
+    assert sorted(payload["files_changed"]) == ["app.py", "obsolete.txt"]
+    assert len(payload["candidates"]) == 3
+    assert sum(1 for c in payload["candidates"] if c["winner"]) == 1
+
+    # Winner materialized onto cwd, deleted file removed, ignored/heavy dirs preserved!
+    assert (workspace / "app.py").read_text(encoding="utf-8") == 'VERSION = "winner"\n'
+    assert not (workspace / "obsolete.txt").exists()
+    assert (workspace / "node_modules" / "pkg" / "dep.js").read_text(encoding="utf-8") == "export const DEP = 42;\n"
+    assert (workspace / ".venv" / "bin" / "marker").read_text(encoding="utf-8") == "venv-ok\n"
+    assert (workspace / ".git" / "HEAD").read_text(encoding="utf-8") == "ref: refs/heads/main\n"
+    assert (workspace / "target" / "artifact.bin").read_text(encoding="utf-8") == "bin\n"
+
+    # Candidate temp workspace and its steward-race-* parent must be cleaned up!
+    assert seen_workspaces
+    for ws_path in seen_workspaces:
+        assert not ws_path.exists()
+        assert not ws_path.parent.exists()
+
+    # Verify Bonsai entries for winner tree do NOT contain node_modules or .venv!
+    from steward import snapshots
+    from steward.config import session_db_path
+    with Store(session_db_path(payload["session_id"])) as store:
+        tracked_paths = [e["path"] for e in snapshots.entries(store.db, payload["tree_id"])]
+        assert "app.py" in tracked_paths
+        assert "obsolete.txt" not in tracked_paths
+        assert not any(p.startswith("node_modules") or p.startswith(".venv") for p in tracked_paths)
+
+    # `steward status` reflects the promoted active branch on cwd.
+    monkeypatch.chdir(workspace)
+    assert cli.main(["status", "--output", "json"]) == 0
+    status = json.loads(capsys.readouterr().out)
+    assert status["branch_id"] == payload["branch_id"]
+    assert status["state"] == "COMPLETE"
+    assert Path(status["workspace"]).resolve() == workspace.resolve()
+    assert sorted(status["files_changed"]) == ["app.py", "obsolete.txt"]
+
+    # `runs.jsonl` records the race metadata.
+    run_row = json.loads(runs_path().read_text(encoding="utf-8").splitlines()[-1])
+    assert run_row["mode"] == "race"
+    assert run_row["candidates"] == 3
+    assert run_row["winner_branch"] == payload["winner_branch"]
+    assert run_row["state"] == "COMPLETE"
+    assert "telemetry" in run_row
+
+    # `steward trace` classifies candidate branches cleanly.
+    assert cli.main(["trace", "--cwd", str(workspace), "--output", "json"]) == 0
+    traced = json.loads(capsys.readouterr().out)
+    roles = [b["role"] for b in traced["branches"]]
+    assert "active" in roles
+    assert roles.count("candidate") >= 2
+
+
+def test_race_validation_rejects_bad_candidate_counts_and_strategy_mismatch(
+    isolated_home, tmp_path, capsys
+):
+    _configure()
+    capsys.readouterr()
+    workspace = tmp_path / "repo"
+    workspace.mkdir()
+
+    assert cli.main(["race", "fix bug", "-n", "1", "--cwd", str(workspace)]) == 2
+    assert ">= 2" in capsys.readouterr().err
+
+    assert cli.main([
+        "race", "fix bug", "-n", "2",
+        "--strategy", "s1", "--strategy", "s2", "--strategy", "s3",
+        "--cwd", str(workspace),
+    ]) == 2
+    assert "does not match" in capsys.readouterr().err
+
+
+def test_graceful_ctrl_c_in_run_saves_incomplete_and_resumes(isolated_home, tmp_path,
+                                                             monkeypatch, capsys):
+    _configure()
+    capsys.readouterr()
+    workspace = tmp_path / "work"
+    workspace.mkdir()
+    (workspace / "a.txt").write_text("hello\n", encoding="utf-8")
+
+    class InterruptModel:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def complete(self, messages, tools=None, *, branch_id=None, **kwargs):
+            self.calls += 1
+            if self.calls == 1:
+                return ModelReply(tool_calls=[ToolCall("r1", "read", {"file_path": "a.txt"})])
+            raise KeyboardInterrupt()
+
+    _install_model(monkeypatch, InterruptModel())
+    rc = cli.main(["run", "do work", "--cwd", str(workspace)])
+    assert rc == 130
+    captured = capsys.readouterr()
+    assert "steward: interrupted; session" in captured.err
+    assert "saved as INCOMPLETE" in captured.err
+
+    record = json.loads(runs_path().read_text(encoding="utf-8").splitlines()[-1])
+    assert record["state"] == "INCOMPLETE"
+    assert record["error"] == "KeyboardInterrupt"
+    session_id = record["session_id"]
+
+    # Branch must be transitioned from RUNNING -> INCOMPLETE (not stuck RUNNING).
+    monkeypatch.chdir(workspace)
+    assert cli.main(["status", "--output", "json"]) == 0
+    status = json.loads(capsys.readouterr().out)
+    assert status["session_id"] == session_id
+    assert status["state"] == "INCOMPLETE"
+
+    # Subsequent `steward run -c -p "continue"` resumes cleanly to COMPLETE!
+    _install_model(monkeypatch, TextModel(["resumed and finished"]))
+    assert cli.main([
+        "run", "-c", "-p", "continue", "--cwd", str(workspace), "--output", "json",
+    ]) == 0
+    resumed = json.loads(capsys.readouterr().out)
+    assert resumed["session_id"] == session_id
+    assert resumed["state"] == "COMPLETE"
+    assert resumed["text"] == "resumed and finished"
+
+
+def test_graceful_ctrl_c_in_race_marks_branches_incomplete(isolated_home, tmp_path,
+                                                           monkeypatch, capsys):
+    _configure()
+    capsys.readouterr()
+    workspace = tmp_path / "work"
+    workspace.mkdir()
+    (workspace / "a.txt").write_text("hello\n", encoding="utf-8")
+
+    class RaceInterruptModel:
+        async def complete(self, messages, tools=None, *, branch_id=None, **kwargs):
+            raise KeyboardInterrupt()
+
+    _install_model(monkeypatch, RaceInterruptModel())
+    rc = cli.main(["race", "interrupt me", "-n", "2", "--cwd", str(workspace)])
+    assert rc == 130
+    err = capsys.readouterr().err
+    assert "saved as INCOMPLETE" in err
+
+    record = json.loads(runs_path().read_text(encoding="utf-8").splitlines()[-1])
+    assert record["mode"] == "race"
+    assert record["state"] == "INCOMPLETE"
+    assert record["error"] == "KeyboardInterrupt"
+
+    from steward.config import session_db_path
+    with Store(session_db_path(record["session_id"])) as store:
+        states = {b.state for b in store.branches()}
+        assert "RUNNING" not in states
+
+
+def test_tty_heartbeat_safety_and_model_compat(isolated_home, tmp_path, monkeypatch, capsys):
+    import asyncio
+    from steward.llm import OpenAIStreamClient
+
+    _configure()
+    capsys.readouterr()
+    workspace = tmp_path / "work"
+    workspace.mkdir()
+    (workspace / "a.txt").write_text("alpha\n", encoding="utf-8")
+
+    class StreamingFakeModel:
+        def __init__(self) -> None:
+            self.on_delta = None
+
+        async def complete(self, messages, tools=None, *, branch_id=None, **kwargs):
+            if self.on_delta is not None:
+                self.on_delta("reasoning", "analyzing carefully...")
+                self.on_delta("text", "final answer")
+            return ModelReply(text="final answer", reasoning="analyzing carefully...")
+
+    # 1. Non-TTY stderr in text mode -> zero ANSI/CR escapes.
+    _install_model(monkeypatch, StreamingFakeModel())
+    assert cli.main(["run", "hi", "--cwd", str(workspace)]) == 0
+    captured = capsys.readouterr()
+    assert "\x1b[2K" not in captured.err
+    assert "\r" not in captured.err
+    assert captured.out.strip() == "final answer"
+
+    # 2. Fake TTY stderr: --output json and --output jsonl must emit zero escapes!
+    class FakeTTY(io.StringIO):
+        def isatty(self) -> bool:
+            return True
+
+    for mode in ("json", "jsonl"):
+        tty_err = FakeTTY()
+        monkeypatch.setattr("sys.stderr", tty_err)
+        _install_model(monkeypatch, StreamingFakeModel())
+        assert cli.main(["run", "hi", "--cwd", str(workspace), "--output", mode]) == 0
+        capsys.readouterr()
+        assert "\x1b[2K" not in tty_err.getvalue()
+        assert "\r" not in tty_err.getvalue()
+
+    # 3. STEWARD_NO_PROGRESS=1 disables TTY heartbeat even on a TTY!
+    tty_err = FakeTTY()
+    monkeypatch.setattr("sys.stderr", tty_err)
+    monkeypatch.setenv("STEWARD_NO_PROGRESS", "1")
+    _install_model(monkeypatch, StreamingFakeModel())
+    assert cli.main(["run", "hi", "--cwd", str(workspace)]) == 0
+    capsys.readouterr()
+    assert "\x1b[2K" not in tty_err.getvalue()
+    monkeypatch.delenv("STEWARD_NO_PROGRESS", raising=False)
+
+    # 4. Active TTY stderr in text mode updates with heartbeat and clears cleanly!
+    tty_err = FakeTTY()
+    monkeypatch.setattr("sys.stderr", tty_err)
+    model = StreamingFakeModel()
+    # Exact 2-arg _make_model monkeypatch signature must remain unbroken.
+    monkeypatch.setattr(cli, "_make_model", lambda resolved, telemetry: model)
+    assert cli.main(["run", "hi", "--cwd", str(workspace)]) == 0
+    out = capsys.readouterr().out
+    err_val = tty_err.getvalue()
+    assert out.strip() == "final answer"
+    assert "\r\x1b[2K" in err_val
+    assert "thinking" in err_val
+    # Ends cleanly cleared (ends with newline from permanent event or clear sequence).
+    assert err_val.endswith("\n") or err_val.endswith("\r\x1b[2K")
+
+    # 5. OpenAIStreamClient forwards instance on_delta when set, and preserves 1-arg _stream_once when None.
+    received: list[tuple[str, str]] = []
+
+    class TwoArgClient(OpenAIStreamClient):
+        def _stream_once(self, payload, on_delta=None):
+            if on_delta is not None:
+                on_delta("reasoning", "r")
+                on_delta("text", "ok")
+            return ModelReply(text="ok", reasoning="r")
+
+    client = TwoArgClient("http://example.invalid", "m", on_delta=lambda k, c: received.append((k, c)))
+    reply = asyncio.run(client.complete([{"role": "user", "content": "hi"}]))
+    assert reply.text == "ok"
+    assert received == [("reasoning", "r"), ("text", "ok")]
+
+    class OneArgClient(OpenAIStreamClient):
+        def _stream_once(self, payload):
+            return ModelReply(text="compat")
+
+    compat_client = OneArgClient("http://example.invalid", "m")
+    assert asyncio.run(compat_client.complete([{"role": "user", "content": "hi"}])).text == "compat"

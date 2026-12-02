@@ -6,20 +6,28 @@ import asyncio
 import getpass
 import json
 import os
+import shutil
 import sys
+import tempfile
+import threading
 import time
 from pathlib import Path, PurePosixPath
 from typing import Any
 
 from agent_runtime.batch import BatchRunner
 
-from . import config, snapshots
+from . import config, snapshots, trace
 from .dag import Store
 from .llm import OpenAIStreamClient, Telemetry
 from .tools import DEFAULT_SYSTEM_PROMPT
-from .workflows import ReviewResult, blind_review, run_turn_inplace
+from .workflows import ReviewResult, blind_review, run_turn_inplace, speculative_race
 
 _TEXT_PREVIEW = 160
+_RACE_DEFAULT_STRATEGIES = (
+    "Minimal surgical fix: isolate the exact root cause, make the smallest targeted code change, and verify with focused tests.",
+    "Test-first verification: reproduce the failure or edge case with a test first, implement a clean fix, and run the relevant suite.",
+    "Defensive boundary audit: inspect callers, types, and adjacent invariants before patching, then verify no regressions.",
+)
 
 
 def _make_model(resolved: dict, telemetry: Telemetry):
@@ -122,23 +130,109 @@ def _open_session(args, resolved: dict) -> tuple[Store, str, dict, Path]:
 
 
 def _event_text(event: dict) -> str:
+    prefix = f"[c{event['candidate']}] " if event.get("candidate") is not None else ""
     kind = event.get("type", "event")
     if kind == "step.started":
-        return f"[step {event.get('step')}]"
+        return f"{prefix}[step {event.get('step')}]"
     if kind == "tool.started":
         arguments = json.dumps(event.get("arguments"), ensure_ascii=False)
-        return f"  -> {event.get('name')} {arguments[:_TEXT_PREVIEW]}"
+        return f"{prefix}  -> {event.get('name')} {arguments[:_TEXT_PREVIEW]}"
     if kind == "tool.finished":
         preview = str(event.get("preview", "")).splitlines()
         first = preview[0] if preview else ""
-        return f"  <- {event.get('name')} {first[:_TEXT_PREVIEW]}"
+        return f"{prefix}  <- {event.get('name')} {first[:_TEXT_PREVIEW]}"
     if kind == "step.committed":
-        return (f"  [committed {str(event.get('node_id', ''))[:10]} "
+        return (f"{prefix}  [committed {str(event.get('node_id', ''))[:10]} "
                 f"tree={str(event.get('tree_id', ''))[:10]} folded={event.get('folded')}]")
-    return json.dumps(event, ensure_ascii=False)
+    return prefix + json.dumps(event, ensure_ascii=False)
 
 
-def _make_sink(args):
+def _progress_enabled(args) -> bool:
+    if getattr(args, "output", "text") != "text":
+        return False
+    disabled = os.environ.get("STEWARD_NO_PROGRESS", "").strip().lower()
+    if disabled in {"1", "true", "yes"}:
+        return False
+    isatty = getattr(sys.stderr, "isatty", None)
+    return bool(callable(isatty) and isatty())
+
+
+class _TTYProgress:
+    """Thread-safe transient stderr heartbeat; silent off-TTY and in JSON modes."""
+
+    def __init__(self, *, enabled: bool, min_interval: float = 0.12) -> None:
+        self.enabled = enabled
+        self._min_interval = min_interval
+        self._lock = threading.Lock()
+        self._dirty = False
+        self._step = 0
+        self._step_started = time.monotonic()
+        self._reasoning_chars = 0
+        self._text_chars = 0
+        self._last_kind = ""
+        self._last_draw = 0.0
+
+    def _clear_locked(self) -> None:
+        if self._dirty:
+            sys.stderr.write("\r\x1b[2K")
+            sys.stderr.flush()
+            self._dirty = False
+
+    def clear(self) -> None:
+        if not self.enabled:
+            return
+        with self._lock:
+            self._clear_locked()
+
+    def emit_event(self, event: dict, line: str) -> None:
+        with self._lock:
+            if self.enabled:
+                self._clear_locked()
+                if event.get("type") == "step.started":
+                    step_no = event.get("step")
+                    self._step = int(step_no) if isinstance(step_no, int) else self._step + 1
+                    self._step_started = time.monotonic()
+                    self._reasoning_chars = 0
+                    self._text_chars = 0
+                    self._last_kind = ""
+                    self._last_draw = 0.0
+            print(line, file=sys.stderr, flush=True)
+
+    def on_delta(self, kind: str, chunk: str) -> None:
+        if not self.enabled or not chunk:
+            return
+        with self._lock:
+            if kind == "reasoning":
+                self._reasoning_chars += len(chunk)
+                self._last_kind = "reasoning"
+            elif kind == "text":
+                self._text_chars += len(chunk)
+                self._last_kind = "text"
+            else:
+                return
+            now = time.monotonic()
+            if self._dirty and (now - self._last_draw) < self._min_interval:
+                return
+            elapsed = max(0.0, now - self._step_started)
+            step_label = f"step {self._step}" if self._step else "step 1"
+            if self._last_kind == "reasoning":
+                status = (f"  ⋯ {step_label} · thinking "
+                          f"{self._reasoning_chars:,} chars ({elapsed:.1f}s)")
+            else:
+                status = (f"  ⋯ {step_label} · streaming reply "
+                          f"{self._text_chars:,} chars ({elapsed:.1f}s)")
+            sys.stderr.write(f"\r\x1b[2K{status}")
+            sys.stderr.flush()
+            self._dirty = True
+            self._last_draw = now
+
+
+def _attach_progress(client, progress: _TTYProgress | None) -> None:
+    if progress is not None and progress.enabled and hasattr(client, "on_delta"):
+        client.on_delta = progress.on_delta
+
+
+def _make_sink(args, progress: _TTYProgress | None = None):
     output = getattr(args, "output", "text")
 
     def sink(event: dict) -> None:
@@ -147,9 +241,63 @@ def _make_sink(args):
             row = {"schema": "steward.event.v1", **event}
             print(json.dumps(row, ensure_ascii=False), flush=True)
         elif output == "text":
-            print(_event_text(event), file=sys.stderr, flush=True)
+            line = _event_text(event)
+            if progress is not None:
+                progress.emit_event(event, line)
+            else:
+                print(line, file=sys.stderr, flush=True)
 
     return sink
+
+
+def _mark_running_incomplete(store: Store) -> None:
+    try:
+        for branch in store.branches():
+            if branch.state == "RUNNING":
+                try:
+                    store.set_state(branch.branch_id, "INCOMPLETE")
+                except Exception:  # noqa: BLE001
+                    pass
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _resolve_prompt(args, command_name: str) -> tuple[str | None, int]:
+    positional = getattr(args, "prompt", None)
+    option = getattr(args, "prompt_option", None)
+    if positional is not None and option is not None and positional != option:
+        print(f"{command_name}: positional prompt and --prompt differ", file=sys.stderr)
+        return None, 2
+    prompt = option if option is not None else positional
+    if prompt is None and not sys.stdin.isatty():
+        prompt = sys.stdin.read().strip()
+    if not isinstance(prompt, str) or not prompt.strip():
+        print(f"{command_name} requires a prompt (argument, -p, or stdin)", file=sys.stderr)
+        return None, 2
+    return prompt, 0
+
+
+def _resolve_race_strategies(candidates: int | None,
+                             strategies: list[str] | None) -> list[str]:
+    if strategies:
+        if candidates is not None and len(strategies) != candidates:
+            raise ValueError(
+                f"steward race: --candidates ({candidates}) does not match "
+                f"--strategy count ({len(strategies)})"
+            )
+        if len(strategies) < 2:
+            raise ValueError("steward race: requires at least 2 candidates")
+        return list(strategies)
+    count = 3 if candidates is None else candidates
+    if count < 2:
+        raise ValueError("steward race: --candidates must be >= 2")
+    if count <= len(_RACE_DEFAULT_STRATEGIES):
+        return list(_RACE_DEFAULT_STRATEGIES[:count])
+    result = list(_RACE_DEFAULT_STRATEGIES)
+    for idx in range(len(_RACE_DEFAULT_STRATEGIES), count):
+        base = _RACE_DEFAULT_STRATEGIES[idx % len(_RACE_DEFAULT_STRATEGIES)]
+        result.append(f"{base} (variant {idx + 1})")
+    return result
 
 
 def _review_payload(review: ReviewResult | None) -> dict | None:
@@ -229,9 +377,11 @@ def _result_payload(*, session_id: str, result, elapsed_ms: float,
 
 async def _execute_turn(store: Store, branch_id: str, prompt: str, resolved: dict,
                         telemetry: Telemetry, args, sink,
-                        baseline_tree: str | None = None) -> tuple[Any, Path]:
+                        baseline_tree: str | None = None,
+                        progress: _TTYProgress | None = None) -> tuple[Any, Path]:
     cwd = Path(store.branch(branch_id).workspace or _cwd(args)).resolve()
     client = _make_model(resolved, telemetry)
+    _attach_progress(client, progress)
     result = await run_turn_inplace(
         store, branch_id, prompt, client, BatchRunner(4),
         baseline_tree=baseline_tree,
@@ -245,17 +395,9 @@ async def _execute_turn(store: Store, branch_id: str, prompt: str, resolved: dic
 
 
 def _cmd_run(args) -> int:
-    positional = getattr(args, "prompt", None)
-    option = getattr(args, "prompt_option", None)
-    if positional is not None and option is not None and positional != option:
-        print("steward run: positional prompt and --prompt differ", file=sys.stderr)
-        return 2
-    prompt = option if option is not None else positional
-    if prompt is None and not sys.stdin.isatty():
-        prompt = sys.stdin.read().strip()
-    if not isinstance(prompt, str) or not prompt.strip():
-        print("steward run requires a prompt (argument, -p, or stdin)", file=sys.stderr)
-        return 2
+    prompt, code = _resolve_prompt(args, "steward run")
+    if code != 0 or prompt is None:
+        return code
     try:
         resolved = _resolved_for_run(args)
         store, branch_id, entry, cwd = _open_session(args, resolved)
@@ -263,7 +405,15 @@ def _cmd_run(args) -> int:
         print(f"steward: {exc}", file=sys.stderr)
         return 1
     telemetry = Telemetry()
-    sink = _make_sink(args)
+    progress = _TTYProgress(enabled=_progress_enabled(args))
+    steps_seen = [0]
+    raw_sink = _make_sink(args, progress)
+
+    def sink(event: dict) -> None:
+        if event.get("type") == "step.committed":
+            steps_seen[0] += 1
+        raw_sink(event)
+
     session_id = entry["session_id"]
     started = time.monotonic()
     try:
@@ -272,7 +422,8 @@ def _cmd_run(args) -> int:
               "model": resolved.get("model"), "review": bool(args.review)})
         result, cwd = asyncio.run(
             _execute_turn(store, branch_id, prompt, resolved, telemetry, args, sink,
-                          baseline_tree=entry.get("base_tree")))
+                          baseline_tree=entry.get("base_tree"), progress=progress))
+        progress.clear()
         elapsed_ms = (time.monotonic() - started) * 1000.0
         entry["branch_id"] = result.branch_id
         entry["updated_ms"] = int(time.time() * 1000)
@@ -287,6 +438,7 @@ def _cmd_run(args) -> int:
         sink({"type": "turn.completed", "session_id": session_id,
               "branch_id": result.branch_id, "state": result.state,
               "steps": result.steps, "files_changed": result.files_changed})
+        progress.clear()
         if result.error:
             print(f"steward: run failed: {result.error}", file=sys.stderr)
         if args.output == "json":
@@ -297,7 +449,43 @@ def _cmd_run(args) -> int:
             if result.text:
                 print(result.text)
         return 0 if result.state == "COMPLETE" else 1
+    except KeyboardInterrupt:
+        progress.clear()
+        elapsed_ms = (time.monotonic() - started) * 1000.0
+        _mark_running_incomplete(store)
+        try:
+            entry["updated_ms"] = int(time.time() * 1000)
+            config.update_session_index(cwd, entry)
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            baseline = entry.get("base_tree")
+            curr_tree = store.tree_id(branch_id)
+            changed = (snapshots.changed_files(store.db, baseline, curr_tree)
+                       if baseline and curr_tree else [])
+        except Exception:  # noqa: BLE001
+            changed = []
+        try:
+            config.append_run({
+                "session_id": session_id, "branch_id": branch_id, "cwd": str(cwd),
+                "model": resolved.get("model"),
+                "reasoning_effort": resolved.get("reasoning_effort"),
+                "review_enabled": bool(args.review), "state": "INCOMPLETE",
+                "steps": steps_seen[0], "elapsed_ms": round(elapsed_ms, 3), "folded": 0,
+                "tool_counts": {}, "files_changed": changed, "review_verdict": None,
+                "telemetry": _run_telemetry(telemetry),
+                "error": "KeyboardInterrupt",
+            })
+        except Exception:  # noqa: BLE001
+            pass
+        print(
+            f'steward: interrupted; session {session_id} saved as INCOMPLETE '
+            '(resume with: steward -c -p "...")',
+            file=sys.stderr,
+        )
+        return 130
     except Exception as exc:  # noqa: BLE001 - every failed run is still recorded
+        progress.clear()
         elapsed_ms = (time.monotonic() - started) * 1000.0
         try:
             config.append_run({
@@ -315,6 +503,238 @@ def _cmd_run(args) -> int:
         print(f"steward: {type(exc).__name__}: {exc}", file=sys.stderr)
         return 1
     finally:
+        progress.clear()
+        store.close()
+
+
+def _cmd_race(args) -> int:
+    prompt, code = _resolve_prompt(args, "steward race")
+    if code != 0 or prompt is None:
+        return code
+    try:
+        strategies = _resolve_race_strategies(
+            getattr(args, "candidates", None),
+            getattr(args, "strategies", None),
+        )
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    n = len(strategies)
+    try:
+        resolved = _resolved_for_run(args)
+        store, branch_id, entry, cwd = _open_session(args, resolved)
+    except Exception as exc:  # noqa: BLE001
+        print(f"steward: {exc}", file=sys.stderr)
+        return 1
+
+    telemetry = Telemetry()
+    progress = _TTYProgress(enabled=_progress_enabled(args))
+    steps_seen = [0]
+    raw_sink = _make_sink(args, progress)
+
+    def sink(event: dict) -> None:
+        if event.get("type") == "step.committed":
+            steps_seen[0] += 1
+        raw_sink(event)
+
+    session_id = entry["session_id"]
+    started = time.monotonic()
+    race_root = Path(tempfile.mkdtemp(prefix="steward-race-")).resolve()
+    try:
+        base_branch = store.branch(branch_id)
+        base_node = base_branch.head_id
+        baseline_tree = entry.get("base_tree") or base_branch.tree_id
+        workspaces = [race_root / f"c{i}" for i in range(n)]
+
+        def _link_heavy_deps(candidate_ws: Path) -> None:
+            for name in ("node_modules", ".venv"):
+                src = cwd / name
+                dst = candidate_ws / name
+                if src.is_dir() and not dst.exists() and not dst.is_symlink():
+                    dst.symlink_to(src.resolve(), target_is_directory=True)
+
+        sink({"type": "session.started", "session_id": session_id,
+              "branch_id": branch_id, "cwd": str(cwd),
+              "model": resolved.get("model"), "mode": "race", "candidates": n})
+        client = _make_model(resolved, telemetry)
+        _attach_progress(client, progress)
+        race = asyncio.run(speculative_race(
+            store, base_node, prompt, client, BatchRunner(max(4, n * 2)),
+            workspaces=workspaces,
+            strategies=strategies,
+            max_steps=int(getattr(args, "max_steps", 120)),
+            env=None,
+            spill_dir=config.state_dir() / "spill",
+            cleanup_losers=True,
+            setup_workspace=_link_heavy_deps,
+            on_event=sink if args.output != "json" else None,
+        ))
+        progress.clear()
+        elapsed_ms = (time.monotonic() - started) * 1000.0
+
+        active_branch = branch_id
+        winner_result = race.results.get(race.winner_branch) if race.winner_branch else None
+        materialized = False
+        if race.winner_branch and race.winner_tree:
+            current_tree = store.branch(branch_id).tree_id
+            if current_tree is not None:
+                current = {item["path"]: item
+                           for item in snapshots.entries(store.db, current_tree)}
+                wanted = {item["path"]: item
+                          for item in snapshots.entries(store.db, race.winner_tree)}
+                for relative in sorted(current.keys() - wanted.keys(), reverse=True):
+                    _safe_unlink(cwd, relative)
+            snapshots.materialize(store.db, race.winner_tree, cwd)
+            winner_branch_obj = store.branch(race.winner_branch)
+            active_branch = store.fork_in_place(
+                winner_branch_obj.head_id, cwd,
+                system_prompt=base_branch.system_prompt,
+                carry_history=True,
+            )
+            if winner_branch_obj.state == "COMPLETE":
+                store.set_state(active_branch, "COMPLETE")
+            entry["branch_id"] = active_branch
+            entry["updated_ms"] = int(time.time() * 1000)
+            config.update_session_index(cwd, entry)
+            materialized = True
+
+        if materialized:
+            final_state = store.branch(active_branch).state
+        else:
+            cand_states = [getattr(r, "state", "FAILED") for r in race.results.values()]
+            final_state = (
+                "FAILED" if cand_states and all(s == "FAILED" for s in cand_states)
+                else "INCOMPLETE"
+            )
+        final_tree = race.winner_tree if materialized else store.tree_id(active_branch)
+        files_changed = (snapshots.changed_files(store.db, baseline_tree, final_tree)
+                         if baseline_tree and final_tree else [])
+        total_steps = sum(int(getattr(r, "steps", 0) or 0) for r in race.results.values())
+        total_folded = sum(int(getattr(r, "folded", 0) or 0) for r in race.results.values())
+        tool_counts: dict[str, int] = {}
+        candidates_payload: list[dict[str, Any]] = []
+        for cand_branch, cand_res in race.results.items():
+            cand_tools = dict(getattr(cand_res, "tool_counts", None) or {})
+            for name, count in cand_tools.items():
+                tool_counts[name] = tool_counts.get(name, 0) + int(count)
+            cand_tree = getattr(cand_res, "tree_id", None) or store.tree_id(cand_branch)
+            cand_files = (snapshots.changed_files(store.db, baseline_tree, cand_tree)
+                          if baseline_tree and cand_tree else [])
+            candidates_payload.append({
+                "branch_id": cand_branch,
+                "winner": cand_branch == race.winner_branch,
+                "state": getattr(cand_res, "state", store.branch(cand_branch).state),
+                "steps": int(getattr(cand_res, "steps", 0) or 0),
+                "tree_id": cand_tree,
+                "files_changed": cand_files,
+                "error": getattr(cand_res, "error", None),
+                "tool_counts": cand_tools,
+            })
+
+        winner_text = getattr(winner_result, "text", "") if winner_result is not None else ""
+        winner_error = (
+            getattr(winner_result, "error", None)
+            if winner_result is not None else "no complete candidate"
+        )
+        config.append_run({
+            "session_id": session_id,
+            "branch_id": active_branch,
+            "cwd": str(cwd),
+            "mode": "race",
+            "candidates": n,
+            "winner_branch": race.winner_branch,
+            "model": resolved.get("model"),
+            "reasoning_effort": resolved.get("reasoning_effort"),
+            "review_enabled": False,
+            "state": final_state,
+            "steps": total_steps,
+            "elapsed_ms": round(elapsed_ms, 3),
+            "error": winner_error,
+            "folded": total_folded,
+            "tool_counts": tool_counts,
+            "files_changed": files_changed,
+            "review_verdict": None,
+            "telemetry": _run_telemetry(telemetry),
+        })
+        sink({"type": "turn.completed", "session_id": session_id,
+              "branch_id": active_branch, "winner_branch": race.winner_branch,
+              "state": final_state, "steps": total_steps,
+              "files_changed": files_changed, "mode": "race"})
+        progress.clear()
+        if args.output == "json":
+            print(json.dumps({
+                "schema": "steward.race.v1",
+                "session_id": session_id,
+                "branch_id": active_branch,
+                "winner_branch": race.winner_branch,
+                "tree_id": race.winner_tree,
+                "state": final_state,
+                "candidates": candidates_payload,
+                "files_changed": files_changed,
+                "text": winner_text,
+                "telemetry": _telemetry_payload(telemetry),
+                "elapsed_ms": round(elapsed_ms, 3),
+            }, ensure_ascii=False))
+        elif args.output == "text":
+            print(
+                f"steward race: winner={race.winner_branch or 'none'} "
+                f"state={final_state} candidates={n} files_changed={len(files_changed)}",
+                file=sys.stderr,
+            )
+            if winner_text:
+                print(winner_text)
+        return 0 if (materialized and final_state == "COMPLETE") else 1
+    except KeyboardInterrupt:
+        progress.clear()
+        elapsed_ms = (time.monotonic() - started) * 1000.0
+        _mark_running_incomplete(store)
+        try:
+            entry["updated_ms"] = int(time.time() * 1000)
+            config.update_session_index(cwd, entry)
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            config.append_run({
+                "session_id": session_id, "branch_id": branch_id, "cwd": str(cwd),
+                "mode": "race", "candidates": n, "winner_branch": None,
+                "model": resolved.get("model"),
+                "reasoning_effort": resolved.get("reasoning_effort"),
+                "review_enabled": False, "state": "INCOMPLETE",
+                "steps": steps_seen[0], "elapsed_ms": round(elapsed_ms, 3), "folded": 0,
+                "tool_counts": {}, "files_changed": [], "review_verdict": None,
+                "telemetry": _run_telemetry(telemetry),
+                "error": "KeyboardInterrupt",
+            })
+        except Exception:  # noqa: BLE001
+            pass
+        print(
+            f'steward: interrupted; session {session_id} saved as INCOMPLETE '
+            '(resume with: steward -c -p "...")',
+            file=sys.stderr,
+        )
+        return 130
+    except Exception as exc:  # noqa: BLE001
+        progress.clear()
+        elapsed_ms = (time.monotonic() - started) * 1000.0
+        try:
+            config.append_run({
+                "session_id": session_id, "branch_id": branch_id, "cwd": str(cwd),
+                "mode": "race", "candidates": n, "winner_branch": None,
+                "model": resolved.get("model"),
+                "reasoning_effort": resolved.get("reasoning_effort"),
+                "review_enabled": False, "state": "FAILED",
+                "steps": 0, "elapsed_ms": round(elapsed_ms, 3), "folded": 0,
+                "tool_counts": {}, "files_changed": [], "review_verdict": None,
+                "telemetry": _run_telemetry(telemetry),
+                "error": f"{type(exc).__name__}: {exc}",
+            })
+        except Exception:  # noqa: BLE001
+            pass
+        print(f"steward: {type(exc).__name__}: {exc}", file=sys.stderr)
+        return 1
+    finally:
+        progress.clear()
+        shutil.rmtree(race_root, ignore_errors=True)
         store.close()
 
 
@@ -419,9 +839,35 @@ def _open_existing(args) -> tuple[Store, str, dict, Path]:
     session_id = getattr(args, "session", None)
     found = _find_session_entry(session_id) if session_id else None
     if session_id and found is None:
+        try:
+            db_path = config.session_db_path(session_id)
+        except ValueError:
+            db_path = None
+        if db_path is not None and db_path.is_file():
+            store = _open_store(db_path)
+            branches = store.branches()
+            if not branches:
+                store.close()
+                raise ValueError("session database has no branches")
+            primary = [
+                b for b in branches
+                if b.workspace is not None and not trace._is_race_workspace(b.workspace)
+            ]
+            chosen = primary[-1] if primary else branches[-1]
+            ws = Path(chosen.workspace) if chosen.workspace is not None else _cwd(args)
+            root_chain = store.raw_chain(branches[0].branch_id)
+            entry = {
+                "session_id": session_id,
+                "branch_id": chosen.branch_id,
+                "base_node": root_chain[0]["id"] if root_chain else chosen.head_id,
+                "base_tree": store.root_tree(branches[0].branch_id),
+                "workspace": str(ws),
+                "updated_ms": chosen.created_ms or 0,
+            }
+            return store, chosen.branch_id, entry, ws.resolve()
         raise ValueError(f"unknown session: {session_id}")
     if found is None:
-        cwd = Path(os.getcwd()).resolve()
+        cwd = _cwd(args)
         entry = config.lookup_session(cwd)
         if entry is None:
             raise ValueError("no session for this workspace; run `steward run` first")
@@ -567,7 +1013,7 @@ def _cmd_sessions(args) -> int:
 
 def _safe_unlink(workspace: Path, relative: str) -> None:
     pure = PurePosixPath(snapshots.normalise_path(relative))
-    if any(part in snapshots.DEFAULT_IGNORES for part in pure.parts):
+    if any(part in snapshots.DEFAULT_IGNORES or part == ".venv" for part in pure.parts):
         return
     path = workspace.joinpath(*pure.parts)
     try:
@@ -647,6 +1093,35 @@ def _cmd_stats(args) -> int:
     return 0
 
 
+def _cmd_trace(args) -> int:
+    try:
+        store, branch_id, entry, _cwd = _open_existing(args)
+    except Exception as exc:  # noqa: BLE001
+        print(f"steward: {exc}", file=sys.stderr)
+        return 1
+    try:
+        payload = trace.build_session_trace(
+            store,
+            active_branch_id=branch_id,
+            entry=entry,
+            runs_path=config.runs_path(),
+        )
+        html_path: Path | None = None
+        if getattr(args, "html", None):
+            html_path = Path(args.html).expanduser().resolve()
+            html_path.parent.mkdir(parents=True, exist_ok=True)
+            html_path.write_text(trace.render_trace_html(payload), encoding="utf-8")
+            if args.output == "json":
+                print(f"wrote {html_path}", file=sys.stderr)
+        if args.output == "json":
+            print(json.dumps(payload, ensure_ascii=False))
+        else:
+            print(trace.render_trace_text(payload, html_path=html_path))
+        return 0
+    finally:
+        store.close()
+
+
 def _review_in_store(store: Store, branch_id: str, entry: dict,
                      resolved: dict) -> ReviewResult:
     branch = store.branch(branch_id)
@@ -669,7 +1144,8 @@ def _cmd_repl(args) -> int:
         return 1
     telemetry = Telemetry()
     args.output = "text"
-    sink = _make_sink(args)
+    progress = _TTYProgress(enabled=_progress_enabled(args))
+    sink = _make_sink(args, progress)
     print("Steward REPL. /help for commands, /exit to leave.", file=sys.stderr)
     try:
         while True:
@@ -731,11 +1207,15 @@ def _cmd_repl(args) -> int:
             try:
                 result, cwd = asyncio.run(
                     _execute_turn(store, branch_id, text, resolved, telemetry, args, sink,
-                                  baseline_tree=entry.get("base_tree")))
+                                  baseline_tree=entry.get("base_tree"), progress=progress))
+                progress.clear()
             except KeyboardInterrupt:
+                progress.clear()
+                _mark_running_incomplete(store)
                 print("interrupted; session preserved", file=sys.stderr)
                 continue
             except Exception as exc:  # noqa: BLE001
+                progress.clear()
                 print(f"steward: {type(exc).__name__}: {exc}", file=sys.stderr)
                 continue
             elapsed_ms = (time.monotonic() - started) * 1000.0
@@ -749,11 +1229,13 @@ def _cmd_repl(args) -> int:
             if result.text:
                 print(result.text)
     finally:
+        progress.clear()
         store.close()
     return 0
 
 
-def _add_run_args(parser: argparse.ArgumentParser, *, top_level: bool) -> None:
+def _add_run_args(parser: argparse.ArgumentParser, *, top_level: bool,
+                  include_review: bool = True) -> None:
     if top_level:
         parser.add_argument("-p", "--prompt", help="Prompt text for a one-shot run.")
     else:
@@ -765,7 +1247,8 @@ def _add_run_args(parser: argparse.ArgumentParser, *, top_level: bool) -> None:
     parser.add_argument("-c", "--continue", dest="continue_", action="store_true",
                         help="Continue the most recent session for this workspace.")
     parser.add_argument("--session", default=None, help="Session id.")
-    parser.add_argument("--review", action="store_true", help="Run blind review and repair.")
+    if include_review:
+        parser.add_argument("--review", action="store_true", help="Run blind review and repair.")
     parser.add_argument("--base-url", default=None, help="Override OpenAI-compatible base URL.")
     parser.add_argument("--api-key", default=None, help="Override API key.")
     parser.add_argument("--model", default=None, help="Override model id.")
@@ -795,6 +1278,24 @@ def _parser() -> argparse.ArgumentParser:
     run_parser = sub.add_parser("run", help="Run one turn in the current workspace.")
     _add_run_args(run_parser, top_level=False)
 
+    race_parser = sub.add_parser(
+        "race", help="Run parallel speculative candidates and materialize the winner.")
+    _add_run_args(race_parser, top_level=False, include_review=False)
+    race_parser.add_argument(
+        "-n", "--candidates", type=int, default=None,
+        help="Number of parallel candidates (defaults to len(--strategy) or 3; >= 2).")
+    race_parser.add_argument(
+        "--strategy", action="append", dest="strategies", default=None,
+        help="Repeatable strategy hint for each candidate.")
+
+    trace_parser = sub.add_parser(
+        "trace", help="Inspect causal graph or export a single-file offline HTML report.")
+    trace_parser.add_argument("--session", default=None, help="Session id.")
+    trace_parser.add_argument("--cwd", default=None, help="Workspace directory.")
+    trace_parser.add_argument("--html", default=None,
+                              help="Write self-contained offline HTML report to PATH.")
+    trace_parser.add_argument("--output", choices=("text", "json"), default="text")
+
     for name in ("review", "diff", "status", "sessions", "undo", "stats"):
         child = sub.add_parser(name)
         if name in {"review", "diff", "status", "undo"}:
@@ -822,6 +1323,10 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_config(args)
     if args.command == "run":
         return _cmd_run(args)
+    if args.command == "race":
+        return _cmd_race(args)
+    if args.command == "trace":
+        return _cmd_trace(args)
     if args.command == "review":
         return _cmd_review(args)
     if args.command == "diff":
