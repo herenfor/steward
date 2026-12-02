@@ -461,6 +461,59 @@ def test_diskless_blind_review_and_fork_repair(tmp_path):
 # 6. SSE incremental parsing, usage, reasoning stripping and stall detection
 # ---------------------------------------------------------------------------
 
+@pytest.mark.parametrize("stream", [True, False], ids=["sse-retry", "json-exhausted"])
+def test_step_retries_truncated_replies_without_persisting_them(tmp_path, stream):
+    partial = {"content": "unfinished", "tool_calls": [{
+        "index": 0, "id": "partial", "function": {"name": "write", "arguments": '{"file_path":'},
+    }]}
+    client = OpenAIStreamClient("http://example.invalid", "model")
+
+    class TruncatedModel:
+        def __init__(self):
+            self.requests = []
+            self.errors = []
+
+        async def complete(self, messages, tools=None, *, branch_id=None):
+            self.requests.append(messages)
+            if stream and len(self.requests) == 3:
+                return ModelReply(text="finished")
+            choice = {"finish_reason": "length", "delta" if stream else "message": partial}
+            payload = json.dumps({"choices": [choice]}).encode()
+            try:
+                if stream:
+                    return client._parse_sse([b"data: " + payload + b"\n", b"\n"])
+                return client._parse_nonstream(payload)
+            except ModelResponseError as exc:
+                self.errors.append(exc)
+                raise
+
+    with Store(tmp_path / "steward.db") as store:
+        workspace = tmp_path / "workspace"
+        workspace.mkdir()
+        branch = store.create_root(workspace)
+        store.append_user(branch, "Make a change")
+        model = TruncatedModel()
+        tools = Tools(db=store.db, workspace=workspace, spill_dir=tmp_path / "spill")
+        runner = CountingRunner(1)
+        if stream:
+            assert _run(step(store, branch, model, tools, runner)).text == "finished"
+        else:
+            with pytest.raises(ModelResponseError) as failure:
+                _run(step(store, branch, model, tools, runner))
+            assert failure.value is model.errors[-1]
+
+        first, retry, last = model.requests
+        assert first[-1]["content"] == "Make a change"
+        assert retry[:-1] == first[:-1]
+        assert "smaller edits" in retry[-1]["content"]
+        assert last == retry
+        assert all(error.truncated for error in model.errors)
+        assert runner.calls == []
+        assert [msg["content"] for msg in store.projection(branch)] == (
+            ["Make a change", "finished"] if stream else ["Make a change"]
+        )
+
+
 def test_sse_stream_parsing_and_reasoning_stripping():
     def event(payload: dict) -> bytes:
         return b"data: " + json.dumps(payload).encode("utf-8") + b"\n\n"

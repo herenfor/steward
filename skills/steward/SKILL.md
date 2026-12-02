@@ -1,0 +1,100 @@
+---
+name: steward
+description: Delegates self-contained coding, debugging, speculative multi-candidate racing, zero-history blind code review, causal snapshot rollback, and offline trace export to the local Steward CLI worker (~/.local/bin/steward). Use when isolating heavy repository exploration or multi-step edits out of the main agent context, racing parallel implementation strategies against a test check, running an independent diff review, or inspecting and rolling back Steward causal sessions.
+---
+
+# Steward CLI Worker
+
+Steward (`~/.local/bin/steward`) is a headless coding worker backed by a content-addressed Bonsai snapshot DAG and SQLite causal ledger. Invoke it to execute bounded tasks in a clean context window while keeping hard verification gates, transactional workspace snapshots, and instant rollback.
+
+## When to Use
+
+- **Context-isolated execution (`run`)**: Multi-file bug investigation, refactoring, or feature work that would otherwise fill your main context with raw file reads and test logs.
+- **Speculative parallel strategies (`race`)**: Ambiguous bugs or performance fixes where racing 2–4 independent candidates against `--check` finds a verified patch faster than sequential trial-and-error.
+- **Independent diff audit (`review`)**: Zero-history blind review that inspects only the task prompt and snapshot diff without seeing the author's chain of thought.
+- **Session recovery & forensics (`status`, `undo`, `trace`)**: Resuming an interrupted (`130`/`143`) or `INCOMPLETE` run, reverting a bad turn via causal snapshot, or exporting an offline HTML flight-recorder report.
+
+Skip Steward for trivial 1–2 file lookups or single-line edits that are faster to apply directly.
+
+## Invocation Rules
+
+1. **Binary path**: Prefer `~/.local/bin/steward` (non-login subshells may omit `~/.local/bin` from `PATH`).
+2. **Explicit workspace & structured output**: Always pass `--cwd <repo_dir>` and `--output json` when calling from an agent.
+3. **Verification gates (`--check`)**: Whenever the project has deterministic checks (unit tests, typechecker, linter), pass repeatable `--check "<exact_cmd>"`. Steward records shell receipts per snapshot tree and refuses `COMPLETE` (or `race` winner publication) until every configured check passes on the final tree.
+4. **Prompt quality**: State the goal, relevant files/constraints, and acceptance criteria in `-p "..."`. Steward starts with a fresh context unless `-c` is passed.
+5. **Credentials safety**: Never read `~/.config/steward/config.json` directly. Use `~/.local/bin/steward config --show` (which masks `api_key`) or `~/.local/bin/steward config --check` to verify connectivity.
+
+## Core Workflows
+
+### 1. Context-Isolated Task (`run`)
+
+```bash
+~/.local/bin/steward run \
+  --cwd /path/to/repo \
+  --check "pytest -q tests/test_target.py" \
+  --output json \
+  -p "Fix the off-by-one pagination bug in src/pager.py and add a regression test."
+```
+
+- Add `--review` to run an automatic zero-history blind review (plus a bounded repair turn if `ISSUES` are found) before returning.
+- Override model settings per call only when requested (`--profile <name>`, `--model <id>`, `--effort low|medium|high|xhigh`).
+
+### 2. Speculative Multi-Candidate Race (`race`)
+
+```bash
+~/.local/bin/steward race \
+  --cwd /path/to/repo \
+  -n 3 \
+  --check "cargo test -p core" \
+  --output json \
+  -p "Eliminate the deadlock when closing idle channels."
+```
+
+- Pass repeatable `--strategy "<hint>"` to steer each candidate explicitly (when both `-n` and `--strategy` are given, counts must match).
+- By default, `race` shares host `node_modules` / `.venv` read-only across isolated candidate worktrees. Pass **`--no-share-deps`** whenever the task installs, upgrades, or mutates packages.
+- Delta-only publication writes **only** paths changed by the winning candidate back to `--cwd` and preserves unrelated concurrent edits on the host.
+
+### 3. Continuation vs. New Independent Turn
+
+- **Resume pending/interrupted work** (preserves history and any active verification lock):
+  ```bash
+  ~/.local/bin/steward run --cwd /path/to/repo -c --output json \
+    -p "Continue fixing the failing edge case and re-run the check."
+  ```
+- **Start an independent task in the same workspace session** (resets task baseline and clears prior turn verification locks):
+  ```bash
+  ~/.local/bin/steward run --cwd /path/to/repo -c --new-turn --output json \
+    -p "Now update docs/cli.md to document the new flag."
+  ```
+
+### 4. Blind Review, Inspection, Rollback, & Trace
+
+```bash
+# Zero-history review of current session changes against baseline (0 = APPROVED, 1 = ISSUES)
+~/.local/bin/steward review --cwd /path/to/repo --output json
+
+# Inspect active session state, changed files, verification_required, and recent receipts
+~/.local/bin/steward status --cwd /path/to/repo --output json
+
+# View unified snapshot diff against session baseline
+~/.local/bin/steward diff --cwd /path/to/repo
+
+# Roll back workspace files and branch head to before the last user turn (or --to <node_id>)
+~/.local/bin/steward undo --cwd /path/to/repo
+
+# Export self-contained offline HTML flight recorder (branches, folded nodes, diffs, telemetry)
+~/.local/bin/steward trace --cwd /path/to/repo --html /tmp/steward-trace.html
+```
+
+## Exit Codes & JSON Schemas
+
+| Exit Code | Meaning |
+| :--- | :--- |
+| `0` | Task reached `COMPLETE` (or `review` verdict is `APPROVED`). |
+| `1` | Task ended `INCOMPLETE` / `FAILED`, no verified `race` winner, or `review` found `ISSUES`. |
+| `2` | CLI usage / argument validation error. |
+| `130` / `143` | Gracefully interrupted (`SIGINT` / `SIGTERM`); active branches saved as `INCOMPLETE` (resumable with `-c`). |
+
+- **`run --output json` (`steward.result.v1`)**: `session_id`, `branch_id`, `head_id`, `tree_id`, `state`, `steps`, `files_changed`, `text`, `error`, `review`, `telemetry`, `elapsed_ms`.
+- **`race --output json` (`steward.race.v1`)**: `session_id`, `branch_id`, `winner_branch`, `tree_id`, `state`, `verification` (`passed` | `failed` | `unverified` | `unknown`), `winner_verification`, `files_changed`, `candidates`, `text`, `error`.
+- **`review --output json` (`steward.review.v1`)**: `verdict` (`APPROVED` | `ISSUES`), `reason`, `steps`, `state`, `skipped`.

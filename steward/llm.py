@@ -16,8 +16,10 @@ request on the same branch.
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import http.client
 import json
+import threading
 import time
 from dataclasses import dataclass, field
 from typing import Any, Callable
@@ -28,6 +30,42 @@ from urllib.request import ProxyHandler, Request, build_opener, urlopen
 
 def _reject_constant(value: str) -> None:
     raise ValueError(f"non-finite JSON constant: {value}")
+
+
+async def _to_daemon_thread(fn: Callable[..., Any], *args: Any) -> Any:
+    """Run blocking HTTP I/O on a daemon thread so SIGINT/SIGTERM never hangs Runner.close()."""
+    loop = asyncio.get_running_loop()
+    fut = loop.create_future()
+    ctx = contextvars.copy_context()
+
+    def _resolve(result: Any, exc: BaseException | None) -> None:
+        if fut.done():
+            return
+        if exc is not None:
+            fut.set_exception(exc)
+        else:
+            fut.set_result(result)
+
+    def _worker() -> None:
+        try:
+            result = ctx.run(fn, *args)
+        except BaseException as exc:  # noqa: BLE001
+            if fut.done() or loop.is_closed():
+                return
+            try:
+                loop.call_soon_threadsafe(_resolve, None, exc)
+            except RuntimeError:
+                return
+        else:
+            if fut.done() or loop.is_closed():
+                return
+            try:
+                loop.call_soon_threadsafe(_resolve, result, None)
+            except RuntimeError:
+                return
+
+    threading.Thread(target=_worker, name="steward-llm", daemon=True).start()
+    return await fut
 
 
 VALID_REASONING_EFFORTS = frozenset({"minimal", "low", "medium", "high", "xhigh", "max"})
@@ -69,6 +107,10 @@ class ModelHTTPError(ModelTransportError):
 
 class ModelResponseError(ValueError):
     """The provider returned an incomplete or invalid response."""
+
+    def __init__(self, *args: object, truncated: bool = False) -> None:
+        super().__init__(*args)
+        self.truncated = truncated
 
 
 @dataclass
@@ -360,9 +402,9 @@ class OpenAIStreamClient:
             try:
                 callback = self.on_delta if on_delta is None else on_delta
                 if callback is None:
-                    reply = await asyncio.to_thread(self._stream_once, payload)
+                    reply = await _to_daemon_thread(self._stream_once, payload)
                 else:
-                    reply = await asyncio.to_thread(self._stream_once, payload, callback)
+                    reply = await _to_daemon_thread(self._stream_once, payload, callback)
             except ModelTransportError as exc:
                 elapsed_ms = (time.monotonic() - started) * 1000.0
                 self.telemetry.observe_attempt(AttemptRecord(
@@ -618,7 +660,8 @@ class OpenAIStreamClient:
             handle("\n".join(data_lines))
 
         if finish_reason == "length":
-            raise ModelResponseError("model output was truncated (finish_reason=length)")
+            raise ModelResponseError("model output was truncated (finish_reason=length)",
+                                     truncated=True)
         if not saw_done and finish_reason is None:
             raise ModelTransportError(
                 "SSE stream ended prematurely before [DONE] or finish_reason",
@@ -660,6 +703,10 @@ class OpenAIStreamClient:
         choice = choices[0]
         if not isinstance(choice, dict):
             raise ModelResponseError("model choice must be an object")
+        finish = choice.get("finish_reason")
+        if finish == "length":
+            raise ModelResponseError("model output was truncated (finish_reason=length)",
+                                     truncated=True)
         message = choice.get("message")
         if not isinstance(message, dict):
             raise ModelResponseError("model choice has no message")
@@ -687,9 +734,6 @@ class OpenAIStreamClient:
             calls.append(ToolCall(call_id, name, arguments))
         if not text and not calls:
             raise ModelResponseError("empty model reply")
-        finish = choice.get("finish_reason")
-        if finish == "length":
-            raise ModelResponseError("model output was truncated (finish_reason=length)")
         reasoning = message.get("reasoning_content")
         if not isinstance(reasoning, str):
             reasoning = message.get("reasoning")

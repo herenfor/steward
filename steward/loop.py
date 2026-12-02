@@ -27,6 +27,7 @@ from agent_runtime.task_state import TaskRecord
 
 from . import snapshots
 from .dag import Store
+from .llm import ModelResponseError
 from .tools import DEFAULT_SYSTEM_PROMPT, Invocation, Tools
 
 FOLD_HIGH_WATER_BYTES = 280_000
@@ -56,6 +57,11 @@ _STALL_HINT = (
     "otherwise change strategy.]"
 )
 _CLEAN = {"edit", "write"}
+_TRUNCATION_RETRIES = 2
+_TRUNCATION_HINT = (
+    "The previous reply was truncated. Split changes into smaller edits and send only "
+    "the next small change in this reply."
+)
 
 
 def _closing_prompt(stop_reason: str, has_changes: bool,
@@ -552,7 +558,23 @@ async def step(store: Store, branch_id: str, model, tools: Tools, runner: BatchR
             messages[0:0] = [{"role": "system", "content": check_note}]
     tools.tree_id = branch.tree_id
 
-    reply = await model.complete(messages, tools=tools.definitions(), branch_id=branch_id)
+    definitions = tools.definitions()
+    for attempt in range(_TRUNCATION_RETRIES + 1):
+        try:
+            reply = await model.complete(messages, tools=definitions, branch_id=branch_id)
+            break
+        except ModelResponseError as exc:
+            if not exc.truncated or attempt == _TRUNCATION_RETRIES:
+                raise
+            if attempt == 0:
+                if messages and messages[-1].get("role") in ("user", "tool"):
+                    tail = messages[-1]
+                    content = str(tail.get("content") or "")
+                    messages = [*messages[:-1], {
+                        **tail, "content": content + "\n\n" + _TRUNCATION_HINT,
+                    }]
+                else:
+                    messages = [*messages, {"role": "user", "content": _TRUNCATION_HINT}]
     assistant = _assistant_message(reply)
     if not reply.tool_calls:
         tree = branch.tree_id

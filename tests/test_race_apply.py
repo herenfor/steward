@@ -193,7 +193,8 @@ def test_race_apply_revalidates_source_after_move(trees, monkeypatch):
     assert not list(host.parent.glob(".steward-race-apply-*"))
 
 
-def test_race_apply_rolls_back_real_sigint_after_a_file_operation(trees, monkeypatch):
+@pytest.mark.parametrize("terminate", [False, True], ids=["sigint", "sigterm"])
+def test_race_apply_rolls_back_after_a_signal_in_a_file_operation(trees, monkeypatch, terminate):
     import signal
 
     db, host, candidate = trees
@@ -202,15 +203,28 @@ def test_race_apply_rolls_back_real_sigint_after_a_file_operation(trees, monkeyp
     base = snapshots.capture(db, host)
     winner = snapshots.capture(db, candidate)
     link = os.link
+    signum = signal.SIGTERM if terminate else signal.SIGINT
+
+    class Interrupted(KeyboardInterrupt):
+        pass
+
+    def original_handler(received, _frame):
+        assert received == signum
+        raise Interrupted
 
     def interrupt_after_install(src, dst, **kwargs):
         link(src, dst, **kwargs)
         if src == dst == "file.txt":
-            signal.raise_signal(signal.SIGINT)
+            signal.raise_signal(signum)
 
     monkeypatch.setattr(race_apply.os, "link", interrupt_after_install)
-    with pytest.raises(KeyboardInterrupt):
-        apply_winner(db, host, base, winner, lambda _: pytest.fail("published after interruption"))
+    previous = signal.signal(signum, original_handler)
+    try:
+        with pytest.raises(Interrupted):
+            apply_winner(db, host, base, winner, lambda _: pytest.fail("published after interruption"))
+        assert signal.getsignal(signum) is original_handler
+    finally:
+        signal.signal(signum, previous)
     assert (host / "file.txt").read_text() == "before"
     assert not list(host.parent.glob(".steward-race-apply-*"))
 

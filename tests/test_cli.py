@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import io
 import json
 import os
+import signal
 import stat
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -519,8 +521,9 @@ def test_race_validation_rejects_bad_candidate_counts_and_strategy_mismatch(
     assert "does not match" in capsys.readouterr().err
 
 
-def test_graceful_ctrl_c_in_run_saves_incomplete_and_resumes(isolated_home, tmp_path,
-                                                             monkeypatch, capsys):
+@pytest.mark.parametrize("terminate", [False, True], ids=["ctrl-c", "sigterm"])
+def test_interrupted_run_saves_incomplete_and_resumes(isolated_home, tmp_path,
+                                                      monkeypatch, capsys, terminate):
     _configure()
     capsys.readouterr()
     workspace = tmp_path / "work"
@@ -530,23 +533,37 @@ def test_graceful_ctrl_c_in_run_saves_incomplete_and_resumes(isolated_home, tmp_
     class InterruptModel:
         def __init__(self) -> None:
             self.calls = 0
+            self.cancelled = False
 
         async def complete(self, messages, tools=None, *, branch_id=None, **kwargs):
             self.calls += 1
             if self.calls == 1:
                 return ModelReply(tool_calls=[ToolCall("r1", "read", {"file_path": "a.txt"})])
+            if terminate:
+                timer = threading.Timer(0.05, os.kill, (os.getpid(), signal.SIGTERM))
+                timer.start()
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    self.cancelled = True
+                    timer.cancel()
+                    timer.join()
             raise KeyboardInterrupt()
 
-    _install_model(monkeypatch, InterruptModel())
+    model = InterruptModel()
+    _install_model(monkeypatch, model)
+    previous = signal.getsignal(signal.SIGTERM)
     rc = cli.main(["run", "do work", "--cwd", str(workspace)])
-    assert rc == 130
+    assert rc == (143 if terminate else 130)
+    assert model.cancelled == terminate
+    assert signal.getsignal(signal.SIGTERM) == previous
     captured = capsys.readouterr()
     assert "steward: interrupted; session" in captured.err
     assert "saved as INCOMPLETE" in captured.err
 
     record = json.loads(runs_path().read_text(encoding="utf-8").splitlines()[-1])
     assert record["state"] == "INCOMPLETE"
-    assert record["error"] == "KeyboardInterrupt"
+    assert record["error"] == ("SIGTERM" if terminate else "KeyboardInterrupt")
     session_id = record["session_id"]
 
     # Branch must be transitioned from RUNNING -> INCOMPLETE (not stuck RUNNING).
@@ -567,8 +584,9 @@ def test_graceful_ctrl_c_in_run_saves_incomplete_and_resumes(isolated_home, tmp_
     assert resumed["text"] == "resumed and finished"
 
 
-def test_graceful_ctrl_c_in_race_marks_branches_incomplete(isolated_home, tmp_path,
-                                                           monkeypatch, capsys):
+@pytest.mark.parametrize("terminate", [False, True], ids=["ctrl-c", "sigterm"])
+def test_interrupted_race_marks_branches_incomplete(isolated_home, tmp_path,
+                                                    monkeypatch, capsys, terminate):
     _configure()
     capsys.readouterr()
     workspace = tmp_path / "work"
@@ -577,23 +595,106 @@ def test_graceful_ctrl_c_in_race_marks_branches_incomplete(isolated_home, tmp_pa
 
     class RaceInterruptModel:
         async def complete(self, messages, tools=None, *, branch_id=None, **kwargs):
+            if terminate:
+                signal.raise_signal(signal.SIGTERM)
+                await asyncio.Event().wait()
             raise KeyboardInterrupt()
 
     _install_model(monkeypatch, RaceInterruptModel())
     rc = cli.main(["race", "interrupt me", "-n", "2", "--cwd", str(workspace)])
-    assert rc == 130
+    assert rc == (143 if terminate else 130)
     err = capsys.readouterr().err
     assert "saved as INCOMPLETE" in err
 
     record = json.loads(runs_path().read_text(encoding="utf-8").splitlines()[-1])
     assert record["mode"] == "race"
     assert record["state"] == "INCOMPLETE"
-    assert record["error"] == "KeyboardInterrupt"
+    assert record["error"] == ("SIGTERM" if terminate else "KeyboardInterrupt")
 
     from steward.config import session_db_path
     with Store(session_db_path(record["session_id"])) as store:
         states = {b.state for b in store.branches()}
         assert "RUNNING" not in states
+
+
+@pytest.mark.parametrize("active_turn", [False, True], ids=["prompt", "turn"])
+def test_sigterm_exits_repl(isolated_home, tmp_path, monkeypatch, active_turn):
+    _configure()
+    workspace = tmp_path / "work"
+    workspace.mkdir()
+    monkeypatch.setattr(cli.sys.stdin, "isatty", lambda: True)
+    monkeypatch.setattr(cli.sys.stdout, "isatty", lambda: True)
+
+    def prompt(_):
+        if active_turn:
+            return "do work"
+        signal.raise_signal(signal.SIGTERM)
+        pytest.fail("SIGTERM returned to the prompt")
+
+    class InterruptModel:
+        async def complete(self, messages, tools=None, *, branch_id=None):
+            signal.raise_signal(signal.SIGTERM)
+            await asyncio.Event().wait()
+
+    monkeypatch.setattr("builtins.input", prompt)
+    _install_model(monkeypatch, InterruptModel())
+    assert cli.main(["--cwd", str(workspace)]) == 143
+    if active_turn:
+        entry = cli.config.lookup_session(workspace)
+        with Store(cli.config.session_db_path(entry["session_id"])) as store:
+            assert store.branch(entry["branch_id"]).state == "INCOMPLETE"
+
+
+def test_sigterm_cancels_live_blocking_http_stream_immediately(isolated_home, tmp_path):
+    import time
+
+    release_server = threading.Event()
+    request_arrived = threading.Event()
+
+    class SlowHandler(BaseHTTPRequestHandler):
+        def do_POST(self):  # noqa: N802
+            length = int(self.headers.get("Content-Length") or "0")
+            if length:
+                self.rfile.read(length)
+            request_arrived.set()
+            release_server.wait(timeout=3.0)
+            try:
+                self.send_response(200)
+                self.end_headers()
+            except OSError:
+                pass
+
+        def log_message(self, *args):
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), SlowHandler)
+    server_thread = threading.Thread(target=server.serve_forever, daemon=True)
+    server_thread.start()
+    try:
+        port = server.server_address[1]
+        assert cli.main([
+            "config", "--base-url", f"http://127.0.0.1:{port}/v1",
+            "--model", "slow-test", "--api-key", "sk-test", "--set-default",
+        ]) == 0
+        workspace = tmp_path / "work"
+        workspace.mkdir()
+
+        def trigger_sigterm():
+            if request_arrived.wait(timeout=2.0):
+                os.kill(os.getpid(), signal.SIGTERM)
+
+        killer = threading.Thread(target=trigger_sigterm, daemon=True)
+        killer.start()
+        t0 = time.monotonic()
+        rc = cli.main(["run", "wait on slow stream", "--cwd", str(workspace)])
+        elapsed = time.monotonic() - t0
+        assert rc == 143
+        assert elapsed < 1.5
+    finally:
+        release_server.set()
+        server.shutdown()
+        server.server_close()
+        server_thread.join(timeout=1.0)
 
 
 def test_tty_heartbeat_safety_and_model_compat(isolated_home, tmp_path, monkeypatch, capsys):

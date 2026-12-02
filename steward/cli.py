@@ -7,6 +7,7 @@ import getpass
 import json
 import os
 import shutil
+import signal
 import sys
 import tempfile
 import threading
@@ -29,6 +30,63 @@ _RACE_DEFAULT_STRATEGIES = (
     "Test-first verification: reproduce the failure or edge case with a test first, implement a clean fix, and run the relevant suite.",
     "Defensive boundary audit: inspect callers, types, and adjacent invariants before patching, then verify no regressions.",
 )
+
+
+class _SigtermInterrupt(KeyboardInterrupt):
+    pass
+
+
+class _SigtermHandler:
+    def __init__(self) -> None:
+        self.task: asyncio.Task | None = None
+        self.requested = False
+
+    def __call__(self, _signum=None, _frame=None) -> None:
+        if self.requested:
+            return
+        self.requested = True
+        if self.task is None:
+            raise _SigtermInterrupt
+        # Wake the selector and let the top-level coroutine cancel its children.
+        self.task.get_loop().call_soon_threadsafe(self.task.cancel)
+
+
+def _run_async(coro):
+    handler = signal.getsignal(signal.SIGTERM)
+    if (threading.current_thread() is not threading.main_thread()
+            or not isinstance(handler, _SigtermHandler)):
+        return asyncio.run(coro)
+
+    async def run():
+        loop = asyncio.get_running_loop()
+        handler.task = asyncio.current_task()
+        registered = False
+        try:
+            try:
+                loop.add_signal_handler(signal.SIGTERM, handler)
+                registered = True
+            except NotImplementedError:
+                pass
+            return await coro
+        finally:
+            handler.task = None
+            if registered:
+                loop.remove_signal_handler(signal.SIGTERM)
+                signal.signal(signal.SIGTERM, handler)
+
+    try:
+        result = asyncio.run(run())
+    except asyncio.CancelledError:
+        if handler.requested:
+            raise _SigtermInterrupt from None
+        raise
+    if handler.requested:
+        raise _SigtermInterrupt
+    return result
+
+
+def _interrupt_exit_code(exc: KeyboardInterrupt) -> int:
+    return 128 + (signal.SIGTERM if isinstance(exc, _SigtermInterrupt) else signal.SIGINT)
 
 
 def _make_model(resolved: dict, telemetry: Telemetry):
@@ -473,7 +531,7 @@ def _cmd_run(args) -> int:
         sink({"type": "session.started", "session_id": session_id,
               "branch_id": branch_id, "cwd": str(cwd),
               "model": resolved.get("model"), "review": bool(args.review)})
-        result, cwd = asyncio.run(
+        result, cwd = _run_async(
             _execute_turn(store, branch_id, prompt, resolved, telemetry, args, sink,
                           baseline_tree=entry.get("base_tree"), progress=progress,
                           new_turn=args.new_turn))
@@ -503,7 +561,7 @@ def _cmd_run(args) -> int:
             if result.text:
                 print(result.text)
         return 0 if result.state == "COMPLETE" else 1
-    except KeyboardInterrupt:
+    except KeyboardInterrupt as exc:
         progress.clear()
         elapsed_ms = (time.monotonic() - started) * 1000.0
         _mark_running_incomplete(store)
@@ -528,7 +586,7 @@ def _cmd_run(args) -> int:
                 "steps": steps_seen[0], "elapsed_ms": round(elapsed_ms, 3), "folded": 0,
                 "tool_counts": {}, "files_changed": changed, "review_verdict": None,
                 "telemetry": _run_telemetry(telemetry),
-                "error": "KeyboardInterrupt",
+                "error": "SIGTERM" if isinstance(exc, _SigtermInterrupt) else "KeyboardInterrupt",
             })
         except Exception:  # noqa: BLE001
             pass
@@ -537,7 +595,7 @@ def _cmd_run(args) -> int:
             '(resume with: steward -c -p "...")',
             file=sys.stderr,
         )
-        return 130
+        return _interrupt_exit_code(exc)
     except Exception as exc:  # noqa: BLE001 - every failed run is still recorded
         progress.clear()
         elapsed_ms = (time.monotonic() - started) * 1000.0
@@ -628,7 +686,7 @@ def _cmd_race(args) -> int:
               "model": resolved.get("model"), "mode": "race", "candidates": n})
         client = _make_model(resolved, telemetry)
         _attach_progress(client, progress)
-        race = asyncio.run(speculative_race(
+        race = _run_async(speculative_race(
             store, base_node, prompt, client, BatchRunner(max(4, n * 2)),
             workspaces=workspaces,
             strategies=strategies,
@@ -774,7 +832,7 @@ def _cmd_race(args) -> int:
             print(f"steward: {note}", file=sys.stderr)
         if entry.get("branch_id") != branch_id:
             print(f"steward: interrupted after applying winner {entry['branch_id']}", file=sys.stderr)
-            return 130
+            return _interrupt_exit_code(exc)
         elapsed_ms = (time.monotonic() - started) * 1000.0
         _mark_running_incomplete(store)
         try:
@@ -799,7 +857,7 @@ def _cmd_race(args) -> int:
                 "steps": steps_seen[0], "elapsed_ms": round(elapsed_ms, 3), "folded": 0,
                 "tool_counts": {}, "files_changed": changed, "review_verdict": None,
                 "telemetry": _run_telemetry(telemetry),
-                "error": "KeyboardInterrupt",
+                "error": "SIGTERM" if isinstance(exc, _SigtermInterrupt) else "KeyboardInterrupt",
             })
         except Exception:  # noqa: BLE001
             pass
@@ -808,7 +866,7 @@ def _cmd_race(args) -> int:
             '(resume with: steward -c -p "...")',
             file=sys.stderr,
         )
-        return 130
+        return _interrupt_exit_code(exc)
     except Exception as exc:  # noqa: BLE001
         progress.clear()
         elapsed_ms = (time.monotonic() - started) * 1000.0
@@ -1024,7 +1082,7 @@ def _cmd_review(args) -> int:
             print("No changes to review.")
             return 0
         resolved = _resolved_for_run(args)
-        review = asyncio.run(blind_review(
+        review = _run_async(blind_review(
             store, branch.head_id, _last_user_task(store, branch_id),
             _make_model(resolved, Telemetry()), BatchRunner(4),
             baseline_tree=baseline, max_steps=8,
@@ -1037,10 +1095,10 @@ def _cmd_review(args) -> int:
         else:
             print(f"{review.verdict}: {review.reason}")
         return 0 if review.verdict == "APPROVED" else 1
-    except KeyboardInterrupt:
+    except KeyboardInterrupt as exc:
         _mark_running_incomplete(store)
         print("steward: review interrupted", file=sys.stderr)
-        return 130
+        return _interrupt_exit_code(exc)
     finally:
         store.close()
 
@@ -1261,7 +1319,7 @@ def _review_in_store(store: Store, branch_id: str, entry: dict,
                      resolved: dict) -> ReviewResult:
     branch = store.branch(branch_id)
     baseline = entry.get("base_tree")
-    review = asyncio.run(blind_review(
+    review = _run_async(blind_review(
         store, branch.head_id, _last_user_task(store, branch_id),
         _make_model(resolved, Telemetry()), BatchRunner(4),
         baseline_tree=baseline, max_steps=8,
@@ -1288,6 +1346,8 @@ def _cmd_repl(args) -> int:
                 line = input("steward> ")
             except EOFError:
                 break
+            except _SigtermInterrupt:
+                raise
             except KeyboardInterrupt:
                 print(file=sys.stderr)
                 continue
@@ -1320,6 +1380,8 @@ def _cmd_repl(args) -> int:
                     try:
                         review = _review_in_store(store, branch_id, entry, resolved)
                         print(f"{review.verdict}: {review.reason}")
+                    except _SigtermInterrupt:
+                        raise
                     except KeyboardInterrupt:
                         _mark_running_incomplete(store)
                         print("review interrupted", file=sys.stderr)
@@ -1352,11 +1414,13 @@ def _cmd_repl(args) -> int:
             started = time.monotonic()
             store.running_here.clear()
             try:
-                result, cwd = asyncio.run(
+                result, cwd = _run_async(
                     _execute_turn(store, branch_id, text, resolved, telemetry, args, sink,
                                   baseline_tree=entry.get("base_tree"), progress=progress,
                                   new_turn=new_turn))
                 progress.clear()
+            except _SigtermInterrupt:
+                raise
             except KeyboardInterrupt:
                 progress.clear()
                 _mark_running_incomplete(store)
@@ -1378,6 +1442,10 @@ def _cmd_repl(args) -> int:
                         result=result, telemetry=telemetry, elapsed_ms=elapsed_ms)
             if result.text:
                 print(result.text)
+    except _SigtermInterrupt as exc:
+        _mark_running_incomplete(store)
+        print("interrupted; session preserved", file=sys.stderr)
+        return _interrupt_exit_code(exc)
     finally:
         progress.clear()
         store.close()
@@ -1447,24 +1515,37 @@ def _parser() -> argparse.ArgumentParser:
 
     trace_parser = sub.add_parser(
         "trace", help="Inspect causal graph or export a single-file offline HTML report.")
-    trace_parser.add_argument("--session", default=None, help="Session id.")
-    trace_parser.add_argument("--cwd", default=None, help="Workspace directory.")
+    trace_parser.add_argument("--session", default=argparse.SUPPRESS, help="Session id.")
+    trace_parser.add_argument("--cwd", default=argparse.SUPPRESS, help="Workspace directory.")
     trace_parser.add_argument("--html", default=None,
                               help="Write self-contained offline HTML report to PATH.")
-    trace_parser.add_argument("--output", choices=("text", "json"), default="text")
+    trace_parser.add_argument("--output", choices=("text", "json"), default=argparse.SUPPRESS)
 
     for name in ("review", "diff", "status", "sessions", "undo", "stats"):
         child = sub.add_parser(name)
         if name in {"review", "diff", "status", "undo"}:
-            child.add_argument("--session", default=None)
+            child.add_argument("--cwd", default=argparse.SUPPRESS)
+            child.add_argument("--session", default=argparse.SUPPRESS)
         if name in {"review", "status", "sessions", "stats"}:
-            child.add_argument("--output", choices=("text", "json"), default="text")
+            child.add_argument("--output", choices=("text", "json"), default=argparse.SUPPRESS)
         if name == "undo":
             child.add_argument("--to", default=None)
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
+    if threading.current_thread() is not threading.main_thread():
+        return _main(argv)
+    previous = signal.signal(signal.SIGTERM, _SigtermHandler())
+    try:
+        return _main(argv)
+    except _SigtermInterrupt as exc:
+        return _interrupt_exit_code(exc)
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+
+
+def _main(argv: list[str] | None) -> int:
     parser = _parser()
     args = parser.parse_args(argv)
     if args.command is None:

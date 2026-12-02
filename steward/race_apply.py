@@ -79,27 +79,33 @@ def _matches(parent: int, name: str, entry: dict) -> bool:
 
 @contextmanager
 def _defer_sigint():
-    """Defer SIGINT through a file operation and its journal update."""
+    """Defer interrupts through a file operation and its journal update."""
     if threading.current_thread() is not threading.main_thread():
         yield
         return
-    previous = signal.getsignal(signal.SIGINT)
-    if not callable(previous):
-        yield
-        return
-    interrupted = False
+    previous = {}
+    pending = []
 
-    def remember(_signum, _frame):
-        nonlocal interrupted
-        interrupted = True
+    def remember(signum, frame):
+        pending.append((signum, frame))
 
-    signal.signal(signal.SIGINT, remember)
     try:
+        for signum in (signal.SIGINT, signal.SIGTERM):
+            handler = signal.getsignal(signum)
+            if handler is None or handler == signal.SIG_IGN:
+                continue
+            previous[signum] = handler
+            signal.signal(signum, remember)
         yield
     finally:
-        signal.signal(signal.SIGINT, previous)
-    if interrupted:
-        raise KeyboardInterrupt
+        for signum, handler in previous.items():
+            signal.signal(signum, handler)
+        for signum, frame in pending:
+            handler = previous[signum]
+            if callable(handler):
+                handler(signum, frame)
+            else:
+                signal.raise_signal(signum)
 
 
 def _placeholder(journal: int, name: str) -> None:
