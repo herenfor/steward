@@ -17,7 +17,7 @@ from typing import Any
 
 from agent_runtime.batch import BatchRunner
 
-from . import config, snapshots, trace
+from . import acp, config, snapshots, trace
 from .dag import Store
 from .llm import OpenAIStreamClient, Telemetry
 from .race_apply import apply_tree_delta
@@ -1518,6 +1518,11 @@ def _add_run_args(parser: argparse.ArgumentParser, *, top_level: bool,
                             help="Start an independent task in this session.")
     parser.add_argument("--check", action="append", dest="verification_commands",
                         help="Exact shell command required for verification. Repeat for multiple checks.")
+    _add_model_args(parser)
+    parser.add_argument("--output", choices=("text", "json", "jsonl"), default="text")
+
+
+def _add_model_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--base-url", default=None, help="Override OpenAI-compatible base URL.")
     parser.add_argument("--api", default=None, help="Wire API protocol (chat or responses).")
     parser.add_argument("--service-tier", default=None, help="Request service_tier (e.g. fast, priority, flex, none).")
@@ -1531,13 +1536,16 @@ def _add_run_args(parser: argparse.ArgumentParser, *, top_level: bool,
                         help="Causal fold high-water mark in tokens (e.g. 475k, 475000, none).")
     parser.add_argument("--max-steps", type=int, default=120, dest="max_steps")
     parser.add_argument("--no-guide", action="store_true", dest="no_guide")
-    parser.add_argument("--output", choices=("text", "json", "jsonl"), default="text")
 
 
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="steward")
+    parser.add_argument("-V", "--version", action="version", version=f"%(prog)s {acp.VERSION}")
     _add_run_args(parser, top_level=True)
     sub = parser.add_subparsers(dest="command")
+
+    acp_parser = sub.add_parser("acp", help="Serve the Agent Client Protocol on stdio.")
+    _add_model_args(acp_parser)
 
     config_parser = sub.add_parser("config", help="Manage OpenAI-compatible profiles.")
     config_parser.add_argument("--profile", default=None)
@@ -1613,6 +1621,8 @@ def _main(argv: list[str] | None) -> int:
             return _cmd_repl(args)
         print("steward: no prompt and no interactive terminal", file=sys.stderr)
         return 2
+    if args.command == "acp":
+        return _run_async(acp.run_acp_stdio(args))
     if args.command == "config":
         return _cmd_config(args)
     if args.command == "run":
@@ -1635,3 +1645,7 @@ def _main(argv: list[str] | None) -> int:
         return _cmd_stats(args)
     parser.error(f"unknown command: {args.command}")
     return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

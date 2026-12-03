@@ -1130,8 +1130,8 @@ class OpenAIStreamClient:
                 delta = chunk.get("delta")
                 if isinstance(delta, str) and delta:
                     content.append(delta)
-                    if idx in slots:
-                        slots[idx]["deltas"] = slots[idx].get("deltas", 0) + 1
+                    entry = slots.setdefault(idx, {"type": "message", "deltas": 0})
+                    entry["deltas"] = entry.get("deltas", 0) + 1
                     if on_delta is not None:
                         on_delta("text", delta)
                     activity = True
@@ -1139,8 +1139,8 @@ class OpenAIStreamClient:
                 delta = chunk.get("delta")
                 if isinstance(delta, str) and delta:
                     reasoning_parts.append(delta)
-                    if idx in slots:
-                        slots[idx]["deltas"] = slots[idx].get("deltas", 0) + 1
+                    entry = slots.setdefault(idx, {"type": "reasoning", "deltas": 0})
+                    entry["deltas"] = entry.get("deltas", 0) + 1
                     if on_delta is not None:
                         on_delta("reasoning", delta)
                     activity = True

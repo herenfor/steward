@@ -2998,7 +2998,7 @@ def test_grep_include_matches_slashless_literal_basename_and_subpath(tmp_path):
     (ws / "steward" / "loop.py").write_text("ALPHA_MARKER = 1\n", encoding="utf-8")
     (ws / "steward" / "other.py").write_text("ALPHA_MARKER = 2\n", encoding="utf-8")
     with Store(tmp_path / "s.db") as store:
-        tools = Tools(store.db, None, workspace=ws)
+        tools = Tools(db=store.db, workspace=ws)
         hit = _call(tools, "grep", {"path": "steward", "include": "loop.py", "pattern": "ALPHA_MARKER"})
         assert "steward/loop.py:1:" in hit
         assert "other.py" not in hit

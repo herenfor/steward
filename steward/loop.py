@@ -453,7 +453,9 @@ def _fold_receipt(store: Store, branch_id: str, tree_id: str | None,
 
 def _maybe_fold(store: Store, branch_id: str, head_id: str, tree_id: str | None,
                 default_system_prompt: str | None,
-                high_water_bytes: int = FOLD_HIGH_WATER_BYTES) -> bool:
+                high_water_bytes: int | None = None) -> bool:
+    if high_water_bytes is None:
+        high_water_bytes = FOLD_HIGH_WATER_BYTES
     projection = store.projection(branch_id, default_system_prompt=default_system_prompt)
     total_bytes = _serialized_bytes({"messages": projection})
     if total_bytes < high_water_bytes:
