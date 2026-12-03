@@ -19,6 +19,7 @@ import asyncio
 import contextvars
 import http.client
 import json
+import re
 import threading
 import time
 from dataclasses import dataclass, field
@@ -68,9 +69,38 @@ async def _to_daemon_thread(fn: Callable[..., Any], *args: Any) -> Any:
     return await fut
 
 
-VALID_REASONING_EFFORTS = frozenset({"minimal", "low", "medium", "high", "xhigh", "max"})
+VALID_REASONING_EFFORTS = frozenset({"minimal", "low", "medium", "high", "xhigh", "max", "ultra"})
 VALID_REASONING_MODES = frozenset({"active_turn", "none", "all"})
+API_ALIASES = {
+    "chat": "chat",
+    "chat-completions": "chat",
+    "openai-completions": "chat",
+    "responses": "responses",
+    "openai-responses": "responses",
+}
+_SERVICE_TIER_RE = re.compile(r"[a-z][a-z0-9_-]{0,31}")
+_ACTIVE_BRANCH: contextvars.ContextVar[str | None] = contextvars.ContextVar("_ACTIVE_BRANCH", default=None)
 _UNSET = object()
+
+
+def normalise_api(api: Any) -> str | None:
+    if api is None or api == "":
+        return None
+    if isinstance(api, str):
+        mapped = API_ALIASES.get(api.strip().lower())
+        if mapped is not None:
+            return mapped
+    raise ValueError(f"invalid api: {api!r} (expected 'chat' or 'responses')")
+
+
+def normalise_service_tier(tier: Any) -> str | None:
+    if tier is None or tier == "" or tier == "none":
+        return None
+    if isinstance(tier, str):
+        clean = tier.strip().lower()
+        if _SERVICE_TIER_RE.fullmatch(clean):
+            return clean
+    raise ValueError(f"invalid service_tier: {tier!r}")
 
 
 def _validate_effort(effort: str | None) -> str | None:
@@ -86,6 +116,10 @@ def _validate_reasoning_mode(mode: str) -> str:
 
 
 def _integer(value: Any) -> int:
+    return value if type(value) is int and value >= 0 else 0
+
+
+def _index(value: Any) -> int:
     return value if type(value) is int and value >= 0 else 0
 
 
@@ -155,17 +189,15 @@ class Usage:
     def from_payload(cls, payload: Any) -> "Usage":
         if not isinstance(payload, dict):
             return cls()
-        prompt = _integer(payload.get("prompt_tokens"))
-        completion = _integer(payload.get("completion_tokens"))
-        details = payload.get("prompt_tokens_details")
-        cached = 0
-        if isinstance(details, dict):
-            cached = _integer(details.get("cached_tokens"))
+        prompt = _integer(payload.get("prompt_tokens")) or _integer(payload.get("input_tokens"))
+        completion = _integer(payload.get("completion_tokens")) or _integer(payload.get("output_tokens"))
+        details = payload.get("prompt_tokens_details") or payload.get("input_tokens_details")
+        cached = _integer(details.get("cached_tokens")) if isinstance(details, dict) else 0
         if not cached:
             cached = _integer(payload.get("prompt_cache_hit_tokens"))
         cached = min(cached, prompt)
         total = _integer(payload.get("total_tokens")) or prompt + completion
-        comp_details = payload.get("completion_tokens_details")
+        comp_details = payload.get("completion_tokens_details") or payload.get("output_tokens_details")
         reasoning_tokens = (
             _integer(comp_details.get("reasoning_tokens"))
             if isinstance(comp_details, dict) else 0
@@ -188,6 +220,9 @@ class ModelReply:
     finish_reason: str | None = None
     reasoning: str = ""
     ttft_ms: float | None = None
+    service_tier: str | None = None
+    response_items: list[dict] = field(default_factory=list)
+    model: str = ""
 
 
 @dataclass
@@ -203,6 +238,8 @@ class AttemptRecord:
     error: str | None = None
     retryable: bool = False
     reasoning_effort: str | None = None
+    api: str = "chat"
+    service_tier: str | None = None
 
 
 @dataclass
@@ -222,6 +259,8 @@ class RequestRecord:
     reasoning_chars: int = 0
     reasoning_effort: str | None = None
     reasoning_tokens: int = 0
+    api: str = "chat"
+    service_tier: str | None = None
 
 
 class Telemetry:
@@ -289,6 +328,7 @@ class Telemetry:
             "tool_calls": sum(record.tool_calls for record in self.records),
             "reasoning_chars": sum(record.reasoning_chars for record in self.records),
             "reasoning_tokens": sum(record.reasoning_tokens for record in self.records),
+            "service_tier": next((r.service_tier for r in reversed(self.records) if r.service_tier), None),
         }
 
 
@@ -317,7 +357,8 @@ def _clean_messages(messages: list[dict], *,
     for index, message in enumerate(messages):
         if not isinstance(message, dict):
             raise ValueError("each message must be a JSON object")
-        item = {key: value for key, value in message.items() if key != "reasoning"}
+        item = {key: value for key, value in message.items()
+                if key not in {"reasoning", "response_items", "response_model"}}
         reasoning = message.get("reasoning_content")
         role = message.get("role")
         if reasoning_mode == "none":
@@ -360,10 +401,92 @@ def _clean_messages(messages: list[dict], *,
     return cleaned
 
 
+def _responses_input(messages: list[dict], model: str) -> list[dict]:
+    if not isinstance(messages, list):
+        raise ValueError("messages must be a list")
+    items: list[dict] = []
+    for message in messages:
+        if not isinstance(message, dict):
+            raise ValueError("each message must be a JSON object")
+        role = message.get("role")
+        if role == "system":
+            text = str(message.get("content") or "")
+            if text:
+                items.append({"role": "system", "content": text})
+        elif role == "user":
+            items.append({
+                "role": "user",
+                "content": [{"type": "input_text", "text": str(message.get("content") or "")}],
+            })
+        elif role == "assistant":
+            stored = message.get("response_items")
+            if message.get("response_model") == model and isinstance(stored, list) and stored:
+                items.extend(stored)
+                continue
+            text = message.get("content")
+            if isinstance(text, str) and text:
+                items.append({
+                    "type": "message",
+                    "role": "assistant",
+                    "status": "completed",
+                    "content": [{"type": "output_text", "text": text, "annotations": []}],
+                })
+            for call in message.get("tool_calls") or []:
+                if not isinstance(call, dict):
+                    continue
+                fn = call.get("function") or {}
+                args = fn.get("arguments")
+                if isinstance(args, dict):
+                    args = json.dumps(args, ensure_ascii=False)
+                items.append({
+                    "type": "function_call",
+                    "call_id": str(call.get("id") or "call_0"),
+                    "name": str(fn.get("name") or ""),
+                    "arguments": str(args or "{}"),
+                })
+        elif role == "tool":
+            items.append({
+                "type": "function_call_output",
+                "call_id": str(message.get("tool_call_id") or ""),
+                "output": str(message.get("content") or ""),
+            })
+    return items
+
+
+def _responses_tools(definitions: list[dict]) -> list[dict]:
+    return [{
+        "type": "function",
+        "name": (item.get("function") or {}).get("name", ""),
+        "description": (item.get("function") or {}).get("description", ""),
+        "parameters": (item.get("function") or {}).get("parameters", {"type": "object", "properties": {}}),
+    } for item in definitions]
+
+
+def _build_tool_calls(entries: list[tuple[str, str, str]], *,
+                      require_id: bool = False) -> list[ToolCall]:
+    calls: list[ToolCall] = []
+    for index, (raw_id, name, raw_arguments) in enumerate(entries):
+        call_id = raw_id or ("" if require_id else f"call_{index}")
+        if not call_id or not name:
+            raise ModelResponseError("invalid tool call" if require_id
+                                     else "streamed tool call is missing a function name")
+        try:
+            arguments = json.loads(raw_arguments or "{}", parse_constant=_reject_constant)
+        except ValueError as exc:
+            raise ModelResponseError(f"tool call arguments are not valid JSON: {exc}") from exc
+        if not isinstance(arguments, dict):
+            raise ModelResponseError("tool call arguments must be a JSON object")
+        calls.append(ToolCall(call_id, name, arguments))
+    if len({call.call_id for call in calls}) != len(calls):
+        raise ModelResponseError("duplicate tool call id")
+    return calls
+
+
 class OpenAIStreamClient:
-    """Minimal OpenAI-compatible streaming client built on the standard library."""
+    """Minimal OpenAI Chat Completions & Responses streaming client."""
 
     def __init__(self, base_url: str, model: str, *, api_key: str = "",
+                 api: str | None = None, service_tier: str | None = None,
                  timeout: float = 900.0, idle_timeout: float = 180.0,
                  max_retries: int = 2, max_tokens: int | None = None, telemetry: Telemetry | None = None,
                  user_agent: str = "steward-v2/1.0",
@@ -378,10 +501,20 @@ class OpenAIStreamClient:
             raise ValueError("timeout and idle_timeout must be positive")
         if type(max_retries) is not int or max_retries < 0:
             raise ValueError("max_retries must be a non-negative integer")
-        url = base_url.rstrip("/")
-        if not url.endswith("/chat/completions"):
-            url += "/chat/completions"
-        self.url = url
+        explicit_api = normalise_api(api)
+        raw_url = base_url.rstrip("/")
+        if raw_url.endswith("/responses"):
+            self.base_url = raw_url[:-len("/responses")].rstrip("/")
+            inferred_api, explicit_url = "responses", True
+        elif raw_url.endswith("/chat/completions"):
+            self.base_url = raw_url[:-len("/chat/completions")].rstrip("/")
+            inferred_api, explicit_url = "chat", True
+        else:
+            self.base_url = raw_url
+            inferred_api, explicit_url = "chat", False
+        self.api = explicit_api or inferred_api
+        self._api_locked = explicit_api is not None or explicit_url
+        self.service_tier = normalise_service_tier(service_tier)
         self.model = model
         self.api_key = api_key
         self.timeout = float(timeout)
@@ -397,9 +530,61 @@ class OpenAIStreamClient:
         self._reasoning_mode = _validate_reasoning_mode(reasoning_mode)
         self._fill_missing_reasoning = False
 
+    @property
+    def url(self) -> str:
+        suffix = "/responses" if self.api == "responses" else "/chat/completions"
+        return self.base_url + suffix
+
     def with_effort(self, reasoning_effort: str | None) -> "_EffortView":
         """Return a lightweight view sharing this client's telemetry ledger."""
         return _EffortView(self, reasoning_effort)
+
+    def _build_request(self, messages: list[dict], definitions: list[dict],
+                       effort: str | None, branch_id: str | None,
+                       sent_reasoning: tuple[str, bool]) -> tuple[dict[str, Any], list[dict]]:
+        if self.api == "responses":
+            outbound = _responses_input(messages, self.model)
+            payload: dict[str, Any] = {
+                "model": self.model,
+                "input": outbound,
+                "stream": True,
+                "store": False,
+            }
+            if branch_id:
+                payload["prompt_cache_key"] = branch_id[:64]
+            if self.max_tokens is not None:
+                payload["max_output_tokens"] = max(16, self.max_tokens)
+            if self.service_tier is not None:
+                payload["service_tier"] = self.service_tier
+            if effort is not None:
+                payload["reasoning"] = {"effort": effort, "summary": "auto"}
+                payload["include"] = ["reasoning.encrypted_content"]
+            if definitions:
+                payload["tools"] = _responses_tools(definitions)
+                payload["tool_choice"] = "auto"
+            return payload, outbound
+
+        outbound = _clean_messages(
+            messages,
+            reasoning_mode=sent_reasoning[0],
+            _fill_missing_reasoning=sent_reasoning[1],
+        )
+        payload = {
+            "model": self.model,
+            "messages": outbound,
+            "stream": True,
+            "stream_options": {"include_usage": True},
+        }
+        if self.max_tokens is not None:
+            payload["max_tokens"] = self.max_tokens
+        if self.service_tier is not None:
+            payload["service_tier"] = self.service_tier
+        if effort is not None:
+            payload["reasoning_effort"] = effort
+        if definitions:
+            payload["tools"] = definitions
+            payload["tool_choice"] = "auto"
+        return payload, outbound
 
     async def complete(self, messages: list[dict], tools: list[dict] | None = None, *,
                        branch_id: str | None = None,
@@ -408,25 +593,8 @@ class OpenAIStreamClient:
         effort = self.reasoning_effort if reasoning_effort is _UNSET else reasoning_effort
         effort = _validate_effort(effort)  # type: ignore[arg-type]
         sent_reasoning = (self._reasoning_mode, self._fill_missing_reasoning)
-        cleaned = _clean_messages(
-            messages,
-            reasoning_mode=sent_reasoning[0],
-            _fill_missing_reasoning=sent_reasoning[1],
-        )
         definitions = sorted(tools or [], key=lambda item: item.get("function", {}).get("name", ""))
-        payload: dict[str, Any] = {
-            "model": self.model,
-            "messages": cleaned,
-            "stream": True,
-            "stream_options": {"include_usage": True},
-        }
-        if self.max_tokens is not None:
-            payload["max_tokens"] = self.max_tokens
-        if effort is not None:
-            payload["reasoning_effort"] = effort
-        if definitions:
-            payload["tools"] = definitions
-            payload["tool_choice"] = "auto"
+        payload, outbound = self._build_request(messages, definitions, effort, branch_id, sent_reasoning)
 
         attempts = 0
         negotiated_reasoning = False
@@ -435,10 +603,14 @@ class OpenAIStreamClient:
             started = time.monotonic()
             try:
                 callback = self.on_delta if on_delta is None else on_delta
-                if callback is None:
-                    reply = await _to_daemon_thread(self._stream_once, payload)
-                else:
-                    reply = await _to_daemon_thread(self._stream_once, payload, callback)
+                token = _ACTIVE_BRANCH.set(branch_id)
+                try:
+                    if callback is None:
+                        reply = await _to_daemon_thread(self._stream_once, payload)
+                    else:
+                        reply = await _to_daemon_thread(self._stream_once, payload, callback)
+                finally:
+                    _ACTIVE_BRANCH.reset(token)
             except ModelTransportError as exc:
                 elapsed_ms = (time.monotonic() - started) * 1000.0
                 self.telemetry.observe_attempt(AttemptRecord(
@@ -452,19 +624,28 @@ class OpenAIStreamClient:
                     error=str(exc),
                     retryable=exc.retryable,
                     reasoning_effort=effort,
+                    api=self.api,
+                    service_tier=self.service_tier,
                 ))
-                if isinstance(exc, ModelHTTPError) and exc.status == 400 and not negotiated_reasoning:
+                if isinstance(exc, ModelHTTPError):
                     detail = str(exc).lower()
-                    if "reasoning_content" in detail:
+                    if (not self._api_locked and self.api == "chat"
+                            and exc.status in {400, 404}
+                            and ("/responses" in detail or "v1/responses" in detail)):
+                        self.api = "responses"
+                        self._api_locked = True
+                        payload, outbound = self._build_request(
+                            messages, definitions, effort, branch_id, sent_reasoning)
+                        attempts -= 1
+                        continue
+                    if self.api == "chat" and exc.status == 400 and not negotiated_reasoning and "reasoning_content" in detail:
                         requires_replay = ("missing" in detail or "must be passed back" in detail)
                         negotiated = ("all", True) if requires_replay else ("none", False)
                         if negotiated != sent_reasoning:
                             self._reasoning_mode, self._fill_missing_reasoning = negotiated
                             sent_reasoning = negotiated
-                            cleaned = _clean_messages(
-                                messages, reasoning_mode=negotiated[0],
-                                _fill_missing_reasoning=negotiated[1])
-                            payload = {**payload, "messages": cleaned}
+                            payload, outbound = self._build_request(
+                                messages, definitions, effort, branch_id, sent_reasoning)
                             negotiated_reasoning = True
                             attempts -= 1
                             continue
@@ -484,6 +665,8 @@ class OpenAIStreamClient:
                     error=str(exc),
                     retryable=retryable,
                     reasoning_effort=effort,
+                    api=self.api,
+                    service_tier=self.service_tier,
                 ))
                 # Providers occasionally end a stream with usage only.  An empty
                 # reply has no side effects, so retry it like a transport blip.
@@ -502,9 +685,12 @@ class OpenAIStreamClient:
                     error=str(exc),
                     retryable=False,
                     reasoning_effort=effort,
+                    api=self.api,
+                    service_tier=self.service_tier,
                 ))
                 raise
             elapsed_ms = (time.monotonic() - started) * 1000.0
+            observed_tier = reply.service_tier or self.service_tier
             self.telemetry.observe_attempt(AttemptRecord(
                 branch_id=branch_id,
                 attempt=attempts,
@@ -514,6 +700,8 @@ class OpenAIStreamClient:
                 finish_reason=reply.finish_reason,
                 http_status=200,
                 reasoning_effort=effort,
+                api=self.api,
+                service_tier=observed_tier,
             ))
             record = RequestRecord(
                 branch_id=branch_id,
@@ -529,8 +717,10 @@ class OpenAIStreamClient:
                 reasoning_chars=len(reply.reasoning),
                 reasoning_effort=effort,
                 reasoning_tokens=reply.usage.reasoning_tokens,
+                api=self.api,
+                service_tier=observed_tier,
             )
-            self.telemetry.observe(branch_id, cleaned, record)
+            self.telemetry.observe(branch_id, outbound, record)
             return reply
 
     # -- transport ---------------------------------------------------------
@@ -543,6 +733,9 @@ class OpenAIStreamClient:
         }
         if self.api_key:
             headers["Authorization"] = f"Bearer {self.api_key}"
+        branch = _ACTIVE_BRANCH.get()
+        if branch:
+            headers["session_id"] = branch[:64]
         return headers
 
     def _stream_once(self, payload: dict,
@@ -571,11 +764,43 @@ class OpenAIStreamClient:
         try:
             with response:
                 content_type = response.headers.get("Content-Type", "")
+                if self.api == "responses":
+                    if "text/event-stream" not in content_type.lower():
+                        return self._parse_responses_json(response.read(), on_delta)
+                    return self._parse_responses_sse(response, on_delta)
                 if "text/event-stream" not in content_type.lower():
                     return self._parse_nonstream(response.read(), on_delta)
                 return self._parse_sse(response, on_delta)
         except (http.client.HTTPException, OSError, TimeoutError) as exc:
             raise ModelTransportError(f"model stream broke: {exc}") from None
+
+    def _iter_sse(self, response, started: float,
+                  last_activity_fn: Callable[[], float],
+                  ttft_fn: Callable[[], float | None]):
+        event_name = ""
+        data_lines: list[str] = []
+        for raw_line in response:
+            now = time.monotonic()
+            if now - started > self.timeout:
+                raise ModelTransportError("model stream exceeded total timeout", ttft_ms=ttft_fn())
+            if now - last_activity_fn() > self.idle_timeout:
+                raise ModelTransportError("model stream stalled: no content activity", ttft_ms=ttft_fn())
+            line = raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
+            if not line:
+                if data_lines:
+                    yield event_name, "\n".join(data_lines)
+                    data_lines = []
+                event_name = ""
+                continue
+            if line.startswith(":"):
+                # Keepalive comment: deliberately does not count as activity.
+                continue
+            if line.startswith("event:"):
+                event_name = line[6:].strip()
+            elif line.startswith("data:"):
+                data_lines.append(line[5:].lstrip())
+        if data_lines:
+            yield event_name, "\n".join(data_lines)
 
     def _parse_sse(self, response,
                    on_delta: Callable[[str, str], None] | None = None) -> ModelReply:
@@ -584,22 +809,19 @@ class OpenAIStreamClient:
         tool_calls: dict[int, dict] = {}
         usage = Usage()
         finish_reason: str | None = None
-        data_lines: list[str] = []
+        service_tier: str | None = None
         started = time.monotonic()
         last_activity = started
         saw_done = False
         first_chunk_at: float | None = None
 
         def ttft_ms() -> float | None:
-            if first_chunk_at is None:
-                return None
-            return (first_chunk_at - started) * 1000.0
+            return None if first_chunk_at is None else (first_chunk_at - started) * 1000.0
 
-        def handle(data: str) -> bool:
-            nonlocal usage, finish_reason, last_activity, saw_done, first_chunk_at
+        for _event_name, data in self._iter_sse(response, started, lambda: last_activity, ttft_ms):
             if data.strip() == "[DONE]":
                 saw_done = True
-                return True
+                break
             try:
                 chunk = json.loads(data, parse_constant=_reject_constant)
             except ValueError as exc:
@@ -612,6 +834,8 @@ class OpenAIStreamClient:
                 raise ModelResponseError(f"provider error: {message}")
             if first_chunk_at is None:
                 first_chunk_at = time.monotonic()
+            if isinstance(chunk.get("service_tier"), str) and chunk["service_tier"]:
+                service_tier = chunk["service_tier"]
             activity = False
             if isinstance(chunk.get("usage"), dict):
                 usage = Usage.from_payload(chunk["usage"])
@@ -646,9 +870,7 @@ class OpenAIStreamClient:
                     for call in calls:
                         if not isinstance(call, dict):
                             continue
-                        index = call.get("index", 0)
-                        if type(index) is not int:
-                            index = 0
+                        index = _index(call.get("index", 0))
                         entry = tool_calls.setdefault(index, {"id": "", "name": "", "arguments": ""})
                         call_id = call.get("id")
                         if isinstance(call_id, str) and call_id and not entry["id"]:
@@ -667,31 +889,6 @@ class OpenAIStreamClient:
                     finish_reason = finish
             if activity:
                 last_activity = time.monotonic()
-            return False
-
-        for raw_line in response:
-            now = time.monotonic()
-            if now - started > self.timeout:
-                raise ModelTransportError("model stream exceeded total timeout",
-                                          ttft_ms=ttft_ms())
-            if now - last_activity > self.idle_timeout:
-                raise ModelTransportError("model stream stalled: no content activity",
-                                          ttft_ms=ttft_ms())
-            line = raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
-            if not line:
-                if data_lines:
-                    if handle("\n".join(data_lines)):
-                        data_lines = []
-                        break
-                    data_lines = []
-                continue
-            if line.startswith(":"):
-                # Keepalive comment: deliberately does not count as activity.
-                continue
-            if line.startswith("data:"):
-                data_lines.append(line[5:].lstrip())
-        if data_lines:
-            handle("\n".join(data_lines))
 
         if finish_reason == "length":
             if tool_calls:
@@ -702,28 +899,14 @@ class OpenAIStreamClient:
             raise ModelTransportError(
                 "SSE stream ended prematurely before [DONE] or finish_reason",
                 retryable=True, ttft_ms=ttft_ms())
-        calls: list[ToolCall] = []
-        for index in sorted(tool_calls):
-            entry = tool_calls[index]
-            call_id = entry["id"] or f"call_{index}"
-            name = entry["name"]
-            if not name:
-                raise ModelResponseError("streamed tool call is missing a function name")
-            raw_arguments = entry["arguments"] or "{}"
-            try:
-                arguments = json.loads(raw_arguments, parse_constant=_reject_constant)
-            except ValueError as exc:
-                raise ModelResponseError(f"tool call arguments are not valid JSON: {exc}") from exc
-            if not isinstance(arguments, dict):
-                raise ModelResponseError("tool call arguments must be a JSON object")
-            calls.append(ToolCall(call_id, name, arguments))
-        if len({call.call_id for call in calls}) != len(calls):
-            raise ModelResponseError("duplicate tool call id")
+        calls = _build_tool_calls(
+            [(tool_calls[i]["id"], tool_calls[i]["name"], tool_calls[i]["arguments"])
+             for i in sorted(tool_calls)])
         text = "".join(content)
         if not text and not calls:
             raise ModelResponseError("empty streamed reply")
         return ModelReply(text, calls, usage, finish_reason, "".join(reasoning_parts),
-                          ttft_ms=ttft_ms())
+                          ttft_ms=ttft_ms(), service_tier=service_tier, model=self.model)
 
     def _parse_nonstream(self, raw: bytes,
                          on_delta: Callable[[str, str], None] | None = None) -> ModelReply:
@@ -755,23 +938,20 @@ class OpenAIStreamClient:
             text = ""
         if not isinstance(text, str):
             raise ModelResponseError("message content must be a string")
-        calls: list[ToolCall] = []
+        entries: list[tuple[str, str, str]] = []
         for call in message.get("tool_calls") or []:
             if not isinstance(call, dict):
                 continue
             function = call.get("function") or {}
-            raw_arguments = function.get("arguments") or "{}"
-            try:
-                arguments = json.loads(raw_arguments, parse_constant=_reject_constant)
-            except ValueError as exc:
-                raise ModelResponseError(f"tool call arguments are not valid JSON: {exc}") from exc
-            if not isinstance(arguments, dict):
-                raise ModelResponseError("tool call arguments must be a JSON object")
             call_id = call.get("id")
             name = function.get("name")
-            if not isinstance(call_id, str) or not call_id or not isinstance(name, str) or not name:
-                raise ModelResponseError("invalid tool call")
-            calls.append(ToolCall(call_id, name, arguments))
+            raw_args = function.get("arguments") or "{}"
+            entries.append((
+                call_id if isinstance(call_id, str) else "",
+                name if isinstance(name, str) else "",
+                raw_args if isinstance(raw_args, str) else "{}",
+            ))
+        calls = _build_tool_calls(entries, require_id=True)
         if not text and not calls:
             raise ModelResponseError("empty model reply")
         reasoning = message.get("reasoning_content")
@@ -784,7 +964,293 @@ class OpenAIStreamClient:
                 on_delta("reasoning", reasoning)
             if text:
                 on_delta("text", text)
-        return ModelReply(text, calls, Usage.from_payload(payload.get("usage")), finish, reasoning)
+        tier = payload.get("service_tier") if isinstance(payload.get("service_tier"), str) else None
+        return ModelReply(text, calls, Usage.from_payload(payload.get("usage")), finish, reasoning,
+                          service_tier=tier, model=self.model)
+
+    def _parse_responses_sse(self, response,
+                             on_delta: Callable[[str, str], None] | None = None) -> ModelReply:
+        content: list[str] = []
+        reasoning_parts: list[str] = []
+        slots: dict[int, dict] = {}
+        done_items: dict[int, dict] = {}
+        usage = Usage()
+        service_tier: str | None = None
+        status: str | None = None
+        incomplete_reason: str | None = None
+        saw_terminal = False
+        started = time.monotonic()
+        last_activity = started
+        first_chunk_at: float | None = None
+
+        def ttft_ms() -> float | None:
+            return None if first_chunk_at is None else (first_chunk_at - started) * 1000.0
+
+        def finalize_item(idx: int, item: dict) -> None:
+            itype = item.get("type")
+            if itype == "reasoning":
+                summary = [s for s in (item.get("summary") or []) if isinstance(s, dict)]
+                s_text = "\n\n".join(s["text"] for s in summary if isinstance(s.get("text"), str))
+                c_text = "\n\n".join(
+                    c["text"] for c in (item.get("content") or [])
+                    if isinstance(c, dict) and isinstance(c.get("text"), str)
+                )
+                fallback = s_text or c_text
+                if slots.get(idx, {}).get("deltas", 0) == 0 and fallback:
+                    reasoning_parts.append(fallback)
+                    if on_delta is not None:
+                        on_delta("reasoning", fallback)
+                stored: dict[str, Any] = {"type": "reasoning", "summary": summary}
+                if isinstance(item.get("id"), str) and item["id"]:
+                    stored["id"] = item["id"]
+                if isinstance(item.get("encrypted_content"), str) and item["encrypted_content"]:
+                    stored["encrypted_content"] = item["encrypted_content"]
+                done_items[idx] = stored
+            elif itype == "message":
+                blocks = [
+                    c.get("text") or c.get("refusal") or ""
+                    for c in (item.get("content") or [])
+                    if isinstance(c, dict) and c.get("type") in {"output_text", "refusal"}
+                ]
+                msg_text = "".join(t for t in blocks if isinstance(t, str))
+                if slots.get(idx, {}).get("deltas", 0) == 0 and msg_text:
+                    content.append(msg_text)
+                    if on_delta is not None:
+                        on_delta("text", msg_text)
+                stored_msg: dict[str, Any] = {
+                    "type": "message",
+                    "role": "assistant",
+                    "status": "completed",
+                    "content": [{"type": "output_text", "text": msg_text, "annotations": []}],
+                }
+                item_id = item.get("id")
+                if isinstance(item_id, str) and 0 < len(item_id) <= 64:
+                    stored_msg["id"] = item_id
+                if item.get("phase") in {"commentary", "final_answer"}:
+                    stored_msg["phase"] = item["phase"]
+                done_items[idx] = stored_msg
+            elif itype == "function_call":
+                slot = slots.setdefault(
+                    idx, {"type": "function_call", "id": "", "call_id": "", "name": "", "arguments": "", "done": False})
+                item_id = item.get("id") if isinstance(item.get("id"), str) else slot["id"]
+                call_id = (item.get("call_id") if isinstance(item.get("call_id"), str) and item.get("call_id")
+                           else (slot["call_id"] or item_id))
+                name = item.get("name") if isinstance(item.get("name"), str) and item.get("name") else slot["name"]
+                raw_args = (item.get("arguments") if isinstance(item.get("arguments"), str) and item.get("arguments")
+                            else slot["arguments"])
+                slot.update({"id": item_id, "call_id": call_id, "name": name, "arguments": raw_args, "done": True})
+                stored_fc: dict[str, Any] = {
+                    "type": "function_call",
+                    "call_id": call_id or f"call_{idx}",
+                    "name": name,
+                    "arguments": raw_args or "{}",
+                }
+                if isinstance(item_id, str) and item_id.startswith("fc_") and len(item_id) <= 64:
+                    stored_fc["id"] = item_id
+                done_items[idx] = stored_fc
+
+        for event_name, data in self._iter_sse(response, started, lambda: last_activity, ttft_ms):
+            if data.strip() == "[DONE]":
+                break
+            try:
+                chunk = json.loads(data, parse_constant=_reject_constant)
+            except ValueError as exc:
+                raise ModelResponseError(f"invalid SSE JSON: {exc}") from exc
+            if not isinstance(chunk, dict):
+                raise ModelResponseError("SSE payload must be a JSON object")
+            kind = chunk.get("type") if isinstance(chunk.get("type"), str) else event_name
+            if kind in {"error", "response.failed"}:
+                err = chunk.get("error") or (chunk.get("response") or {}).get("error")
+                msg = err.get("message") if isinstance(err, dict) else str(err or chunk.get("message") or "request failed")
+                raise ModelResponseError(f"provider error: {msg}")
+            if first_chunk_at is None:
+                first_chunk_at = time.monotonic()
+            activity = False
+            idx = _index(chunk.get("output_index", 0))
+            if kind == "response.output_item.added":
+                item = chunk.get("item") if isinstance(chunk.get("item"), dict) else {}
+                itype = item.get("type")
+                if itype == "function_call":
+                    slots[idx] = {
+                        "type": "function_call",
+                        "id": str(item.get("id") or ""),
+                        "call_id": str(item.get("call_id") or item.get("id") or ""),
+                        "name": str(item.get("name") or ""),
+                        "arguments": str(item.get("arguments") or ""),
+                        "done": False,
+                    }
+                elif itype in {"message", "reasoning"}:
+                    slots[idx] = {"type": itype, "deltas": 0}
+                activity = True
+            elif kind in {"response.output_text.delta", "response.refusal.delta"}:
+                delta = chunk.get("delta")
+                if isinstance(delta, str) and delta:
+                    content.append(delta)
+                    if idx in slots:
+                        slots[idx]["deltas"] = slots[idx].get("deltas", 0) + 1
+                    if on_delta is not None:
+                        on_delta("text", delta)
+                    activity = True
+            elif kind in {"response.reasoning_summary_text.delta", "response.reasoning_text.delta"}:
+                delta = chunk.get("delta")
+                if isinstance(delta, str) and delta:
+                    reasoning_parts.append(delta)
+                    if idx in slots:
+                        slots[idx]["deltas"] = slots[idx].get("deltas", 0) + 1
+                    if on_delta is not None:
+                        on_delta("reasoning", delta)
+                    activity = True
+            elif kind == "response.reasoning_summary_part.done":
+                if reasoning_parts and not "".join(reasoning_parts).endswith("\n\n"):
+                    reasoning_parts.append("\n\n")
+                    if on_delta is not None:
+                        on_delta("reasoning", "\n\n")
+            elif kind == "response.function_call_arguments.delta":
+                delta = chunk.get("delta")
+                if isinstance(delta, str):
+                    entry = slots.setdefault(
+                        idx, {"type": "function_call", "id": "", "call_id": "", "name": "", "arguments": "", "done": False})
+                    entry["arguments"] += delta
+                    activity = True
+            elif kind == "response.function_call_arguments.done":
+                args = chunk.get("arguments")
+                if idx in slots and isinstance(args, str):
+                    slots[idx]["arguments"] = args
+                    activity = True
+            elif kind == "response.output_item.done":
+                item = chunk.get("item")
+                if isinstance(item, dict):
+                    finalize_item(idx, item)
+                activity = True
+            elif kind in {"response.completed", "response.incomplete"}:
+                saw_terminal = True
+                resp = chunk.get("response") if isinstance(chunk.get("response"), dict) else {}
+                if isinstance(resp.get("usage"), dict):
+                    usage = Usage.from_payload(resp["usage"])
+                if isinstance(resp.get("service_tier"), str) and resp["service_tier"]:
+                    service_tier = resp["service_tier"]
+                status = resp.get("status") if isinstance(resp.get("status"), str) else (
+                    "incomplete" if kind == "response.incomplete" else "completed")
+                details = resp.get("incomplete_details")
+                if isinstance(details, dict) and isinstance(details.get("reason"), str):
+                    incomplete_reason = details["reason"]
+                for out_idx, out_item in enumerate(resp.get("output") or []):
+                    if not isinstance(out_item, dict):
+                        continue
+                    if out_idx not in done_items:
+                        finalize_item(out_idx, out_item)
+                    elif (out_item.get("type") == "reasoning"
+                          and isinstance(out_item.get("encrypted_content"), str)
+                          and out_item["encrypted_content"]
+                          and not done_items[out_idx].get("encrypted_content")):
+                        done_items[out_idx]["encrypted_content"] = out_item["encrypted_content"]
+                last_activity = time.monotonic()
+                break
+            if activity:
+                last_activity = time.monotonic()
+
+        return self._finish_responses(
+            content, reasoning_parts, slots, done_items, usage, service_tier,
+            status, incomplete_reason, saw_terminal, ttft_ms())
+
+    def _parse_responses_json(self, raw: bytes,
+                              on_delta: Callable[[str, str], None] | None = None) -> ModelReply:
+        try:
+            resp = json.loads(raw.decode("utf-8"), parse_constant=_reject_constant)
+        except (ValueError, UnicodeDecodeError) as exc:
+            raise ModelResponseError(f"model response is not valid JSON: {exc}") from exc
+        if not isinstance(resp, dict):
+            raise ModelResponseError("model response must be a JSON object")
+        if resp.get("error"):
+            err = resp["error"]
+            msg = err.get("message") if isinstance(err, dict) else str(err)
+            raise ModelResponseError(f"provider error: {msg}")
+        content: list[str] = []
+        reasoning_parts: list[str] = []
+        slots: dict[int, dict] = {}
+        done_items: dict[int, dict] = {}
+        for idx, item in enumerate(resp.get("output") or []):
+            if not isinstance(item, dict):
+                continue
+            itype = item.get("type")
+            if itype == "reasoning":
+                summary = [s for s in (item.get("summary") or []) if isinstance(s, dict)]
+                text = "\n\n".join(s["text"] for s in summary if isinstance(s.get("text"), str))
+                if text:
+                    reasoning_parts.append(text)
+                    if on_delta is not None:
+                        on_delta("reasoning", text)
+                stored: dict[str, Any] = {"type": "reasoning", "summary": summary}
+                if isinstance(item.get("id"), str) and item["id"]:
+                    stored["id"] = item["id"]
+                if isinstance(item.get("encrypted_content"), str) and item["encrypted_content"]:
+                    stored["encrypted_content"] = item["encrypted_content"]
+                done_items[idx] = stored
+            elif itype == "message":
+                blocks = [
+                    c.get("text") or c.get("refusal") or ""
+                    for c in (item.get("content") or [])
+                    if isinstance(c, dict) and c.get("type") in {"output_text", "refusal"}
+                ]
+                msg_text = "".join(t for t in blocks if isinstance(t, str))
+                if msg_text:
+                    content.append(msg_text)
+                    if on_delta is not None:
+                        on_delta("text", msg_text)
+                done_items[idx] = {
+                    "type": "message", "role": "assistant", "status": "completed",
+                    "content": [{"type": "output_text", "text": msg_text, "annotations": []}],
+                }
+            elif itype == "function_call":
+                item_id = str(item.get("id") or "")
+                call_id = str(item.get("call_id") or item_id)
+                name = str(item.get("name") or "")
+                raw_args = str(item.get("arguments") or "{}")
+                slots[idx] = {"type": "function_call", "id": item_id, "call_id": call_id,
+                              "name": name, "arguments": raw_args, "done": True}
+                stored_fc: dict[str, Any] = {
+                    "type": "function_call", "call_id": call_id or f"call_{idx}",
+                    "name": name, "arguments": raw_args,
+                }
+                if item_id.startswith("fc_") and len(item_id) <= 64:
+                    stored_fc["id"] = item_id
+                done_items[idx] = stored_fc
+        status = resp.get("status") if isinstance(resp.get("status"), str) else "completed"
+        details = resp.get("incomplete_details")
+        reason = details.get("reason") if isinstance(details, dict) and isinstance(details.get("reason"), str) else None
+        tier = resp.get("service_tier") if isinstance(resp.get("service_tier"), str) else None
+        return self._finish_responses(
+            content, reasoning_parts, slots, done_items, Usage.from_payload(resp.get("usage")),
+            tier, status, reason, True, None)
+
+    def _finish_responses(self, content: list[str], reasoning_parts: list[str],
+                          slots: dict[int, dict], done_items: dict[int, dict],
+                          usage: Usage, service_tier: str | None,
+                          status: str | None, incomplete_reason: str | None,
+                          saw_terminal: bool, ttft: float | None) -> ModelReply:
+        fc_slots = [slots[i] for i in sorted(slots) if slots[i].get("type") == "function_call"]
+        if status == "incomplete":
+            if incomplete_reason == "max_output_tokens":
+                if fc_slots:
+                    raise ModelResponseError.output_limit("tool arguments", fc_slots[-1]["name"] or "tool")
+                raise ModelResponseError.output_limit("reply" if content else "reasoning")
+            raise ModelResponseError(f"response incomplete: {incomplete_reason or 'unknown'}")
+        if not saw_terminal:
+            raise ModelTransportError(
+                "Responses SSE stream ended before response.completed",
+                retryable=True, ttft_ms=ttft)
+        if any(not entry.get("done") for entry in fc_slots):
+            raise ModelResponseError("Responses stream completed with an unfinished tool call")
+        calls = _build_tool_calls(
+            [(entry["call_id"], entry["name"], entry["arguments"]) for entry in fc_slots])
+        text = "".join(content)
+        if not text and not calls:
+            raise ModelResponseError("empty streamed reply")
+        finish = "tool_calls" if calls else "stop"
+        items = [done_items[i] for i in sorted(done_items)]
+        return ModelReply(text, calls, usage, finish, "".join(reasoning_parts).strip(),
+                          ttft_ms=ttft, service_tier=service_tier,
+                          response_items=items, model=self.model)
 
 
 class _EffortView:

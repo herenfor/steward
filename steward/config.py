@@ -15,7 +15,8 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlparse
 from urllib.request import ProxyHandler, Request, build_opener, urlopen
 
-VALID_EFFORTS = frozenset({"minimal", "low", "medium", "high", "xhigh", "max"})
+from .llm import VALID_REASONING_EFFORTS as VALID_EFFORTS, normalise_api, normalise_service_tier
+
 _CONFIG_NAME = "config.json"
 _SESSION_ID = re.compile(r"[A-Za-z0-9_.-]{1,120}")
 _SECRET_KEYS = frozenset({
@@ -152,9 +153,10 @@ def normalise_base_url(base_url: str) -> str:
     if not isinstance(base_url, str) or not base_url.strip():
         raise ValueError("base_url must be non-empty text")
     text = base_url.strip().rstrip("/")
-    suffix = "/chat/completions"
-    if text.endswith(suffix):
-        text = text[:-len(suffix)].rstrip("/")
+    for suffix in ("/chat/completions", "/responses"):
+        if text.endswith(suffix):
+            text = text[:-len(suffix)].rstrip("/")
+            break
     text = re.sub(r"(?:/v1)+$", "/v1", text)
     if not text.startswith(("http://", "https://")):
         raise ValueError("base_url must start with http:// or https://")
@@ -241,6 +243,14 @@ def resolve_profile(config: dict | None = None, profile: str | None = None,
         return value
 
     base_url = pick("base_url", ("STEWARD_BASE_URL", "OPENAI_BASE_URL"), "base_url", "")
+    url_api = (
+        "responses"
+        if isinstance(base_url, str) and base_url.strip().rstrip("/").endswith("/responses")
+        else None
+    )
+    api = normalise_api(pick("api", ("STEWARD_API",), "api", url_api))
+    service_tier = normalise_service_tier(
+        pick("service_tier", ("STEWARD_SERVICE_TIER",), "service_tier", None))
     api_key = pick("api_key", ("STEWARD_API_KEY", "OPENAI_API_KEY", "NEARTOKEN_API_KEY"),
                    "api_key", "")
     model = pick("model", ("STEWARD_MODEL", "OPENAI_MODEL"), "model", "")
@@ -260,6 +270,8 @@ def resolve_profile(config: dict | None = None, profile: str | None = None,
     resolved = {
         "profile": name,
         "base_url": normalise_base_url(base_url) if base_url else "",
+        "api": api,
+        "service_tier": service_tier,
         "api_key": str(api_key or ""),
         "model": str(model or ""),
         "max_tokens": max_tokens,

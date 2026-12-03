@@ -284,6 +284,9 @@ def _assistant_message(reply, content: str | None = None) -> dict:
             "function": {"name": call.name,
                          "arguments": json.dumps(call.arguments, ensure_ascii=False)},
         } for call in reply.tool_calls]
+    if content is None and reply.response_items:
+        message["response_items"] = reply.response_items
+        message["response_model"] = reply.model
     return message
 
 

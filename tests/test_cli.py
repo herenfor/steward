@@ -1314,3 +1314,45 @@ def test_check_survives_interrupt_before_first_warning(tmp_path, monkeypatch, ca
     result = json.loads(capsys.readouterr().out)
     assert result["state"] == "INCOMPLETE" and result["text"] == "checks still pending"
     assert check in model.calls[1][-1]["content"]
+
+
+def test_config_api_responses_and_service_tier_fast(isolated_home, monkeypatch, capsys):
+    from steward import config
+    from steward.llm import OpenAIStreamClient, Telemetry
+
+    assert cli.main([
+        "config", "--profile", "sol",
+        "--base-url", "https://example.com/v1/responses",
+        "--api-key", "sk-solkey9999",
+        "--model", "gpt-6.2-sol",
+        "--effort", "ultra",
+        "--service-tier", "fast",
+        "--set-default",
+    ]) == 0
+    capsys.readouterr()
+
+    assert cli.main(["config", "--show"]) == 0
+    shown = capsys.readouterr().out
+    assert "api: responses" in shown
+    assert "service_tier: fast" in shown
+    assert "reasoning_effort: ultra" in shown
+    assert "sk-solkey9999" not in shown
+
+    resolved = config.resolve_profile()
+    assert resolved["base_url"] == "https://example.com/v1"
+    assert resolved["api"] == "responses"
+    assert resolved["service_tier"] == "fast"
+    assert resolved["reasoning_effort"] == "ultra"
+
+    client = cli._make_model(resolved, Telemetry())
+    assert isinstance(client, OpenAIStreamClient)
+    assert client.api == "responses"
+    assert client.url == "https://example.com/v1/responses"
+    assert client.service_tier == "fast"
+
+    # Clearing service_tier with "none" and switching api alias
+    assert cli.main(["config", "--profile", "sol", "--api", "openai-completions", "--service-tier", "none"]) == 0
+    capsys.readouterr()
+    resolved2 = config.resolve_profile()
+    assert resolved2["api"] == "chat"
+    assert resolved2["service_tier"] is None

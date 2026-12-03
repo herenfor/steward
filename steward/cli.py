@@ -96,6 +96,8 @@ def _make_model(resolved: dict, telemetry: Telemetry):
     return OpenAIStreamClient(
         resolved["base_url"], resolved["model"],
         api_key=resolved.get("api_key", ""),
+        api=resolved.get("api"),
+        service_tier=resolved.get("service_tier"),
         telemetry=telemetry,
         max_tokens=resolved.get("max_tokens"),
         reasoning_effort=resolved.get("reasoning_effort"),
@@ -109,6 +111,8 @@ def _resolved_for_run(args) -> dict:
         getattr(args, "profile", None),
         {
             "base_url": getattr(args, "base_url", None),
+            "api": getattr(args, "api", None),
+            "service_tier": getattr(args, "service_tier", None),
             "api_key": getattr(args, "api_key", None),
             "model": getattr(args, "model", None),
             "effort": getattr(args, "effort", None),
@@ -434,7 +438,7 @@ def _telemetry_payload(telemetry: Telemetry) -> dict:
 _RUN_TELEMETRY_KEYS = (
     "calls", "attempts", "failed_attempts", "retries", "last_error",
     "prompt_tokens", "cached_tokens", "uncached_tokens", "cache_hit_rate",
-    "append_only_rate", "completion_tokens", "reasoning_tokens",
+    "append_only_rate", "completion_tokens", "reasoning_tokens", "service_tier",
 )
 
 
@@ -909,7 +913,11 @@ def _print_config(cfg: dict) -> None:
             continue
         print(f"[{name}]")
         print(f"  base_url: {profile.get('base_url', '')}")
+        if profile.get("api"):
+            print(f"  api: {profile['api']}")
         print(f"  model: {profile.get('model', '')}")
+        if profile.get("service_tier"):
+            print(f"  service_tier: {profile['service_tier']}")
         if profile.get("max_tokens") is not None:
             print(f"  max_tokens: {profile['max_tokens']}")
         print(f"  reasoning_effort: {profile.get('reasoning_effort')}")
@@ -974,8 +982,11 @@ def _cmd_config(args) -> int:
             return 1
         print("\n".join(models) if models else "(no models returned)")
         return 0
-    updates = any(value is not None for value in
-                  (args.base_url, args.api_key, args.model, args.effort, args.max_tokens))
+    updates = any(
+        value is not None
+        for value in (args.base_url, args.api, args.service_tier, args.api_key,
+                      args.model, args.effort, args.max_tokens)
+    )
     if not updates and not args.set_default:
         if sys.stdin.isatty() and sys.stdout.isatty():
             return _interactive_config(cfg, profile)
@@ -984,7 +995,21 @@ def _cmd_config(args) -> int:
         return 2
     profile_cfg = cfg.setdefault("profiles", {}).setdefault(profile, {})
     if args.base_url:
+        if args.base_url.strip().rstrip("/").endswith("/responses") and args.api is None:
+            profile_cfg["api"] = "responses"
         profile_cfg["base_url"] = config.normalise_base_url(args.base_url)
+    if args.api is not None:
+        api = config.normalise_api(args.api)
+        if api is None:
+            profile_cfg.pop("api", None)
+        else:
+            profile_cfg["api"] = api
+    if args.service_tier is not None:
+        tier = config.normalise_service_tier(args.service_tier)
+        if tier is None:
+            profile_cfg.pop("service_tier", None)
+        else:
+            profile_cfg["service_tier"] = tier
     if args.api_key:
         profile_cfg["api_key"] = args.api_key
     if args.model:
@@ -1465,11 +1490,13 @@ def _add_run_args(parser: argparse.ArgumentParser, *, top_level: bool,
     parser.add_argument("--check", action="append", dest="verification_commands",
                         help="Exact shell command required for verification. Repeat for multiple checks.")
     parser.add_argument("--base-url", default=None, help="Override OpenAI-compatible base URL.")
+    parser.add_argument("--api", default=None, help="Wire API protocol (chat or responses).")
+    parser.add_argument("--service-tier", default=None, help="Request service_tier (e.g. fast, priority, flex, none).")
     parser.add_argument("--api-key", default=None, help="Override API key.")
     parser.add_argument("--model", default=None, help="Override model id.")
     parser.add_argument("--profile", default=None, help="Config profile name.")
     parser.add_argument("--effort", default=None,
-                        help="Reasoning effort (none/minimal/low/medium/high/xhigh/max).")
+                        help="Reasoning effort (none/minimal/low/medium/high/xhigh/max/ultra).")
     parser.add_argument("--max-tokens", type=_positive_tokens, help="Maximum model output tokens.")
     parser.add_argument("--max-steps", type=int, default=120, dest="max_steps")
     parser.add_argument("--no-guide", action="store_true", dest="no_guide")
@@ -1484,6 +1511,8 @@ def _parser() -> argparse.ArgumentParser:
     config_parser = sub.add_parser("config", help="Manage OpenAI-compatible profiles.")
     config_parser.add_argument("--profile", default=None)
     config_parser.add_argument("--base-url", default=None)
+    config_parser.add_argument("--api", default=None)
+    config_parser.add_argument("--service-tier", default=None)
     config_parser.add_argument("--api-key", default=None)
     config_parser.add_argument("--model", default=None)
     config_parser.add_argument("--effort", default=None)

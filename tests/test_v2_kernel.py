@@ -1409,7 +1409,7 @@ def test_reasoning_effort_payload_view_and_telemetry():
             return ModelReply(text="ok", reasoning="think")
 
     assert VALID_REASONING_EFFORTS == frozenset(
-        {"minimal", "low", "medium", "high", "xhigh", "max"})
+        {"minimal", "low", "medium", "high", "xhigh", "max", "ultra"})
     telemetry = Telemetry()
     client = Capturing(telemetry=telemetry, reasoning_effort="high")
     _run(client.complete([{"role": "user", "content": "hi"}]))
@@ -2772,3 +2772,203 @@ def test_bash_isolates_stdin_with_devnull(tmp_path):
         os.close(saved_stdin)
         os.close(r_fd)
         os.close(w_fd)
+
+
+def test_openai_responses_sse_encrypted_replay_service_tier_and_upgrade(tmp_path):
+    from steward.llm import _responses_input
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "hello.txt").write_text("world\n")
+    requests: list[tuple[str, dict]] = []
+
+    def sse_event(name: str, payload: dict) -> bytes:
+        return f"event: {name}\ndata: {json.dumps(payload)}\n\n".encode("utf-8")
+
+    class ResponsesHandler(BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            pass
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            requests.append((self.path, body))
+
+            if self.path.endswith("/chat/completions"):
+                err = json.dumps({"error": {"message": "This model is only supported in v1/responses"}}).encode()
+                self.send_response(404)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(err)))
+                self.end_headers()
+                self.wfile.write(err)
+                return
+
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            step = sum(1 for p, _ in requests if p.endswith("/responses"))
+            if step == 1:
+                chunks = [
+                    sse_event("response.output_item.added", {
+                        "type": "response.output_item.added", "output_index": 0,
+                        "item": {"type": "reasoning", "id": "rs_1", "summary": []},
+                    }),
+                    sse_event("response.reasoning_summary_text.delta", {
+                        "type": "response.reasoning_summary_text.delta", "output_index": 0,
+                        "delta": "plan read",
+                    }),
+                    sse_event("response.output_item.done", {
+                        "type": "response.output_item.done", "output_index": 0,
+                        "item": {"type": "reasoning", "id": "rs_1",
+                                 "summary": [{"type": "summary_text", "text": "plan read"}]},
+                    }),
+                    sse_event("response.output_item.added", {
+                        "type": "response.output_item.added", "output_index": 1,
+                        "item": {"type": "function_call", "id": "fc_1", "call_id": "call_r1", "name": "read"},
+                    }),
+                    sse_event("response.function_call_arguments.delta", {
+                        "type": "response.function_call_arguments.delta", "output_index": 1,
+                        "delta": '{"file_path":',
+                    }),
+                    sse_event("response.function_call_arguments.delta", {
+                        "type": "response.function_call_arguments.delta", "output_index": 1,
+                        "delta": '"hello.txt"}',
+                    }),
+                    sse_event("response.output_item.done", {
+                        "type": "response.output_item.done", "output_index": 1,
+                        "item": {"type": "function_call", "id": "fc_1", "call_id": "call_r1",
+                                 "name": "read", "arguments": '{"file_path":"hello.txt"}'},
+                    }),
+                    sse_event("response.completed", {
+                        "type": "response.completed",
+                        "response": {
+                            "id": "resp_1",
+                            "status": "completed",
+                            "service_tier": "fast",
+                            "output": [
+                                {"type": "reasoning", "id": "rs_1",
+                                 "summary": [{"type": "summary_text", "text": "plan read"}],
+                                 "encrypted_content": "enc_secret_blob"},
+                                {"type": "function_call", "id": "fc_1", "call_id": "call_r1",
+                                 "name": "read", "arguments": '{"file_path":"hello.txt"}'},
+                            ],
+                            "usage": {
+                                "input_tokens": 1000,
+                                "input_tokens_details": {"cached_tokens": 800},
+                                "output_tokens": 60,
+                                "output_tokens_details": {"reasoning_tokens": 40},
+                                "total_tokens": 1060,
+                            },
+                        },
+                    }),
+                ]
+            elif step == 2:
+                # Simulate max_output_tokens incomplete -> triggers complete_with_recovery
+                chunks = [
+                    sse_event("response.output_item.added", {
+                        "type": "response.output_item.added", "output_index": 0,
+                        "item": {"type": "message", "id": "msg_trunc"},
+                    }),
+                    sse_event("response.output_text.delta", {
+                        "type": "response.output_text.delta", "output_index": 0,
+                        "delta": "too long",
+                    }),
+                    sse_event("response.incomplete", {
+                        "type": "response.incomplete",
+                        "response": {
+                            "id": "resp_2",
+                            "status": "incomplete",
+                            "incomplete_details": {"reason": "max_output_tokens"},
+                            "usage": {"input_tokens": 1100, "output_tokens": 50},
+                        },
+                    }),
+                ]
+            else:
+                chunks = [
+                    sse_event("response.output_item.added", {
+                        "type": "response.output_item.added", "output_index": 0,
+                        "item": {"type": "message", "id": "msg_ok"},
+                    }),
+                    sse_event("response.output_text.delta", {
+                        "type": "response.output_text.delta", "output_index": 0,
+                        "delta": "read world",
+                    }),
+                    sse_event("response.output_item.done", {
+                        "type": "response.output_item.done", "output_index": 0,
+                        "item": {"type": "message", "id": "msg_ok", "phase": "final_answer",
+                                 "content": [{"type": "output_text", "text": "read world"}]},
+                    }),
+                    sse_event("response.completed", {
+                        "type": "response.completed",
+                        "response": {
+                            "id": "resp_3",
+                            "status": "completed",
+                            "service_tier": "fast",
+                            "usage": {
+                                "input_tokens": 1200,
+                                "input_tokens_details": {"cached_tokens": 1000},
+                                "output_tokens": 20,
+                                "output_tokens_details": {"reasoning_tokens": 5},
+                            },
+                        },
+                    }),
+                ]
+            for raw in chunks:
+                self.wfile.write(raw)
+                self.wfile.flush()
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), ResponsesHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base = f"http://127.0.0.1:{server.server_port}/v1"
+        telemetry = Telemetry()
+        # Omit api=... to also test automatic 404 -> /v1/responses upgrade + service_tier="fast" + effort="ultra"
+        deltas: list[tuple[str, str]] = []
+        client = OpenAIStreamClient(
+            base, "gpt-6.2-sol", service_tier="fast", max_tokens=8,
+            reasoning_effort="ultra", telemetry=telemetry,
+            on_delta=lambda kind, piece: deltas.append((kind, piece)),
+        )
+        with Store(tmp_path / "s.db") as store:
+            branch = store.create_root(ws)
+            store.append_user(branch, "read hello.txt")
+            tools = Tools(db=store.db, workspace=ws, spill_dir=tmp_path / "spill")
+            res = _run(run_branch(store, branch, client, tools, BatchRunner(2), max_steps=4))
+            proj = store.projection(branch)
+
+        assert res.state == "COMPLETE" and res.text == "read world"
+        assert requests[0][0] == "/v1/chat/completions"
+        assert [p for p, _ in requests[1:]] == ["/v1/responses", "/v1/responses", "/v1/responses"]
+        first_resp_req = requests[1][1]
+        assert first_resp_req["service_tier"] == "fast"
+        assert first_resp_req["store"] is False
+        assert first_resp_req["max_output_tokens"] == 16  # clamped minimum
+        assert first_resp_req["reasoning"] == {"effort": "ultra", "summary": "auto"}
+        assert first_resp_req["include"] == ["reasoning.encrypted_content"]
+        assert first_resp_req["tools"][0]["type"] == "function" and "name" in first_resp_req["tools"][0]
+
+        # Step 2 request replays encrypted_content + fc_1 id + function_call_output verbatim
+        second_input = requests[2][1]["input"]
+        assert any(item.get("type") == "reasoning" and item.get("encrypted_content") == "enc_secret_blob"
+                   for item in second_input)
+        assert any(item.get("type") == "function_call" and item.get("id") == "fc_1"
+                   for item in second_input)
+        assert any(item.get("type") == "function_call_output" and item.get("call_id") == "call_r1"
+                   for item in second_input)
+
+        summary = telemetry.summary()
+        assert summary["service_tier"] == "fast"
+        assert summary["cached_tokens"] == 1800
+        assert summary["reasoning_tokens"] == 45
+        assert summary["append_only_rate"] == 1.0
+        assert ("reasoning", "plan read") in deltas
+
+        # Cross-model / chat-mode hygiene: switching models drops paired fc_ ids; chat strips response_items
+        other_items = _responses_input(proj, "other-model")
+        assert all("id" not in item for item in other_items if item.get("type") == "function_call")
+        chat_cleaned = _clean_messages(proj)
+        assert all("response_items" not in m and "response_model" not in m for m in chat_cleaned)
+    finally:
+        server.shutdown()
+        server.server_close()
