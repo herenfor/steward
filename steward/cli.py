@@ -100,6 +100,7 @@ def _make_model(resolved: dict, telemetry: Telemetry):
         service_tier=resolved.get("service_tier"),
         telemetry=telemetry,
         max_tokens=resolved.get("max_tokens"),
+        fold_tokens=resolved.get("fold_tokens"),
         reasoning_effort=resolved.get("reasoning_effort"),
     )
 
@@ -117,6 +118,7 @@ def _resolved_for_run(args) -> dict:
             "model": getattr(args, "model", None),
             "effort": getattr(args, "effort", None),
             "max_tokens": getattr(args, "max_tokens", None),
+            "fold_tokens": getattr(args, "fold_tokens", None),
             "verification_commands": getattr(args, "verification_commands", None),
         },
     )
@@ -926,6 +928,8 @@ def _print_config(cfg: dict) -> None:
             print(f"  service_tier: {profile['service_tier']}")
         if profile.get("max_tokens") is not None:
             print(f"  max_tokens: {profile['max_tokens']}")
+        if profile.get("fold_tokens") is not None:
+            print(f"  fold_tokens: {profile['fold_tokens']}")
         print(f"  reasoning_effort: {profile.get('reasoning_effort')}")
         print(f"  api_key: {config.mask_api_key(profile.get('api_key'))}")
 
@@ -991,7 +995,7 @@ def _cmd_config(args) -> int:
     updates = any(
         value is not None
         for value in (args.base_url, args.api, args.service_tier, args.api_key,
-                      args.model, args.effort, args.max_tokens)
+                      args.model, args.effort, args.max_tokens, args.fold_tokens)
     )
     if not updates and not args.set_default:
         if sys.stdin.isatty() and sys.stdout.isatty():
@@ -1024,6 +1028,12 @@ def _cmd_config(args) -> int:
         profile_cfg["reasoning_effort"] = _parse_effort(args.effort)
     if args.max_tokens is not None:
         profile_cfg["max_tokens"] = args.max_tokens
+    if args.fold_tokens is not None:
+        ft = config.normalise_fold_tokens(args.fold_tokens)
+        if ft is None:
+            profile_cfg.pop("fold_tokens", None)
+        else:
+            profile_cfg["fold_tokens"] = ft
     if args.set_default:
         cfg["default_profile"] = profile
     path = config.save_config(cfg)
@@ -1517,6 +1527,8 @@ def _add_run_args(parser: argparse.ArgumentParser, *, top_level: bool,
     parser.add_argument("--effort", default=None,
                         help="Reasoning effort (none/minimal/low/medium/high/xhigh/max/ultra).")
     parser.add_argument("--max-tokens", type=_positive_tokens, help="Maximum model output tokens.")
+    parser.add_argument("--fold-tokens", default=None,
+                        help="Causal fold high-water mark in tokens (e.g. 475k, 475000, none).")
     parser.add_argument("--max-steps", type=int, default=120, dest="max_steps")
     parser.add_argument("--no-guide", action="store_true", dest="no_guide")
     parser.add_argument("--output", choices=("text", "json", "jsonl"), default="text")
@@ -1536,6 +1548,7 @@ def _parser() -> argparse.ArgumentParser:
     config_parser.add_argument("--model", default=None)
     config_parser.add_argument("--effort", default=None)
     config_parser.add_argument("--max-tokens", type=_positive_tokens)
+    config_parser.add_argument("--fold-tokens", default=None)
     config_parser.add_argument("--set-default", action="store_true")
     config_parser.add_argument("--show", action="store_true")
     config_parser.add_argument("--check", action="store_true")

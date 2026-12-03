@@ -1327,6 +1327,7 @@ def test_config_api_responses_and_service_tier_fast(isolated_home, monkeypatch, 
         "--model", "gpt-6.2-sol",
         "--effort", "ultra",
         "--service-tier", "fast",
+        "--fold-tokens", "475k",
         "--set-default",
     ]) == 0
     capsys.readouterr()
@@ -1335,6 +1336,7 @@ def test_config_api_responses_and_service_tier_fast(isolated_home, monkeypatch, 
     shown = capsys.readouterr().out
     assert "api: responses" in shown
     assert "service_tier: fast" in shown
+    assert "fold_tokens: 475000" in shown
     assert "reasoning_effort: ultra" in shown
     assert "sk-solkey9999" not in shown
 
@@ -1342,6 +1344,7 @@ def test_config_api_responses_and_service_tier_fast(isolated_home, monkeypatch, 
     assert resolved["base_url"] == "https://example.com/v1"
     assert resolved["api"] == "responses"
     assert resolved["service_tier"] == "fast"
+    assert resolved["fold_tokens"] == 475_000
     assert resolved["reasoning_effort"] == "ultra"
 
     client = cli._make_model(resolved, Telemetry())
@@ -1349,13 +1352,16 @@ def test_config_api_responses_and_service_tier_fast(isolated_home, monkeypatch, 
     assert client.api == "responses"
     assert client.url == "https://example.com/v1/responses"
     assert client.service_tier == "fast"
+    assert client.fold_high_water_bytes == 475_000 * 4
 
-    # Clearing service_tier with "none" and switching api alias
-    assert cli.main(["config", "--profile", "sol", "--api", "openai-completions", "--service-tier", "none"]) == 0
+    # Clearing service_tier/fold_tokens with "none" and switching api alias
+    assert cli.main(["config", "--profile", "sol", "--api", "openai-completions",
+                     "--service-tier", "none", "--fold-tokens", "none"]) == 0
     capsys.readouterr()
     resolved2 = config.resolve_profile()
     assert resolved2["api"] == "chat"
     assert resolved2["service_tier"] is None
+    assert resolved2["fold_tokens"] is None
 
 
 def test_run_json_output_updates_live_telemetry_in_index(isolated_home, monkeypatch, tmp_path, capsys):

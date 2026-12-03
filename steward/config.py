@@ -221,6 +221,27 @@ def _resolve_effort(value: Any) -> str | None:
     return value
 
 
+def normalise_fold_tokens(value: Any) -> int | None:
+    if value is None or value == "" or value == "none":
+        return None
+    if type(value) is int:
+        tokens = value
+    elif isinstance(value, str):
+        clean = value.strip().lower().replace("_", "")
+        if clean == "none":
+            return None
+        mult = 1_000_000 if clean.endswith("m") else 1_000 if clean.endswith("k") else 1
+        digits = clean[:-1] if mult > 1 else clean
+        if not digits.isdecimal():
+            raise ValueError(f"invalid fold_tokens: {value!r}")
+        tokens = int(digits) * mult
+    else:
+        raise ValueError(f"invalid fold_tokens: {value!r}")
+    if tokens < 8_000:
+        raise ValueError("fold_tokens must be >= 8000")
+    return tokens
+
+
 def resolve_profile(config: dict | None = None, profile: str | None = None,
                     overrides: dict | None = None) -> dict:
     cfg = config if config is not None else load_config()
@@ -260,6 +281,8 @@ def resolve_profile(config: dict | None = None, profile: str | None = None,
         max_tokens = int(max_tokens)
     if max_tokens is not None and (type(max_tokens) is not int or max_tokens < 1):
         raise ValueError("max_tokens must be a positive integer")
+    fold_tokens = normalise_fold_tokens(
+        pick("fold_tokens", ("STEWARD_FOLD_TOKENS",), "fold_tokens"))
     commands = overrides.get("verification_commands")
     if commands is None:
         commands = selected.get("verification_commands", [])
@@ -275,6 +298,7 @@ def resolve_profile(config: dict | None = None, profile: str | None = None,
         "api_key": str(api_key or ""),
         "model": str(model or ""),
         "max_tokens": max_tokens,
+        "fold_tokens": fold_tokens,
         "reasoning_effort": _resolve_effort(effort),
         "verification_commands": tuple(dict.fromkeys(commands)),
     }

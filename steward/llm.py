@@ -504,7 +504,9 @@ class OpenAIStreamClient:
     def __init__(self, base_url: str, model: str, *, api_key: str = "",
                  api: str | None = None, service_tier: str | None = None,
                  timeout: float = 900.0, idle_timeout: float = 180.0,
-                 max_retries: int = 2, max_tokens: int | None = None, telemetry: Telemetry | None = None,
+                 max_retries: int = 2, max_tokens: int | None = None,
+                 fold_tokens: int | None = None,
+                 telemetry: Telemetry | None = None,
                  user_agent: str = "steward-v2/1.0",
                  reasoning_effort: str | None = None,
                  on_delta: Callable[[str, str], None] | None = None,
@@ -538,6 +540,9 @@ class OpenAIStreamClient:
         if max_tokens is not None and (type(max_tokens) is not int or max_tokens < 1):
             raise ValueError("max_tokens must be a positive integer")
         self.max_tokens = max_tokens
+        if fold_tokens is not None and (type(fold_tokens) is not int or fold_tokens < 8_000):
+            raise ValueError("fold_tokens must be an integer >= 8000")
+        self.fold_tokens = fold_tokens
         self.max_retries = max_retries
         self.telemetry = telemetry if telemetry is not None else Telemetry()
         self.user_agent = user_agent
@@ -553,6 +558,8 @@ class OpenAIStreamClient:
 
     @property
     def fold_high_water_bytes(self) -> int:
+        if self.fold_tokens is not None:
+            return self.fold_tokens * 4
         return 720_000 if self.api == "responses" else 280_000
 
     def with_effort(self, reasoning_effort: str | None) -> "_EffortView":
@@ -561,10 +568,11 @@ class OpenAIStreamClient:
 
     def _build_request(self, messages: list[dict], definitions: list[dict],
                        effort: str | None, branch_id: str | None,
-                       sent_reasoning: tuple[str, bool]) -> tuple[dict[str, Any], list[dict]]:
+                       sent_reasoning: tuple[str, bool], *,
+                       replay_items: bool = True) -> tuple[dict[str, Any], list[dict]]:
         cache_id = _cache_session_id(branch_id)
         if self.api == "responses":
-            instructions, items = _responses_input(messages, self.model)
+            instructions, items = _responses_input(messages, self.model if replay_items else "")
             payload: dict[str, Any] = {
                 "model": self.model,
                 "store": False,
@@ -623,6 +631,7 @@ class OpenAIStreamClient:
 
         attempts = 0
         negotiated_reasoning = False
+        replay_items = True
         while True:
             attempts += 1
             started = time.monotonic()
@@ -661,6 +670,13 @@ class OpenAIStreamClient:
                         self._api_locked = True
                         payload, outbound = self._build_request(
                             messages, definitions, effort, branch_id, sent_reasoning)
+                        attempts -= 1
+                        continue
+                    if (self.api == "responses" and exc.status == 400 and replay_items
+                            and any(tok in detail for tok in ("encrypted_content", "decrypt", "reasoning", "rs_", "fc_"))):
+                        replay_items = False
+                        payload, outbound = self._build_request(
+                            messages, definitions, effort, branch_id, sent_reasoning, replay_items=False)
                         attempts -= 1
                         continue
                     if self.api == "chat" and exc.status == 400 and not negotiated_reasoning and "reasoning_content" in detail:

@@ -477,13 +477,14 @@ def _maybe_fold(store: Store, branch_id: str, head_id: str, tree_id: str | None,
         else:
             node_groups.append((node_id, [message]))
 
+    max_tail_bytes = max(FOLD_MAX_TAIL_BYTES, high_water_bytes // 4)
     max_tail = min(FOLD_HOT_TAIL_NODES, len(node_groups) - 1)
     for tail_count in range(max_tail, -1, -1):
         split_at = len(node_groups) - tail_count
         fold_groups = node_groups[:split_at]
         tail_groups = node_groups[split_at:]
         tail_bytes = sum(_serialized_bytes(m) for _nid, msgs in tail_groups for m in msgs)
-        if tail_bytes > FOLD_MAX_TAIL_BYTES:
+        if tail_bytes > max_tail_bytes:
             continue
         checkpoint_node_id = fold_groups[-1][0]
         checkpoint_tree_id = (
