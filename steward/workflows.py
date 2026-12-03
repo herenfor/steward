@@ -15,6 +15,7 @@ import asyncio
 import re
 import shutil
 import tempfile
+from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
@@ -23,6 +24,7 @@ from agent_runtime.batch import BatchRunner
 
 from . import loop, snapshots
 from .dag import Store
+from .llm import complete_with_recovery
 from .tools import DEFAULT_SYSTEM_PROMPT, Tools
 
 PROBE_SYSTEM_PROMPT = """You are a read-only investigator. Explore the repository snapshot and answer the investigation goal concisely. Do not modify files. Use `read`, `glob`, and `grep` only."""
@@ -89,7 +91,7 @@ class RaceResult:
     winner_branch: str | None
     winner_tree: str | None
     winner_diff: str
-    results: dict[str, object]
+    results: dict[str, loop.RunResult]
     cleaned: list[str]
     verification: dict[str, str] = field(default_factory=dict)
 
@@ -241,8 +243,8 @@ async def blind_review(store: Store, candidate_head: str, task: str, model,
             "short technical reason.")
         final_reply = None
         try:
-            final_reply = await model.complete(
-                store.projection(branch_id, default_system_prompt=REVIEW_SYSTEM_PROMPT),
+            final_reply = await complete_with_recovery(
+                model, store.projection(branch_id, default_system_prompt=REVIEW_SYSTEM_PROMPT),
                 tools=None, branch_id=branch_id)
         except Exception:  # noqa: BLE001 - the review result stays data-shaped
             final_reply = None
@@ -261,10 +263,39 @@ async def blind_review(store: Store, candidate_head: str, task: str, model,
                         result.error, False, result.tool_counts)
 
 
-def _repair_workspace(author_workspace: Path | None) -> Path:
-    if author_workspace is None:
-        return Path(tempfile.mkdtemp(prefix="steward-repair-"))
-    return author_workspace.with_name(author_workspace.name + "-repair")
+async def _reviewed_turn(store, branch_id, task, model, runner, *, baseline, spill, env,
+                         verification_commands, default_system_prompt, max_steps, review,
+                         review_max_steps, repair_max_steps, review_effort, repair_effort,
+                         author_effort=None, repair_workspace=None, destroy_author_workspace=False,
+                         on_event=None):
+    async def run_stage(branch, effort, steps):
+        bound = store.branch(branch)
+        tools = _tools_for(store, bound.workspace, bound.tree_id, env=env, spill_dir=spill,
+                           verification_commands=verification_commands)
+        return await loop.run_branch(store, branch, _stage_model(model, effort), tools, runner,
+                                     baseline_tree=baseline, max_steps=steps,
+                                     default_system_prompt=default_system_prompt, on_event=on_event)
+
+    author = await run_stage(branch_id, author_effort, max_steps)
+    head = store.branch(branch_id)
+    if destroy_author_workspace:
+        shutil.rmtree(head.workspace, ignore_errors=True)
+    if not review:
+        return author, None, None
+    verdict = await blind_review(store, head.head_id, task, model, runner, baseline_tree=baseline,
+                                 max_steps=review_max_steps, spill_dir=spill, env=env,
+                                 reasoning_effort=review_effort)
+    if verdict.verdict != "NEEDS_FIX":
+        return author, verdict, None
+    if repair_workspace is not None:
+        branch_id = store.fork(head.head_id, workspace=repair_workspace,
+                               system_prompt=default_system_prompt, carry_history=True)
+    reason = (verdict.reason or verdict.text)[-4000:]
+    store.append_user(branch_id, f"Original task:\n{task}\n\n"
+                      f"An independent review found problems with the current candidate:\n{reason}\n\n"
+                      "Fix only these problems, keep existing behavior, "
+                      "add or update tests, and run the relevant checks.")
+    return author, verdict, await run_stage(branch_id, repair_effort, repair_max_steps)
 
 
 async def solve_with_review(store: Store, base_node: str, task: str, model,
@@ -279,6 +310,7 @@ async def solve_with_review(store: Store, base_node: str, task: str, model,
                             env: dict[str, str] | None = None,
                             spill_dir: str | Path | None = None,
                             destroy_author_workspace: bool = False,
+                            verification_commands: tuple[str, ...] = (),
                             default_system_prompt: str = DEFAULT_SYSTEM_PROMPT) -> SolveResult:
     """Author with the six tools, blind-review a non-empty diff, repair on NEEDS_FIX."""
     if not isinstance(task, str) or not task.strip():
@@ -301,66 +333,19 @@ async def solve_with_review(store: Store, base_node: str, task: str, model,
             store.append_user(author_branch,
                               "Read-only investigation conclusion:\n" + probe.text.strip())
     author_workspace = store.branch(author_branch).workspace
-    author_tools = _tools_for(store, author_workspace, store.tree_id(author_branch),
-                              env=env, spill_dir=spill)
-    author = await loop.run_branch(store, author_branch, _stage_model(model, author_effort),
-                                   author_tools, runner,
-                                   max_steps=author_max_steps,
-                                   default_system_prompt=default_system_prompt)
+    repair_path = (Path(repair_workspace) if repair_workspace is not None
+                   else author_workspace.with_name(author_workspace.name + "-repair"))
+    author, review, repair = await _reviewed_turn(
+        store, author_branch, task, model, runner, baseline=base_tree, spill=spill, env=env,
+        verification_commands=verification_commands, default_system_prompt=default_system_prompt,
+        max_steps=author_max_steps, review=True, review_max_steps=review_max_steps,
+        repair_max_steps=repair_max_steps, author_effort=author_effort, review_effort=review_effort,
+        repair_effort=repair_effort, repair_workspace=repair_path,
+        destroy_author_workspace=destroy_author_workspace)
     author_head = store.branch(author_branch).head_id
-    author_tree = store.tree_id(author_branch)
-    author_diff = (snapshots.tree_diff(store.db, base_tree, author_tree)
-                   if base_tree and author_tree else "")
-    author_files = (snapshots.changed_files(store.db, base_tree, author_tree)
-                    if base_tree and author_tree else [])
-    if destroy_author_workspace and author_workspace is not None:
-        shutil.rmtree(author_workspace, ignore_errors=True)
-
-    if not author_files:
-        review = ReviewResult(None, "NO_DIFF", "no author file changes", "", 0,
-                              "SKIPPED", None, True)
-    else:
-        review = await blind_review(store, author_head, task, model, runner,
-                                    baseline_tree=base_tree,
-                                    max_steps=review_max_steps,
-                                    spill_dir=spill, env=env,
-                                    reasoning_effort=review_effort)
-
-    repair_branch = repair_head = repair_tree = repair_state = None
-    repair_steps = 0
-    repair_text = ""
-    repair_error = None
-    repair_tools: dict[str, int] = {}
-    repair_path: Path | None = None
-    final_tree = author_tree
-    if review.verdict == "NEEDS_FIX":
-        repair_path = (Path(repair_workspace) if repair_workspace is not None
-                       else _repair_workspace(author_workspace))
-        repair_branch = store.fork(author_head, workspace=repair_path,
-                                   system_prompt=default_system_prompt,
-                                   carry_history=True)
-        reason = review.reason[-4000:] or review.text[-4000:]
-        store.append_user(repair_branch,
-                          f"Original task:\n{task}\n\n"
-                          f"An independent review found problems with the current candidate:\n"
-                          f"{reason}\n\nFix only these problems, keep existing behavior, "
-                          "add or update tests, and run the relevant checks.")
-        repair_tools_obj = _tools_for(store, store.branch(repair_branch).workspace,
-                                      store.tree_id(repair_branch), env=env, spill_dir=spill)
-        repair = await loop.run_branch(store, repair_branch, _stage_model(model, repair_effort),
-                                       repair_tools_obj, runner, max_steps=repair_max_steps,
-                                       default_system_prompt=default_system_prompt)
-        repair_head = store.branch(repair_branch).head_id
-        repair_tree = store.tree_id(repair_branch)
-        repair_state = repair.state
-        repair_steps = repair.steps
-        repair_text = repair.text
-        repair_error = repair.error
-        repair_tools = repair.tool_counts
-        repair_diff = (snapshots.tree_diff(store.db, base_tree, repair_tree)
-                       if base_tree and repair_tree else "")
-        if repair.state == "COMPLETE" and repair_tree and repair_tree != author_tree and repair_diff.strip():
-            final_tree = repair_tree
+    author_tree = final_tree = author.tree_id
+    if repair and repair.state == "COMPLETE" and repair.tree_id not in (None, base_tree):
+        final_tree = repair.tree_id
 
     final_diff = (snapshots.tree_diff(store.db, base_tree, final_tree)
                   if base_tree and final_tree else "")
@@ -378,14 +363,14 @@ async def solve_with_review(store: Store, base_node: str, task: str, model,
         author_error=author.error,
         author_tools=author.tool_counts,
         review=review,
-        repair_branch=repair_branch,
-        repair_head=repair_head,
-        repair_tree=repair_tree,
-        repair_state=repair_state,
-        repair_steps=repair_steps,
-        repair_text=repair_text,
-        repair_error=repair_error,
-        repair_tools=repair_tools,
+        repair_branch=repair.branch_id if repair else None,
+        repair_head=store.branch(repair.branch_id).head_id if repair else None,
+        repair_tree=repair.tree_id if repair else None,
+        repair_state=repair.state if repair else None,
+        repair_steps=repair.steps if repair else 0,
+        repair_text=repair.text if repair else "",
+        repair_error=repair.error if repair else None,
+        repair_tools=repair.tool_counts if repair else {},
         final_tree=final_tree,
         final_diff=final_diff,
         files_changed=files_changed,
@@ -424,7 +409,6 @@ async def run_turn_inplace(
     if branch.workspace is None:
         raise ValueError("run_turn_inplace requires a physical workspace branch")
     workspace = branch.workspace
-    baseline = baseline_tree if baseline_tree is not None else store.root_tree(branch_id)
     task = prompt or "Review the current workspace changes."
     spill = _spill_dir(spill_dir)
 
@@ -439,78 +423,35 @@ async def run_turn_inplace(
         if new_turn:
             store.clear_verification(branch_id)
 
-    author_tools = _tools_for(store, workspace, store.tree_id(branch_id), env=env,
-                              spill_dir=spill, verification_commands=verification_commands)
-    author = await loop.run_branch(
-        store, branch_id, model, author_tools, runner,
-        max_steps=max_steps, default_system_prompt=default_system_prompt,
-        on_event=on_event,
-    )
-    steps = author.steps
-    folded = author.folded
-    text = author.text
-    error = author.error
-    state = author.state
-    tool_counts = dict(author.tool_counts)
-
-    final_tree = store.tree_id(branch_id)
-    files_changed = (snapshots.changed_files(store.db, baseline, final_tree)
-                     if baseline and final_tree else [])
-    review_result: ReviewResult | None = None
-    if review:
-        if not files_changed or final_tree is None:
-            review_result = ReviewResult(
-                None, "NO_DIFF", "no file changes", "", 0, "SKIPPED", None, True)
-        else:
-            review_result = await blind_review(
-                store, store.branch(branch_id).head_id, task,
-                _stage_model(model, review_effort), runner,
-                baseline_tree=baseline, max_steps=review_max_steps,
-                spill_dir=spill, env=env,
-            )
-        if review_result.verdict == "NEEDS_FIX":
-            reason = review_result.reason[-4000:] or review_result.text[-4000:]
-            store.append_user(
-                branch_id,
-                f"Original task:\n{task}\n\n"
-                f"An independent review found problems with the current candidate:\n"
-                f"{reason}\n\nFix only these problems, keep existing behavior, "
-                "add or update tests, and run the relevant checks.",
-            )
-            repair_tools = _tools_for(store, workspace, store.tree_id(branch_id),
-                                      env=env, spill_dir=spill,
-                                      verification_commands=verification_commands)
-            repaired = await loop.run_branch(
-                store, branch_id, _stage_model(model, repair_effort),
-                repair_tools, runner, max_steps=repair_max_steps,
-                default_system_prompt=default_system_prompt,
-                on_event=on_event,
-            )
-            steps += repaired.steps
-            folded += repaired.folded
-            if repaired.text:
-                text = repaired.text
-            if repaired.error:
-                error = repaired.error
-            state = repaired.state
-            tool_counts = dict(tool_counts)
-            for name, count in repaired.tool_counts.items():
-                tool_counts[name] = tool_counts.get(name, 0) + count
-            final_tree = store.tree_id(branch_id)
-            files_changed = (snapshots.changed_files(store.db, baseline, final_tree)
-                             if baseline and final_tree else [])
-
+    locked = store.verification_contract(branch_id)
+    baseline = baseline_tree
+    if locked:
+        baseline = locked.baseline
+        verification_commands = locked.commands or verification_commands
+    elif new_turn or baseline is None:
+        baseline = store.tree_id(branch_id) if prompt is not None else store.root_tree(branch_id)
+    author, review_result, repair = await _reviewed_turn(
+        store, branch_id, task, model, runner, baseline=baseline, spill=spill, env=env,
+        verification_commands=verification_commands,
+        default_system_prompt=default_system_prompt, max_steps=max_steps, review=review,
+        review_max_steps=review_max_steps, repair_max_steps=repair_max_steps,
+        review_effort=review_effort, repair_effort=repair_effort, on_event=on_event)
+    final = repair or author
+    counts = Counter(author.tool_counts)
+    if repair:
+        counts.update(repair.tool_counts)
+    files_changed = snapshots.changed_files(store.db, baseline, final.tree_id)
     final_branch = store.branch(branch_id)
     return InplaceResult(
         branch_id=branch_id,
         head_id=final_branch.head_id,
         tree_id=final_branch.tree_id,
         state=final_branch.state,
-        steps=steps,
-        text=text,
-        error=error,
-        folded=folded,
-        tool_counts=tool_counts,
+        steps=author.steps + (repair.steps if repair else 0),
+        text=final.text or author.text,
+        error=final.error or author.error,
+        folded=author.folded + (repair.folded if repair else 0),
+        tool_counts=dict(counts),
         files_changed=files_changed,
         review=review_result,
     )
@@ -602,14 +543,14 @@ async def speculative_race(store: Store, base_node: str, task: str, model,
                                             f"{type(exc).__name__}: {exc}", 0, {})
                     store.set_state(branch, "FAILED")
                 results[branch] = result
+                ver_status, _ = loop._tree_verification_state(
+                    store, branch, result.tree_id, verification_commands)
+                verification[branch] = ver_status
                 if result.state == "COMPLETE" and result.tree_id:
                     changed = (
                         snapshots.changed_files(store.db, resolved_base_tree, result.tree_id)
                         if resolved_base_tree else []
                     )
-                    ver_status, _ = loop._tree_verification_state(
-                        store, branch, result.tree_id, verification_commands)
-                    verification[branch] = ver_status
                     if changed and ver_status == "passed" and winner is None:
                         winner = branch
     except (asyncio.CancelledError, KeyboardInterrupt):
@@ -622,12 +563,9 @@ async def speculative_race(store: Store, base_node: str, task: str, model,
     if winner is None and not verification_commands:
         ranked: list[tuple[int, str]] = []
         for branch, result in results.items():
-            if getattr(result, "state", None) != "COMPLETE":
+            if result.state != "COMPLETE" or not result.tree_id or not resolved_base_tree:
                 continue
-            tree = getattr(result, "tree_id", None)
-            if not tree or not resolved_base_tree:
-                continue
-            changed = snapshots.changed_files(store.db, resolved_base_tree, tree)
+            changed = snapshots.changed_files(store.db, resolved_base_tree, result.tree_id)
             if changed:
                 ranked.append((len(changed), branch))
         if ranked:

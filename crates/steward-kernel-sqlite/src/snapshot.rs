@@ -9,8 +9,8 @@ use flate2::read::ZlibDecoder;
 use flate2::write::ZlibEncoder;
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use steward_kernel::{
-    Sha256, StoreError, is_ignored, may_reinclude, normalise_path, read_ignore_rules, sha256_hex,
-    unified_diff,
+    IgnoreRule, Sha256, StoreError, directory_patterns, is_ignored, may_reinclude, normalise_path,
+    parse_rules, sha256_hex, unified_diff,
 };
 
 pub const MAX_BLOB_BYTES: u64 = 2 * 1024 * 1024;
@@ -128,7 +128,6 @@ pub fn capture(
     protected: &[PathBuf],
 ) -> Result<String, StoreError> {
     let root = validate_workspace(workspace)?;
-    let rules = read_ignore_rules(&root);
     let excluded = excluded_paths(connection, &root, protected)?;
     let base_entries = match base_tree_id {
         Some(id) => load_entries(connection, id)?,
@@ -138,7 +137,7 @@ pub fn capture(
     let captured_ns = now_ns();
     let transaction = connection.transaction().map_err(sql_error)?;
     let cache = read_cache(&transaction, &root)?;
-    let files = scan(&root, &rules, &excluded, &tracked)?;
+    let files = scan(&root, &excluded, &tracked)?.files;
     let mut entries = Vec::with_capacity(files.len());
     let mut updates = Vec::new();
     for file in &files {
@@ -166,7 +165,7 @@ pub fn capture(
             external,
         });
     }
-    if files != scan(&root, &rules, &excluded, &tracked)? {
+    if files != scan(&root, &excluded, &tracked)?.files {
         return Err(StoreError::Backend(
             "workspace changed during snapshot capture".to_owned(),
         ));
@@ -713,24 +712,42 @@ fn file_matches_cached(file: &FileMeta, cached: &CachedStat) -> bool {
         && file.ctime_ns == cached.ctime_ns
 }
 
+#[derive(Default)]
+struct Scan {
+    files: Vec<FileMeta>,
+    patterns: Vec<String>,
+}
+
+impl Scan {
+    fn load_rules(&mut self, rules: &mut Vec<IgnoreRule>, dir: &Path, scope: &str) {
+        let local = directory_patterns(dir, scope);
+        rules.extend(parse_rules(&local));
+        self.patterns.extend(local);
+    }
+}
+
 fn scan(
     root: &Path,
-    rules: &[steward_kernel::IgnoreRule],
     excluded: &HashSet<PathBuf>,
     tracked: &HashSet<String>,
-) -> Result<Vec<FileMeta>, StoreError> {
-    let mut files = Vec::new();
-    scan_dir(root, root, rules, excluded, tracked, &mut files)?;
-    files.sort_by(|left, right| left.path.cmp(&right.path));
-    Ok(files)
+) -> Result<Scan, StoreError> {
+    let mut result = Scan::default();
+    let mut rules = Vec::new();
+    result.load_rules(&mut rules, root, "");
+    scan_dir(root, root, &mut rules, excluded, tracked, &mut result)?;
+    result
+        .files
+        .sort_by(|left, right| left.path.cmp(&right.path));
+    Ok(result)
 }
+
 fn scan_dir(
     root: &Path,
     current: &Path,
-    rules: &[steward_kernel::IgnoreRule],
+    rules: &mut Vec<IgnoreRule>,
     excluded: &HashSet<PathBuf>,
     tracked: &HashSet<String>,
-    files: &mut Vec<FileMeta>,
+    result: &mut Scan,
 ) -> Result<(), StoreError> {
     let mut children: Vec<_> = fs::read_dir(current)
         .map_err(io_error)?
@@ -763,7 +780,12 @@ fn scan_dir(
                     .iter()
                     .any(|item| item.starts_with(&format!("{relative}/")))
             {
-                scan_dir(root, &path, rules, excluded, tracked, files)?;
+                let inherited = rules.len();
+                if !ignored {
+                    result.load_rules(rules, &path, &relative);
+                }
+                scan_dir(root, &path, rules, excluded, tracked, result)?;
+                rules.truncate(inherited);
             }
         } else if metadata.is_file()
             && (!is_ignored(&relative, rules, false) || tracked.contains(&relative))
@@ -771,7 +793,7 @@ fn scan_dir(
             if normalise_path(&relative).as_deref() != Ok(relative.as_str()) {
                 return Err(StoreError::InvalidPath(relative));
             }
-            files.push(file_meta(&path, relative, &metadata)?);
+            result.files.push(file_meta(&path, relative, &metadata)?);
         }
     }
     Ok(())
@@ -849,8 +871,13 @@ pub fn workspace_files(
 ) -> Result<Vec<String>, StoreError> {
     let root = validate_workspace(workspace)?;
     let excluded = excluded_paths(connection, &root, protected)?;
-    let files = scan(&root, &read_ignore_rules(&root), &excluded, &HashSet::new())?;
+    let files = scan(&root, &excluded, &HashSet::new())?.files;
     Ok(files.into_iter().map(|f| f.path).collect())
+}
+
+pub fn ignore_patterns(workspace: &Path) -> Result<Vec<String>, StoreError> {
+    let root = validate_workspace(workspace)?;
+    Ok(scan(&root, &HashSet::new(), &HashSet::new())?.patterns)
 }
 
 fn excluded_paths(

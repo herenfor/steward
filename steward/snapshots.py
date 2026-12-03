@@ -6,18 +6,11 @@ Rust kernel; every function here forwards to a ``KernelBridge``.
 """
 from __future__ import annotations
 
-import fnmatch
 import os
-import re
-from dataclasses import dataclass
-from functools import lru_cache
 from pathlib import Path, PurePosixPath
 from typing import Iterable, Sequence
 
 from .bridge import KernelBridge
-
-DEFAULT_IGNORES = frozenset({".git", "node_modules", "target", "__pycache__", ".vite-temp", ".venv"})
-
 
 def normalise_path(path: str) -> str:
     """Return a safe POSIX relative path, rejecting traversal and absolutes."""
@@ -47,185 +40,16 @@ def _workspace_root(workspace: str | os.PathLike[str]) -> Path:
     return root
 
 
-# ---------------------------------------------------------------------------
-# .gitignore / .stewardignore (pure helpers kept for tool/test compatibility)
-# ---------------------------------------------------------------------------
-
-@dataclass(frozen=True)
-class _IgnoreRule:
-    pattern: str
-    negated: bool
-    dir_only: bool
-    anchored: bool
-
-
-def _read_ignore_file(path: Path) -> list[str]:
-    try:
-        if path.is_symlink() or not path.is_file():
-            return []
-        return path.read_text(encoding="utf-8", errors="replace").splitlines()
-    except OSError:
-        return []
-
-
 def ignore_patterns(workspace: str | os.PathLike[str]) -> tuple[str, ...]:
-    """Read ``.gitignore`` then ``.stewardignore``; the latter wins on a tie."""
-    root = _workspace_root(workspace)
-    patterns: list[str] = []
-    for name in (".gitignore", ".stewardignore"):
-        for line in _read_ignore_file(root / name):
-            line = line.strip()
-            if not line or line.startswith("#"):
-                continue
-            if line.startswith("\\#") or line.startswith("\\!"):
-                line = line[1:]
-            line = line.replace("\\", "/")
-            while line.startswith("./"):
-                line = line[2:]
-            if line:
-                patterns.append(line)
-    return tuple(patterns)
-
-
-@lru_cache(maxsize=1024)
-def _parse_rule(raw: str) -> _IgnoreRule | None:
-    text = raw.strip()
-    if not text or text.startswith("#"):
-        return None
-    negated = False
-    if text.startswith("\\#") or text.startswith("\\!"):
-        text = text[1:]
-    elif text.startswith("!"):
-        negated = True
-        text = text[1:]
-    text = text.replace("\\", "/")
-    while text.startswith("./"):
-        text = text[2:]
-    dir_only = text.endswith("/")
-    text = text.rstrip("/")
-    anchored = text.startswith("/")
-    text = text.lstrip("/")
-    if not text:
-        return None
-    if "/" in text:
-        anchored = True
-    return _IgnoreRule(text, negated, dir_only, anchored)
-
-
-def _parse_rules(patterns: Sequence[str]) -> tuple[_IgnoreRule, ...]:
-    rules: list[_IgnoreRule] = []
-    for pattern in patterns:
-        rule = _parse_rule(pattern)
-        if rule is not None:
-            rules.append(rule)
-    return tuple(rules)
-
-
-def _translate_segment(segment: str) -> str:
-    """Translate one path segment; ``*`` and ``?`` never cross ``/``."""
-    out: list[str] = []
-    index = 0
-    while index < len(segment):
-        char = segment[index]
-        if char == "*":
-            out.append("[^/]*")
-        elif char == "?":
-            out.append("[^/]")
-        elif char == "[":
-            end = index + 1
-            if end < len(segment) and segment[end] in "!^":
-                end += 1
-            if end < len(segment) and segment[end] == "]":
-                end += 1
-            while end < len(segment) and segment[end] != "]":
-                end += 1
-            if end >= len(segment):
-                out.append("\\[")
-            else:
-                body = segment[index + 1:end]
-                if body.startswith("!"):
-                    body = "^" + body[1:]
-                elif body.startswith("^"):
-                    body = "\\" + body
-                out.append("[" + body.replace("\\", "\\\\") + "]")
-                index = end
-        else:
-            out.append(re.escape(char))
-        index += 1
-    return "".join(out)
-
-
-@lru_cache(maxsize=512)
-def _glob_regex(pattern: str) -> re.Pattern[str]:
-    segments = pattern.split("/")
-    pieces: list[str] = []
-    for position, segment in enumerate(segments):
-        last = position == len(segments) - 1
-        if segment == "**":
-            pieces.append(".*" if last else "(?:[^/]+/)*")
-            continue
-        pieces.append(_translate_segment(segment))
-        if not last:
-            pieces.append("/")
-    return re.compile("^" + "".join(pieces) + "$")
-
-
-def _match_rule(rule: _IgnoreRule, relative: str, is_dir: bool) -> bool:
-    if rule.dir_only and not is_dir:
-        return False
-    if rule.anchored:
-        return bool(_glob_regex(rule.pattern).match(relative))
-    return fnmatch.fnmatchcase(relative.rsplit("/", 1)[-1], rule.pattern)
-
-
-def _is_ignored(relative: str, rules: Sequence[_IgnoreRule], *, is_dir: bool = False) -> bool:
-    """Last-match-wins matching against the path and each ancestor directory."""
-    parts = PurePosixPath(relative).parts
-    if not parts:
-        return False
-    if any(part in DEFAULT_IGNORES for part in parts):
-        return True
-    candidates: list[tuple[str, bool]] = [
-        ("/".join(parts[:index]), True) for index in range(1, len(parts))
-    ]
-    candidates.append((relative, is_dir))
-    ignored = False
-    for rule in rules:
-        if any(_match_rule(rule, candidate, candidate_is_dir)
-               for candidate, candidate_is_dir in candidates):
-            ignored = not rule.negated
-    return ignored
+    """Return the kernel's ordered, workspace-relative ignore patterns."""
+    with KernelBridge(":memory:") as kernel:
+        return tuple(kernel.request("ignore_patterns", workspace_dir=str(workspace)))
 
 
 def is_ignored(relative: str, patterns: Sequence[str], *, is_dir: bool = False) -> bool:
-    """Match a relative POSIX path using gitignore last-match-wins semantics."""
-    return _is_ignored(relative, _parse_rules(patterns), is_dir=is_dir)
+    with KernelBridge(":memory:") as kernel:
+        return kernel.request("is_ignored", relative=relative, patterns=list(patterns), is_dir=is_dir)
 
-
-def _may_reinclude(relative: str, rules: Sequence[_IgnoreRule]) -> bool:
-    """True when a ``!`` rule could match this directory or one of its descendants."""
-    for rule in rules:
-        if not rule.negated:
-            continue
-        pattern = rule.pattern
-        if not rule.anchored:
-            return True
-        if pattern == relative or pattern.startswith(relative + "/"):
-            return True
-        if relative.startswith(pattern.rstrip("/") + "/"):
-            return True
-        if "**" in pattern:
-            prefix = pattern.split("**", 1)[0].rstrip("/")
-            if (not prefix or prefix == relative
-                    or prefix.startswith(relative + "/")
-                    or relative.startswith(prefix + "/")):
-                return True
-    return False
-
-
-# ---------------------------------------------------------------------------
-# Bridge-backed snapshot API
-# ---------------------------------------------------------------------------
 
 def database_files(db: KernelBridge) -> set[Path]:
     """The database and its SQLite sidecars, which must never be snapshotted."""

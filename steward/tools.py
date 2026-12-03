@@ -18,6 +18,8 @@ import stat
 import sys
 import tempfile
 import uuid
+from collections import deque
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Callable, Iterable
@@ -26,6 +28,7 @@ from agent_runtime.batch import CommandSpec, TaskSpec
 from agent_runtime.task_state import TaskRecord, TaskState
 
 from . import snapshots
+from .paths import file_parent, workspace_relative
 
 DEFAULT_SYSTEM_PROMPT = """You are a pragmatic software engineer working in the repository at the current working directory.
 - Use `read`, `glob`, and `grep` for file inspection and search. During unknown-code investigation, follow the trail with parallel `read`/`glob`/`grep` calls in a single turn.
@@ -51,12 +54,50 @@ MAX_GLOB_MATCHES = 200
 MAX_GREP_MATCHES = 200
 MAX_GREP_BYTES = 32 * 1024
 MAX_GREP_FILE_BYTES = 2 * 1024 * 1024
-MAX_BASH_BYTES = 32_768
-BASH_HEAD_BYTES = 12 * 1024
-BASH_TAIL_BYTES = 20 * 1024
+BASH_HEAD_BYTES = 2 * 1024
+BASH_TAIL_BYTES = 6 * 1024
+MAX_BASH_BYTES = BASH_HEAD_BYTES + BASH_TAIL_BYTES
+_SGR = re.compile(rb"\x1b\[[0-9:;]*m")
 MAX_BASH_TIMEOUT_MS = 1_800_000
 
 _CHDIR_EXEC = "import os,sys; os.chdir(sys.argv[1]); os.execvpe(sys.argv[2], sys.argv[2:], os.environ)"
+
+
+def _terminal_line(raw: bytes) -> bytes:
+    frame = raw.rstrip(b"\r\n").rsplit(b"\r", 1)[-1]
+    return _SGR.sub(b"", frame)
+
+
+def _bash_preview(stream, spill: Path) -> str:
+    opening: list[bytes] = []
+    tail: deque[bytes] = deque()
+    size = opening_size = tail_size = 0
+    for total, raw in enumerate(stream, 1):
+        line = _terminal_line(raw) + b"\n"
+        size += len(line)
+        if total == 1:
+            first = line[:BASH_HEAD_BYTES]
+        if size <= MAX_BASH_BYTES:
+            opening.append(line)
+            opening_size = size
+        tail.append(line[-BASH_TAIL_BYTES:])
+        tail_size += len(tail[-1])
+        while tail_size > BASH_TAIL_BYTES:
+            tail_size -= len(tail.popleft())
+
+    if size <= MAX_BASH_BYTES:
+        return b"".join(opening).decode("utf-8", "replace")
+    while opening_size > BASH_HEAD_BYTES:
+        opening_size -= len(opening.pop())
+    prefix = (b"".join(opening).decode("utf-8", "replace") if opening
+              else first.decode("utf-8", "ignore") + "…\n")
+    partial_tail = len(line) > BASH_TAIL_BYTES
+    suffix = b"".join(tail).decode("utf-8", "ignore" if partial_tail else "replace")
+    start = len(opening) + 1
+    end = total if partial_tail else total - len(tail)
+    marker = (f"...[truncated lines {start}-{end} of {total}; read offset={start}; "
+              f"full output at {spill}]...\n")
+    return prefix + marker + suffix
 
 
 def _line_body(line: str) -> str:
@@ -166,6 +207,34 @@ def _string(description: str) -> dict:
     return {"type": "string", "description": description}
 
 
+def _req_str(arguments: dict, key: str, error: str) -> str:
+    value = arguments.get(key)
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(error)
+    return value
+
+
+def _opt_str(arguments: dict, key: str, default: str | None = None) -> str | None:
+    value = arguments.get(key, default)
+    if value is None:
+        return default
+    if not isinstance(value, str):
+        raise ValueError(f"{key} must be a string")
+    return value
+
+
+def _int_arg(arguments: dict, key: str, default: int, *,
+             minimum: int, maximum: int | None = None) -> int:
+    value = arguments.get(key, default)
+    if value is None:
+        return default
+    if type(value) is not int or value < minimum or (maximum is not None and value > maximum):
+        if maximum is not None:
+            raise ValueError(f"{key} must be an integer between {minimum} and {maximum}")
+        raise ValueError(f"{key} must be a positive integer")
+    return value
+
+
 class Tools:
     """Tool definitions and executions bound to one branch view."""
 
@@ -206,8 +275,8 @@ class Tools:
             "read": _definition(
                 "read",
                 "Read a UTF-8 text file with 1-based line numbers. Returns at most 2000 lines or 50 KB. "
-                "Use offset to continue. Absolute paths are accepted only for session spill files.",
-                {"file_path": _string("Relative path in the workspace, or an absolute spill file path."),
+                "Use offset to continue. Accepts workspace paths and absolute session spill paths.",
+                {"file_path": _string("Path in the workspace, or an absolute spill file path."),
                  "offset": _integer("First 1-based line to return.", minimum=1, default=1),
                  "limit": _integer("Maximum number of lines to return.", minimum=1,
                                    maximum=MAX_READ_LINES, default=MAX_READ_LINES)},
@@ -216,7 +285,7 @@ class Tools:
                 "edit",
                 "Replace an exact string in a UTF-8 text file. old_string must match exactly once "
                 "unless replace_all is true. Permissions and CRLF line endings are preserved.",
-                {"file_path": _string("Relative path in the workspace."),
+                {"file_path": _string("Path in the workspace."),
                  "old_string": _string("Exact text to replace."),
                  "new_string": _string("Replacement text."),
                  "replace_all": {"type": "boolean", "default": False,
@@ -225,7 +294,7 @@ class Tools:
             "write": _definition(
                 "write",
                 "Create or fully replace a UTF-8 text file atomically. Parent directories are created.",
-                {"file_path": _string("Relative path in the workspace."),
+                {"file_path": _string("Path in the workspace."),
                  "content": _string("Full file content.")},
                 ["file_path", "content"]),
             "glob": _definition(
@@ -248,8 +317,8 @@ class Tools:
                 ["pattern"]),
             "bash": _definition(
                 "bash",
-                "Run a shell command in the workspace. Output is truncated to the first 12 KB plus "
-                "the last 20 KB; the full output is written to a spill file. The result ends with "
+                "Run a shell command in the workspace. Long output shows opening and closing lines; "
+                "the full output is written to a spill file. The result ends with "
                 "[exit code: N]. Use a larger timeout_ms for compilers and test suites.",
                 {"command": _string("Shell command to run."),
                  "timeout_ms": _integer("Timeout in milliseconds.", minimum=1,
@@ -298,14 +367,9 @@ class Tools:
         return Invocation(TaskSpec(task_id, run, 1.0), lambda _record: message)
 
     def _bash_invocation(self, arguments: dict, task_id: str) -> Invocation:
-        command = arguments.get("command")
-        if not isinstance(command, str) or not command.strip():
-            raise ValueError("bash requires a non-empty command string")
-        timeout_ms = arguments.get("timeout_ms", 120_000)
-        if timeout_ms is None:
-            timeout_ms = 120_000
-        if type(timeout_ms) is not int or not 1 <= timeout_ms <= MAX_BASH_TIMEOUT_MS:
-            raise ValueError(f"timeout_ms must be an integer between 1 and {MAX_BASH_TIMEOUT_MS}")
+        command = _req_str(arguments, "command", "bash requires a non-empty command string")
+        timeout_ms = _int_arg(
+            arguments, "timeout_ms", 120_000, minimum=1, maximum=MAX_BASH_TIMEOUT_MS)
         if self.workspace is None:
             return self._error_invocation(task_id, "Error: bash requires a physical workspace")
 
@@ -345,40 +409,11 @@ class Tools:
             note = f"[command failed: {record.error}]\n"
             rc = -1
 
-        data = b""
-        size = 0
-        try:
-            if spill.exists() and spill.is_file():
-                size = spill.stat().st_size
-                if size <= MAX_BASH_BYTES:
-                    data = spill.read_bytes()
-                else:
-                    with spill.open("rb") as stream:
-                        head = stream.read(BASH_HEAD_BYTES)
-                        stream.seek(size - BASH_TAIL_BYTES)
-                        tail = stream.read()
-                    text = (head.decode("utf-8", errors="replace")
-                            + f"\n...[truncated {size - BASH_HEAD_BYTES - BASH_TAIL_BYTES} bytes; "
-                              f"full output at {spill}]...\n"
-                            + tail.decode("utf-8", errors="replace"))
-                    return self._with_exit_code(note + text, rc)
-        except OSError:
-            data = b""
-
-        if not data:
-            stdout = getattr(result, "stdout", b"") or b""
-            stderr = getattr(result, "stderr", b"") or b""
-            data = bytes(stdout) + bytes(stderr)
-            size = len(data)
-        if size > MAX_BASH_BYTES:
-            head = data[:BASH_HEAD_BYTES]
-            tail = data[-BASH_TAIL_BYTES:]
-            text = (head.decode("utf-8", errors="replace")
-                    + f"\n...[truncated {size - BASH_HEAD_BYTES - BASH_TAIL_BYTES} bytes; "
-                      f"full output at {spill}]...\n"
-                    + tail.decode("utf-8", errors="replace"))
-        else:
-            text = data.decode("utf-8", errors="replace")
+        captured = (getattr(result, "stdout", b"") or b"") + (getattr(result, "stderr", b"") or b"")
+        if not spill.exists() or (captured and not spill.stat().st_size):
+            spill.write_bytes(captured)
+        with spill.open("rb") as stream:
+            text = _bash_preview(stream, spill)
         return self._with_exit_code(note + text, rc)
 
     @staticmethod
@@ -404,98 +439,71 @@ class Tools:
 
     # -- path safety -------------------------------------------------------
 
-    def _resolve_read_path(self, file_path: str) -> tuple[Path, bool]:
-        if not isinstance(file_path, str) or not file_path.strip():
-            raise ValueError("file_path must be a non-empty string")
-        candidate = Path(file_path)
-        if candidate.is_absolute():
-            resolved = candidate.resolve(strict=False)
-            spill_root = self.spill_dir.resolve()
-            if resolved == spill_root or resolved.is_relative_to(spill_root):
-                return resolved, True
-            raise ValueError("absolute paths are only allowed for session spill files")
-        if self.workspace is None:
-            raise ValueError("no physical workspace; use the snapshot view")
-        relative = snapshots.normalise_path(file_path)
-        path = self.workspace / relative
-        if path.is_symlink():
-            raise ValueError(f"refusing to follow a symlink: {file_path}")
-        resolved = path.resolve(strict=False)
-        if not resolved.is_relative_to(self.workspace):
-            raise ValueError(f"path escapes the workspace: {file_path}")
-        if resolved in self.protected:
-            raise ValueError(f"refusing to access a protected file: {file_path}")
-        return resolved, False
+    def _spill_path(self, raw: str) -> Path | None:
+        path = Path(raw)
+        if path.is_absolute() and path.is_relative_to(self.spill_dir):
+            rel = workspace_relative(raw, self.spill_dir)
+            if rel == ".":
+                raise ValueError(f"not a file: {raw}")
+            path = self.spill_dir / rel
+            if path in self.protected:
+                raise ValueError(f"refusing to access a protected file: {raw}")
+            return path
+        return None
 
-    def _resolve_write_path(self, file_path: str) -> Path:
-        if not isinstance(file_path, str) or not file_path.strip():
-            raise ValueError("file_path must be a non-empty string")
-        if Path(file_path).is_absolute():
-            raise ValueError("writing absolute paths is not allowed")
+    def _workspace_path(self, raw: str) -> Path:
         if self.workspace is None:
             raise ValueError("editing requires a physical workspace")
-        relative = snapshots.normalise_path(file_path)
-        path = self.workspace / relative
-        if path.is_symlink():
-            raise ValueError(f"refusing to follow a symlink: {file_path}")
-        resolved = path.resolve(strict=False)
-        if not resolved.is_relative_to(self.workspace):
-            raise ValueError(f"path escapes the workspace: {file_path}")
-        if resolved in self.protected:
-            raise ValueError(f"refusing to access a protected file: {file_path}")
-        return resolved
+        rel = workspace_relative(raw, self.workspace)
+        if rel == ".":
+            raise ValueError(f"not a file: {raw}")
+        path = self.workspace / rel
+        if path in self.protected:
+            raise ValueError(f"refusing to access a protected file: {raw}")
+        return path
+
+    def _search_files(self, prefix: str) -> list[str]:
+        if self.workspace is None:
+            if self.tree_id is None:
+                raise ValueError("no snapshot is available for this view")
+            files = snapshots.list_files(self.db, self.tree_id)
+        else:
+            files = [relative for relative, _ in snapshots.workspace_files(
+                self.workspace, protected=self.protected, db=self.db)]
+        return [p for p in files if prefix == "." or p == prefix or p.startswith(prefix + "/")]
 
     # -- read --------------------------------------------------------------
 
     def _read(self, arguments: dict) -> str:
-        file_path = arguments.get("file_path")
-        if not isinstance(file_path, str) or not file_path.strip():
-            raise ValueError("read requires file_path")
-        offset = arguments.get("offset", 1)
-        if offset is None:
-            offset = 1
-        if type(offset) is not int or offset < 1:
-            raise ValueError("offset must be a positive integer")
-        limit = arguments.get("limit", MAX_READ_LINES)
-        if limit is None:
-            limit = MAX_READ_LINES
-        if type(limit) is not int or limit < 1:
-            raise ValueError("limit must be a positive integer")
-        limit = min(limit, MAX_READ_LINES)
+        file_path = _req_str(arguments, "file_path", "read requires file_path")
+        offset = _int_arg(arguments, "offset", 1, minimum=1)
+        limit = min(_int_arg(arguments, "limit", MAX_READ_LINES, minimum=1), MAX_READ_LINES)
 
-        absolute = Path(file_path).is_absolute()
-        if absolute:
-            path, is_spill = self._resolve_read_path(file_path)
-            if not path.exists():
-                raise ValueError(f"file not found: {file_path}")
-            if path.is_dir():
-                raise ValueError(f"not a file: {file_path}")
-            lines = self._iter_lines(path, is_spill)
-        elif self.workspace is None:
+        spill = self._spill_path(file_path)
+        if spill is None and self.workspace is None:
             if self.tree_id is None:
                 raise ValueError("no snapshot is available for this view")
-            lines = iter(snapshots.read_text(self.db, self.tree_id, file_path).splitlines())
+            relative = workspace_relative(file_path, None)
+            lines = iter(snapshots.read_text(self.db, self.tree_id, relative).splitlines())
         else:
-            path, is_spill = self._resolve_read_path(file_path)
-            if not path.exists():
-                raise ValueError(f"file not found: {file_path}")
-            if path.is_dir():
-                raise ValueError(f"not a file: {file_path}")
-            lines = self._iter_lines(path, is_spill)
+            path = spill or self._workspace_path(file_path)
+            lines = self._iter_lines(
+                self._open_binary(path, file_path, spill=spill is not None), spill is not None)
 
         selected: list[tuple[int, str]] = []
         total = 0
         used = 0
         for line_number, line in enumerate(lines, 1):
             total += 1
-            if line_number < offset or len(selected) >= limit:
+            if line_number < offset:
                 continue
             original_length = len(line)
             if original_length > MAX_LINE_CHARS:
                 line = line[:MAX_LINE_CHARS] + f" ... [line truncated from {original_length} chars]"
-            size = len(line.encode("utf-8"))
-            if selected and used + size > MAX_READ_BYTES:
-                continue
+            size = len(f"{line_number}: {line}\n".encode("utf-8"))
+            if len(selected) == limit or used + size > MAX_READ_BYTES:
+                total += sum(1 for _ in lines)
+                break
             selected.append((line_number, line))
             used += size
         if total == 0:
@@ -509,23 +517,37 @@ class Tools:
         body = "\n".join(f"{number}: {line}" for number, line in selected)
         return f"{body}\n\n{footer}"
 
+    def _open_binary(self, path: Path, label: str = "", *, spill: bool = False):
+        root = self.spill_dir if spill else self.workspace
+        shown = label or str(path)
+        try:
+            with file_parent(root, path.relative_to(root).as_posix()) as (parent, name):
+                fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+        except (FileNotFoundError, NotADirectoryError) as exc:
+            raise ValueError(f"file not found: {shown}") from exc
+        mode = os.fstat(fd).st_mode
+        if stat.S_ISDIR(mode):
+            os.close(fd)
+            raise ValueError(f"not a file: {shown}")
+        if not stat.S_ISREG(mode):
+            os.close(fd)
+            raise ValueError(f"not a regular file: {shown}")
+        return os.fdopen(fd, "rb")
+
     @staticmethod
-    def _iter_lines(path: Path, is_spill: bool):
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0))
-        with os.fdopen(fd, "rb") as stream:
-            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
-                raise ValueError(f"not a regular file: {path}")
+    def _iter_lines(stream, is_spill: bool):
+        with stream:
             for raw in stream:
+                if is_spill:
+                    raw = _terminal_line(raw)
                 yield raw.decode("utf-8", errors="replace" if is_spill else "strict").rstrip("\r\n")
 
     # -- edit and write ----------------------------------------------------
 
     def _edit(self, arguments: dict) -> str:
-        file_path = arguments.get("file_path")
+        file_path = _req_str(arguments, "file_path", "edit requires file_path")
         old_string = arguments.get("old_string")
         new_string = arguments.get("new_string")
-        if not isinstance(file_path, str) or not file_path.strip():
-            raise ValueError("edit requires file_path")
         if not isinstance(old_string, str) or not old_string:
             raise ValueError("edit requires a non-empty old_string")
         if not isinstance(new_string, str):
@@ -535,13 +557,10 @@ class Tools:
             replace_all = False
         if type(replace_all) is not bool:
             raise ValueError("replace_all must be a boolean")
-        path = self._resolve_write_path(file_path)
-        if not path.exists():
-            raise ValueError(f"file not found: {file_path}")
-        if path.is_dir():
-            raise ValueError(f"not a file: {file_path}")
+        path = self._workspace_path(file_path)
         try:
-            text = self._read_text(path)
+            with self._open_binary(path, file_path) as stream:
+                text = stream.read().decode("utf-8")
         except UnicodeDecodeError as exc:
             raise ValueError(f"file is not valid UTF-8 text: {file_path}") from exc
         old, new = old_string, new_string
@@ -620,68 +639,43 @@ class Tools:
         return _edit_preview(file_path, updated, text.index(old), new)
 
     def _write(self, arguments: dict) -> str:
-        file_path = arguments.get("file_path")
+        file_path = _req_str(arguments, "file_path", "write requires file_path")
         content = arguments.get("content")
-        if not isinstance(file_path, str) or not file_path.strip():
-            raise ValueError("write requires file_path")
         if not isinstance(content, str):
             raise ValueError("write requires string content")
-        path = self._resolve_write_path(file_path)
+        path = self._workspace_path(file_path)
         if path.exists() and path.is_dir():
             raise ValueError(f"not a file: {file_path}")
         mode = stat.S_IMODE(os.stat(path, follow_symlinks=False).st_mode) if path.exists() else 0o644
-        path.parent.mkdir(parents=True, exist_ok=True)
-        self._atomic_write(path, content.encode("utf-8"), mode)
+        self._atomic_write(path, content.encode("utf-8"), mode, create_parents=True)
         return f"Wrote {file_path} ({len(content.splitlines())} lines)"
 
-    @staticmethod
-    def _read_text(path: Path) -> str:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0))
-        with os.fdopen(fd, "rb") as stream:
-            return stream.read().decode("utf-8")
-
-    @staticmethod
-    def _atomic_write(path: Path, data: bytes, mode: int) -> None:
-        fd, temporary = tempfile.mkstemp(prefix=".steward-", dir=path.parent)
-        try:
-            with os.fdopen(fd, "wb") as stream:
-                stream.write(data)
-                stream.flush()
-                os.fsync(stream.fileno())
-            os.chmod(temporary, mode)
-            os.replace(temporary, path)
-        except BaseException:
+    def _atomic_write(self, path: Path, data: bytes, mode: int, *, create_parents: bool = False) -> None:
+        relative = path.relative_to(self.workspace).as_posix()
+        with file_parent(self.workspace, relative, create=create_parents) as (parent, name):
+            temporary = f".steward-{uuid.uuid4().hex}"
+            fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=parent)
             try:
-                os.unlink(temporary)
-            except OSError:
-                pass
-            raise
+                with os.fdopen(fd, "wb") as stream:
+                    stream.write(data)
+                    stream.flush()
+                    os.fchmod(fd, mode)
+                    os.fsync(fd)
+                os.replace(temporary, name, src_dir_fd=parent, dst_dir_fd=parent)
+            except BaseException:
+                with suppress(FileNotFoundError):
+                    os.unlink(temporary, dir_fd=parent)
+                raise
 
     # -- glob --------------------------------------------------------------
 
     def _glob(self, arguments: dict) -> str:
-        pattern = arguments.get("pattern", "*")
-        if pattern is None:
-            pattern = "*"
-        if not isinstance(pattern, str):
-            raise ValueError("pattern must be a string")
-        base = arguments.get("path")
-        if base is None:
-            base = None
-        if base is not None and not isinstance(base, str):
-            raise ValueError("path must be a string")
-        if self.workspace is None:
-            if self.tree_id is None:
-                raise ValueError("no snapshot is available for this view")
-            files = snapshots.list_files(self.db, self.tree_id)
-        else:
-            files = [relative for relative, _ in
-                     snapshots.workspace_files(self.workspace, protected=self.protected,
-                                               db=self.db)]
-        prefix = None if base in (None, "", ".", "./") else snapshots.normalise_path(base)
-        if prefix is not None:
-            files = [relative for relative in files
-                     if relative == prefix or relative.startswith(prefix + "/")]
+        pattern = _opt_str(arguments, "pattern", "*") or "*"
+        base = _opt_str(arguments, "path")
+        prefix = workspace_relative(base or ".", self.workspace)
+        if Path(pattern).is_absolute() or ".." in PurePosixPath(pattern).parts:
+            pattern = workspace_relative(pattern, self.workspace)
+        files = self._search_files(prefix)
         matches: list[str] = []
         for relative in files:
             candidate = relative[len(prefix) + 1:] if prefix and relative.startswith(prefix + "/") else relative
@@ -707,68 +701,28 @@ class Tools:
             regex = re.compile(pattern)
         except re.error as exc:
             raise ValueError(f"invalid regular expression: {exc}") from exc
-        base = arguments.get("path")
-        if base is None:
-            base = None
-        if base is not None and not isinstance(base, str):
-            raise ValueError("path must be a string")
-        include = arguments.get("include")
-        if include is None:
-            include = None
-        if include is not None and not isinstance(include, str):
-            raise ValueError("include must be a string")
-        context = arguments.get("context", 0)
-        if context is None:
-            context = 0
-        if type(context) is not int or not 0 <= context <= 20:
-            raise ValueError("context must be an integer between 0 and 20")
+        base = _opt_str(arguments, "path")
+        include = _opt_str(arguments, "include")
+        context = _int_arg(arguments, "context", 0, minimum=0, maximum=20)
 
-        if base is not None and Path(base).is_absolute():
-            path, is_spill = self._resolve_read_path(base)
-            if not is_spill:
-                raise ValueError("absolute grep paths are only allowed for session spill files")
-            if not path.is_file():
-                raise ValueError(f"not a file: {base}")
-            try:
-                text = path.read_text(encoding="utf-8", errors="replace")
-            except OSError as exc:
-                raise ValueError(f"cannot read {base}: {exc}") from exc
-            chunks: list[str] = []
-            match_count, used, truncated = self._grep_block(
-                str(path), text, regex, context, chunks, 0, 0)
-            if not chunks:
-                return "(no matches)"
-            result = "\n".join(chunks)
-            if truncated:
-                result += f"\n... (truncated; showing {match_count} matches / {used} bytes)"
-            return result
-
-        if self.workspace is None:
-            if self.tree_id is None:
-                raise ValueError("no snapshot is available for this view")
-            files = snapshots.list_files(self.db, self.tree_id)
+        spill = self._spill_path(base) if base else None
+        if spill is not None:
+            stream = self._open_binary(spill, str(base), spill=True)
+            targets = [(str(spill), "\n".join(self._iter_lines(stream, True)))]
         else:
-            files = [relative for relative, _ in
-                     snapshots.workspace_files(self.workspace, protected=self.protected,
-                                               db=self.db)]
-        prefix = None if base in (None, "", ".", "./") else snapshots.normalise_path(base)
-        if prefix is not None:
-            files = [relative for relative in files
-                     if relative == prefix or relative.startswith(prefix + "/")]
-        if include is not None:
-            files = [relative for relative in files if _match_glob(relative, include)]
-        files.sort()
+            files = self._search_files(workspace_relative(base or ".", self.workspace))
+            if include is not None:
+                files = [relative for relative in files if _match_glob(relative, include)]
+            targets = ((relative, self._grep_text(relative)) for relative in sorted(files))
 
         chunks: list[str] = []
-        used = 0
-        match_count = 0
+        used = match_count = 0
         truncated = False
-        for relative in files:
-            text = self._grep_text(relative)
+        for display, text in targets:
             if text is None:
                 continue
             match_count, used, truncated = self._grep_block(
-                relative, text, regex, context, chunks, used, match_count)
+                display, text, regex, context, chunks, used, match_count)
             if truncated:
                 break
         if not chunks:
@@ -816,12 +770,11 @@ class Tools:
                 return None
         path = self.workspace / PurePosixPath(relative)
         try:
-            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0))
-        except OSError:
+            stream = self._open_binary(path, relative)
+        except (OSError, ValueError):
             return None
-        with os.fdopen(fd, "rb") as stream:
-            info = os.fstat(stream.fileno())
-            if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_GREP_FILE_BYTES:
+        with stream:
+            if os.fstat(stream.fileno()).st_size > MAX_GREP_FILE_BYTES:
                 return None
             data = stream.read(MAX_GREP_FILE_BYTES + 1)
         if b"\0" in data:

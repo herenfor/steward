@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import stat
 import tempfile
 import time
 import uuid
@@ -38,11 +39,37 @@ def config_path() -> Path:
 
 def state_dir() -> Path:
     home = _home_override()
-    if home is not None:
-        return home / "state"
-    base = os.environ.get("XDG_STATE_HOME")
-    root = Path(base).expanduser() if base else Path.home() / ".local" / "state"
-    return root / "steward"
+    xdg = os.environ.get("XDG_STATE_HOME")
+    base = Path(xdg).expanduser() if xdg else Path.home() / ".local" / "state"
+    path = home / "state" if home else base / "steward"
+    try:
+        _prepare_state(path)
+        return path
+    except OSError as exc:
+        if home or xdg:
+            source = "STEWARD_HOME" if home else "XDG_STATE_HOME"
+            raise PermissionError(f"state directory {path} is not writable ({source})") from exc
+
+    uid = os.getuid()
+    private = Path(tempfile.gettempdir()) / f"steward-state-{uid}"
+    _prepare_state(private, owner=uid)
+    return private
+
+
+def _prepare_state(root: Path, *, owner: int | None = None) -> None:
+    for index, path in enumerate((root, root / "sessions")):
+        if not path.is_symlink():
+            path.mkdir(mode=0o700, parents=(index == 0 and owner is None), exist_ok=True)
+        info = path.lstat()
+        mode = stat.S_IMODE(info.st_mode)
+        if not stat.S_ISDIR(info.st_mode) or (owner is not None and (info.st_uid != owner or mode != 0o700)):
+            raise PermissionError(f"unsafe temporary state directory {path}; set XDG_STATE_HOME")
+        if owner is None and mode != 0o700:
+            path.chmod(0o700)
+        if not os.access(path, os.W_OK):
+            raise PermissionError(path)
+    with tempfile.TemporaryFile(dir=root / "sessions"):
+        pass
 
 
 def sessions_dir() -> Path:
@@ -68,23 +95,7 @@ def new_session_id() -> str:
 
 
 def ensure_state_dir() -> None:
-    for path in (state_dir(), sessions_dir()):
-        try:
-            path.mkdir(parents=True, exist_ok=True)
-        except OSError as exc:
-            raise PermissionError(
-                f"state directory {path} is not writable; set STEWARD_HOME "
-                "or XDG_STATE_HOME to a writable path"
-            ) from exc
-        try:
-            os.chmod(path, 0o700)
-        except OSError:
-            pass
-        if not path.is_dir() or not os.access(path, os.W_OK):
-            raise PermissionError(
-                f"state directory {path} is not writable; set STEWARD_HOME "
-                "or XDG_STATE_HOME to a writable path"
-            )
+    state_dir()
 
 
 def _atomic_write(path: Path, data: str, mode: int = 0o600) -> None:
@@ -234,6 +245,11 @@ def resolve_profile(config: dict | None = None, profile: str | None = None,
                    "api_key", "")
     model = pick("model", ("STEWARD_MODEL", "OPENAI_MODEL"), "model", "")
     effort = pick("effort", ("STEWARD_EFFORT",), "reasoning_effort", None)
+    max_tokens = pick("max_tokens", ("STEWARD_MAX_TOKENS",), "max_tokens")
+    if isinstance(max_tokens, str) and max_tokens.isdecimal():
+        max_tokens = int(max_tokens)
+    if max_tokens is not None and (type(max_tokens) is not int or max_tokens < 1):
+        raise ValueError("max_tokens must be a positive integer")
     commands = overrides.get("verification_commands")
     if commands is None:
         commands = selected.get("verification_commands", [])
@@ -246,6 +262,7 @@ def resolve_profile(config: dict | None = None, profile: str | None = None,
         "base_url": normalise_base_url(base_url) if base_url else "",
         "api_key": str(api_key or ""),
         "model": str(model or ""),
+        "max_tokens": max_tokens,
         "reasoning_effort": _resolve_effort(effort),
         "verification_commands": tuple(dict.fromkeys(commands)),
     }
@@ -285,7 +302,6 @@ def load_index() -> dict:
 def save_index(index: dict) -> None:
     if not isinstance(index, dict):
         raise ValueError("session index must be a JSON object")
-    ensure_state_dir()
     _atomic_write(index_path(), json.dumps(index, ensure_ascii=False, indent=2) + "\n", 0o600)
 
 
@@ -316,7 +332,6 @@ def append_run(record: dict) -> None:
     """Append one flight-recorder line; secret-looking keys are dropped."""
     if not isinstance(record, dict):
         raise ValueError("run record must be a JSON object")
-    ensure_state_dir()
     row = _sanitize(record)
     row.setdefault("timestamp", time.strftime("%Y-%m-%dT%H:%M:%S%z"))
     line = json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n"

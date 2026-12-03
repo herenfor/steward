@@ -504,9 +504,12 @@ def test_step_retries_truncated_replies_without_persisting_them(tmp_path, stream
 
         first, retry, last = model.requests
         assert first[-1]["content"] == "Make a change"
-        assert retry[:-1] == first[:-1]
+        assert retry[:-2] == first
+        assert retry[-2]["role"] == "assistant" and "write" in retry[-2]["content"]
+        assert retry[-1]["role"] == "user"
         assert "smaller edits" in retry[-1]["content"]
-        assert last == retry
+        assert last[:-2] == retry
+        assert "few lines" in last[-1]["content"]
         assert all(error.truncated for error in model.errors)
         assert runner.calls == []
         assert [msg["content"] for msg in store.projection(branch)] == (
@@ -2498,3 +2501,252 @@ def test_race_excludes_venv_previously_tracked_in_legacy_snapshot(tmp_path):
         assert snapshots.list_files(store.db, race.winner_tree) == ["source.txt"]
         assert all(not (path / ".venv").exists() for path in paths)
         assert (workspace / ".venv" / "legacy").read_text() == "base"
+
+
+def test_read_pages_and_absolute_paths_share_workspace_coordinates(tmp_path):
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    path = ws / "a.txt"
+    lines = ["猫" * 390 for _ in range(100)] + ["}"] * 12
+    path.write_text("\n".join(lines))
+    with Store(tmp_path / "s.db") as store:
+        branch = store.create_root(ws)
+        tools = Tools(db=store.db, workspace=ws, spill_dir=tmp_path / "spill")
+        offset = 1
+        observed = []
+        while offset <= len(lines):
+            page = _call(tools, "read", {"file_path": str(path), "offset": offset})
+            numbered = re.findall(r"^(\d+): (.*)$", page, re.M)
+            observed.extend((int(n), line) for n, line in numbered)
+            offset += len(numbered)
+            if offset <= len(lines):
+                assert f"Use offset={offset} to continue" in page
+        assert observed == list(enumerate(lines, 1))
+        assert "End of file" in page
+        for tool, args in [("write", {"content": "new"}), ("edit", {"old_string": "new", "new_string": "done"})]:
+            assert not _call(tools, tool, {"file_path": str(path), **args}).startswith("Error:")
+        assert _call(tools, "glob", {"path": str(ws), "pattern": "*.txt"}) == "a.txt"
+        assert _call(tools, "grep", {"path": str(path), "pattern": "done"}) == "a.txt:1: done"
+        for outside in (str(tmp_path / "other"), "../other"):
+            for tool, args in [("read", {}), ("write", {"content": "x"}), ("edit", {"old_string": "a", "new_string": "b"}),
+                               ("glob", {}), ("grep", {"pattern": "x"})]:
+                key = "path" if tool in ("grep", "glob") else "file_path"
+                error = _call(tools, tool, {key: outside, **args})
+                assert str(ws) in error and "--cwd" in error
+        snapshot = Tools(db=store.db, tree_id=store.tree_id(branch), spill_dir=tools.spill_dir)
+        assert "snapshot-relative" in _call(snapshot, "read", {"file_path": str(path)})
+        history = [("node", {"role": "assistant", "tool_calls": [
+            {"function": {"name": "read", "arguments": {"file_path": str(path)}}}]})]
+        assert "read unchanged: a.txt" in _fold_receipt(store, branch, store.tree_id(branch), history, None)
+
+
+def test_bash_preview_offsets_match_the_raw_spill(tmp_path):
+    import io
+    from steward.tools import _bash_preview, BASH_HEAD_BYTES, BASH_TAIL_BYTES
+
+    spill = tmp_path / "command.log"
+    rows = [f"row {i} {'猫' * 20}" for i in range(1, 501)]
+    raw = "".join(f"old frame\r\x1b[32m{row}\x1b[0m\r\n" for row in rows).encode()
+    spill.write_bytes(raw)
+    with spill.open("rb") as stream:
+        preview = _bash_preview(stream, spill)
+    marker = re.search(r"truncated lines (\d+)-(\d+) of 500; read offset=(\d+)", preview)
+    first, last, offset = map(int, marker.groups())
+    assert 1 < first == offset <= last < 500
+    visible = preview.splitlines()
+    assert visible[:first-1] == rows[:first-1]
+    assert visible[first:] == rows[last:]
+    assert spill.read_bytes() == raw
+    with Store(tmp_path / "s.db") as store:
+        tools = Tools(db=store.db, spill_dir=tmp_path)
+        assert _call(tools, "read", {"file_path": str(spill), "offset": offset, "limit": 1}).startswith(
+            f"{offset}: {rows[offset-1]}\n")
+    giant = ("始" + "猫" * 100_000 + "終").encode()
+    preview = _bash_preview(io.BytesIO(giant), spill)
+    assert preview.startswith("始") and preview.endswith("終\n")
+    assert "truncated lines 1-1 of 1" in preview and "�" not in preview
+    assert len(preview.encode()) < BASH_HEAD_BYTES + BASH_TAIL_BYTES + 300
+
+
+def test_nested_ignore_patterns_match_capture_and_preserve_tracked_files(tmp_path):
+    ws = tmp_path / "ws"
+    sub = ws / "android[1]"
+    app = sub / "app"
+    app.mkdir(parents=True)
+    tracked = app / "tauri.properties"
+    tracked.touch()
+    with Store(tmp_path / "s.db") as store:
+        baseline = snapshots.capture(store.db, ws)
+        (sub / ".gitignore").write_text(".gradle\ngen/*\n!gen/keep/\n")
+        (app / ".gitignore").write_text("/tauri.properties\n")
+        (app / ".stewardignore").write_text("!keep.log\n")
+        (ws / ".gitignore").write_text("*.log\n")
+        excluded = ["android[1]/.gradle/x", "android[1]/app/.gradle/y",
+                    "android[1]/gen/drop/z", "android[1]/app/tauri.properties", "sibling/keep.log"]
+        visible = ["android[1]/app/deep/tauri.properties", "android[1]/gen/keep/z",
+                   "android[1]/app/keep.log", "sibling/.gradle/x", "android1/.gradle/x"]
+        for rel in excluded + visible:
+            (ws / rel).parent.mkdir(parents=True, exist_ok=True)
+            (ws / rel).touch()
+        patterns = snapshots.ignore_patterns(ws)
+        files = snapshots.list_files(store.db, snapshots.capture(store.db, ws))
+        for rel in excluded + visible:
+            assert (rel in files) == (rel in visible)
+            assert snapshots.is_ignored(rel, patterns) == (rel in excluded)
+        keep = snapshots.capture(store.db, ws, base_tree_id=baseline)
+        assert set(snapshots.list_files(store.db, keep)) == {*files, str(tracked.relative_to(ws))}
+
+
+@pytest.mark.parametrize("fork_repair", [True, False])
+def test_review_repair_keeps_checks_and_original_baseline(tmp_path, fork_repair):
+    ws = tmp_path / "base"
+    ws.mkdir()
+    check = "test -f made"
+    # The author and reviewer accept a candidate for repair. The user edits it
+    # during the repair reply, invalidating the author's passing receipt.
+    repair_ws = tmp_path / "isolated-repair" if fork_repair else ws
+
+    class Model:
+        async def complete(self, messages, tools=None, **kwargs):
+            if messages[0]["content"] == REVIEW_SYSTEM_PROMPT:
+                return ModelReply(text="VERDICT: NEEDS_FIX\nRecheck generated output")
+            assert check in messages[0]["content"]
+            if any("An independent review found problems" in (m.get("content") or "") for m in messages):
+                (repair_ws / "made").write_text("editor save")
+                return ModelReply(text="repair handoff")
+            if messages[-1]["role"] == "tool":
+                return ModelReply(text="author complete")
+            return ModelReply(tool_calls=[
+                ToolCall("w", "write", {"file_path": "made", "content": "initial"}),
+                ToolCall("b", "bash", {"command": check})])
+
+    with Store(tmp_path / "s.db") as store:
+        branch = store.create_root(ws)
+        if fork_repair:
+            result = _run(solve_with_review(
+                store, store.branch(branch).head_id, "build", Model(), BatchRunner(1),
+                workspace=tmp_path / "author", repair_workspace=repair_ws,
+                verification_commands=(check,), spill_dir=tmp_path / "spill"))
+            assert result.author_state == "COMPLETE" and result.repair_state == "INCOMPLETE"
+            assert result.final_tree == result.author_tree
+            repair_branch = result.repair_branch
+        else:
+            result = _run(run_turn_inplace(
+                store, branch, "build", Model(), BatchRunner(1), review=True,
+                verification_commands=(check,), spill_dir=tmp_path / "spill"))
+            assert result.state == "INCOMPLETE"
+            repair_branch = branch
+        contract = store.verification_contract(repair_branch)
+        assert contract.baseline == store.root_tree(branch) and contract.commands == (check,)
+
+
+@pytest.mark.parametrize("mode", ["active_turn", "none", "all"])
+def test_text_length_retry_preserves_tool_output_and_wire_roles(mode):
+    from steward.llm import complete_with_recovery
+
+    client = OpenAIStreamClient("http://localhost", "model", reasoning_mode=mode)
+    history = [{"role": "user", "content": "inspect"},
+               {"role": "assistant", "content": None, "reasoning_content": "look up source",
+                "tool_calls": [{"id": "r", "function": {"name": "read", "arguments": "{}"}}]},
+               {"role": "tool", "tool_call_id": "r", "content": "long receipt\n" * 1000}]
+    requests = []
+
+    def reply(payload):
+        requests.append(payload["messages"])
+        if len(requests) < 3:
+            return client._parse_nonstream(b'{"choices":[{"message":{"content":"unfinished"},'
+                                           b'"finish_reason":"length"}]}')
+        return ModelReply(text="done")
+
+    client._stream_once = reply
+    result = _run(complete_with_recovery(client, history, None, branch_id="branch"))
+    assert result.text == "done"
+    for attempt, request in enumerate(requests):
+        assert request[2] == history[2]
+        assert ("reasoning_content" in request[1]) == (mode == "all" or (mode == "active_turn" and attempt == 0))
+        assert [m["role"] for m in request[3:]] == ["assistant", "user"] * attempt
+        assert all("tool_calls" not in m for m in request[3:])
+    assert "reply" in requests[1][-2]["content"] and "two sentences" in requests[2][-1]["content"]
+
+
+def test_internal_dir_symlink_and_edit_revert_check_parity(tmp_path):
+    from steward.llm import _clean_messages
+
+    ws = tmp_path / "ws"
+    (ws / "real").mkdir(parents=True)
+    (ws / "real" / "a.txt").write_text("base\n")
+    (ws / "sym").symlink_to(ws / "real", target_is_directory=True)
+    with Store(tmp_path / "s.db") as store:
+        branch = store.create_root(ws)
+        tools = Tools(db=store.db, workspace=ws, spill_dir=tmp_path / "spill",
+                      verification_commands=("false",))
+        assert "symlink" in _call(tools, "read", {"file_path": "sym/a.txt"})
+        assert "symlink" in _call(tools, "write", {"file_path": "sym/a.txt", "content": "x\n"})
+        assert "not a file" in _call(tools, "read", {"file_path": "."})
+        assert "not a file" in _call(tools, "read", {"file_path": str(ws)})
+        assert "not a file" in _call(tools, "read", {"file_path": str(tools.spill_dir)})
+        assert (ws / "real" / "a.txt").read_text() == "base\n"
+
+        # Editing then reverting back to baseline must NOT bypass an unpassed --check!
+        class EditRevertModel:
+            def __init__(self) -> None:
+                self.n = 0
+
+            async def complete(self, messages, tools=None, **kwargs):
+                self.n += 1
+                if self.n == 1:
+                    return ModelReply(tool_calls=[
+                        ToolCall("e1", "edit", {"file_path": "real/a.txt",
+                                                "old_string": "base", "new_string": "broken"}),
+                        ToolCall("b1", "bash", {"command": "false"}),
+                    ])
+                if self.n == 2:
+                    return ModelReply(tool_calls=[
+                        ToolCall("e2", "edit", {"file_path": "real/a.txt",
+                                                "old_string": "broken", "new_string": "base"}),
+                    ])
+                return ModelReply(text="gave up and reverted")
+
+        store.append_user(branch, "fix it")
+        res = _run(run_branch(store, branch, EditRevertModel(), tools, BatchRunner(2), max_steps=6))
+        assert res.state == "INCOMPLETE"
+
+        # Reverting back to baseline AND passing --check on the final tree DOES complete;
+        # and an external edit during _closing_turn invalidates a stale receipt.
+        b_pass = store.create_root(ws)
+        store.append_user(b_pass, "investigate and verify")
+        t_pass = Tools(db=store.db, workspace=ws, spill_dir=tmp_path / "spill2",
+                       verification_commands=("true",))
+        ok = _run(run_branch(store, b_pass, ScriptedModel([
+            ModelReply(tool_calls=[
+                ToolCall("e1", "edit", {"file_path": "real/a.txt", "old_string": "base", "new_string": "tmp"}),
+                ToolCall("e2", "edit", {"file_path": "real/a.txt", "old_string": "tmp", "new_string": "base"}),
+                ToolCall("b1", "bash", {"command": "true"}),
+            ]),
+            ModelReply(text="verified clean"),
+        ]), t_pass, BatchRunner(2), max_steps=4))
+        assert ok.state == "COMPLETE"
+
+        class ClosingDirtyModel:
+            async def complete(self, messages, tools=None, **kwargs):
+                if tools is None:
+                    (ws / "real" / "a.txt").write_text("edited-during-closing\n")
+                    return ModelReply(text="summary\nSTEWARD_STATUS: COMPLETE")
+                return ModelReply(tool_calls=[
+                    ToolCall("e1", "edit", {"file_path": "real/a.txt", "old_string": "base", "new_string": "v2"}),
+                    ToolCall("b1", "bash", {"command": "true"}),
+                ])
+
+        b_close = store.create_root(ws)
+        store.append_user(b_close, "closing race")
+        res_close = _run(run_branch(store, b_close, ClosingDirtyModel(), t_pass, BatchRunner(2), max_steps=1))
+        assert res_close.state == "INCOMPLETE"
+
+    # Strict DeepSeek 'all' replay fills reasoning_content='' on synthetic plain assistant turns too.
+    cleaned = _clean_messages(
+        [{"role": "user", "content": "hi"},
+         {"role": "assistant", "content": "[Output limit reached]"},
+         {"role": "user", "content": "shorten"}],
+        reasoning_mode="all", _fill_missing_reasoning=True,
+    )
+    assert cleaned[1]["reasoning_content"] == ""

@@ -108,9 +108,38 @@ class ModelHTTPError(ModelTransportError):
 class ModelResponseError(ValueError):
     """The provider returned an incomplete or invalid response."""
 
-    def __init__(self, *args: object, truncated: bool = False) -> None:
+    def __init__(self, *args: object, truncated: bool = False, part: str = "reply",
+                 tool: str | None = None) -> None:
         super().__init__(*args)
         self.truncated = truncated
+        self.part = part
+        self.tool = tool
+
+    @classmethod
+    def output_limit(cls, part: str, tool: str | None = None) -> ModelResponseError:
+        return cls(f"model output was truncated during {part} (finish_reason=length)",
+                   truncated=True, part=part, tool=tool)
+
+
+async def complete_with_recovery(model, messages: list[dict], tools: list[dict] | None, *,
+                                 branch_id: str):
+    request = messages
+    for attempt in range(3):
+        try:
+            return await model.complete(request, tools=tools, branch_id=branch_id)
+        except ModelResponseError as exc:
+            if not exc.truncated or attempt == 2:
+                raise
+            if exc.tool is not None:
+                report = f"[Interrupted while generating {exc.tool} arguments. No tool ran.]"
+                hint = ("Split the change into smaller edits. Send one small tool call."
+                        if attempt == 0 else "Send one minimal operation of at most a few lines.")
+            else:
+                report = f"[Output limit reached during the assistant's {exc.part}.]"
+                first = "Give a brief next step or concise answer." if tools else "Give a short final report."
+                hint = first if attempt == 0 else "Finish in at most two sentences."
+            request = [*request, {"role": "assistant", "content": report},
+                       {"role": "user", "content": hint}]
 
 
 @dataclass
@@ -296,7 +325,7 @@ def _clean_messages(messages: list[dict], *,
         elif reasoning_mode == "all":
             if role == "assistant" and isinstance(reasoning, str):
                 item["reasoning_content"] = reasoning
-            elif role == "assistant" and bool(message.get("tool_calls")) and _fill_missing_reasoning:
+            elif role == "assistant" and _fill_missing_reasoning:
                 item["reasoning_content"] = ""
             else:
                 item.pop("reasoning_content", None)
@@ -336,7 +365,7 @@ class OpenAIStreamClient:
 
     def __init__(self, base_url: str, model: str, *, api_key: str = "",
                  timeout: float = 900.0, idle_timeout: float = 180.0,
-                 max_retries: int = 2, telemetry: Telemetry | None = None,
+                 max_retries: int = 2, max_tokens: int | None = None, telemetry: Telemetry | None = None,
                  user_agent: str = "steward-v2/1.0",
                  reasoning_effort: str | None = None,
                  on_delta: Callable[[str, str], None] | None = None,
@@ -357,6 +386,9 @@ class OpenAIStreamClient:
         self.api_key = api_key
         self.timeout = float(timeout)
         self.idle_timeout = float(idle_timeout)
+        if max_tokens is not None and (type(max_tokens) is not int or max_tokens < 1):
+            raise ValueError("max_tokens must be a positive integer")
+        self.max_tokens = max_tokens
         self.max_retries = max_retries
         self.telemetry = telemetry if telemetry is not None else Telemetry()
         self.user_agent = user_agent
@@ -388,6 +420,8 @@ class OpenAIStreamClient:
             "stream": True,
             "stream_options": {"include_usage": True},
         }
+        if self.max_tokens is not None:
+            payload["max_tokens"] = self.max_tokens
         if effort is not None:
             payload["reasoning_effort"] = effort
         if definitions:
@@ -660,8 +694,10 @@ class OpenAIStreamClient:
             handle("\n".join(data_lines))
 
         if finish_reason == "length":
-            raise ModelResponseError("model output was truncated (finish_reason=length)",
-                                     truncated=True)
+            if tool_calls:
+                raise ModelResponseError.output_limit(
+                    "tool arguments", tool_calls[max(tool_calls)]["name"] or "tool")
+            raise ModelResponseError.output_limit("reply" if content else "reasoning")
         if not saw_done and finish_reason is None:
             raise ModelTransportError(
                 "SSE stream ended prematurely before [DONE] or finish_reason",
@@ -704,10 +740,14 @@ class OpenAIStreamClient:
         if not isinstance(choice, dict):
             raise ModelResponseError("model choice must be an object")
         finish = choice.get("finish_reason")
-        if finish == "length":
-            raise ModelResponseError("model output was truncated (finish_reason=length)",
-                                     truncated=True)
         message = choice.get("message")
+        if finish == "length":
+            partial = message if isinstance(message, dict) else {}
+            calls = partial.get("tool_calls") or []
+            if calls:
+                function = calls[-1].get("function") or {}
+                raise ModelResponseError.output_limit("tool arguments", function.get("name") or "tool")
+            raise ModelResponseError.output_limit("reply" if partial.get("content") else "reasoning")
         if not isinstance(message, dict):
             raise ModelResponseError("model choice has no message")
         text = message.get("content")

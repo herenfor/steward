@@ -8,10 +8,10 @@ pub struct IgnoreRule {
     pub anchored: bool,
 }
 
-pub fn parse_rules(lines: impl IntoIterator<Item = String>) -> Vec<IgnoreRule> {
+pub fn parse_rules(lines: impl IntoIterator<Item = impl AsRef<str>>) -> Vec<IgnoreRule> {
     lines
         .into_iter()
-        .filter_map(|line| parse_rule(&line))
+        .filter_map(|line| parse_rule(line.as_ref()))
         .collect()
 }
 
@@ -44,13 +44,7 @@ pub fn parse_rule(raw: &str) -> Option<IgnoreRule> {
 }
 
 pub fn is_ignored(relative: &str, rules: &[IgnoreRule], is_dir: bool) -> bool {
-    let parts: Vec<&str> = relative.split('/').collect();
-    if parts.iter().any(|part| {
-        matches!(
-            *part,
-            ".git" | "node_modules" | "target" | "__pycache__" | ".vite-temp" | ".venv"
-        )
-    }) {
+    if default_ignored(relative) {
         return true;
     }
     let mut candidates = relative
@@ -73,7 +67,19 @@ pub fn is_ignored(relative: &str, rules: &[IgnoreRule], is_dir: bool) -> bool {
     false
 }
 
+fn default_ignored(relative: &str) -> bool {
+    relative.split('/').any(|part| {
+        matches!(
+            part,
+            ".git" | "node_modules" | "target" | "__pycache__" | ".vite-temp" | ".venv"
+        )
+    })
+}
+
 pub fn may_reinclude(relative: &str, rules: &[IgnoreRule]) -> bool {
+    if default_ignored(relative) {
+        return false;
+    }
     let subtree = format!("{relative}/");
     rules.iter().filter(|r| r.negated).any(|rule| {
         let literal = rule.pattern.split(['*', '?', '[']).next().unwrap_or("");
@@ -81,18 +87,39 @@ pub fn may_reinclude(relative: &str, rules: &[IgnoreRule]) -> bool {
     })
 }
 
-pub fn read_ignore_rules(root: &Path) -> Vec<IgnoreRule> {
-    let mut lines = Vec::new();
+/// Express local rules in root coordinates so they also work as a standalone pattern list.
+pub fn directory_patterns(directory: &Path, scope: &str) -> Vec<String> {
+    let scope = scope
+        .replace('[', "[[]")
+        .replace('*', "[*]")
+        .replace('?', "[?]");
+    let mut patterns = Vec::new();
     for name in [".gitignore", ".stewardignore"] {
-        let path = root.join(name);
-        if path.is_symlink() {
+        let path = directory.join(name);
+        if !path.symlink_metadata().is_ok_and(|m| m.is_file()) {
             continue;
         }
         if let Ok(content) = std::fs::read_to_string(path) {
-            lines.extend(content.lines().map(str::to_owned));
+            for line in content.lines() {
+                let Some(rule) = parse_rule(line) else {
+                    continue;
+                };
+                patterns.push(if scope.is_empty() {
+                    line.trim().to_owned()
+                } else {
+                    let sign = if rule.negated { "!" } else { "" };
+                    let depth = if rule.anchored { "" } else { "**/" };
+                    let end = if rule.dir_only { "/" } else { "" };
+                    format!("{sign}/{scope}/{depth}{}{end}", rule.pattern)
+                });
+            }
         }
     }
-    parse_rules(lines)
+    patterns
+}
+
+pub fn read_ignore_rules(root: &Path) -> Vec<IgnoreRule> {
+    parse_rules(directory_patterns(root, ""))
 }
 
 enum Token<'a> {

@@ -14,8 +14,8 @@ use steward_kernel::{
 
 pub use snapshot::{
     CHECKPOINT_INTERVAL, COMPRESS_THRESHOLD, MAX_BLOB_BYTES, TreeEntry, TreeStats, capture,
-    changed_files, database_files, entries, file_diff, list_files, materialize, read_text,
-    tree_diff, tree_stats, workspace_files,
+    changed_files, database_files, entries, file_diff, ignore_patterns, list_files, materialize,
+    read_text, tree_diff, tree_stats, workspace_files,
 };
 
 const SCHEMA: &str = r#"
@@ -25,7 +25,7 @@ CREATE TABLE IF NOT EXISTS branches (id TEXT PRIMARY KEY, head_id TEXT NOT NULL 
 CREATE TABLE IF NOT EXISTS folds (id INTEGER PRIMARY KEY AUTOINCREMENT, branch_id TEXT NOT NULL REFERENCES branches(id), checkpoint_node_id TEXT NOT NULL REFERENCES nodes(id), workspace_id TEXT, receipt TEXT NOT NULL, created_ms INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS claims (id TEXT PRIMARY KEY, branch_id TEXT NOT NULL REFERENCES branches(id), node_id TEXT NOT NULL REFERENCES nodes(id), text TEXT NOT NULL, anchors TEXT NOT NULL, reported INTEGER NOT NULL DEFAULT 0, created_ms INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS receipts (id INTEGER PRIMARY KEY AUTOINCREMENT, branch_id TEXT NOT NULL REFERENCES branches(id), node_id TEXT NOT NULL REFERENCES nodes(id), command TEXT NOT NULL, exit_code INTEGER NOT NULL, workspace_id TEXT, output TEXT NOT NULL DEFAULT '', created_ms INTEGER NOT NULL);
-CREATE TABLE IF NOT EXISTS verification_locks (branch_id TEXT PRIMARY KEY REFERENCES branches(id), baseline_tree_id TEXT, commands TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS verification_locks (branch_id TEXT PRIMARY KEY REFERENCES branches(id), baseline_tree_id TEXT, commands TEXT NOT NULL, warned INTEGER NOT NULL DEFAULT 1);
 CREATE TABLE IF NOT EXISTS inbox (id INTEGER PRIMARY KEY AUTOINCREMENT, branch_id TEXT NOT NULL REFERENCES branches(id), content TEXT NOT NULL, supersedes INTEGER NOT NULL DEFAULT 0, consumed INTEGER NOT NULL DEFAULT 0, created_ms INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS nodes_parent ON nodes(parent);
 CREATE INDEX IF NOT EXISTS branches_created ON branches(created_ms, id);
@@ -71,6 +71,16 @@ impl SqliteStore {
         if !has_origin {
             migration.execute_batch(
                 "ALTER TABLE receipts ADD COLUMN origin_id INTEGER REFERENCES receipts(id)",
+            )?;
+        }
+        // Existing verification locks were created only after a rejected completion.
+        let has_warned: bool = migration.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('verification_locks') WHERE name='warned')",
+            [], |row| row.get(0),
+        )?;
+        if !has_warned {
+            migration.execute_batch(
+                "ALTER TABLE verification_locks ADD COLUMN warned INTEGER NOT NULL DEFAULT 1",
             )?;
         }
         migration.commit()?;
@@ -344,13 +354,13 @@ impl SqliteStore {
     pub fn verification_lock(
         &self,
         branch: &BranchId,
-    ) -> Result<Option<(Option<String>, String)>, SqliteStoreError> {
+    ) -> Result<Option<(Option<String>, String, bool)>, SqliteStoreError> {
         Ok(self
             .connection
             .query_row(
-                "SELECT baseline_tree_id, commands FROM verification_locks WHERE branch_id=?1",
+                "SELECT baseline_tree_id, commands, warned FROM verification_locks WHERE branch_id=?1",
                 [branch],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .optional()?)
     }
@@ -360,12 +370,13 @@ impl SqliteStore {
         branch: &BranchId,
         baseline: Option<&str>,
         commands: &str,
+        warned: bool,
     ) -> Result<(), SqliteStoreError> {
         self.connection.execute(
-            "INSERT INTO verification_locks(branch_id,baseline_tree_id,commands) VALUES (?1,?2,?3)
-             ON CONFLICT(branch_id) DO UPDATE SET commands=excluded.commands
-             WHERE verification_locks.commands='[]'",
-            params![branch, baseline, commands],
+            "INSERT INTO verification_locks(branch_id,baseline_tree_id,commands,warned) VALUES (?1,?2,?3,?4)
+             ON CONFLICT(branch_id) DO UPDATE SET warned=MAX(warned,excluded.warned),
+             commands=CASE WHEN commands='[]' THEN excluded.commands ELSE commands END",
+            params![branch, baseline, commands, warned],
         )?;
         Ok(())
     }

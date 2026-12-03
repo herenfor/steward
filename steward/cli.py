@@ -12,7 +12,7 @@ import sys
 import tempfile
 import threading
 import time
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 from typing import Any
 
 from agent_runtime.batch import BatchRunner
@@ -20,7 +20,7 @@ from agent_runtime.batch import BatchRunner
 from . import config, snapshots, trace
 from .dag import Store
 from .llm import OpenAIStreamClient, Telemetry
-from .race_apply import apply_winner
+from .race_apply import apply_tree_delta
 from .tools import DEFAULT_SYSTEM_PROMPT
 from .workflows import ReviewResult, blind_review, run_turn_inplace, speculative_race
 
@@ -97,6 +97,7 @@ def _make_model(resolved: dict, telemetry: Telemetry):
         resolved["base_url"], resolved["model"],
         api_key=resolved.get("api_key", ""),
         telemetry=telemetry,
+        max_tokens=resolved.get("max_tokens"),
         reasoning_effort=resolved.get("reasoning_effort"),
     )
 
@@ -111,6 +112,7 @@ def _resolved_for_run(args) -> dict:
             "api_key": getattr(args, "api_key", None),
             "model": getattr(args, "model", None),
             "effort": getattr(args, "effort", None),
+            "max_tokens": getattr(args, "max_tokens", None),
             "verification_commands": getattr(args, "verification_commands", None),
         },
     )
@@ -659,9 +661,9 @@ def _cmd_race(args) -> int:
         if baseline_tree is not None:
             baseline_tree = snapshots.race_base(store.db, baseline_tree)
         verification_commands = resolved.get("verification_commands", ())
-        pending_verification, _, locked_commands = store.verification_lock(branch_id)
-        if pending_verification:
-            verification_commands = locked_commands or verification_commands
+        locked = store.verification_contract(branch_id)
+        if locked is not None:
+            verification_commands = locked.commands or verification_commands
             if not verification_commands:
                 raise ValueError(
                     "the pending task requires verification; supply --check for the race "
@@ -716,7 +718,10 @@ def _cmd_race(args) -> int:
                     system_prompt=base_branch.system_prompt,
                     carry_history=True, tree_id=merged_tree,
                 )
-                if winner_branch_obj.state == "COMPLETE":
+                if verification_commands and merged_tree != race.winner_tree:
+                    store.require_verification(merged_branch, live_tree, verification_commands, warned=False)
+                    store.set_state(merged_branch, "INCOMPLETE")
+                elif winner_branch_obj.state == "COMPLETE":
                     store.set_state(merged_branch, "COMPLETE")
                 updated_entry = {**entry, "branch_id": merged_branch,
                                  "updated_ms": int(time.time() * 1000)}
@@ -725,46 +730,48 @@ def _cmd_race(args) -> int:
                 active_branch = merged_branch
                 materialized = True
 
-            final_tree = apply_winner(store.db, cwd, live_tree, race.winner_tree, publish)
+            final_tree = apply_tree_delta(store.db, cwd, live_tree, race.winner_tree, publish)
 
         if materialized:
             final_state = store.branch(active_branch).state
         else:
-            cand_states = [getattr(r, "state", "FAILED") for r in race.results.values()]
+            cand_states = [r.state for r in race.results.values()]
             final_state = (
                 "FAILED" if cand_states and all(s == "FAILED" for s in cand_states)
                 else "INCOMPLETE"
             )
         files_changed = (snapshots.changed_files(store.db, baseline_tree, final_tree)
                          if baseline_tree and final_tree else [])
-        total_steps = sum(int(getattr(r, "steps", 0) or 0) for r in race.results.values())
-        total_folded = sum(int(getattr(r, "folded", 0) or 0) for r in race.results.values())
+        total_steps = sum(r.steps for r in race.results.values())
+        total_folded = sum(r.folded for r in race.results.values())
         tool_counts: dict[str, int] = {}
         candidates_payload: list[dict[str, Any]] = []
         for cand_branch, cand_res in race.results.items():
-            cand_tools = dict(getattr(cand_res, "tool_counts", None) or {})
+            cand_tools = dict(cand_res.tool_counts)
             for name, count in cand_tools.items():
-                tool_counts[name] = tool_counts.get(name, 0) + int(count)
-            cand_tree = getattr(cand_res, "tree_id", None) or store.tree_id(cand_branch)
+                tool_counts[name] = tool_counts.get(name, 0) + count
+            cand_tree = cand_res.tree_id or store.tree_id(cand_branch)
             cand_files = (snapshots.changed_files(store.db, baseline_tree, cand_tree)
                           if baseline_tree and cand_tree else [])
             candidates_payload.append({
                 "branch_id": cand_branch,
                 "winner": cand_branch == race.winner_branch,
-                "state": getattr(cand_res, "state", store.branch(cand_branch).state),
-                "steps": int(getattr(cand_res, "steps", 0) or 0),
+                "state": cand_res.state,
+                "steps": cand_res.steps,
                 "tree_id": cand_tree,
                 "verification": race.verification.get(cand_branch, "unknown"),
                 "files_changed": cand_files,
-                "error": getattr(cand_res, "error", None),
+                "error": cand_res.error,
                 "tool_counts": cand_tools,
             })
 
-        winner_text = getattr(winner_result, "text", "") if winner_result is not None else ""
+        winner_text = winner_result.text if winner_result is not None else ""
         winner_verification = race.verification.get(race.winner_branch, "unknown")
         active_verification = winner_verification if final_tree == race.winner_tree else "unknown"
-        if winner_result is not None:
-            winner_error = getattr(winner_result, "error", None)
+        if materialized and verification_commands and active_verification != "passed":
+            winner_error = "concurrent workspace changes require verification on the merged tree"
+        elif winner_result is not None:
+            winner_error = winner_result.error
         elif verification_commands:
             winner_error = "no complete candidate passed every configured verification command"
         else:
@@ -903,6 +910,8 @@ def _print_config(cfg: dict) -> None:
         print(f"[{name}]")
         print(f"  base_url: {profile.get('base_url', '')}")
         print(f"  model: {profile.get('model', '')}")
+        if profile.get("max_tokens") is not None:
+            print(f"  max_tokens: {profile['max_tokens']}")
         print(f"  reasoning_effort: {profile.get('reasoning_effort')}")
         print(f"  api_key: {config.mask_api_key(profile.get('api_key'))}")
 
@@ -966,7 +975,7 @@ def _cmd_config(args) -> int:
         print("\n".join(models) if models else "(no models returned)")
         return 0
     updates = any(value is not None for value in
-                  (args.base_url, args.api_key, args.model, args.effort))
+                  (args.base_url, args.api_key, args.model, args.effort, args.max_tokens))
     if not updates and not args.set_default:
         if sys.stdin.isatty() and sys.stdout.isatty():
             return _interactive_config(cfg, profile)
@@ -982,6 +991,8 @@ def _cmd_config(args) -> int:
         profile_cfg["model"] = args.model
     if args.effort is not None:
         profile_cfg["reasoning_effort"] = _parse_effort(args.effort)
+    if args.max_tokens is not None:
+        profile_cfg["max_tokens"] = args.max_tokens
     if args.set_default:
         cfg["default_profile"] = profile
     path = config.save_config(cfg)
@@ -1128,7 +1139,7 @@ def _status_payload(store: Store, branch_id: str, entry: dict) -> dict:
     baseline = entry.get("base_tree")
     files = (snapshots.changed_files(store.db, baseline, branch.tree_id)
              if baseline and branch.tree_id else [])
-    verification_required, _, _ = store.verification_lock(branch_id)
+    verification_required = store.verification_contract(branch_id) is not None
     return {
         "session_id": entry.get("session_id"),
         "branch_id": branch_id,
@@ -1188,35 +1199,6 @@ def _cmd_sessions(args) -> int:
     return 0
 
 
-def _safe_unlink(workspace: Path, relative: str) -> None:
-    pure = PurePosixPath(snapshots.normalise_path(relative))
-    if any(part in snapshots.DEFAULT_IGNORES for part in pure.parts):
-        return
-    cur = workspace
-    for part in pure.parts[:-1]:
-        cur = cur / part
-        if cur.is_symlink():
-            return
-    path = cur / pure.parts[-1]
-    try:
-        if path.is_dir() and not path.is_symlink():
-            return
-        path.unlink(missing_ok=True)
-    except OSError:
-        return
-    parent = path.parent
-    while parent != workspace:
-        try:
-            if not parent.is_dir() or parent.is_symlink():
-                break
-            if next(parent.iterdir(), None) is not None:
-                break
-            parent.rmdir()
-        except OSError:
-            break
-        parent = parent.parent
-
-
 def _undo_in_store(store: Store, branch_id: str, entry: dict, target: str | None,
                    cwd: Path) -> tuple[str, str]:
     branch = store.branch(branch_id)
@@ -1236,17 +1218,17 @@ def _undo_in_store(store: Store, branch_id: str, entry: dict, target: str | None
     current_tree = branch.tree_id
     if target_tree is None:
         raise ValueError("target node has no snapshot")
-    if current_tree is not None:
-        current = {item["path"]: item for item in snapshots.entries(store.db, current_tree)}
-        wanted = {item["path"]: item for item in snapshots.entries(store.db, target_tree)}
-        for relative in sorted(current.keys() - wanted.keys(), reverse=True):
-            _safe_unlink(cwd, relative)
-    snapshots.materialize(store.db, target_tree, cwd)
-    new_branch = store.fork_in_place(target, cwd, carry_history=True)
-    entry["branch_id"] = new_branch
-    entry["updated_ms"] = int(time.time() * 1000)
-    config.update_session_index(cwd, entry)
-    return new_branch, target
+    if current_tree is None:
+        raise ValueError("current branch has no snapshot")
+
+    def publish(merged: str) -> None:
+        new_branch = store.fork_in_place(target, cwd, carry_history=True, tree_id=merged)
+        updated = {**entry, "branch_id": new_branch, "updated_ms": int(time.time() * 1000)}
+        config.update_session_index(cwd, updated)
+        entry.update(updated)
+
+    apply_tree_delta(store.db, cwd, current_tree, target_tree, publish)
+    return entry["branch_id"], target
 
 
 def _cmd_undo(args) -> int:
@@ -1259,9 +1241,11 @@ def _cmd_undo(args) -> int:
         new_branch, target = _undo_in_store(store, branch_id, entry, args.to, cwd)
         print(f"undid to {target}; active branch {new_branch}")
         return 0
-    except Exception as exc:  # noqa: BLE001
-        print(f"steward: {exc}", file=sys.stderr)
-        return 1
+    except (Exception, KeyboardInterrupt) as exc:
+        print(f"steward: undo {type(exc).__name__}: {exc}", file=sys.stderr)
+        for note in getattr(exc, "__notes__", ()):
+            print(f"steward: {note}", file=sys.stderr)
+        return _interrupt_exit_code(exc) if isinstance(exc, KeyboardInterrupt) else 1
     finally:
         store.close()
 
@@ -1394,6 +1378,8 @@ def _cmd_repl(args) -> int:
                         print(f"undid to {target}; active branch {branch_id}")
                     except Exception as exc:  # noqa: BLE001
                         print(f"undo failed: {exc}", file=sys.stderr)
+                        for note in getattr(exc, "__notes__", ()):
+                            print(note, file=sys.stderr)
                 elif command == "/effort":
                     try:
                         resolved["reasoning_effort"] = _parse_effort(rest.strip() or "none")
@@ -1452,6 +1438,13 @@ def _cmd_repl(args) -> int:
     return 0
 
 
+def _positive_tokens(value: str) -> int:
+    n = int(value)
+    if n < 1:
+        raise argparse.ArgumentTypeError("max_tokens must be a positive integer")
+    return n
+
+
 def _add_run_args(parser: argparse.ArgumentParser, *, top_level: bool,
                   include_review: bool = True) -> None:
     if top_level:
@@ -1477,6 +1470,7 @@ def _add_run_args(parser: argparse.ArgumentParser, *, top_level: bool,
     parser.add_argument("--profile", default=None, help="Config profile name.")
     parser.add_argument("--effort", default=None,
                         help="Reasoning effort (none/minimal/low/medium/high/xhigh/max).")
+    parser.add_argument("--max-tokens", type=_positive_tokens, help="Maximum model output tokens.")
     parser.add_argument("--max-steps", type=int, default=120, dest="max_steps")
     parser.add_argument("--no-guide", action="store_true", dest="no_guide")
     parser.add_argument("--output", choices=("text", "json", "jsonl"), default="text")
@@ -1493,6 +1487,7 @@ def _parser() -> argparse.ArgumentParser:
     config_parser.add_argument("--api-key", default=None)
     config_parser.add_argument("--model", default=None)
     config_parser.add_argument("--effort", default=None)
+    config_parser.add_argument("--max-tokens", type=_positive_tokens)
     config_parser.add_argument("--set-default", action="store_true")
     config_parser.add_argument("--show", action="store_true")
     config_parser.add_argument("--check", action="store_true")

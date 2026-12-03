@@ -44,6 +44,7 @@ pub enum Request {
         baseline: Option<String>,
         #[serde(default)]
         commands: Vec<String>,
+        warned: Option<bool>,
     },
     ClearVerification {
         branch: String,
@@ -124,6 +125,14 @@ pub enum Request {
         workspace_dir: PathBuf,
         #[serde(default)]
         protected: Vec<PathBuf>,
+    },
+    IgnorePatterns {
+        workspace_dir: PathBuf,
+    },
+    IsIgnored {
+        relative: String,
+        patterns: Vec<String>,
+        is_dir: bool,
     },
     DatabaseFiles,
     ListFiles {
@@ -287,11 +296,11 @@ impl Bridge {
                     .verification_lock(&branch)
                     .map_err(display_error)?;
                 match lock {
-                    Some((baseline, encoded)) => {
+                    Some((baseline, encoded, warned)) => {
                         let commands: Vec<String> =
                             serde_json::from_str(&encoded).map_err(display_error)?;
                         Ok(
-                            serde_json::json!({"required":true,"baseline":baseline,"commands":commands}),
+                            serde_json::json!({"required":true,"baseline":baseline,"commands":commands,"warned":warned}),
                         )
                     }
                     None => Ok(serde_json::json!({"required":false,"commands":[]})),
@@ -301,12 +310,14 @@ impl Bridge {
                 branch,
                 baseline,
                 commands,
+                warned,
             } => {
                 self.store
                     .require_verification(
                         &branch,
                         baseline.as_deref(),
                         &serde_json::to_string(&commands).map_err(display_error)?,
+                        warned.unwrap_or(true),
                     )
                     .map_err(display_error)?;
                 Ok(serde_json::json!({}))
@@ -415,6 +426,18 @@ impl Bridge {
             } => Ok(
                 serde_json::json!({"files": steward_kernel_sqlite::workspace_files(self.store.connection(), &workspace_dir, &protected).map_err(display_error)?}),
             ),
+            Request::IgnorePatterns { workspace_dir } => Ok(serde_json::json!(
+                steward_kernel_sqlite::ignore_patterns(&workspace_dir).map_err(display_error)?
+            )),
+            Request::IsIgnored {
+                relative,
+                patterns,
+                is_dir,
+            } => Ok(serde_json::json!(steward_kernel::is_ignored(
+                &relative,
+                &steward_kernel::parse_rules(patterns),
+                is_dir
+            ))),
             Request::DatabaseFiles => Ok(
                 serde_json::json!({"files": steward_kernel_sqlite::database_files(self.store.connection()).map_err(display_error)?}),
             ),

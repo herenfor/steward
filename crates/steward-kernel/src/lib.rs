@@ -12,7 +12,8 @@ pub use diff::unified_diff;
 pub use hash::{Sha256, sha256, sha256_hex};
 pub use ids::new_id;
 pub use ignore::{
-    IgnoreRule, is_ignored, may_reinclude, parse_rule, parse_rules, read_ignore_rules,
+    IgnoreRule, directory_patterns, is_ignored, may_reinclude, parse_rule, parse_rules,
+    read_ignore_rules,
 };
 pub use model::{
     Anchor, Branch, BranchId, BranchState, Claim, ClaimId, Event, EventKind, Fold, FoldId,

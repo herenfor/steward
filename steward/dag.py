@@ -19,6 +19,13 @@ FINAL_STATES = frozenset({"COMPLETE", "FAILED", "INCOMPLETE"})
 VALID_STATES = frozenset({"READY", "RUNNING", *FINAL_STATES})
 
 
+@dataclass
+class VerificationContract:
+    baseline: str | None
+    commands: tuple[str, ...]
+    warned: bool = False
+
+
 @dataclass(frozen=True)
 class Branch:
     branch_id: str
@@ -147,14 +154,16 @@ class Store:
         self.running_here.add(branch_id)
         self.set_state(branch_id, "RUNNING")
 
-    def verification_lock(self, branch_id: str) -> tuple[bool, str | None, tuple[str, ...]]:
+    def verification_contract(self, branch_id: str) -> VerificationContract | None:
         result = self._kernel().request("verification_lock", branch=branch_id)
-        return result["required"], result.get("baseline"), tuple(result["commands"])
+        if result["required"]:
+            return VerificationContract(result.get("baseline"), tuple(result["commands"]), result["warned"])
+        return None
 
     def require_verification(self, branch_id: str, baseline: str | None,
-                             commands: tuple[str, ...]) -> None:
+                             commands: tuple[str, ...], *, warned: bool = True) -> None:
         self._kernel().request("require_verification", branch=branch_id, baseline=baseline,
-                               commands=commands)
+                               commands=commands, warned=warned)
 
     def clear_verification(self, branch_id: str) -> None:
         self._kernel().request("clear_verification", branch=branch_id)

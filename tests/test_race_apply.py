@@ -8,7 +8,7 @@ import pytest
 
 from steward import Store, snapshots
 from steward import race_apply
-from steward.race_apply import RaceConflict, apply_winner
+from steward.race_apply import WorkspaceConflict, apply_tree_delta
 
 pytestmark = pytest.mark.skipif(os.name != "posix", reason="POSIX race publication")
 
@@ -43,7 +43,7 @@ def test_race_apply_only_writes_delta_and_captures_the_merged_tree(trees):
     untouched_inode = (host / "other.txt").stat().st_ino
     published = []
 
-    merged = apply_winner(db, host, base, winner, published.append)
+    merged = apply_tree_delta(db, host, base, winner, published.append)
 
     assert published == [merged]
     assert merged != winner
@@ -87,8 +87,8 @@ def test_race_apply_fails_closed_on_host_collision(trees, collision):
     winner = snapshots.capture(db, candidate)
     before = {str(path.relative_to(host)): path.read_bytes()
               for path in host.rglob("*") if path.is_file()}
-    with pytest.raises(RaceConflict):
-        apply_winner(db, host, base, winner, lambda _: pytest.fail("published a conflict"))
+    with pytest.raises(WorkspaceConflict):
+        apply_tree_delta(db, host, base, winner, lambda _: pytest.fail("published a conflict"))
     assert {str(path.relative_to(host)): path.read_bytes()
             for path in host.rglob("*") if path.is_file()} == before
 
@@ -102,7 +102,7 @@ def test_race_apply_supports_file_directory_transitions(trees):
     base = snapshots.capture(db, host)
     winner = snapshots.capture(db, candidate)
 
-    assert apply_winner(db, host, base, winner, lambda _: None) == winner
+    assert apply_tree_delta(db, host, base, winner, lambda _: None) == winner
     assert (host / "dir-to-file").read_text() == "after"
     assert (host / "file-to-dir/child/deep").read_text() == "after"
 
@@ -115,7 +115,7 @@ def test_race_apply_stages_external_file_failure_before_deleting_host(trees):
     winner = snapshots.capture(db, candidate)
 
     with pytest.raises(ValueError, match="external file"):
-        apply_winner(db, host, base, winner, lambda _: pytest.fail("published an external file"))
+        apply_tree_delta(db, host, base, winner, lambda _: pytest.fail("published an external file"))
     assert (host / "removed.txt").read_text() == "keep"
 
 
@@ -136,7 +136,7 @@ def test_race_apply_rolls_back_publication_failure_and_interrupt(trees, problem)
         raise problem("injected publication error")
 
     with pytest.raises(problem):
-        apply_winner(db, host, base, winner, fail)
+        apply_tree_delta(db, host, base, winner, fail)
     assert (host / "directory/original").read_text() == "before"
     assert (host / "file").read_text() == "before"
     assert (host / "a.txt").read_text() == "old"
@@ -161,7 +161,7 @@ def test_race_rollback_preserves_editor_save_and_retains_original(trees, atomic)
         raise KeyboardInterrupt
 
     with pytest.raises(KeyboardInterrupt) as failure:
-        apply_winner(db, host, base, winner, concurrent_edit)
+        apply_tree_delta(db, host, base, winner, concurrent_edit)
 
     assert (host / "file.txt").read_text() == "saved while applying"
     assert (host / "remove.txt").read_text() == "original too"
@@ -187,8 +187,8 @@ def test_race_apply_revalidates_source_after_move(trees, monkeypatch):
         return real_rename(src, dst, **kwargs)
 
     monkeypatch.setattr(race_apply.os, "rename", race_rename)
-    with pytest.raises(RaceConflict, match="file.txt"):
-        apply_winner(db, host, base, winner, lambda _: pytest.fail("published a conflict"))
+    with pytest.raises(WorkspaceConflict, match="file.txt"):
+        apply_tree_delta(db, host, base, winner, lambda _: pytest.fail("published a conflict"))
     assert (host / "file.txt").read_text() == "just saved"
     assert not list(host.parent.glob(".steward-race-apply-*"))
 
@@ -221,7 +221,7 @@ def test_race_apply_rolls_back_after_a_signal_in_a_file_operation(trees, monkeyp
     previous = signal.signal(signum, original_handler)
     try:
         with pytest.raises(Interrupted):
-            apply_winner(db, host, base, winner, lambda _: pytest.fail("published after interruption"))
+            apply_tree_delta(db, host, base, winner, lambda _: pytest.fail("published after interruption"))
         assert signal.getsignal(signum) is original_handler
     finally:
         signal.signal(signum, previous)
@@ -246,6 +246,6 @@ def test_race_apply_never_removes_an_ignored_save_during_directory_retirement(tr
 
     monkeypatch.setattr(race_apply.os, "rmdir", save_before_removal)
     with pytest.raises(OSError):
-        apply_winner(db, host, base, winner, lambda _: pytest.fail("published after collision"))
+        apply_tree_delta(db, host, base, winner, lambda _: pytest.fail("published after collision"))
     assert (host / "pkg/source").read_text() == "tracked"
     assert (host / "pkg/local").read_text() == "editor data"

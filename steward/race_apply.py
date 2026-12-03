@@ -1,4 +1,4 @@
-"""Publish a race winner's changed paths into a live POSIX workspace."""
+"""Apply an immutable tree delta to a live POSIX workspace."""
 from __future__ import annotations
 
 import hashlib
@@ -16,34 +16,20 @@ from typing import Callable
 from . import snapshots
 from .bridge import KernelBridge
 
-_DIR_FLAGS = os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0) | getattr(os, 'O_NOFOLLOW', 0)
+from .paths import DIRECTORY_FLAGS, file_parent
 
 
-class RaceConflict(ValueError):
+class WorkspaceConflict(ValueError):
     pass
 
 
-def _conflict(path: str) -> RaceConflict:
-    return RaceConflict(f"race workspace conflict at {path!r}")
+def _conflict(path: str) -> WorkspaceConflict:
+    return WorkspaceConflict(f"workspace conflict at {path!r}")
 
 
 def _ancestors(path: str) -> list[str]:
     parts = PurePosixPath(path).parts
     return ["/".join(parts[:end]) for end in range(1, len(parts))]
-
-
-@contextmanager
-def _parent(root: int, path: str):
-    parts = PurePosixPath(path).parts
-    fd = os.dup(root)
-    try:
-        for part in parts[:-1]:
-            child = os.open(part, _DIR_FLAGS, dir_fd=fd)
-            os.close(fd)
-            fd = child
-        yield fd, parts[-1]
-    finally:
-        os.close(fd)
 
 
 def _stat(parent: int, name: str) -> os.stat_result | None:
@@ -115,7 +101,7 @@ def _placeholder(journal: int, name: str) -> None:
 
 def _path_state(root: int, path: str) -> os.stat_result | None:
     try:
-        with _parent(root, path) as (parent, name):
+        with file_parent(root, path) as (parent, name):
             return _stat(parent, name)
     except FileNotFoundError:
         return None
@@ -126,7 +112,7 @@ def _preflight(root: int, base: dict[str, dict], removed: set[str], added: set[s
     """Find topology changes and reject entries the candidate does not own."""
     for path in sorted(removed):
         try:
-            with _parent(root, path) as (parent, name):
+            with file_parent(root, path) as (parent, name):
                 if not _matches(parent, name, base[path]):
                     raise _conflict(path)
         except (FileNotFoundError, NotADirectoryError) as exc:
@@ -161,8 +147,8 @@ def _preflight(root: int, base: dict[str, dict], removed: set[str], added: set[s
 
         directories = {d for d in base_dirs if d == path or d.startswith(path + "/")}
         for directory in sorted(directories):
-            with _parent(root, directory) as (parent, name):
-                fd = os.open(name, _DIR_FLAGS, dir_fd=parent)
+            with file_parent(root, directory) as (parent, name):
+                fd = os.open(name, DIRECTORY_FLAGS, dir_fd=parent)
                 try:
                     fstat = os.fstat(fd)
                     for child in os.listdir(fd):
@@ -181,7 +167,7 @@ def _restore(root: int, journal: int, installed: dict, created: dict,
     unresolved: list[str] = []
     for index, (path, (identity, entry)) in enumerate(reversed(installed.items())):
         try:
-            with _parent(root, path) as (parent, name):
+            with file_parent(root, path) as (parent, name):
                 current = _stat(parent, name)
                 if current is None or not os.path.samestat(current, identity):
                     continue
@@ -204,7 +190,7 @@ def _restore(root: int, journal: int, installed: dict, created: dict,
             unresolved.append(path)
     for path, identity in reversed(created.items()):
         try:
-            with _parent(root, path) as (parent, name):
+            with file_parent(root, path) as (parent, name):
                 current = _stat(parent, name)
                 if current is not None and os.path.samestat(current, identity):
                     os.rmdir(name, dir_fd=parent)
@@ -212,13 +198,13 @@ def _restore(root: int, journal: int, installed: dict, created: dict,
             unresolved.append(path)
     for path, mode in reversed(retired.items()):
         try:
-            with _parent(root, path) as (parent, name):
+            with file_parent(root, path) as (parent, name):
                 os.mkdir(name, mode, dir_fd=parent)
         except OSError:
             unresolved.append(path)
     for path, backup in reversed(moved.items()):
         try:
-            with _parent(root, path) as (parent, name):
+            with file_parent(root, path) as (parent, name):
                 os.link(backup, name, src_dir_fd=journal, dst_dir_fd=parent,
                         follow_symlinks=False)
         except OSError:
@@ -226,16 +212,16 @@ def _restore(root: int, journal: int, installed: dict, created: dict,
     return unresolved
 
 
-def apply_winner(db: KernelBridge, workspace: Path, base_tree: str, winner_tree: str,
+def apply_tree_delta(db: KernelBridge, workspace: Path, base_tree: str, target_tree: str,
                  publish: Callable[[str], None]) -> str:
-    """Stage the candidate, apply its delta, and publish the resulting live tree."""
+    """Apply base → target and publish the merged snapshot inside the rollback boundary."""
     if os.name != "posix":
-        raise OSError("race winner publication requires POSIX file operations")
+        raise OSError("workspace publication requires POSIX file operations")
     base = {entry["path"]: entry for entry in snapshots.entries(db, base_tree)}
-    winner = {entry["path"]: entry for entry in snapshots.entries(db, winner_tree)}
-    changed = set(snapshots.changed_files(db, base_tree, winner_tree))
+    target = {entry["path"]: entry for entry in snapshots.entries(db, target_tree)}
+    changed = set(snapshots.changed_files(db, base_tree, target_tree))
     removed = changed & base.keys()
-    added = changed & winner.keys()
+    added = changed & target.keys()
     protected = snapshots.database_files(db)
     for path in changed:
         if (workspace / path in protected or ".venv" in PurePosixPath(path).parts
@@ -255,12 +241,12 @@ def apply_winner(db: KernelBridge, workspace: Path, base_tree: str, winner_tree:
         payload = staging / "payload"
         payload.mkdir()
         if added:
-            written = set(snapshots.materialize(db, winner_tree, payload, paths=sorted(added)))
+            written = set(snapshots.materialize(db, target_tree, payload, paths=sorted(added)))
             if written != added:
-                raise ValueError("race staging did not materialize the full winner delta")
-        root = os.open(workspace, _DIR_FLAGS)
-        journal = os.open(staging, _DIR_FLAGS)
-        staged = os.open(payload, _DIR_FLAGS)
+                raise ValueError("staging did not materialize the full tree delta")
+        root = os.open(workspace, DIRECTORY_FLAGS)
+        journal = os.open(staging, DIRECTORY_FLAGS)
+        staged = os.open(payload, DIRECTORY_FLAGS)
         to_retire, to_create = _preflight(root, base, removed, added)
 
         moved: dict[str, str] = {}
@@ -272,7 +258,7 @@ def apply_winner(db: KernelBridge, workspace: Path, base_tree: str, winner_tree:
             for index, path in enumerate(sorted(removed)):
                 backup = f"original-{index}"
                 _placeholder(journal, backup)
-                with _parent(root, path) as (parent, name):
+                with file_parent(root, path) as (parent, name):
                     # An existing regular destination makes rename reject a
                     # directory swapped in concurrently at the source.
                     with _defer_sigint():
@@ -282,29 +268,29 @@ def apply_winner(db: KernelBridge, workspace: Path, base_tree: str, winner_tree:
                     raise _conflict(path)
 
             for path in sorted(to_retire, reverse=True):
-                with _parent(root, path) as (parent, name), _defer_sigint():
+                with file_parent(root, path) as (parent, name), _defer_sigint():
                     identity = _stat(parent, name)
                     if identity is None or not os.path.samestat(identity, to_retire[path]):
                         raise _conflict(path)
                     os.rmdir(name, dir_fd=parent)
                     retired[path] = stat.S_IMODE(identity.st_mode)
             for path in to_create:
-                with _parent(root, path) as (parent, name), _defer_sigint():
+                with file_parent(root, path) as (parent, name), _defer_sigint():
                     os.mkdir(name, dir_fd=parent)
                     created[path] = os.stat(name, dir_fd=parent, follow_symlinks=False)
 
             for path in sorted(added):
-                with _parent(root, path) as (parent, name), _defer_sigint():
+                with file_parent(root, path) as (parent, name), _defer_sigint():
                     identity = os.stat(path, dir_fd=staged, follow_symlinks=False)
                     os.link(path, name, src_dir_fd=staged, dst_dir_fd=parent,
                             follow_symlinks=False)
-                    installed[path] = (identity, winner[path])
+                    installed[path] = (identity, target[path])
 
-            merged = snapshots.capture(db, workspace, base_tree_id=winner_tree,
+            merged = snapshots.capture(db, workspace, base_tree_id=target_tree,
                                        protected=protected | {staging})
             actual = {entry["path"]: entry for entry in snapshots.entries(db, merged)}
             for path in changed:
-                if actual.get(path) != winner.get(path):
+                if actual.get(path) != target.get(path):
                     raise _conflict(path)
             for path, backup in moved.items():
                 if not _matches(journal, backup, base[path]):
@@ -324,7 +310,7 @@ def apply_winner(db: KernelBridge, workspace: Path, base_tree: str, winner_tree:
                     keep_journal = bool(unresolved)
                     if unresolved:
                         names = ", ".join(sorted(set(unresolved)))
-                        exc.add_note(f"race rollback preserved recovery data in {staging} for {names}")
+                        exc.add_note(f"rollback preserved recovery data in {staging} for {names}")
                         try:
                             relocated = {
                                 path: f"rollback-{index}"

@@ -5,6 +5,7 @@ import contextlib
 import io
 import json
 import os
+import shutil
 import signal
 import stat
 import threading
@@ -917,8 +918,9 @@ def test_scoped_ctrl_c_and_session_cwd_mismatch_guard(isolated_home, tmp_path,
         assert store.branch(concurrently_created[0]).state == "RUNNING"
 
 
+@pytest.mark.parametrize("configured", [False, True])
 def test_race_continue_syncs_live_disk_edits_and_no_share_deps(
-    isolated_home, tmp_path, monkeypatch, capsys
+    isolated_home, tmp_path, monkeypatch, capsys, configured
 ):
     _configure()
     capsys.readouterr()
@@ -937,6 +939,10 @@ def test_race_continue_syncs_live_disk_edits_and_no_share_deps(
     # User edits a.py externally on disk BEFORE `steward race -c`.
     (ws / "a.py").write_text("A = 999  # user edit\n", encoding="utf-8")
 
+    check = ("python3 -c \"import pathlib; "
+             "assert '999' in pathlib.Path('a.py').read_text(); "
+             "assert not pathlib.Path('node_modules').exists()\"")
+
     class LiveSyncRaceModel:
         def __init__(self) -> None:
             self.counts: dict[str, int] = {}
@@ -952,12 +958,7 @@ def test_race_continue_syncs_live_disk_edits_and_no_share_deps(
                         ToolCall("e-b", "edit", {
                             "file_path": "b.py", "old_string": "B = 1", "new_string": "B = 2"}),
                         ToolCall("b-ok", "bash", {
-                            "command": (
-                                "python3 -c \""
-                                "import pathlib; "
-                                "assert '999' in pathlib.Path('a.py').read_text(); "
-                                "assert not pathlib.Path('node_modules').exists()\""
-                            ),
+                            "command": check,
                         }),
                     ])
                 (ws / "a.py").write_text("A = 1000  # editor during race\n", encoding="utf-8")
@@ -971,10 +972,10 @@ def test_race_continue_syncs_live_disk_edits_and_no_share_deps(
     assert cli.main([
         "race", "-c", "update b.py", "--cwd", str(ws),
         "--strategy", "win", "--strategy", "lose",
-        "--no-share-deps", "--output", "json",
-    ]) == 0
+        "--no-share-deps", "--output", "json", *(["--check", check] if configured else []),
+    ]) == (1 if configured else 0)
     payload = json.loads(capsys.readouterr().out)
-    assert payload["state"] == "COMPLETE"
+    assert payload["state"] == ("INCOMPLETE" if configured else "COMPLETE")
     assert (ws / "a.py").read_text(encoding="utf-8") == "A = 1000  # editor during race\n"
     assert (ws / "b.py").read_text(encoding="utf-8") == "B = 2\n"
 
@@ -993,53 +994,40 @@ def test_race_continue_syncs_live_disk_edits_and_no_share_deps(
     assert record["files_changed"] == payload["files_changed"]
 
 
-def test_safe_unlink_blocks_symlink_parents_prunes_dirs_and_venv_default_ignore(
-    isolated_home, tmp_path
-):
+def test_undo_handles_directory_transitions_and_concurrent_saves(isolated_home, tmp_path):
     from steward import snapshots
 
-    # 1. Symlinked ancestor directory must never be traversed by _safe_unlink!
     ws = tmp_path / "ws"
     ws.mkdir()
-    outside = tmp_path / "outside"
-    outside.mkdir()
-    secret = outside / "secret.txt"
-    secret.write_text("do not delete\n", encoding="utf-8")
-    (ws / "link_dir").symlink_to(outside, target_is_directory=True)
-
-    cli._safe_unlink(ws, "link_dir/secret.txt")
-    assert secret.exists() and secret.read_text(encoding="utf-8") == "do not delete\n"
-
-    # 2. Pruning empty parent directories lets dir `pkg/a.txt` become regular file `pkg`!
-    (ws / "pkg").mkdir()
-    (ws / "pkg" / "a.txt").write_text("inside\n", encoding="utf-8")
-    # Also create a .venv directory with NO .gitignore to verify default ignore.
-    (ws / ".venv" / "bin").mkdir(parents=True)
-    (ws / ".venv" / "bin" / "python").write_text("py\n", encoding="utf-8")
-
+    (ws / "pkg").write_text("original file")
+    (ws / "editor").write_text("before")
     with Store(tmp_path / "s.db") as store:
-        t1 = snapshots.capture(store.db, ws)
-        files_t1 = snapshots.list_files(store.db, t1)
-        assert "pkg/a.txt" in files_t1
-        assert not any(f.startswith(".venv") for f in files_t1)
+        branch = store.create_root(ws)
+        original = store.branch(branch).head_id
+        (ws / "pkg").unlink()
+        (ws / "pkg").mkdir()
+        (ws / "pkg" / "a.txt").write_text("new file")
+        (ws / ".venv").mkdir()
+        (ws / ".venv" / "python").write_text("ignored")
+        tree = snapshots.capture(store.db, ws)
+        store.append_user(branch, "change package", tree_id=tree)
+        (ws / "editor").write_text("concurrent save")
+        inode = (ws / "editor").stat().st_ino
 
-        # Build target tree t2 where `pkg` is a regular file instead of a directory.
-        ws2 = tmp_path / "ws2"
-        ws2.mkdir()
-        (ws2 / "pkg").write_text("now a regular file\n", encoding="utf-8")
-        t2 = snapshots.capture(store.db, ws2)
+        outside = tmp_path / "external"
+        (ws / "pkg").rename(outside)
+        (ws / "pkg").symlink_to(outside, target_is_directory=True)
+        with pytest.raises((ValueError, OSError)):
+            cli._undo_in_store(store, branch, {}, original, ws)
+        assert (outside / "a.txt").read_text() == "new file"
+        (ws / "pkg").unlink()
+        outside.rename(ws / "pkg")
 
-        # Simulate undo/race sync from t1 -> t2 onto ws:
-        current = {e["path"] for e in snapshots.entries(store.db, t1)}
-        wanted = {e["path"] for e in snapshots.entries(store.db, t2)}
-        for rel in sorted(current - wanted, reverse=True):
-            cli._safe_unlink(ws, rel)
-        assert not (ws / "pkg").exists()
-        snapshots.materialize(store.db, t2, ws)
-        assert (ws / "pkg").is_file()
-        assert (ws / "pkg").read_text(encoding="utf-8") == "now a regular file\n"
-        # .venv untouched!
-        assert (ws / ".venv" / "bin" / "python").is_file()
+        restored, _ = cli._undo_in_store(store, branch, {}, original, ws)
+        assert (ws / "pkg").read_text() == "original file"
+        assert (ws / ".venv" / "python").is_file()
+        assert (ws / "editor").stat().st_ino == inode
+        assert snapshots.read_text(store.db, store.tree_id(restored), "editor") == "concurrent save"
 
 
 def test_tty_waiting_heartbeat_when_no_deltas_arrive(monkeypatch):
@@ -1213,3 +1201,116 @@ def test_race_cli_reports_recovery_path_when_editor_saves_before_rollback(
     assert "injected session index failure" in error
     assert host_file.read_text() == "editor save"
     assert cli.config.lookup_session(workspace)["branch_id"] == initial["branch_id"]
+
+
+@pytest.mark.parametrize("corrected", [True, False])
+def test_short_run_check_corrects_once_on_the_final_tree(tmp_path, monkeypatch, capsys, corrected):
+    from steward.config import session_db_path
+    _configure()
+    ws = tmp_path / "repo"
+    ws.mkdir()
+    check = "grep -qx good result"
+    calls = [
+        ModelReply(tool_calls=[ToolCall("write", "write", {"file_path": "result", "content": "bad"}),
+                               ToolCall("failed", "bash", {"command": check})]),
+        ModelReply(text="premature"),
+    ]
+    if corrected:
+        calls.append(ModelReply(tool_calls=[
+            ToolCall("fix", "edit", {"file_path": "result", "old_string": "bad", "new_string": "good"}),
+            ToolCall("verify", "bash", {"command": check}),
+            ToolCall("other", "bash", {"command": "true"}),
+        ]))
+    calls.append(ModelReply(text="final handoff"))
+
+    class Model:
+        async def complete(self, messages, **kwargs):
+            if messages[-2].get("content") == "premature":
+                hint = messages[-1]["content"]
+                assert check in hint and "exit 1" in hint and "'true' (missing)" in hint
+            return calls.pop(0)
+
+    _install_model(monkeypatch, Model())
+    rc = cli.main(["run", "task", "--cwd", str(ws), "--check", check, "--check", "true", "--output", "json"])
+    result = json.loads(capsys.readouterr().out)
+    assert rc == (0 if corrected else 1)
+    assert result["state"] == ("COMPLETE" if corrected else "INCOMPLETE")
+    assert not calls
+    with Store(session_db_path(result["session_id"])) as store:
+        assert store.projection(result["branch_id"])[-1]["content"] == "final handoff"
+
+
+def test_sandbox_state_fallback_reopens_sessions_with_original_config(tmp_path, monkeypatch, capsys):
+    import tempfile
+    from steward import config
+
+    monkeypatch.delenv("STEWARD_HOME")
+    monkeypatch.delenv("XDG_STATE_HOME", raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / ".config"))
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    (tmp_path / ".local").touch()
+    _configure()
+    assert config.config_path() == tmp_path / ".config/steward/config.json"
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    _install_model(monkeypatch, TextModel(["first", "continued"]))
+    session = None
+    for args in (["run", "task"], ["run", "-c", "continue"], ["status"], ["trace"]):
+        assert cli.main([*args, "--cwd", str(ws), "--output", "json"]) == 0
+        result = json.loads(capsys.readouterr().out)
+        session_id = result.get("session", result)["session_id"]
+        session = session or session_id
+        assert session_id == session
+    private = config.state_dir()
+    assert private.parent == tmp_path
+    assert stat.S_IMODE(private.stat().st_mode) == 0o700
+    private.chmod(0o755)
+    with pytest.raises(PermissionError, match="unsafe"):
+        config.state_dir()
+    moved = private.rename(tmp_path / "moved")
+    shutil.rmtree(moved / "sessions")
+    private.symlink_to(moved, target_is_directory=True)
+    with pytest.raises(PermissionError, match="unsafe"):
+        config.state_dir()
+    assert not (moved / "sessions").exists()
+
+
+def test_max_tokens_profile_reaches_the_wire(tmp_path, monkeypatch):
+    from steward import config
+    from steward.llm import OpenAIStreamClient, Telemetry
+    _configure()
+    assert cli.main(["config", "--profile", "test", "--max-tokens", "8192"]) == 0
+    payloads = []
+    def complete_once(self, payload):
+        payloads.append(payload)
+        return ModelReply(text="done")
+    monkeypatch.setattr(OpenAIStreamClient, "_stream_once", complete_once)
+    client = cli._make_model(config.resolve_profile(), Telemetry())
+    asyncio.run(client.with_effort("low").complete([{"role": "user", "content": "task"}]))
+    assert payloads[-1]["max_tokens"] == 8192
+    asyncio.run(OpenAIStreamClient("http://localhost", "m").complete([]))
+    assert "max_tokens" not in payloads[-1]
+
+
+def test_check_survives_interrupt_before_first_warning(tmp_path, monkeypatch, capsys):
+    _configure()
+    ws = tmp_path / "repo"
+    ws.mkdir()
+    check = "test -f changed"
+
+    class Interrupted:
+        async def complete(self, messages, **kwargs):
+            if messages[-1]["role"] == "tool":
+                raise KeyboardInterrupt
+            return ModelReply(tool_calls=[ToolCall("w", "write", {"file_path": "changed", "content": "yes"})])
+
+    _install_model(monkeypatch, Interrupted())
+    assert cli.main(["run", "edit", "--cwd", str(ws), "--check", check]) == 130
+    capsys.readouterr()
+    model = TextModel(["premature", "checks still pending"])
+    _install_model(monkeypatch, model)
+    assert cli.main(["run", "-c", "continue", "--cwd", str(ws), "--output", "json"]) == 1
+    result = json.loads(capsys.readouterr().out)
+    assert result["state"] == "INCOMPLETE" and result["text"] == "checks still pending"
+    assert check in model.calls[1][-1]["content"]

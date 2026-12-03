@@ -181,7 +181,10 @@ impl BranchState {
     pub fn can_transition_to(self, next: Self) -> bool {
         matches!(
             (self, next),
-            (Self::Ready, Self::Running | Self::Complete | Self::Failed)
+            (
+                Self::Ready,
+                Self::Running | Self::Complete | Self::Failed | Self::Incomplete
+            )
                 | (
                     Self::Running,
                     Self::Complete | Self::Failed | Self::Incomplete
