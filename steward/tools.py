@@ -32,10 +32,10 @@ from .paths import file_parent, workspace_relative
 
 DEFAULT_SYSTEM_PROMPT = """You are a pragmatic software engineer working in the repository at the current working directory.
 - Use `read`, `glob`, and `grep` for file inspection and search. During unknown-code investigation, follow the trail with parallel `read`/`glob`/`grep` calls in a single turn.
-- Use `edit` for targeted replacements and `write` for new files or full rewrites. Any file modification must go through `edit` or `write`.
+- Use `edit` for targeted replacements (including multi-hunk `edits` or multi-file `*** Begin Patch` via `patch`) and `write` for new files or full rewrites. Any file modification must go through `edit` or `write`.
 - Use `bash` for compilers, typechecks, test suites, git status/diff, or CLI tools. Long `bash` output is automatically saved to a session spill file (`full output at <path>`) that `read` and `grep` can inspect directly — do not redirect command logs to `/tmp`. Always check `[exit code: N]`.
-- Every tool round trip waits for a model call: batch independent `read`, `glob`, and `grep` calls together in one reply, and batch related `edit` calls together when ready.
-- Fix the root cause cleanly with minimal, idiomatic code, run the relevant checks/tests to verify, and finish with a concise summary."""
+- Every tool round trip waits for a model call: batch independent `read`, `glob`, and `grep` calls together in one reply, and combine multi-region or multi-file changes into one `edit(patch=...)` or `edit(file_path=..., edits=[...])` call instead of sequential single-hunk edits.
+- Fix the root cause cleanly with minimal, idiomatic code, run the relevant checks/tests to verify, and stop with a concise summary once checks pass."""
 
 TOOL_NAMES = ("read", "edit", "write", "glob", "grep", "bash")
 EXCLUSIVE_TOOLS = frozenset({"edit", "write", "bash"})
@@ -283,14 +283,35 @@ class Tools:
                 ["file_path"]),
             "edit": _definition(
                 "edit",
-                "Replace an exact string in a UTF-8 text file. old_string must match exactly once "
-                "unless replace_all is true. Permissions and CRLF line endings are preserved.",
-                {"file_path": _string("Path in the workspace."),
-                 "old_string": _string("Exact text to replace."),
-                 "new_string": _string("Replacement text."),
+                "Modify UTF-8 text files atomically via (1) `patch` (`*** Begin Patch` ... `*** End Patch` "
+                "supporting `*** Add File:`, `*** Update File:` + optional `*** Move to:`, and `*** Delete File:` "
+                "across multiple files/hunks), (2) `file_path` + `edits` list of `{old_string, new_string, replace_all?}`, "
+                "or (3) `file_path` + `old_string` + `new_string`. Prefer `patch` or `edits` over separate `edit` calls "
+                "for changes across multiple regions or files. Permissions and CRLF line endings are preserved.",
+                {"file_path": _string("Path in the workspace (used with old_string/new_string or edits)."),
+                 "old_string": _string("Exact text to replace (single-replacement mode)."),
+                 "new_string": _string("Replacement text (single-replacement mode)."),
                  "replace_all": {"type": "boolean", "default": False,
-                                 "description": "Replace every occurrence instead of requiring uniqueness."}},
-                ["file_path", "old_string", "new_string"]),
+                                 "description": "Replace every occurrence instead of requiring uniqueness."},
+                 "edits": {
+                     "type": "array",
+                     "description": "Ordered replacements applied atomically to file_path in one write.",
+                     "items": {
+                         "type": "object",
+                         "properties": {
+                             "old_string": _string("Exact text to replace."),
+                             "new_string": _string("Replacement text."),
+                             "replace_all": {"type": "boolean", "default": False},
+                         },
+                         "required": ["old_string", "new_string"],
+                         "additionalProperties": False,
+                     },
+                 },
+                 "patch": _string(
+                     "Codex-style multi-file/multi-hunk patch starting with `*** Begin Patch` and ending with "
+                     "`*** End Patch` (`*** Add File: path`, `*** Update File: path` with `@@` hunks and "
+                     "space/`+`/`-` lines, `*** Delete File: path`). Validated in full before any disk change.")},
+                []),
             "write": _definition(
                 "write",
                 "Create or fully replace a UTF-8 text file atomically. Parent directories are created.",
@@ -544,99 +565,164 @@ class Tools:
 
     # -- edit and write ----------------------------------------------------
 
-    def _edit(self, arguments: dict) -> str:
-        file_path = _req_str(arguments, "file_path", "edit requires file_path")
-        old_string = arguments.get("old_string")
-        new_string = arguments.get("new_string")
-        if not isinstance(old_string, str) or not old_string:
-            raise ValueError("edit requires a non-empty old_string")
-        if not isinstance(new_string, str):
-            raise ValueError("edit requires new_string")
-        replace_all = arguments.get("replace_all", False)
-        if replace_all is None:
-            replace_all = False
-        if type(replace_all) is not bool:
-            raise ValueError("replace_all must be a boolean")
-        path = self._workspace_path(file_path)
+    def _read_utf8_file(self, path: Path, label: str) -> str:
         try:
-            with self._open_binary(path, file_path) as stream:
-                text = stream.read().decode("utf-8")
+            with self._open_binary(path, label) as stream:
+                raw = stream.read()
         except UnicodeDecodeError as exc:
-            raise ValueError(f"file is not valid UTF-8 text: {file_path}") from exc
-        old, new = old_string, new_string
-        if old not in text and "\r\n" in text and "\r\n" not in old:
-            converted = old.replace("\n", "\r\n")
-            if converted in text:
-                old = converted
-        if old not in text and "\r\n" not in text and "\r\n" in old:
-            converted = old.replace("\r\n", "\n")
-            if converted in text:
-                old = converted
-        if "\r\n" in text and "\r\n" not in new and "\n" in new:
-            new = new.replace("\n", "\r\n")
-        elif "\r\n" not in text and "\r\n" in new:
-            new = new.replace("\r\n", "\n")
-        count = text.count(old)
+            raise ValueError(f"file is not valid UTF-8 text: {label}") from exc
+        if b"\0" in raw:
+            raise ValueError(f"cannot edit binary file: {label}")
+        try:
+            return raw.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise ValueError(f"file is not valid UTF-8 text: {label}") from exc
 
-        def write_updated(updated: str) -> None:
-            if updated == text:
+    def _edit(self, arguments: dict) -> str:
+        raw_patch = arguments.get("patch")
+        if raw_patch is not None and not isinstance(raw_patch, str):
+            raise ValueError("patch must be a string")
+        patch = raw_patch if isinstance(raw_patch, str) and raw_patch.strip() else None
+
+        raw_file = arguments.get("file_path")
+        if raw_file is not None and not isinstance(raw_file, str):
+            raise ValueError("edit requires file_path or patch")
+        file_path = raw_file if isinstance(raw_file, str) and raw_file.strip() else None
+
+        raw_edits = arguments.get("edits")
+        if raw_edits is not None and not isinstance(raw_edits, list):
+            raise ValueError("edits must be a non-empty list")
+        edits = raw_edits if isinstance(raw_edits, list) and raw_edits else None
+
+        raw_old = arguments.get("old_string")
+        has_old = raw_old is not None and (not isinstance(raw_old, str) or bool(raw_old))
+        raw_new = arguments.get("new_string")
+        has_new = raw_new is not None and (not isinstance(raw_new, str) or bool(raw_new))
+
+        if patch is not None:
+            if file_path is not None or edits is not None or has_old or has_new:
+                raise ValueError("edit `patch` cannot be combined with file_path/old_string/edits")
+            return self._edit_patch(patch)
+
+        if raw_patch is not None and file_path is None:
+            raise ValueError("edit requires a non-empty patch string")
+        if file_path is None:
+            raise ValueError("edit requires file_path or patch")
+
+        if edits is not None:
+            if has_old or has_new:
+                raise ValueError("edit `edits` cannot be combined with top-level old_string/new_string")
+            items = edits
+        else:
+            if isinstance(raw_edits, list) and not has_old:
+                raise ValueError("edits must be a non-empty list")
+            items = [arguments]
+
+        path = self._workspace_path(file_path)
+        original = self._read_utf8_file(path, file_path)
+        current = original
+        first_begin = 0
+        first_ins = ""
+        total_replacements = 0
+        for idx, entry in enumerate(items):
+            if not isinstance(entry, dict):
+                raise ValueError(f"edits[{idx}] must be an object")
+            old_string = entry.get("old_string")
+            new_string = entry.get("new_string")
+            if not isinstance(old_string, str) or not old_string:
+                raise ValueError("edit requires a non-empty old_string")
+            if not isinstance(new_string, str):
+                raise ValueError("edit requires new_string")
+            replace_all = entry.get("replace_all", False)
+            if replace_all is None:
+                replace_all = False
+            if type(replace_all) is not bool:
+                raise ValueError("replace_all must be a boolean")
+            updated, begin, ins, count = _apply_one_replacement(
+                file_path, current, old_string, new_string, replace_all)
+            if updated == current:
                 raise ValueError("edit produced no change")
-            mode = stat.S_IMODE(os.stat(path, follow_symlinks=False).st_mode)
-            self._atomic_write(path, updated.encode("utf-8"), mode)
+            if idx == 0:
+                first_begin, first_ins = begin, ins
+            total_replacements += count
+            current = updated
 
-        if count == 0 and not replace_all:
-            lines = text.splitlines(keepends=True)
-            old_lines = old.splitlines()
-            width = len(old_lines)
-            if width:
-                file_bodies = [_line_body(line).rstrip(" \t") for line in lines]
-                old_bodies = [line.rstrip(" \t") for line in old_lines]
-                hits = [index for index in range(len(file_bodies) - width + 1)
-                        if file_bodies[index:index + width] == old_bodies]
-                if len(hits) == 1:
-                    updated, begin, replacement = _replace_window(
-                        text, lines, hits[0], width, new)
-                    write_updated(updated)
-                    return _edit_preview(file_path, updated, begin, replacement)
-                if len(hits) > 1:
-                    raise ValueError(f"old_string matched {len(hits)} locations in {file_path}; "
-                                     "use replace_all=true or provide more context")
-                if width >= 2 and any(line.strip() for line in old_lines):
-                    old_min = min(_leading_spaces(line) for line in old_lines if line.strip())
-                    old_norm = [line[old_min:].rstrip(" \t") if line.strip() else ""
-                                for line in old_lines]
-                    hits = []
-                    for index in range(len(lines) - width + 1):
-                        window = [_line_body(line) for line in lines[index:index + width]]
-                        nonempty = [line for line in window if line.strip()]
-                        if not nonempty:
-                            continue
-                        file_min = min(_leading_spaces(line) for line in nonempty)
-                        normalized = [line[file_min:].rstrip(" \t") if line.strip() else ""
-                                      for line in window]
-                        if normalized == old_norm:
-                            hits.append((index, file_min))
-                    if len(hits) == 1:
-                        index, file_min = hits[0]
-                        adjusted = _shift_new_string(new, file_min - old_min)
-                        updated, begin, replacement = _replace_window(
-                            text, lines, index, width, adjusted)
-                        write_updated(updated)
-                        return _edit_preview(file_path, updated, begin, replacement)
-                    if len(hits) > 1:
-                        raise ValueError(f"old_string matched {len(hits)} locations in {file_path}; "
-                                         "use replace_all=true or provide more context")
-            raise ValueError(f"old_string not found in {file_path}")
-        if count == 0:
-            raise ValueError(f"old_string not found in {file_path}")
-        if count > 1 and not replace_all:
-            raise ValueError(f"old_string matched {count} locations in {file_path}; "
-                             "use replace_all=true or provide more context")
-        updated = text.replace(old, new) if replace_all else text.replace(old, new, 1)
-        write_updated(updated)
-        if replace_all and count > 1:
-            return f"Updated {file_path} ({count} replacements)"
-        return _edit_preview(file_path, updated, text.index(old), new)
+        if current == original:
+            raise ValueError("edit produced no change")
+        mode = stat.S_IMODE(os.stat(path, follow_symlinks=False).st_mode)
+        self._atomic_write(path, current.encode("utf-8"), mode)
+        if len(items) > 1:
+            return f"Updated {file_path} ({len(items)} edits applied)"
+        if items[0].get("replace_all") and total_replacements > 1:
+            return f"Updated {file_path} ({total_replacements} replacements)"
+        return _edit_preview(file_path, current, first_begin, first_ins)
+
+    def _edit_patch(self, patch_text: str) -> str:
+        ops = _parse_codex_patch(patch_text)
+        if not ops:
+            return "Success. No operations in patch."
+        states: dict[Path, tuple[str | None, int]] = {}
+        summary: list[str] = []
+
+        def load_state(path: Path, label: str) -> tuple[str | None, int]:
+            if path in states:
+                return states[path]
+            try:
+                st = os.lstat(path)
+            except FileNotFoundError:
+                state = (None, 0o644)
+            else:
+                if stat.S_ISLNK(st.st_mode):
+                    raise ValueError(f"cannot patch symbolic link: {label}")
+                if not stat.S_ISREG(st.st_mode):
+                    raise ValueError(f"not a regular file: {label}")
+                state = (self._read_utf8_file(path, label), stat.S_IMODE(st.st_mode))
+            states[path] = state
+            return state
+
+        for op in ops:
+            kind = op["kind"]
+            raw_path = op["path"]
+            path = self._workspace_path(raw_path)
+            rel_display = path.relative_to(self.workspace).as_posix()
+            text, mode = load_state(path, raw_path)
+            if kind == "add":
+                if text is not None:
+                    raise ValueError(f"cannot add '{raw_path}': file already exists (use Update File)")
+                states[path] = (op["content"], 0o644)
+                summary.append(f"A {rel_display}")
+            elif kind == "delete":
+                if text is None:
+                    raise ValueError(f"cannot delete '{raw_path}': file not found")
+                states[path] = (None, mode)
+                summary.append(f"D {rel_display}")
+            else:
+                if text is None:
+                    raise ValueError(f"cannot update '{raw_path}': file not found")
+                newline = "\r\n" if "\r\n" in text else "\n"
+                after_lf = _apply_codex_hunks(text.replace("\r\n", "\n"), op["hunks"], raw_path)
+                after = after_lf.replace("\n", newline) if newline == "\r\n" else after_lf
+                move_raw = op.get("move_to")
+                if move_raw is not None:
+                    dest = self._workspace_path(move_raw)
+                    if dest != path:
+                        load_state(dest, move_raw)
+                        states[dest] = (after, mode)
+                        states[path] = (None, mode)
+                        summary.append(f"M {dest.relative_to(self.workspace).as_posix()}")
+                        continue
+                states[path] = (after, mode)
+                summary.append(f"M {rel_display}")
+
+        for path, (content, mode) in states.items():
+            if content is None:
+                relative = path.relative_to(self.workspace).as_posix()
+                with file_parent(self.workspace, relative) as (parent, name):
+                    with suppress(FileNotFoundError):
+                        os.unlink(name, dir_fd=parent)
+            else:
+                self._atomic_write(path, content.encode("utf-8"), mode, create_parents=True)
+        return "Success. Updated the following files:\n" + "\n".join(summary)
 
     def _write(self, arguments: dict) -> str:
         file_path = _req_str(arguments, "file_path", "write requires file_path")
@@ -712,7 +798,7 @@ class Tools:
         else:
             search_prefix = workspace_relative(base or ".", self.workspace)
             files = self._search_files(search_prefix)
-            if include is not None:
+            if include:
                 files = [
                     relative for relative in files
                     if _match_glob(relative, include)
@@ -888,3 +974,238 @@ def _match_glob(path: str, pattern: str) -> bool:
         elif re.fullmatch(regex, path):
             return True
     return False
+
+
+# ---------------------------------------------------------------------------
+# Single-replacement & Codex/DSH `*** Begin Patch` helpers
+# ---------------------------------------------------------------------------
+
+def _apply_one_replacement(file_path: str, text: str, old_string: str, new_string: str,
+                           replace_all: bool) -> tuple[str, int, str, int]:
+    old, new = old_string, new_string
+    if old not in text and "\r\n" in text and "\r\n" not in old:
+        converted = old.replace("\n", "\r\n")
+        if converted in text:
+            old = converted
+    if old not in text and "\r\n" not in text and "\r\n" in old:
+        converted = old.replace("\r\n", "\n")
+        if converted in text:
+            old = converted
+    if "\r\n" in text and "\r\n" not in new and "\n" in new:
+        new = new.replace("\n", "\r\n")
+    elif "\r\n" not in text and "\r\n" in new:
+        new = new.replace("\r\n", "\n")
+    count = text.count(old)
+    if count == 0 and not replace_all:
+        lines = text.splitlines(keepends=True)
+        old_lines = old.splitlines()
+        width = len(old_lines)
+        if width:
+            file_bodies = [_line_body(line).rstrip(" \t") for line in lines]
+            old_bodies = [line.rstrip(" \t") for line in old_lines]
+            hits = [index for index in range(len(file_bodies) - width + 1)
+                    if file_bodies[index:index + width] == old_bodies]
+            if len(hits) == 1:
+                updated, begin, replacement = _replace_window(text, lines, hits[0], width, new)
+                return updated, begin, replacement, 1
+            if len(hits) > 1:
+                raise ValueError(f"old_string matched {len(hits)} locations in {file_path}; "
+                                 "use replace_all=true or provide more context")
+            if width >= 2 and any(line.strip() for line in old_lines):
+                old_min = min(_leading_spaces(line) for line in old_lines if line.strip())
+                old_norm = [line[old_min:].rstrip(" \t") if line.strip() else ""
+                            for line in old_lines]
+                ind_hits = []
+                for index in range(len(lines) - width + 1):
+                    window = [_line_body(line) for line in lines[index:index + width]]
+                    nonempty = [line for line in window if line.strip()]
+                    if not nonempty:
+                        continue
+                    file_min = min(_leading_spaces(line) for line in nonempty)
+                    normalized = [line[file_min:].rstrip(" \t") if line.strip() else ""
+                                  for line in window]
+                    if normalized == old_norm:
+                        ind_hits.append((index, file_min))
+                if len(ind_hits) == 1:
+                    index, file_min = ind_hits[0]
+                    adjusted = _shift_new_string(new, file_min - old_min)
+                    updated, begin, replacement = _replace_window(text, lines, index, width, adjusted)
+                    return updated, begin, replacement, 1
+                if len(ind_hits) > 1:
+                    raise ValueError(f"old_string matched {len(ind_hits)} locations in {file_path}; "
+                                     "use replace_all=true or provide more context")
+        raise ValueError(f"old_string not found in {file_path}")
+    if count == 0:
+        raise ValueError(f"old_string not found in {file_path}")
+    if count > 1 and not replace_all:
+        raise ValueError(f"old_string matched {count} locations in {file_path}; "
+                         "use replace_all=true or provide more context")
+    if replace_all:
+        return text.replace(old, new), text.index(old), new, count
+    pos = text.index(old)
+    return text.replace(old, new, 1), pos, new, 1
+
+
+_PATCH_PUNCT_TABLE = str.maketrans({
+    "\u2010": "-", "\u2011": "-", "\u2012": "-", "\u2013": "-", "\u2014": "-", "\u2015": "-", "\u2212": "-",
+    "\u2018": "'", "\u2019": "'", "\u201a": "'", "\u201b": "'",
+    "\u201c": '"', "\u201d": '"', "\u201e": '"', "\u201f": '"',
+    "\u00a0": " ", "\u2002": " ", "\u2003": " ", "\u2009": " ", "\u202f": " ", "\u3000": " ",
+})
+
+
+def _parse_codex_patch(patch: str) -> list[dict]:
+    stripped = patch.strip()
+    if not stripped:
+        raise ValueError("Invalid patch at line 1: Expected '*** Begin Patch'")
+    leading_ws = patch[:len(patch) - len(patch.lstrip())]
+    offset = leading_ws.count("\n")
+    lines = [(text.rstrip("\r"), offset + idx + 1) for idx, text in enumerate(stripped.splitlines())]
+    if len(lines) >= 4 and lines[0][0] in {"<<EOF", "<<'EOF'", '<<"EOF"'} and lines[-1][0].endswith("EOF"):
+        lines = lines[1:-1]
+    if not lines or lines[0][0].strip() != "*** Begin Patch":
+        ln = lines[0][1] if lines else 1
+        raise ValueError(f"Invalid patch at line {ln}: Expected '*** Begin Patch'")
+    if lines[-1][0].strip() != "*** End Patch":
+        raise ValueError(f"Invalid patch at line {lines[-1][1]}: Expected '*** End Patch'")
+
+    def ensure_update(op: dict | None, line_no: int) -> None:
+        if op is None or op["kind"] != "update":
+            return
+        if not op["hunks"]:
+            raise ValueError(f"Invalid patch at line {op['line']}: Update for '{op['path']}' requires at least one hunk")
+        last = op["hunks"][-1]
+        if not last["old"] and not last["new"]:
+            raise ValueError(f"Invalid patch at line {line_no}: Update hunk must contain context, added, or removed lines")
+
+    ops: list[dict] = []
+    ended = False
+    for idx, (raw, line_no) in enumerate(lines[1:], 1):
+        op = ops[-1] if ops else None
+        is_last = idx == len(lines) - 1
+        header = raw.rstrip() if (op and op["kind"] == "update" and not is_last) else raw.strip()
+        if ended and not is_last:
+            if raw.strip():
+                raise ValueError(f"Invalid patch at line {line_no}: Unexpected content after '*** End Patch'")
+            continue
+        if header == "*** End Patch":
+            ensure_update(op, line_no)
+            ended = True
+        elif header.startswith("*** Add File: "):
+            ensure_update(op, line_no)
+            ops.append({"kind": "add", "path": header[14:], "line": line_no, "content": ""})
+        elif header.startswith("*** Delete File: "):
+            ensure_update(op, line_no)
+            ops.append({"kind": "delete", "path": header[17:], "line": line_no})
+        elif header.startswith("*** Update File: "):
+            ensure_update(op, line_no)
+            ops.append({"kind": "update", "path": header[17:], "line": line_no, "hunks": [], "move_to": None})
+        elif op and op["kind"] == "add" and raw.startswith("+"):
+            op["content"] += raw[1:] + "\n"
+        elif op and op["kind"] == "update":
+            text = raw.rstrip()
+            prev = op["hunks"][-1] if op["hunks"] else None
+            marker = text == "@@" or text.startswith("@@ ")
+            if prev and prev["eof"]:
+                if not text:
+                    continue
+                if not marker:
+                    raise ValueError(f"Invalid patch at line {line_no}: Expected '@@' after '*** End of File'")
+            if prev is None and op["move_to"] is None and text.startswith("*** Move to: "):
+                op["move_to"] = text[13:]
+                continue
+            if marker:
+                if prev and not prev["old"] and not prev["new"]:
+                    raise ValueError(f"Invalid patch at line {line_no}: Update hunk must contain context, added, or removed lines")
+                op["hunks"].append({
+                    "line": line_no, "old": [], "new": [], "eof": False,
+                    "context": text[3:] if text.startswith("@@ ") else None,
+                })
+                continue
+            if text == "*** End of File":
+                if prev is not None:
+                    if not prev["old"] and not prev["new"]:
+                        raise ValueError(f"Invalid patch at line {line_no}: Update hunk must contain context, added, or removed lines")
+                    prev["eof"] = True
+                continue
+            prefix = raw[:1]
+            if raw != "" and prefix not in {" ", "+", "-"}:
+                raise ValueError(f"Invalid patch at line {line_no}: Expected a context (' '), added ('+'), removed ('-') line, or '@@'")
+            if prev is None:
+                prev = {"line": line_no, "old": [], "new": [], "eof": False, "context": None}
+                op["hunks"].append(prev)
+            body = raw[1:] if raw else ""
+            if prefix == "+":
+                prev["new"].append(body)
+            elif prefix == "-":
+                prev["old"].append(body)
+            else:
+                prev["old"].append(body)
+                prev["new"].append(body)
+        else:
+            raise ValueError(f"Invalid patch at line {line_no}: Expected an Add File, Delete File, or Update File header")
+    return ops
+
+
+def _seek_sequence(lines: list[str], pattern: list[str], start: int, eof: bool) -> int | None:
+    if not pattern:
+        return start
+    if len(pattern) > len(lines):
+        return None
+    last = len(lines) - len(pattern)
+    first = last if eof else start
+    for norm in (
+        lambda s: s,
+        lambda s: s.rstrip(),
+        lambda s: s.strip(),
+        lambda s: s.strip().translate(_PATCH_PUNCT_TABLE),
+    ):
+        expected = [norm(p) for p in pattern]
+        for idx in range(first, last + 1):
+            if all(norm(lines[idx + off]) == expected[off] for off in range(len(pattern))):
+                return idx
+    return None
+
+
+def _apply_codex_hunks(before_lf: str, hunks: list[dict], display_path: str) -> str:
+    original = before_lf.split("\n")
+    if original and original[-1] == "":
+        original.pop()
+    replacements: list[tuple[int, int, list[str]]] = []
+    cursor = 0
+    for hunk in hunks:
+        if hunk["context"] is not None:
+            found_ctx = _seek_sequence(original, [hunk["context"]], cursor, False)
+            if found_ctx is None:
+                preview = hunk["context"][:80]
+                raise ValueError(
+                    f"cannot patch '{display_path}': hunk at patch line {hunk['line']} (context) does not match — {preview}")
+            cursor = found_ctx + 1
+        if not hunk["old"]:
+            replacements.append((len(original), 0, hunk["new"]))
+            continue
+        pattern = list(hunk["old"])
+        new_lines = list(hunk["new"])
+        found = _seek_sequence(original, pattern, cursor, hunk["eof"])
+        if found is None and pattern and pattern[-1] == "":
+            pattern = pattern[:-1]
+            if new_lines and new_lines[-1] == "":
+                new_lines = new_lines[:-1]
+            found = _seek_sequence(original, pattern, cursor, hunk["eof"])
+        if found is None:
+            preview = (hunk["old"][0] if hunk["old"] else "")[:80]
+            raise ValueError(
+                f"cannot patch '{display_path}': hunk at patch line {hunk['line']} (oldLines) does not match — {preview}")
+        replacements.append((found, len(pattern), new_lines))
+        cursor = found + len(pattern)
+
+    replacements.sort(key=lambda item: item[0])
+    for (s1, l1, _), (s2, _, _) in zip(replacements, replacements[1:]):
+        if s1 + l1 > s2:
+            raise ValueError(f"cannot patch '{display_path}': overlapping hunks")
+    lines = list(original)
+    for r_start, old_len, new_seg in reversed(replacements):
+        lines[r_start:r_start + old_len] = new_seg
+    if not lines or lines[-1] != "":
+        lines.append("")
+    return "\n".join(lines)

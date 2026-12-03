@@ -3046,3 +3046,110 @@ def test_grep_include_matches_slashless_literal_basename_and_subpath(tmp_path):
         hit = _call(tools, "grep", {"path": "steward", "include": "loop.py", "pattern": "ALPHA_MARKER"})
         assert "steward/loop.py:1:" in hit
         assert "other.py" not in hit
+
+
+def test_edit_multi_hunk_edits_and_codex_patch_atomic(tmp_path):
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "mod.py").write_text("def a():\n    return 1\n\ndef b():\n    return 2\n", encoding="utf-8")
+    (ws / "win.txt").write_bytes(b"head\r\nmid\r\ntail\r\n")
+    (ws / "gone.txt").write_text("bye\n", encoding="utf-8")
+    outside = tmp_path / "outside.txt"
+    outside.write_text("secret\n", encoding="utf-8")
+    (ws / "sym.txt").symlink_to(outside)
+
+    with Store(tmp_path / "s.db") as store:
+        tools = Tools(db=store.db, workspace=ws)
+
+        # 1. Atomic rollback when a later item in `edits` fails
+        err = _call(tools, "edit", {
+            "file_path": "mod.py",
+            "edits": [
+                {"old_string": "return 1", "new_string": "return 10"},
+                {"old_string": "missing_token", "new_string": "x"},
+            ],
+        })
+        assert err.startswith("Error:") and "return 1\n" in (ws / "mod.py").read_text(encoding="utf-8")
+
+        # 2. Multi-hunk `edits` succeeds in one atomic write
+        ok = _call(tools, "edit", {
+            "file_path": "mod.py",
+            "edits": [
+                {"old_string": "return 1", "new_string": "return 10"},
+                {"old_string": "return 2", "new_string": "return 20"},
+            ],
+        })
+        assert ok == "Updated mod.py (2 edits applied)"
+        assert "return 10" in (ws / "mod.py").read_text(encoding="utf-8")
+        assert "return 20" in (ws / "mod.py").read_text(encoding="utf-8")
+
+        # 3. Codex/DSH `*** Begin Patch` preflight rejects before touching any file if later op fails
+        bad_patch = "\n".join([
+            "*** Begin Patch",
+            "*** Add File: sub/created.py",
+            "+X = 1",
+            "*** Update File: mod.py",
+            "@@",
+            "-not_present_line",
+            "+Y = 2",
+            "*** End Patch",
+        ])
+        bad_res = _call(tools, "edit", {"patch": bad_patch})
+        assert bad_res.startswith("Error:") and not (ws / "sub" / "created.py").exists()
+
+        # 4. Symlink rejection in `patch`
+        sym_patch = "*** Begin Patch\n*** Delete File: sym.txt\n*** End Patch"
+        assert "symlink" in _call(tools, "edit", {"patch": sym_patch})
+
+        # 5. Multi-file Add + multi-hunk Update (with CRLF preservation) + Move + Delete in one call
+        good_patch = "\n".join([
+            "*** Begin Patch",
+            "*** Add File: pkg/new.py",
+            "+VALUE = 42",
+            "*** Update File: mod.py",
+            "@@ def a():",
+            "-    return 10",
+            "+    return 100",
+            "@@ def b():",
+            "-    return 20",
+            "+    return 200",
+            "*** End of File",
+            "*** Update File: win.txt",
+            "*** Move to: win_moved.txt",
+            "@@",
+            " head",
+            "-mid",
+            "+MID",
+            " tail",
+            "*** Delete File: gone.txt",
+            "*** End Patch",
+        ])
+        res = _call(tools, "edit", {"patch": good_patch})
+        assert res == "Success. Updated the following files:\nA pkg/new.py\nM mod.py\nM win_moved.txt\nD gone.txt"
+        assert (ws / "pkg" / "new.py").read_text(encoding="utf-8") == "VALUE = 42\n"
+        assert "return 100" in (ws / "mod.py").read_text(encoding="utf-8")
+        assert "return 200" in (ws / "mod.py").read_text(encoding="utf-8")
+        assert not (ws / "win.txt").exists()
+        assert (ws / "win_moved.txt").read_bytes() == b"head\r\nMID\r\ntail\r\n"
+        assert not (ws / "gone.txt").exists()
+
+        # 6. Strict-grammar empty placeholders ("" / []) from /v1/responses are accepted cleanly
+        from steward.llm import _responses_tools
+        assert all(t["strict"] is False for t in _responses_tools(tools.definitions()))
+        assert "VALUE = 42" in _call(tools, "grep", {"pattern": "VALUE", "path": "", "include": "", "context": 0})
+        strict_patch = _call(tools, "edit", {
+            "file_path": "", "old_string": "", "new_string": "", "replace_all": False, "edits": [],
+            "patch": "*** Begin Patch\n*** Update File: pkg/new.py\n@@\n-VALUE = 42\n+VALUE = 99\n*** End Patch",
+        })
+        assert "M pkg/new.py" in strict_patch
+        strict_edits = _call(tools, "edit", {
+            "file_path": "pkg/new.py", "old_string": "", "new_string": "", "replace_all": False, "patch": "",
+            "edits": [{"old_string": "VALUE = 99", "new_string": "VALUE = 100", "replace_all": False}],
+        })
+        assert strict_edits == "Updated pkg/new.py (1: VALUE = 100)" or "VALUE = 100" in strict_edits
+        strict_del = _call(tools, "edit", {
+            "file_path": "pkg/new.py", "old_string": "VALUE = 100\n", "new_string": "",
+            "replace_all": False, "edits": [], "patch": "",
+        })
+        assert strict_del.startswith("Updated pkg/new.py")
+        assert (ws / "pkg" / "new.py").read_text(encoding="utf-8") == ""

@@ -485,6 +485,7 @@ def _responses_tools(definitions: list[dict]) -> list[dict]:
         "type": "function",
         "name": (item.get("function") or {}).get("name", ""),
         "description": (item.get("function") or {}).get("description", ""),
+        "strict": bool((item.get("function") or {}).get("strict", False)),
         "parameters": (item.get("function") or {}).get("parameters", {"type": "object", "properties": {}}),
     } for item in definitions]
 
