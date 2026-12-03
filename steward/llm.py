@@ -551,6 +551,10 @@ class OpenAIStreamClient:
         suffix = "/responses" if self.api == "responses" else "/chat/completions"
         return self.base_url + suffix
 
+    @property
+    def fold_high_water_bytes(self) -> int:
+        return 720_000 if self.api == "responses" else 280_000
+
     def with_effort(self, reasoning_effort: str | None) -> "_EffortView":
         """Return a lightweight view sharing this client's telemetry ledger."""
         return _EffortView(self, reasoning_effort)
@@ -1294,6 +1298,10 @@ class _EffortView:
         return await self._client.complete(
             messages, tools=tools, branch_id=branch_id,
             reasoning_effort=reasoning_effort, on_delta=on_delta)
+
+    @property
+    def fold_high_water_bytes(self) -> int:
+        return self._client.fold_high_water_bytes
 
     def with_effort(self, reasoning_effort: str | None) -> "_EffortView":
         return self._client.with_effort(reasoning_effort)

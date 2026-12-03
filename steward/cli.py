@@ -504,7 +504,7 @@ async def _execute_turn(store: Store, branch_id: str, prompt: str, resolved: dic
         max_steps=int(getattr(args, "max_steps", 120)),
         env=None,
         spill_dir=config.state_dir() / "spill",
-        on_event=sink if getattr(args, "output", "text") != "json" else None,
+        on_event=sink,
         verification_commands=resolved.get("verification_commands", ()),
         new_turn=new_turn,
     )

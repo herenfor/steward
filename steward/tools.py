@@ -710,9 +710,15 @@ class Tools:
             stream = self._open_binary(spill, str(base), spill=True)
             targets = [(str(spill), "\n".join(self._iter_lines(stream, True)))]
         else:
-            files = self._search_files(workspace_relative(base or ".", self.workspace))
+            search_prefix = workspace_relative(base or ".", self.workspace)
+            files = self._search_files(search_prefix)
             if include is not None:
-                files = [relative for relative in files if _match_glob(relative, include)]
+                files = [
+                    relative for relative in files
+                    if _match_glob(relative, include)
+                    or (search_prefix and relative.startswith(search_prefix + "/")
+                        and _match_glob(relative[len(search_prefix) + 1:], include))
+                ]
             targets = ((relative, self._grep_text(relative)) for relative in sorted(files))
 
         chunks: list[str] = []
@@ -871,7 +877,8 @@ def _match_glob(path: str, pattern: str) -> bool:
             continue
         if not any(char in sub for char in "*?["):
             prefix = sub.rstrip("/")
-            if path == prefix or path.startswith(prefix + "/"):
+            if (path == prefix or path.startswith(prefix + "/")
+                    or ("/" not in prefix and PurePosixPath(path).name == prefix)):
                 return True
             continue
         regex = _glob_regex(sub)

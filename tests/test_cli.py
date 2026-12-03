@@ -1356,3 +1356,48 @@ def test_config_api_responses_and_service_tier_fast(isolated_home, monkeypatch, 
     resolved2 = config.resolve_profile()
     assert resolved2["api"] == "chat"
     assert resolved2["service_tier"] is None
+
+
+def test_run_json_output_updates_live_telemetry_in_index(isolated_home, monkeypatch, tmp_path, capsys):
+    from steward import config
+    from steward.llm import ModelReply, RequestRecord, ToolCall, Usage
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "a.txt").write_text("hello\n", encoding="utf-8")
+    seen_mid_run: list[dict | None] = []
+
+    def fake_make_model(resolved, telemetry):
+        class Tracked:
+            def __init__(self):
+                self.n = 0
+
+            async def complete(self, messages, tools=None, **kwargs):
+                self.n += 1
+                if self.n == 1:
+                    reply = ModelReply(
+                        tool_calls=[ToolCall("c1", "read", {"file_path": "a.txt"})],
+                        usage=Usage(prompt_tokens=1200, cached_tokens=800, uncached_tokens=400, completion_tokens=20),
+                    )
+                else:
+                    seen_mid_run.append(config.lookup_session(ws))
+                    reply = ModelReply(
+                        text="done",
+                        usage=Usage(prompt_tokens=1500, cached_tokens=1000, uncached_tokens=500, completion_tokens=10),
+                    )
+                telemetry.observe(
+                    kwargs.get("branch_id"), messages,
+                    RequestRecord(kwargs.get("branch_id"), reply.usage.prompt_tokens,
+                                  reply.usage.cached_tokens, reply.usage.uncached_tokens,
+                                  reply.usage.completion_tokens, 5.0, 1),
+                )
+                return reply
+        return Tracked()
+
+    monkeypatch.setattr(cli, "_make_model", fake_make_model)
+    assert cli.main(["run", "--new", "--cwd", str(ws), "--output", "json", "-p", "read a.txt"]) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["state"] == "COMPLETE"
+    assert seen_mid_run and seen_mid_run[0] is not None
+    assert seen_mid_run[0]["live_steps"] == 1
+    assert seen_mid_run[0]["live_telemetry"]["prompt_tokens"] == 1200

@@ -2985,6 +2985,20 @@ def test_openai_responses_sse_encrypted_replay_service_tier_and_upgrade(tmp_path
         assert other_instr and all("id" not in item for item in other_items if item.get("type") == "function_call")
         chat_cleaned = _clean_messages(proj)
         assert all("response_items" not in m and "response_model" not in m for m in chat_cleaned)
+        assert client.fold_high_water_bytes == 720_000
+        assert client.with_effort("low").fold_high_water_bytes == 720_000
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_grep_include_matches_slashless_literal_basename_and_subpath(tmp_path):
+    ws = tmp_path / "ws"
+    (ws / "steward").mkdir(parents=True)
+    (ws / "steward" / "loop.py").write_text("ALPHA_MARKER = 1\n", encoding="utf-8")
+    (ws / "steward" / "other.py").write_text("ALPHA_MARKER = 2\n", encoding="utf-8")
+    with Store(tmp_path / "s.db") as store:
+        tools = Tools(store.db, None, workspace=ws)
+        hit = _call(tools, "grep", {"path": "steward", "include": "loop.py", "pattern": "ALPHA_MARKER"})
+        assert "steward/loop.py:1:" in hit
+        assert "other.py" not in hit

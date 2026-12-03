@@ -452,10 +452,11 @@ def _fold_receipt(store: Store, branch_id: str, tree_id: str | None,
 
 
 def _maybe_fold(store: Store, branch_id: str, head_id: str, tree_id: str | None,
-                default_system_prompt: str | None) -> bool:
+                default_system_prompt: str | None,
+                high_water_bytes: int = FOLD_HIGH_WATER_BYTES) -> bool:
     projection = store.projection(branch_id, default_system_prompt=default_system_prompt)
     total_bytes = _serialized_bytes({"messages": projection})
-    if total_bytes < FOLD_HIGH_WATER_BYTES:
+    if total_bytes < high_water_bytes:
         return False
     young = store.young_messages(branch_id)
     if not young:
@@ -717,7 +718,8 @@ async def step(store: Store, branch_id: str, model, tools: Tools, runner: BatchR
     for call, text, rc, receipt_tree in bash_results:
         command = str(call.arguments.get("command", ""))
         store.record_receipt(branch_id, node_id, command, rc, receipt_tree, text)
-    folded = _maybe_fold(store, branch_id, node_id, new_tree, default_system_prompt)
+    high_water = int(getattr(model, "fold_high_water_bytes", FOLD_HIGH_WATER_BYTES))
+    folded = _maybe_fold(store, branch_id, node_id, new_tree, default_system_prompt, high_water)
     _emit(on_event, {"type": "step.committed", "branch_id": branch_id,
                      "node_id": node_id, "tree_id": new_tree, "folded": folded})
     return StepResult(branch_id, node_id, new_tree, "RUNNING", reply.text, tool_names, folded)
