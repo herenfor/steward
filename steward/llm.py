@@ -341,6 +341,10 @@ class Telemetry:
         }
 
 
+def _image_url(image: dict[str, str]) -> str:
+    return f"data:{image['mime_type']};base64,{image['data']}"
+
+
 def _clean_messages(messages: list[dict], *,
                     reasoning_mode: str = "active_turn",
                     _fill_missing_reasoning: bool = False) -> list[dict]:
@@ -391,6 +395,12 @@ def _clean_messages(messages: list[dict], *,
                 item["reasoning_content"] = reasoning
             else:
                 item.pop("reasoning_content", None)
+        images = item.pop("images", None)
+        if role == "user" and images:
+            text = item.get("content")
+            item["content"] = ([{"type": "text", "text": text}] if text else []) + [
+                {"type": "image_url", "image_url": {"url": _image_url(image)}} for image in images
+            ]
         if "tool_calls" in item:
             calls = []
             for call in item.get("tool_calls") or []:
@@ -430,10 +440,11 @@ def _responses_input(messages: list[dict], model: str) -> tuple[str, list[dict]]
             continue
         leading_system = False
         if role == "user":
-            items.append({
-                "role": "user",
-                "content": [{"type": "input_text", "text": str(message.get("content") or "")}],
-            })
+            text = str(message.get("content") or "")
+            images = message.get("images") or ()
+            content = [{"type": "input_text", "text": text}] if text or not images else []
+            content.extend({"type": "input_image", "image_url": _image_url(image)} for image in images)
+            items.append({"role": "user", "content": content})
         elif role == "assistant":
             stored = message.get("response_items")
             if message.get("response_model") == model and isinstance(stored, list) and stored:

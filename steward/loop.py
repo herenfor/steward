@@ -318,8 +318,9 @@ def _absorb_boundary(store: Store, branch_id: str) -> None:
 
 def _serialized_bytes(message: dict) -> int:
     visible = {k: v for k, v in message.items()
-               if k not in {"reasoning_content", "response_items", "response_model"}}
-    return len(json.dumps(visible, ensure_ascii=False).encode("utf-8"))
+               if k not in {"reasoning_content", "response_items", "response_model", "images"}}
+    image_bytes = 4096 * len(message.get("images") or ())
+    return len(json.dumps(visible, ensure_ascii=False).encode("utf-8")) + image_bytes
 
 
 def _extract_read_paths(young: list[tuple[str, dict]], workspace: Path | None) -> list[str]:
@@ -457,7 +458,7 @@ def _maybe_fold(store: Store, branch_id: str, head_id: str, tree_id: str | None,
     if high_water_bytes is None:
         high_water_bytes = FOLD_HIGH_WATER_BYTES
     projection = store.projection(branch_id, default_system_prompt=default_system_prompt)
-    total_bytes = _serialized_bytes({"messages": projection})
+    total_bytes = sum(_serialized_bytes(message) for message in projection)
     if total_bytes < high_water_bytes:
         return False
     young = store.young_messages(branch_id)

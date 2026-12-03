@@ -33,7 +33,7 @@ from steward.llm import (
     VALID_REASONING_EFFORTS,
     _clean_messages,
 )
-from steward.loop import _fold_receipt, run_branch, step
+from steward.loop import _fold_receipt, _maybe_fold, _serialized_bytes, run_branch, step
 from steward.tools import DEFAULT_SYSTEM_PROMPT, Invocation
 from steward.workflows import (
     REVIEW_SYSTEM_PROMPT,
@@ -375,6 +375,20 @@ def test_high_water_folds_pin_prefix(tmp_path):
         assert receipts[0]["content"] == pinned
 
 
+def test_large_image_data_does_not_drive_folding(tmp_path):
+    image = {"mime_type": "image/png", "data": "A" * 400_000}
+    plain = {"role": "user", "content": ""}
+    with Store(tmp_path / "s.db") as store:
+        branch = store.create_root(None)
+        store.append_user(branch, "Initial task")
+        store.append_node(branch, [{"role": "assistant", "content": "Details " * 5_000}])
+        head = store.append_user(branch, "", images=[image, image])
+        message = store.projection(branch)[-1]
+        assert message == {**plain, "images": [image, image]}
+        assert _serialized_bytes(message) == _serialized_bytes(plain) + 2 * 4096
+        assert not _maybe_fold(store, branch, head, None, None, high_water_bytes=100_000)
+
+
 def test_fold_receipt_density_and_reasoning_fallback(tmp_path):
     workspace = tmp_path / "ws"
     workspace.mkdir()
@@ -593,6 +607,36 @@ def test_sse_stream_parsing_and_reasoning_stripping():
 # ---------------------------------------------------------------------------
 # 7. Active-turn thinking replay, reasoning heartbeat, convergence hint
 # ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("endpoint, field", [("responses", "input"), ("chat/completions", "messages")])
+def test_multimodal_wire_payloads(monkeypatch, endpoint, field):
+    sent = []
+
+    def stream(client, payload, on_delta=None):
+        sent.append((client.url, payload[field]))
+        return ModelReply(text="Done.")
+
+    monkeypatch.setattr(OpenAIStreamClient, "_stream_once", stream)
+    url = f"http://example.invalid/v1/{endpoint}"
+    images = [{"mime_type": "image/png", "data": "AAAA"}, {"mime_type": "image/jpeg", "data": "BBBB"}]
+    messages = [{"role": "user", "content": "plain", "images": []},
+                {"role": "user", "content": "compare", "images": images},
+                {"role": "user", "content": "", "images": images}]
+    _run(OpenAIStreamClient(url, "local").complete(messages))
+
+    urls = ["data:image/png;base64,AAAA", "data:image/jpeg;base64,BBBB"]
+    if endpoint == "responses":
+        plain = [{"type": "input_text", "text": "plain"}]
+        text = {"type": "input_text", "text": "compare"}
+        parts = [{"type": "input_image", "image_url": data_url} for data_url in urls]
+    else:
+        plain = "plain"
+        text = {"type": "text", "text": "compare"}
+        parts = [{"type": "image_url", "image_url": {"url": data_url}} for data_url in urls]
+    assert sent == [(url, [{"role": "user", "content": content}
+                           for content in (plain, [text, *parts], parts)])]
+    assert [message["content"] for message in messages] == ["plain", "compare", ""]
+
 
 def test_clean_messages_active_turn_reasoning_and_append_only():
     calls = [{"id": "c1", "type": "function",

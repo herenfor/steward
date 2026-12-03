@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import logging
 import os
@@ -9,12 +10,14 @@ import sys
 import tempfile
 import threading
 import time
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
-from agent_runtime.batch import BatchRunner, TaskSpec
+from agent_runtime.batch import BatchReport, BatchRunner, CommandSpec, TaskSpec
 
 from . import config, loop, snapshots, workflows
 from .dag import Store
@@ -46,6 +49,11 @@ _DSBOT_DEFINITIONS = (
 _TOOL_KINDS = {"read": "read", "glob": "search", "grep": "search", "edit": "edit",
                "write": "edit", "bash": "execute", _DSBOT_LIST: "fetch", _DSBOT_CALL: "fetch"}
 _FAILURE_PREFIXES = ("Error:", "[command timed out", "[command cancelled", "[command failed")
+_PERMISSION_TIMEOUT = 600
+_PERMISSION_OPTIONS = [
+    {"optionId": kind, "name": name, "kind": kind} for kind, name in (
+        ("allow_once", "Allow once"), ("allow_always", "Allow for session"), ("reject_once", "Reject"))
+]
 
 
 class _NoRedirect(HTTPRedirectHandler):
@@ -131,10 +139,55 @@ class _Dsbot:
         return f"Error: {text}" if result.get("isError") else text
 
 
+@dataclass(kw_only=True)
+class _PermissionCommand(CommandSpec):
+    approve: Callable[[], Awaitable[bool]]
+
+    async def authorize(self) -> CommandSpec | TaskSpec:
+        try:
+            if await self.approve():
+                return self
+        except Exception as exc:  # noqa: BLE001 - client RPC errors are tool results
+            message = f"Error: {exc}"
+        else:
+            message = "Error: permission denied by user for bash command"
+
+        async def denied() -> str:
+            return message
+
+        return TaskSpec(self.task_id, denied, 1)
+
+
+class _AcpBatchRunner(BatchRunner):
+    async def run(self, specs: list[TaskSpec | CommandSpec]) -> BatchReport:
+        # The loop emits tool.started before handing off each exclusive bash call.
+        # Authorize before dispatch so BatchRunner owns the command through cleanup.
+        return await super().run([
+            await spec.authorize() if isinstance(spec, _PermissionCommand) else spec for spec in specs
+        ])
+
+
 class AcpTools(Tools):
-    def __init__(self, *, dsbot: _Dsbot | None = None, **kwargs):
+    def __init__(self, *, dsbot: _Dsbot | None = None,
+                 approve_bash: Callable[[str, dict], Awaitable[bool]] | None = None, **kwargs):
         super().__init__(**kwargs)
         self.dsbot = dsbot
+        self.approve_bash = approve_bash
+
+    def _bash_invocation(self, arguments: dict, task_id: str) -> Invocation:
+        inner = super()._bash_invocation(arguments, task_id)
+        spec = inner.spec
+        if self.approve_bash is None or not isinstance(spec, CommandSpec):
+            return inner
+
+        call_id = task_id.split(":", 1)[-1]
+        gated = _PermissionCommand(task_id, spec.argv, spec.timeout, env=spec.env, grace=spec.grace,
+                                   approve=partial(self.approve_bash, call_id, arguments))
+
+        def finish(record) -> str:
+            return record.result if isinstance(record.result, str) else inner.finish(record)
+
+        return Invocation(gated, finish)
 
     def definitions(self) -> list[dict]:
         return super().definitions() + (list(_DSBOT_DEFINITIONS) if self.dsbot else [])
@@ -167,6 +220,18 @@ def _required_str(params: dict, key: str) -> str:
     return _req_str(params, key, f"{key} must be a non-empty string")
 
 
+def _prompt_image(block: dict) -> dict[str, str]:
+    mime_type = block.get("mimeType", block.get("mediaType"))
+    if (not isinstance(mime_type, str) or not mime_type.startswith("image/")
+            or len(mime_type) == len("image/") or any(c.isspace() or c == ";" for c in mime_type)):
+        raise ValueError("image mimeType must be an image media type without parameters")
+    data = _required_str(block, "data")
+    if len(data) > 20_000_000:
+        raise ValueError("image data must be at most 20,000,000 base64 characters")
+    base64.b64decode(data, validate=True)
+    return {"mime_type": mime_type, "data": data}
+
+
 def _workspace(value: str) -> Path:
     cwd = Path(value).expanduser().absolute()
     if cwd.is_symlink() or not cwd.is_dir():
@@ -188,6 +253,7 @@ class _Session:
     model_key: str
     dsbot: _Dsbot | None
     mode: str = "accept-edits"
+    bash_approved: bool = False
     turn: asyncio.Task | None = None
     turn_request: dict | None = None
 
@@ -222,6 +288,39 @@ class _Server:
         self.args = args
         self.write = write
         self.sessions: dict[str, _Session] = {}
+        self.pending: dict[str | int, asyncio.Future] = {}
+        self.next_permission_id = 0
+
+    async def request_client(self, method: str, params: dict):
+        self.next_permission_id += 1
+        request_id = f"perm-{self.next_permission_id}"
+        future = self.pending[request_id] = asyncio.get_running_loop().create_future()
+        try:
+            self.write({"jsonrpc": "2.0", "id": request_id, "method": method, "params": params})
+            return await future
+        finally:
+            self.pending.pop(request_id, None)
+
+    async def approve_bash(self, session: _Session, call_id: str, arguments: dict) -> bool:
+        if session.bash_approved:
+            return True
+        try:
+            async with asyncio.timeout(_PERMISSION_TIMEOUT):
+                result = await self.request_client("session/request_permission", {
+                    "sessionId": session.sid,
+                    "toolCall": {"toolCallId": call_id, "name": "bash", "title": "bash",
+                                 "kind": "execute", "rawInput": arguments},
+                    "options": _PERMISSION_OPTIONS,
+                })
+        except TimeoutError:
+            return False
+        outcome = result.get("outcome") if isinstance(result, dict) else None
+        if session.turn_request is None or not isinstance(outcome, dict) or outcome.get("outcome") != "selected":
+            return False
+        option = outcome.get("optionId")
+        if option == "allow_always":
+            session.bash_approved = True
+        return option in ("allow_once", "allow_always")
 
     def update(self, sid: str, update_type: str, **fields) -> None:
         self.write({"jsonrpc": "2.0", "method": "session/update", "params": {
@@ -346,6 +445,8 @@ class _Server:
             if mode not in _MODES:
                 raise ValueError(f"unknown mode: {value}")
             session.mode = mode
+            if mode != "accept-edits":
+                session.bash_approved = False
         elif key == "model":
             cfg = config.load_config()
             if value in cfg.get("profiles", {}):
@@ -369,10 +470,15 @@ class _Server:
         kinds = {"user": "user_message_chunk", "assistant": "agent_message_chunk"}
         for node in session.store.raw_chain(session.branch_id):
             for message in node["messages"]:
-                kind = kinds.get(message["role"])
+                role = message["role"]
+                kind = kinds.get(role)
                 content = message.get("content")
                 if kind and isinstance(content, str):
                     self.chunk(session.sid, kind, content)
+                if role == "user":
+                    for image in message.get("images", ()):
+                        self.update(session.sid, "user_message_chunk", content={
+                            "type": "image", "mimeType": image["mime_type"], "data": image["data"]})
 
     def compaction(self, sid: str) -> None:
         self.update(sid, "compaction_update", status="started")
@@ -410,11 +516,11 @@ class _Server:
         apply_tree_delta(store.db, session.cwd, current_tree, target_tree, publish)
         return f"Undid to {target}; active branch {session.branch_id}."
 
-    async def prompt(self, session: _Session, text: str) -> dict:
+    async def prompt(self, session: _Session, text: str, images: list[dict[str, str]]) -> dict:
         sid, store, branch_id = session.sid, session.store, session.branch_id
         branch = store.branch(branch_id)
         response = {"stopReason": "end_turn"}
-        command = text.strip()
+        command = text.strip() if not images else ""
         if command == "/compact":
             if loop._maybe_fold(store, branch_id, branch.head_id, branch.tree_id, DEFAULT_SYSTEM_PROMPT):
                 self.compaction(sid)
@@ -452,18 +558,18 @@ class _Server:
             service_tier=resolved["service_tier"], api_key=resolved["api_key"],
             reasoning_effort=resolved["reasoning_effort"], max_tokens=resolved["max_tokens"],
             fold_tokens=resolved["fold_tokens"], telemetry=telemetry, on_delta=on_delta)
-        runner = BatchRunner(4)
+        runner = _AcpBatchRunner(4)
         try:
             if command == "!review":
                 task = next((message["content"] for node in reversed(store.raw_chain(branch_id))
                              for message in node["messages"] if message["role"] == "user"),
-                            "Review the current workspace changes.")
+                            "") or "Review the current workspace changes."
                 result = await workflows.blind_review(
                     store, branch.head_id, task, model, runner, baseline_tree=session.entry["base_tree"],
                     spill_dir=session.spill.name, max_steps=self.args.max_steps)
                 message = f"{result.verdict}: {result.reason}"
             else:
-                result = await self.run_turn(session, text, branch, model, runner)
+                result = await self.run_turn(session, text, images, branch, model, runner)
                 message = result.text
                 for index, parts in streamed.items():
                     streamed_text = "".join(parts).strip()
@@ -492,7 +598,7 @@ class _Server:
             "calls": summary["requests"],
         }}
 
-    async def run_turn(self, session: _Session, text: str, branch, model, runner):
+    async def run_turn(self, session: _Session, text: str, images: list[dict[str, str]], branch, model, runner):
         store, branch_id = session.store, session.branch_id
         read_only = session.mode == "read-only"
         tree = snapshots.capture(store.db, session.cwd, base_tree_id=branch.tree_id,
@@ -504,32 +610,35 @@ class _Server:
         else:
             session.save(base_node=branch.head_id, base_tree=tree, undo_tree=None)
             store.clear_verification(branch_id)
-        store.append_user(branch_id, text, tree_id=tree)
+        store.append_user(branch_id, text, tree_id=tree, images=images)
         commands = session.resolved["verification_commands"] if not read_only else ()
-        kwargs = {"baseline_tree": tree, "max_steps": self.args.max_steps,
-                  "on_event": lambda event: self.event(session.sid, event)}
-        if not read_only and session.dsbot is None:
-            return await workflows.run_turn_inplace(
-                store, branch_id, None, model, runner, spill_dir=session.spill.name,
-                verification_commands=commands, **kwargs)
-        # The in-place workflow has no tool factory argument. Compose its author
-        # stage directly for the bridge or a diskless read-only view.
+        approve_bash = partial(self.approve_bash, session) if session.mode == "accept-edits" else None
         tools = AcpTools(db=store.db, workspace=None if read_only else session.cwd, tree_id=tree,
                          allowed=_READ_ONLY if read_only else None, spill_dir=session.spill.name,
-                         verification_commands=commands, dsbot=session.dsbot)
-        return await loop.run_branch(store, branch_id, model, tools, runner, **kwargs)
+                         verification_commands=commands, dsbot=session.dsbot, approve_bash=approve_bash)
+        return await loop.run_branch(store, branch_id, model, tools, runner, baseline_tree=tree,
+                                     max_steps=self.args.max_steps,
+                                     on_event=lambda event: self.event(session.sid, event))
 
     def start_prompt(self, session: _Session, request: dict, blocks: list) -> None:
         if session.turn is not None:
             raise ValueError("a prompt is already in progress")
         if not isinstance(blocks, list):
             raise ValueError("prompt must be a list of content blocks")
-        text = "\n".join(_opt_str(block, "text", "") for block in blocks
-                         if isinstance(block, dict) and block.get("type") == "text")
+        text_parts = []
+        images = []
+        for block in blocks:
+            if not isinstance(block, dict):
+                continue
+            if block.get("type") == "text":
+                text_parts.append(_opt_str(block, "text", ""))
+            elif block.get("type") == "image":
+                images.append(_prompt_image(block))
+        text = "\n".join(text_parts)
         if not text.strip():
-            text = "[Unsupported non-text prompt content]" if blocks else "[Empty prompt]"
+            text = "" if images else "[Unsupported non-text prompt content]" if blocks else "[Empty prompt]"
         session.turn_request = request
-        session.turn = asyncio.create_task(self.prompt(session, text))
+        session.turn = asyncio.create_task(self.prompt(session, text, images))
         session.turn.add_done_callback(lambda task: self.finish_prompt(session, task))
 
     def finish_prompt(self, session: _Session, task: asyncio.Task) -> None:
@@ -567,8 +676,21 @@ class _Server:
 
     async def dispatch(self, request: dict) -> None:
         if (not isinstance(request, dict) or request.get("jsonrpc") != "2.0"
-                or not isinstance(request.get("method"), str)
                 or type(request.get("id")) not in (str, int, float, type(None))):
+            self.fail({"id": None}, _RpcError(-32600, "Invalid request"))
+            return
+        if "method" not in request and "id" in request:
+            future = self.pending.pop(request["id"], None)
+            if future is not None:
+                if not future.done():
+                    if "error" in request:
+                        future.set_exception(ValueError(f"Client RPC failed: {request['error']}"))
+                    else:
+                        future.set_result(request.get("result"))
+                return
+            if "result" in request or "error" in request:
+                return  # A reply can arrive after its prompt was cancelled.
+        if not isinstance(request.get("method"), str):
             self.fail({"id": None}, _RpcError(-32600, "Invalid request"))
             return
         method, params = request["method"], request.get("params", {})
@@ -581,7 +703,7 @@ class _Server:
                           "agentCapabilities": {"loadSession": True,
                                                 "mcpCapabilities": {"http": True, "sse": False},
                                                 "sessionCapabilities": {"close": {}},
-                                                "promptCapabilities": {"image": False}}}
+                                                "promptCapabilities": {"image": True}}}
             elif method in ("session/new", "session/load"):
                 opened = self.open_session(params, load=method == "session/load")
                 result = self.configuration(opened)

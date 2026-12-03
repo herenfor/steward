@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import shlex
 import subprocess
 import sys
 import threading
@@ -52,24 +53,38 @@ class Wire:
         self.output.put_nowait(self.flushed)
         self.flushed = None
 
-    def send(self, method, params, *, notify=False):
-        message = {"jsonrpc": "2.0", "method": method, "params": params}
-        if not notify:
-            self.next_id += 1
-            message["id"] = self.next_id
-        self.input.put_nowait((json.dumps(message) + "\n").encode())
-        return message.get("id")
+    def send_message(self, **message):
+        self.input.put_nowait((json.dumps({"jsonrpc": "2.0", **message}) + "\n").encode())
 
-    async def receive(self):
-        message = await asyncio.wait_for(self.output.get(), 1)
+    def send(self, method, params, *, notify=False):
+        if notify:
+            self.send_message(method=method, params=params)
+        else:
+            self.next_id += 1
+            self.send_message(id=self.next_id, method=method, params=params)
+            return self.next_id
+
+    async def permission(self):
+        message = await self.receive()
+        while message.get("method") == "session/update":
+            message = await self.receive()
+        assert message["method"] == "session/request_permission"
+        return message
+
+    def select(self, request, option):
+        self.send_message(id=request["id"], result={"outcome": {
+            "outcome": "selected", "optionId": option}})
+
+    async def receive(self, *, timeout=1):
+        message = await asyncio.wait_for(self.output.get(), timeout)
         assert message["jsonrpc"] == "2.0"
         if message.get("method") == "session/update":
             self.updates.append(message["params"]["update"])
         return message
 
-    async def reply(self, request_id):
+    async def reply(self, request_id, *, timeout=1):
         while True:
-            message = await self.receive()
+            message = await self.receive(timeout=timeout)
             if "id" in message:
                 assert message["id"] == request_id
                 return message
@@ -154,7 +169,7 @@ def test_lifecycle_and_exact_causal_resume(workspace, monkeypatch):
                             "agentCapabilities": {"loadSession": True,
                                                   "mcpCapabilities": {"http": True, "sse": False},
                                                   "sessionCapabilities": {"close": {}},
-                                                  "promptCapabilities": {"image": False}}}
+                                                  "promptCapabilities": {"image": True}}}
             new = await wire.call("session/new", cwd=str(workspace))
             sid = new["sessionId"]
             assert new["modes"]["currentModeId"] == "accept-edits"
@@ -303,6 +318,164 @@ def test_loopback_dsbot_fixed_tools(workspace, monkeypatch, mode):
     assert calls[-1][0]["params"] == {"name": "team_status", "arguments": {"team": "ops"}}
 
 
+def bash_call(name):
+    return ToolCall(name, "bash", {"command": f"touch {name}"})
+
+
+@pytest.mark.parametrize("option", ["allow_once", "allow_always", "reject_once", "cancelled", "unknown"])
+def test_bash_permission(workspace, monkeypatch, option):
+    requests = install_replies(monkeypatch,
+        ModelReply(tool_calls=[bash_call("first"), bash_call("second")]), ModelReply(text="Finished."))
+
+    async def exercise():
+        async with server() as wire:
+            sid = await wire.new(workspace)
+            prompt = wire.send("session/prompt", {"sessionId": sid, "prompt": blocks("Try two commands")})
+            permission = await wire.permission()
+            assert permission == {"jsonrpc": "2.0", "id": "perm-1", "method": "session/request_permission",
+                                  "params": {"sessionId": sid, "toolCall": {
+                                      "toolCallId": "first", "name": "bash", "title": "bash",
+                                      "kind": "execute", "rawInput": {"command": "touch first"}},
+                                      "options": [
+                                          {"optionId": "allow_once", "name": "Allow once", "kind": "allow_once"},
+                                          {"optionId": "allow_always", "name": "Allow for session", "kind": "allow_always"},
+                                          {"optionId": "reject_once", "name": "Reject", "kind": "reject_once"},
+                                      ]}}
+            assert wire.updates[-1]["sessionUpdate"] == "tool_call"
+            assert wire.updates[-1]["toolCallId"] == "first"
+            assert not (workspace / "first").exists()
+            if option == "cancelled":
+                wire.send_message(id=permission["id"], result={"outcome": {"outcome": "cancelled"}})
+            else:
+                wire.select(permission, option)
+            if option != "allow_always":
+                second = await wire.permission()
+                assert second["id"] == "perm-2"
+                assert second["params"]["toolCall"]["toolCallId"] == "second"
+                wire.select(second, "reject_once")
+            assert (await wire.reply(prompt))["result"]["stopReason"] == "end_turn"
+            allowed = [option in ("allow_once", "allow_always"), option == "allow_always"]
+            for name, approved in zip(("first", "second"), allowed):
+                assert (workspace / name).is_file() == approved
+            statuses = [u["status"] for u in wire.updates if u["sessionUpdate"] == "tool_call_update"]
+            assert statuses == ["completed" if approved else "failed" for approved in allowed]
+            results = [m["content"] for m in requests[-1][1]["messages"] if m["role"] == "tool"]
+            assert results == ["[exit code: 0]" if approved else
+                               "Error: permission denied by user for bash command" for approved in allowed]
+
+    asyncio.run(exercise())
+
+
+def test_permission_wait_does_not_count_toward_bash_timeout(workspace, monkeypatch):
+    calls = [ToolCall("fast", "bash", {"command": "touch ran", "timeout_ms": 1000}),
+             ToolCall("slow", "bash", {"command": "exec sleep 5", "timeout_ms": 50})]
+    requests = install_replies(monkeypatch, ModelReply(tool_calls=calls), ModelReply(text="Done."))
+
+    async def exercise():
+        async with server() as wire:
+            sid = await wire.new(workspace)
+            prompt = wire.send("session/prompt", {"sessionId": sid, "prompt": blocks("Try both commands")})
+            permission = await wire.permission()
+            event_loop = asyncio.get_running_loop()
+            clock = event_loop.time
+            monkeypatch.setattr(event_loop, "time", lambda: clock() + 10)
+            await asyncio.sleep(0)
+            wire.select(permission, "allow_always")
+            assert (await wire.reply(prompt))["result"]["stopReason"] == "end_turn"
+            results = [m["content"] for m in requests[-1][1]["messages"] if m["role"] == "tool"]
+            assert results[0] == "[exit code: 0]"
+            assert (workspace / "ran").is_file()
+            assert results[1].startswith("[command timed out")
+
+    asyncio.run(exercise())
+
+
+def test_bash_session_approval_resets_on_mode_change(workspace, monkeypatch):
+    install_replies(monkeypatch, *(reply for name in ("initial", "approved", "bypassed", "reset")
+                                   for reply in (ModelReply(tool_calls=[bash_call(name)]), ModelReply(text="Done."))))
+
+    async def exercise():
+        async with server() as wire:
+            sid = await wire.new(workspace)
+            first = wire.send("session/prompt", {"sessionId": sid, "prompt": blocks("Initial command")})
+            wire.select(await wire.permission(), "allow_always")
+            assert (await wire.reply(first))["result"]["stopReason"] == "end_turn"
+            await wire.prompt(sid, "Approved without asking")
+            await wire.call("session/set_mode", sessionId=sid, modeId="bypass")
+            await wire.prompt(sid, "Bypassed without asking")
+            await wire.call("session/set_mode", sessionId=sid, modeId="accept-edits")
+            last = wire.send("session/prompt", {"sessionId": sid, "prompt": blocks("Ask again")})
+            permission = await wire.permission()
+            assert permission["params"]["toolCall"]["toolCallId"] == "reset"
+            wire.select(permission, "reject_once")
+            assert (await wire.reply(last))["result"]["stopReason"] == "end_turn"
+            assert sorted(path.name for path in workspace.iterdir()) == ["approved", "bypassed", "initial", "note.txt"]
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("method", ["session/cancel", "session/close"])
+def test_cancel_pending_bash_permission(workspace, monkeypatch, method):
+    install_replies(monkeypatch, ModelReply(tool_calls=[bash_call("never-ran")]))
+
+    async def exercise():
+        async with server() as wire:
+            sid = await wire.new(workspace)
+            prompt = wire.send("session/prompt", {"sessionId": sid, "prompt": blocks("Try a command")})
+            permission = await wire.permission()
+            if method == "session/cancel":
+                wire.send(method, {"sessionId": sid}, notify=True)
+                wire.select(permission, "allow_always")  # A racing reply must not start bash.
+                assert (await wire.reply(prompt))["result"] == {"stopReason": "cancelled"}
+                await wire.call("session/close", sessionId=sid)
+            else:
+                close = wire.send(method, {"sessionId": sid})
+                assert (await wire.reply(prompt))["result"] == {"stopReason": "cancelled"}
+                assert (await wire.reply(close))["result"] == {}
+                wire.select(permission, "allow_always")  # A late reply is ignored.
+            assert not (workspace / "never-ran").exists()
+            await wire.call("session/load", sessionId=sid)
+            with Store(config.session_db_path(sid)) as store:
+                assert store.branch(config.lookup_session(workspace)["branch_id"]).state == "INCOMPLETE"
+
+    asyncio.run(exercise())
+
+
+def test_close_waits_for_cancelled_approved_bash(workspace, monkeypatch):
+    script = """
+import signal
+import time
+from pathlib import Path
+
+def stop(*_):
+    time.sleep(1.2)  # Longer than BatchRunner's 0.5-second coroutine cleanup window.
+    Path('cleaned').touch()
+    raise SystemExit(0)
+
+signal.signal(signal.SIGTERM, stop)
+Path('started').touch()
+time.sleep(10)
+"""
+    command = "exec " + shlex.join([sys.executable, "-c", script])
+    install_replies(monkeypatch, ModelReply(tool_calls=[ToolCall("long", "bash", {"command": command})]))
+
+    async def exercise():
+        async with server() as wire:
+            sid = await wire.new(workspace)
+            prompt = wire.send("session/prompt", {"sessionId": sid, "prompt": blocks("Run command")})
+            wire.select(await wire.permission(), "allow_once")
+            async with asyncio.timeout(3):
+                while not (workspace / "started").exists():
+                    await asyncio.sleep(0.01)
+            wire.send("session/cancel", {"sessionId": sid}, notify=True)
+            assert (await wire.reply(prompt))["result"] == {"stopReason": "cancelled"}
+            close = wire.send("session/close", {"sessionId": sid})
+            assert (await wire.reply(close, timeout=5))["result"] == {}
+            assert (workspace / "cleaned").is_file()
+
+    asyncio.run(exercise())
+
+
 def test_cancel_live_prompt_and_resume(workspace, monkeypatch):
     release, finished = threading.Event(), threading.Event()
 
@@ -362,7 +535,9 @@ def test_review_and_undo(workspace, monkeypatch):
         async with server() as wire:
             sid = await wire.new(workspace)
             note = workspace / "note.txt"
-            await wire.prompt(sid, "Change the greeting")
+            prompt = wire.send("session/prompt", {"sessionId": sid, "prompt": blocks("Change the greeting")})
+            wire.select(await wire.permission(), "allow_once")
+            assert (await wire.reply(prompt))["result"]["stopReason"] == "end_turn"
             assert note.read_text(encoding="utf-8") == "changed\n"
             original = config.lookup_session(workspace)
             assert (await wire.prompt(sid, "!review"))["usage"]["calls"] == 1
@@ -420,6 +595,57 @@ def test_compact_only_reports_completion_after_a_fold(workspace, monkeypatch):
             await wire.call("session/load", sessionId=sid)
             assert [(u["sessionUpdate"], u["content"]["text"]) for u in wire.updates] == [
                 ("user_message_chunk", "Earlier request"), ("agent_message_chunk", long_reply)]
+
+    asyncio.run(exercise())
+
+
+def test_image_prompts_and_history_replay(workspace, monkeypatch):
+    prompts = ["/compact", "!undo", "!review", ""]
+    requests = install_replies(monkeypatch, *(ModelReply(text="Got the image.") for _ in prompts))
+    image = {"type": "image", "mimeType": "image/png", "data": "aW1hZ2U="}
+    fallback = {"type": "image", "mediaType": image["mimeType"], "data": image["data"]}
+    image_part = {"type": "image_url", "image_url": {"url": "data:image/png;base64,aW1hZ2U="}}
+
+    async def exercise():
+        async with server() as wire:
+            sid = await wire.new(workspace)
+            for text in prompts:
+                prompt = [*blocks(text), image] if text else [fallback]
+                result = await wire.call("session/prompt", sessionId=sid, prompt=prompt)
+                assert result["stopReason"] == "end_turn" and result["usage"]["calls"] == 1
+                user = requests[-1][1]["messages"][-1]
+                assert user == {"role": "user", "content": [*blocks(text), image_part] if text else [image_part]}
+            assert not any(u["sessionUpdate"] == "compaction_update" for u in wire.updates)
+            await wire.call("session/close", sessionId=sid)
+            with Store(config.session_db_path(sid)) as store:
+                branch = config.lookup_session(workspace)["branch_id"]
+                users = [m for n in store.raw_chain(branch) for m in n["messages"] if m["role"] == "user"]
+                assert users == [{"role": "user", "content": text, "images": [
+                    {"mime_type": image["mimeType"], "data": image["data"]}]} for text in prompts]
+            wire.updates.clear()
+            await wire.call("session/load", sessionId=sid)
+            assert [u["content"] for u in wire.updates if u["sessionUpdate"] == "user_message_chunk"] == [
+                part for text in prompts for part in ([*blocks(text), image] if text else [image])]
+            assert (await wire.prompt(sid, "!review"))["stopReason"] == "end_turn"
+
+    asyncio.run(exercise())
+
+
+def test_invalid_image_blocks(workspace, monkeypatch):
+    requests = install_replies(monkeypatch)
+
+    async def exercise():
+        async with server() as wire:
+            sid = await wire.new(workspace)
+            for mime, data in (("text/png", "AAAA"), ("image/", "AAAA"),
+                               ("image/x y", "AAAA"), ("image/png;foo=bar", "AAAA"),
+                               (None, "AAAA"), ("image/png", None), ("image/png", ""),
+                               ("image/png", "A!AA"), ("image/png", "AAAA\n"),
+                               ("image/png", "A" * 20_000_004)):
+                request = wire.send("session/prompt", {"sessionId": sid, "prompt": [
+                    {"type": "image", "mimeType": mime, "data": data}]})
+                assert (await wire.reply(request))["error"]["code"] == -32602
+            assert not requests
 
     asyncio.run(exercise())
 

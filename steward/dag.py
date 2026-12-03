@@ -229,14 +229,16 @@ class Store:
             supersedes=supersedes,
         )["node"]
 
-    def append_user(self, branch_id: str, content: str, *,
-                    tree_id: str | None = None) -> str:
-        if not isinstance(content, str) or not content.strip():
-            raise ValueError("user message must be non-empty text")
+    def append_user(self, branch_id: str, content: str, *, tree_id: str | None = None,
+                    images: list[dict[str, str]] | None = None) -> str:
+        if not isinstance(content, str) or not (content.strip() or images):
+            raise ValueError("user message must have text or images")
         if self.branch(branch_id).state in {"COMPLETE", "FAILED"}:
             self.set_state(branch_id, "READY")
-        return self.append_node(branch_id, [{"role": "user", "content": content}],
-                                tree_id=tree_id)
+        message: dict = {"role": "user", "content": content}
+        if images:
+            message["images"] = images
+        return self.append_node(branch_id, [message], tree_id=tree_id)
 
     # -- projection and folds ----------------------------------------------
 
