@@ -22,6 +22,7 @@ import json
 import re
 import threading
 import time
+import uuid
 from dataclasses import dataclass, field
 from typing import Any, Callable
 from urllib.error import HTTPError, URLError
@@ -123,6 +124,12 @@ def _index(value: Any) -> int:
     return value if type(value) is int and value >= 0 else 0
 
 
+def _cache_session_id(branch_id: str | None) -> str | None:
+    if not branch_id:
+        return None
+    return str(uuid.uuid5(uuid.NAMESPACE_OID, branch_id))
+
+
 class ModelTransportError(RuntimeError):
     """A request failed before a complete reply was assembled."""
 
@@ -192,15 +199,17 @@ class Usage:
         prompt = _integer(payload.get("prompt_tokens")) or _integer(payload.get("input_tokens"))
         completion = _integer(payload.get("completion_tokens")) or _integer(payload.get("output_tokens"))
         details = payload.get("prompt_tokens_details") or payload.get("input_tokens_details")
-        cached = _integer(details.get("cached_tokens")) if isinstance(details, dict) else 0
-        if not cached:
-            cached = _integer(payload.get("prompt_cache_hit_tokens"))
+        cached = (
+            (_integer(details.get("cached_tokens")) if isinstance(details, dict) else 0)
+            or _integer(payload.get("cached_input_tokens"))
+            or _integer(payload.get("prompt_cache_hit_tokens"))
+        )
         cached = min(cached, prompt)
         total = _integer(payload.get("total_tokens")) or prompt + completion
         comp_details = payload.get("completion_tokens_details") or payload.get("output_tokens_details")
         reasoning_tokens = (
-            _integer(comp_details.get("reasoning_tokens"))
-            if isinstance(comp_details, dict) else 0
+            (_integer(comp_details.get("reasoning_tokens")) if isinstance(comp_details, dict) else 0)
+            or _integer(payload.get("reasoning_output_tokens"))
         )
         return cls(prompt, cached, max(0, prompt - cached), completion, total, reasoning_tokens)
 
@@ -401,10 +410,12 @@ def _clean_messages(messages: list[dict], *,
     return cleaned
 
 
-def _responses_input(messages: list[dict], model: str) -> list[dict]:
+def _responses_input(messages: list[dict], model: str) -> tuple[str, list[dict]]:
     if not isinstance(messages, list):
         raise ValueError("messages must be a list")
+    instructions_parts: list[str] = []
     items: list[dict] = []
+    leading_system = True
     for message in messages:
         if not isinstance(message, dict):
             raise ValueError("each message must be a JSON object")
@@ -412,8 +423,13 @@ def _responses_input(messages: list[dict], model: str) -> list[dict]:
         if role == "system":
             text = str(message.get("content") or "")
             if text:
-                items.append({"role": "system", "content": text})
-        elif role == "user":
+                if leading_system:
+                    instructions_parts.append(text)
+                else:
+                    items.append({"role": "system", "content": text})
+            continue
+        leading_system = False
+        if role == "user":
             items.append({
                 "role": "user",
                 "content": [{"type": "input_text", "text": str(message.get("content") or "")}],
@@ -450,7 +466,7 @@ def _responses_input(messages: list[dict], model: str) -> list[dict]:
                 "call_id": str(message.get("tool_call_id") or ""),
                 "output": str(message.get("content") or ""),
             })
-    return items
+    return "\n\n".join(instructions_parts), items
 
 
 def _responses_tools(definitions: list[dict]) -> list[dict]:
@@ -542,16 +558,20 @@ class OpenAIStreamClient:
     def _build_request(self, messages: list[dict], definitions: list[dict],
                        effort: str | None, branch_id: str | None,
                        sent_reasoning: tuple[str, bool]) -> tuple[dict[str, Any], list[dict]]:
+        cache_id = _cache_session_id(branch_id)
         if self.api == "responses":
-            outbound = _responses_input(messages, self.model)
+            instructions, items = _responses_input(messages, self.model)
             payload: dict[str, Any] = {
                 "model": self.model,
-                "input": outbound,
-                "stream": True,
                 "store": False,
+                "stream": True,
+                "input": items,
+                "parallel_tool_calls": True,
             }
-            if branch_id:
-                payload["prompt_cache_key"] = branch_id[:64]
+            if instructions:
+                payload["instructions"] = instructions
+            if cache_id:
+                payload["prompt_cache_key"] = cache_id
             if self.max_tokens is not None:
                 payload["max_output_tokens"] = max(16, self.max_tokens)
             if self.service_tier is not None:
@@ -562,7 +582,8 @@ class OpenAIStreamClient:
             if definitions:
                 payload["tools"] = _responses_tools(definitions)
                 payload["tool_choice"] = "auto"
-            return payload, outbound
+            observed = [{"role": "system", "content": instructions}, *items] if instructions else items
+            return payload, observed
 
         outbound = _clean_messages(
             messages,
@@ -733,9 +754,12 @@ class OpenAIStreamClient:
         }
         if self.api_key:
             headers["Authorization"] = f"Bearer {self.api_key}"
-        branch = _ACTIVE_BRANCH.get()
-        if branch:
-            headers["session_id"] = branch[:64]
+        cache_id = _cache_session_id(_ACTIVE_BRANCH.get())
+        if cache_id:
+            headers["session_id"] = cache_id
+            headers["session-id"] = cache_id
+            headers["conversation_id"] = cache_id
+            headers["x-client-request-id"] = cache_id
         return headers
 
     def _stream_once(self, payload: dict,

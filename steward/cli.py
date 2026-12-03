@@ -529,6 +529,10 @@ def _cmd_run(args) -> int:
     def sink(event: dict) -> None:
         if event.get("type") == "step.committed":
             steps_seen[0] += 1
+            entry["live_steps"] = steps_seen[0]
+            entry["live_telemetry"] = _run_telemetry(telemetry)
+            entry["updated_ms"] = int(time.time() * 1000)
+            config.update_session_index(cwd, entry)
         raw_sink(event)
 
     session_id = entry["session_id"]
@@ -544,6 +548,8 @@ def _cmd_run(args) -> int:
         progress.clear()
         elapsed_ms = (time.monotonic() - started) * 1000.0
         entry["branch_id"] = result.branch_id
+        entry["live_steps"] = result.steps
+        entry["live_telemetry"] = _run_telemetry(telemetry)
         entry["updated_ms"] = int(time.time() * 1000)
         config.update_session_index(cwd, entry)
         _record_run(session_id=session_id, branch_id=result.branch_id, cwd=cwd,
@@ -1175,6 +1181,8 @@ def _status_payload(store: Store, branch_id: str, entry: dict) -> dict:
         "verification_required": verification_required,
         "base_tree": baseline,
         "files_changed": files,
+        "live_steps": entry.get("live_steps"),
+        "live_telemetry": entry.get("live_telemetry"),
         "receipts": store.receipts(branch_id, limit=5),
     }
 
@@ -1197,6 +1205,17 @@ def _cmd_status(args) -> int:
                 print("Verification is still required for the pending task.")
             print(f"tree: {payload['tree_id']}")
             print(f"state: {payload['state']}")
+            if isinstance(payload.get("live_telemetry"), dict):
+                tel = payload["live_telemetry"]
+                rate = (tel.get("cache_hit_rate") or 0.0) * 100.0
+                print(
+                    f"telemetry: calls={tel.get('calls', 0)} "
+                    f"prompt={tel.get('prompt_tokens', 0)} "
+                    f"cached={tel.get('cached_tokens', 0)} ({rate:.1f}%) "
+                    f"uncached={tel.get('uncached_tokens', 0)} "
+                    f"completion={tel.get('completion_tokens', 0)} "
+                    f"reasoning={tel.get('reasoning_tokens', 0)}"
+                )
             print(f"workspace: {payload['workspace']}")
             print("files changed: " + (", ".join(payload["files_changed"]) or "(none)"))
             print("recent receipts:")

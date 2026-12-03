@@ -35,7 +35,7 @@ from .tools import DEFAULT_SYSTEM_PROMPT, Invocation, Tools
 FOLD_HIGH_WATER_BYTES = 280_000
 FOLD_MIN_RECLAIM_BYTES = 32_000
 FOLD_HOT_TAIL_NODES = 4
-FOLD_MAX_TAIL_BYTES = 120_000
+FOLD_MAX_TAIL_BYTES = 180_000
 EXPLORE_LEASE_STEPS = 25
 EDIT_INITIAL_LEASE_STEPS = 50
 LEASE_RENEWAL_STEPS = 35
@@ -317,7 +317,9 @@ def _absorb_boundary(store: Store, branch_id: str) -> None:
 
 
 def _serialized_bytes(message: dict) -> int:
-    return len(json.dumps(message, ensure_ascii=False).encode("utf-8"))
+    visible = {k: v for k, v in message.items()
+               if k not in {"reasoning_content", "response_items", "response_model"}}
+    return len(json.dumps(visible, ensure_ascii=False).encode("utf-8"))
 
 
 def _extract_read_paths(young: list[tuple[str, dict]], workspace: Path | None) -> list[str]:

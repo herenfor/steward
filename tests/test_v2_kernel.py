@@ -2776,11 +2776,12 @@ def test_bash_isolates_stdin_with_devnull(tmp_path):
 
 def test_openai_responses_sse_encrypted_replay_service_tier_and_upgrade(tmp_path):
     from steward.llm import _responses_input
+    from steward.loop import _serialized_bytes
 
     ws = tmp_path / "ws"
     ws.mkdir()
     (ws / "hello.txt").write_text("world\n")
-    requests: list[tuple[str, dict]] = []
+    requests: list[tuple[str, dict, dict]] = []
 
     def sse_event(name: str, payload: dict) -> bytes:
         return f"event: {name}\ndata: {json.dumps(payload)}\n\n".encode("utf-8")
@@ -2792,7 +2793,8 @@ def test_openai_responses_sse_encrypted_replay_service_tier_and_upgrade(tmp_path
         def do_POST(self):
             length = int(self.headers.get("Content-Length", "0"))
             body = json.loads(self.rfile.read(length).decode("utf-8"))
-            requests.append((self.path, body))
+            hdrs = {k.lower(): v for k, v in self.headers.items()}
+            requests.append((self.path, body, hdrs))
 
             if self.path.endswith("/chat/completions"):
                 err = json.dumps({"error": {"message": "This model is only supported in v1/responses"}}).encode()
@@ -2806,7 +2808,7 @@ def test_openai_responses_sse_encrypted_replay_service_tier_and_upgrade(tmp_path
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
             self.end_headers()
-            step = sum(1 for p, _ in requests if p.endswith("/responses"))
+            step = sum(1 for p, _, _ in requests if p.endswith("/responses"))
             if step == 1:
                 chunks = [
                     sse_event("response.output_item.added", {
@@ -2935,14 +2937,24 @@ def test_openai_responses_sse_encrypted_replay_service_tier_and_upgrade(tmp_path
             store.append_user(branch, "read hello.txt")
             tools = Tools(db=store.db, workspace=ws, spill_dir=tmp_path / "spill")
             res = _run(run_branch(store, branch, client, tools, BatchRunner(2), max_steps=4))
-            proj = store.projection(branch)
+            proj = store.projection(branch, default_system_prompt=DEFAULT_SYSTEM_PROMPT)
 
         assert res.state == "COMPLETE" and res.text == "read world"
         assert requests[0][0] == "/v1/chat/completions"
-        assert [p for p, _ in requests[1:]] == ["/v1/responses", "/v1/responses", "/v1/responses"]
+        assert [p for p, _, _ in requests[1:]] == ["/v1/responses", "/v1/responses", "/v1/responses"]
         first_resp_req = requests[1][1]
+        first_hdrs = requests[1][2]
         assert first_resp_req["service_tier"] == "fast"
         assert first_resp_req["store"] is False
+        assert first_resp_req["parallel_tool_calls"] is True
+        assert "instructions" in first_resp_req and len(first_resp_req["instructions"]) > 20
+        assert all(it.get("role") != "system" for it in first_resp_req["input"])
+        cache_uuid = first_resp_req["prompt_cache_key"]
+        assert len(cache_uuid) == 36 and cache_uuid.count("-") == 4
+        assert first_hdrs["session-id"] == cache_uuid
+        assert first_hdrs["session_id"] == cache_uuid
+        assert first_hdrs["conversation_id"] == cache_uuid
+        assert first_hdrs["x-client-request-id"] == cache_uuid
         assert first_resp_req["max_output_tokens"] == 16  # clamped minimum
         assert first_resp_req["reasoning"] == {"effort": "ultra", "summary": "auto"}
         assert first_resp_req["include"] == ["reasoning.encrypted_content"]
@@ -2957,6 +2969,10 @@ def test_openai_responses_sse_encrypted_replay_service_tier_and_upgrade(tmp_path
         assert any(item.get("type") == "function_call_output" and item.get("call_id") == "call_r1"
                    for item in second_input)
 
+        # Folding byte meter excludes encrypted_content / response_items inflation
+        asst_msg = next(m for m in proj if m.get("role") == "assistant" and m.get("response_items"))
+        assert _serialized_bytes(asst_msg) < 200
+
         summary = telemetry.summary()
         assert summary["service_tier"] == "fast"
         assert summary["cached_tokens"] == 1800
@@ -2965,8 +2981,8 @@ def test_openai_responses_sse_encrypted_replay_service_tier_and_upgrade(tmp_path
         assert ("reasoning", "plan read") in deltas
 
         # Cross-model / chat-mode hygiene: switching models drops paired fc_ ids; chat strips response_items
-        other_items = _responses_input(proj, "other-model")
-        assert all("id" not in item for item in other_items if item.get("type") == "function_call")
+        other_instr, other_items = _responses_input(proj, "other-model")
+        assert other_instr and all("id" not in item for item in other_items if item.get("type") == "function_call")
         chat_cleaned = _clean_messages(proj)
         assert all("response_items" not in m and "response_model" not in m for m in chat_cleaned)
     finally:
