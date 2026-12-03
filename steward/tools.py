@@ -378,7 +378,7 @@ class Tools:
         spill = self.spill_dir / f"bash-{safe}-{token}.log"
         script_path = self.spill_dir / f"cmd-{safe}-{token}.sh"
         script_path.write_text(command, encoding="utf-8")
-        script = 'exec >"$1" 2>&1; bash "$2"'
+        script = 'exec </dev/null >"$1" 2>&1; bash "$2"'
         argv = [sys.executable, "-c", _CHDIR_EXEC, str(self.workspace),
                 "bash", "-lc", script, "steward-bash", str(spill), str(script_path)]
         env = dict(os.environ)

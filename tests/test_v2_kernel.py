@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
+import os
 import re
 import shutil
 import threading
@@ -2750,3 +2751,24 @@ def test_internal_dir_symlink_and_edit_revert_check_parity(tmp_path):
         reasoning_mode="all", _fill_missing_reasoning=True,
     )
     assert cleaned[1]["reasoning_content"] == ""
+
+
+def test_bash_isolates_stdin_with_devnull(tmp_path):
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    r_fd, w_fd = os.pipe()
+    saved_stdin = os.dup(0)
+    try:
+        os.write(w_fd, b"host-keystroke\n")
+        os.dup2(r_fd, 0)
+        with Store(tmp_path / "s.db") as store:
+            tools = Tools(db=store.db, workspace=ws, spill_dir=tmp_path / "spill")
+            out = _call(tools, "bash", {"command": 'IFS= read -r line && echo "stole:$line" || exit 7',
+                                        "timeout_ms": 2000})
+        assert out == "[exit code: 7]"
+        assert os.read(r_fd, 32) == b"host-keystroke\n"
+    finally:
+        os.dup2(saved_stdin, 0)
+        os.close(saved_stdin)
+        os.close(r_fd)
+        os.close(w_fd)
