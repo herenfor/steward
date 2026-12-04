@@ -22,6 +22,7 @@ from collections import deque
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
+from re import _parser
 from typing import Callable, Iterable
 
 from agent_runtime.batch import CommandSpec, TaskSpec
@@ -232,6 +233,30 @@ def _int_arg(arguments: dict, key: str, default: int, *,
             raise ValueError(f"{key} must be an integer between {minimum} and {maximum}")
         raise ValueError(f"{key} must be a positive integer")
     return value
+
+
+def _required_literals(pattern: str) -> list[str]:
+    """Return exact substrings that every match must contain."""
+    def runs(nodes, flags):
+        run = []
+        for op, arg in nodes:
+            if (op is _parser.LITERAL and not flags & re.IGNORECASE
+                    and arg not in (0, 10, 13) and not 0xD800 <= arg <= 0xDFFF):
+                run.append(chr(arg))
+                continue
+            if run:
+                yield "".join(run)
+                run.clear()
+            if op is _parser.SUBPATTERN:
+                _, add, remove, child = arg
+                yield from runs(child, (flags | add) & ~remove)
+            elif op in (_parser.MIN_REPEAT, _parser.MAX_REPEAT) and arg[0] >= 1:
+                yield from runs(arg[2], flags)
+        if run:
+            yield "".join(run)
+
+    parsed = _parser.parse(pattern, 0)
+    return sorted(dict.fromkeys(runs(parsed, parsed.state.flags)), key=len, reverse=True)[:3]
 
 
 class Tools:
@@ -818,7 +843,11 @@ class Tools:
                     or (search_prefix and relative.startswith(search_prefix + "/")
                         and _match_glob(relative[len(search_prefix) + 1:], include))
                 ]
-            targets = ((relative, self._grep_text(relative)) for relative in sorted(files))
+            files = sorted(files)
+            if self.workspace is None:
+                targets = self._grep_snapshot(files, _required_literals(pattern))
+            else:
+                targets = ((relative, self._grep_text(relative)) for relative in files)
 
         chunks: list[str] = []
         used = match_count = 0
@@ -867,12 +896,16 @@ class Tools:
             used += size
         return match_count, used, truncated
 
+    def _grep_snapshot(self, files: list[str], literals: list[str]) -> Iterable[tuple[str, str]]:
+        chunk_size = 1024 if literals else 64
+        for start in range(0, len(files), chunk_size):
+            blobs, matched = snapshots.grep_candidates(
+                self.db, self.tree_id, paths=files[start:start + chunk_size],
+                literals=literals, max_bytes=MAX_GREP_FILE_BYTES)
+            for relative, sha in matched:
+                yield relative, blobs[sha]
+
     def _grep_text(self, relative: str) -> str | None:
-        if self.workspace is None:
-            try:
-                return snapshots.read_text(self.db, self.tree_id, relative)
-            except (FileNotFoundError, ValueError, UnicodeDecodeError):
-                return None
         path = self.workspace / PurePosixPath(relative)
         try:
             stream = self._open_binary(path, relative)
@@ -884,7 +917,10 @@ class Tools:
             data = stream.read(MAX_GREP_FILE_BYTES + 1)
         if b"\0" in data:
             return None
-        return data.decode("utf-8", errors="replace")
+        try:
+            return data.decode("utf-8")
+        except UnicodeDecodeError:
+            return None
 
 
 # ---------------------------------------------------------------------------

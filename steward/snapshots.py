@@ -108,6 +108,15 @@ def read_text(db: KernelBridge, tree_id: str, path: str) -> str:
     return db.request("read_text", tree_id=tree_id, path=path)["text"]
 
 
+def grep_candidates(
+    db: KernelBridge, tree_id: str, *, paths: Sequence[str] = (),
+    literals: Sequence[str] = (), max_bytes: int | None = None,
+) -> tuple[dict[str, str], list[tuple[str, str]]]:
+    result = db.request("grep_candidates", tree_id=tree_id, paths=paths,
+                        literals=literals, max_bytes=max_bytes)
+    return result["blobs"], [(path, sha) for path, sha in result["files"]]
+
+
 def changed_files(db: KernelBridge, base_tree: str | None,
                   head_tree: str | None) -> list[str]:
     """Sorted relative paths whose content or mode differs between two trees."""

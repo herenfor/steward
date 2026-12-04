@@ -145,6 +145,14 @@ pub enum Request {
         tree_id: String,
         path: String,
     },
+    GrepCandidates {
+        tree_id: String,
+        #[serde(default)]
+        paths: Vec<String>,
+        #[serde(default)]
+        literals: Vec<String>,
+        max_bytes: Option<u64>,
+    },
     ChangedFiles {
         base_tree: Option<String>,
         head_tree: Option<String>,
@@ -450,6 +458,18 @@ impl Bridge {
             Request::ReadText { tree_id, path } => Ok(
                 serde_json::json!({"text": read_text(self.store.connection(), &tree_id, &path).map_err(display_error)?}),
             ),
+            Request::GrepCandidates {
+                tree_id,
+                paths,
+                literals,
+                max_bytes,
+            } => {
+                let result = self
+                    .store
+                    .grep_candidates(&tree_id, &paths, &literals, max_bytes)
+                    .map_err(display_error)?;
+                Ok(serde_json::json!({"blobs": result.blobs, "files": result.files}))
+            }
             Request::ChangedFiles {
                 base_tree,
                 head_tree,

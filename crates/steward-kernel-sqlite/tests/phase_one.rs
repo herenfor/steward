@@ -157,6 +157,45 @@ fn bonsai_json_delta_checkpoint_and_restore() {
 }
 
 #[test]
+fn grep_filters_unique_blobs_and_preserves_requested_paths() {
+    let tmp = Temp::new();
+    let text = "left and right\n".repeat(400);
+    for path in ["a", "b"] {
+        fs::write(tmp.0.join(path), &text).unwrap();
+    }
+    fs::write(tmp.0.join("short"), "left right").unwrap();
+    for i in 0..16 {
+        fs::write(tmp.0.join(format!("miss{i}")), format!("left {i}")).unwrap();
+    }
+    let external = vec![b'x'; MAX_BLOB_BYTES as usize + 1];
+    fs::write(tmp.0.join("external"), external).unwrap();
+    let mut store = SqliteStore::in_memory().unwrap();
+    let tree = store.capture(&tmp.0, None, &[]).unwrap();
+    let literals = ["left".into(), "right".into()];
+    let sha = steward_kernel::sha256_hex(text.as_bytes());
+    let short = steward_kernel::sha256_hex(b"left right");
+    let all = store
+        .grep_candidates(&tree, &[], &literals, Some(u64::MAX))
+        .unwrap();
+    let a = ("a".into(), sha.clone());
+    let b = ("b".into(), sha.clone());
+    let small = ("short".into(), short.clone());
+    assert_eq!(all.files, [a.clone(), b.clone(), small.clone()]);
+    assert_eq!(
+        all.blobs,
+        [(sha, text), (short, "left right".into())].into()
+    );
+
+    let paths = ["./b", "missing", "a", "b"].map(String::from);
+    let selected = store.grep_candidates(&tree, &paths, &[], None).unwrap();
+    assert_eq!(selected.files, [b.clone(), a, b]);
+    let limited = store
+        .grep_candidates(&tree, &[], &literals, Some(10))
+        .unwrap();
+    assert_eq!(limited.files, [small]);
+}
+
+#[test]
 fn ignore_negations_protection_and_tracked_files() {
     let tmp = Temp::new();
     let dir = &tmp.0;

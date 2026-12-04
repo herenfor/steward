@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use flate2::Compression;
@@ -25,6 +26,12 @@ pub struct TreeEntry {
     pub size: u64,
     pub mode: u32,
     pub external: bool,
+}
+
+#[derive(Debug)]
+pub struct GrepCandidates {
+    pub blobs: BTreeMap<String, String>,
+    pub files: Vec<(String, String)>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -275,6 +282,84 @@ pub fn read_text(connection: &Connection, tree_id: &str, path: &str) -> Result<S
     let bytes = load_blob(connection, &entry.sha256)?;
     String::from_utf8(bytes)
         .map_err(|_| StoreError::Backend(format!("file is not valid UTF-8 text: {path}")))
+}
+
+pub fn grep_candidates(
+    connection: &Connection,
+    tree_id: &str,
+    paths: &[String],
+    literals: &[String],
+    max_bytes: Option<u64>,
+) -> Result<GrepCandidates, StoreError> {
+    let entries = load_entries(connection, tree_id)?;
+    let limit = max_bytes.unwrap_or(MAX_BLOB_BYTES);
+    let paths: Vec<_> = if paths.is_empty() {
+        entries.keys().collect()
+    } else {
+        paths.iter().collect()
+    };
+    let mut files = Vec::new();
+    let mut seen = HashSet::new();
+    let mut rows = Vec::new();
+    let mut query = connection
+        .prepare("SELECT compressed,content FROM artifact_blobs WHERE sha256=?1")
+        .map_err(sql_error)?;
+    for path in paths {
+        let path = normalise_path(path).map_err(StoreError::InvalidPath)?;
+        let Some(entry) = entries.get(&path) else {
+            continue;
+        };
+        if entry.external || entry.size > limit {
+            continue;
+        }
+        if seen.insert(&entry.sha256) {
+            let (compressed, content) = query
+                .query_row([&entry.sha256], |row| Ok((row.get(0)?, row.get(1)?)))
+                .optional()
+                .map_err(sql_error)?
+                .ok_or_else(|| {
+                    StoreError::Backend(format!("artifact blob is not stored: {}", entry.sha256))
+                })?;
+            rows.push((entry.sha256.as_str(), compressed, content));
+        }
+        files.push((path, entry.sha256.clone()));
+    }
+
+    let filter = |chunk: &mut [(&str, bool, Vec<u8>)]| -> Result<_, StoreError> {
+        let mut blobs = BTreeMap::new();
+        for (sha, compressed, content) in chunk {
+            let bytes = decode_blob(*compressed, std::mem::take(content))?;
+            if bytes.len() as u64 > limit || bytes.contains(&0) {
+                continue;
+            }
+            if let Some(text) = String::from_utf8(bytes)
+                .ok()
+                .filter(|text| literals.iter().all(|lit| text.contains(lit.as_str())))
+            {
+                blobs.insert((*sha).to_owned(), text);
+            }
+        }
+        Ok(blobs)
+    };
+    let blobs = if rows.len() < 16 {
+        filter(&mut rows)?
+    } else {
+        let workers = thread::available_parallelism().map_or(1, usize::from);
+        let chunk_size = rows.len().div_ceil(workers);
+        thread::scope(|scope| {
+            let tasks: Vec<_> = rows
+                .chunks_mut(chunk_size)
+                .map(|chunk| scope.spawn(|| filter(chunk)))
+                .collect();
+            let mut blobs = BTreeMap::new();
+            for task in tasks {
+                blobs.extend(task.join().unwrap()?);
+            }
+            Ok::<_, StoreError>(blobs)
+        })?
+    };
+    files.retain(|(_, sha)| blobs.contains_key(sha));
+    Ok(GrepCandidates { blobs, files })
 }
 
 pub fn changed_files(
@@ -652,19 +737,23 @@ fn load_blob(connection: &Connection, hash: &str) -> Result<Vec<u8>, StoreError>
     let content = row
         .2
         .ok_or_else(|| StoreError::Backend(format!("artifact blob has no content: {hash}")))?;
-    let data = if row.1 != 0 {
-        let mut decoder = ZlibDecoder::new(content.as_slice());
-        let mut data = Vec::new();
-        decoder.read_to_end(&mut data).map_err(io_error)?;
-        data
-    } else {
-        content
-    };
+    let data = decode_blob(row.1 != 0, content)?;
     if data.len() != row.0 as usize || sha256_hex(&data) != hash {
         return Err(StoreError::Backend(format!(
             "artifact blob is corrupt: {hash}"
         )));
     }
+    Ok(data)
+}
+
+fn decode_blob(compressed: bool, content: Vec<u8>) -> Result<Vec<u8>, StoreError> {
+    if !compressed {
+        return Ok(content);
+    }
+    let mut data = Vec::new();
+    ZlibDecoder::new(content.as_slice())
+        .read_to_end(&mut data)
+        .map_err(io_error)?;
     Ok(data)
 }
 

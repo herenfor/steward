@@ -13,9 +13,9 @@ use steward_kernel::{
 };
 
 pub use snapshot::{
-    CHECKPOINT_INTERVAL, COMPRESS_THRESHOLD, MAX_BLOB_BYTES, TreeEntry, TreeStats, capture,
-    changed_files, database_files, entries, file_diff, ignore_patterns, list_files, materialize,
-    read_text, tree_diff, tree_stats, workspace_files,
+    CHECKPOINT_INTERVAL, COMPRESS_THRESHOLD, GrepCandidates, MAX_BLOB_BYTES, TreeEntry, TreeStats,
+    capture, changed_files, database_files, entries, file_diff, grep_candidates, ignore_patterns,
+    list_files, materialize, read_text, tree_diff, tree_stats, workspace_files,
 };
 
 const SCHEMA: &str = r#"
@@ -477,6 +477,22 @@ impl SqliteStore {
             workspace,
             base_tree_id,
             protected,
+        )?)
+    }
+
+    pub fn grep_candidates(
+        &self,
+        tree_id: &str,
+        paths: &[String],
+        literals: &[String],
+        max_bytes: Option<u64>,
+    ) -> Result<GrepCandidates, SqliteStoreError> {
+        Ok(snapshot::grep_candidates(
+            &self.connection,
+            tree_id,
+            paths,
+            literals,
+            max_bytes,
         )?)
     }
 

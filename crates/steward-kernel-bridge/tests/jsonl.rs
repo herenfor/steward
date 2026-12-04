@@ -183,6 +183,11 @@ fn whole_protocol_over_pipes() {
         c.call(json!({"op":"read_text","tree_id":tree,"path":"note"}))["text"],
         "after\n"
     );
+    let sha = steward_kernel::sha256_hex(b"after\n");
+    assert_eq!(
+        c.call(json!({"op":"grep_candidates","tree_id":tree})),
+        json!({"blobs":{&sha:"after\n"},"files":[["note",sha]]})
+    );
     assert_eq!(
         c.call(json!({"op":"changed_files","base_tree":base,"head_tree":tree}))["files"],
         json!(["note"])

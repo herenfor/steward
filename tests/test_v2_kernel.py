@@ -35,7 +35,9 @@ from steward.llm import (
     _clean_messages,
 )
 from steward.loop import _fold_receipt, _maybe_fold, _serialized_bytes, run_branch, step
-from steward.tools import DEFAULT_SYSTEM_PROMPT, Invocation
+from steward.tools import (
+    DEFAULT_SYSTEM_PROMPT, MAX_GREP_FILE_BYTES, MAX_GREP_MATCHES, Invocation, _required_literals,
+)
 from steward.workflows import (
     REVIEW_SYSTEM_PROMPT,
     _run_shared_recon,
@@ -3239,6 +3241,70 @@ def test_grep_include_matches_slashless_literal_basename_and_subpath(tmp_path):
         hit = _call(tools, "grep", {"path": "steward", "include": "loop.py", "pattern": "ALPHA_MARKER"})
         assert "steward/loop.py:1:" in hit
         assert "other.py" not in hit
+
+
+@pytest.mark.parametrize("pattern,line,literals", [
+    ("(?i)^needle$", "NEEDLE", []),
+    ("^(?i:pre)Suffix$", "PRESuffix", ["Suffix"]),
+    ("(?i)^pre(?-i:Suffix)$", "PRESuffix", ["Suffix"]),
+    ("^(cat|dog)$", "dog", []),
+    ("^(?:abc)+end$", "abcabcend", ["abc", "end"]),
+    ("^(?:abc)+?end$", "abcend", ["abc", "end"]),
+    ("^(?:abc)*end$", "end", ["end"]),
+    ("^(?:abc)?end$", "end", ["end"]),
+    (r"^(?=word)(?!absent)\w+$", "word", []),
+])
+def test_diskless_grep_workspace_parity(tmp_path, pattern, line, literals):
+    assert _required_literals(pattern) == literals
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    data = f"before\r\n{line}\r\nafter\r\n".encode()
+    (ws / "text").write_bytes(data)
+    (ws / "binary").write_bytes(data + b"\0")
+    (ws / "invalid").write_bytes(data + b"\xff")
+    with Store(tmp_path / "s.db") as store:
+        tree = snapshots.capture(store.db, ws)
+        diskless = Tools(db=store.db, tree_id=tree)
+        workspace = Tools(db=store.db, tree_id=tree, workspace=ws)
+        args = {"pattern": pattern, "context": 1}
+        assert _call(diskless, "grep", args) == _call(workspace, "grep", args) == (
+            f"text-1- before\ntext:2: {line}\ntext-3- after")
+
+
+def test_required_literal_runs_split_deduplicate_and_limit():
+    assert _required_literals("a\0longest\rwide\nlongest\ud800mid") == ["longest", "wide", "mid"]
+
+
+def test_diskless_grep_batches_by_blob_and_stops_at_truncation(tmp_path, monkeypatch):
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    names = [f"f{i:03}" for i in range(70)]
+    content = "needle\n" * 4
+    for name in names:
+        (ws / name).write_text(content)
+    with Store(tmp_path / "s.db") as store:
+        tree = snapshots.capture(store.db, ws)
+        tools = Tools(db=store.db, tree_id=tree)
+        request = store.db.request
+        calls = []
+
+        def record(op, **payload):
+            result = request(op, **payload)
+            calls.append((op, payload, result))
+            return result
+
+        monkeypatch.setattr(store.db, "request", record)
+        for pattern, literals, paths in [("needle", ["needle"], names), (".", [], names[:64])]:
+            calls.clear()
+            output = _call(tools, "grep", {"pattern": pattern})
+            assert f"... (truncated; showing {MAX_GREP_MATCHES} matches /" in output
+            assert [op for op, _, _ in calls] == ["list_files", "grep_candidates"]
+            _, payload, result = calls[-1]
+            assert payload == dict(tree_id=tree, paths=paths, literals=literals,
+                                   max_bytes=MAX_GREP_FILE_BYTES)
+            assert list(result["blobs"].values()) == [content]
+            sha, = result["blobs"]
+            assert result["files"] == [[name, sha] for name in paths]
 
 
 def test_edit_multi_hunk_edits_and_codex_patch_atomic(tmp_path):
