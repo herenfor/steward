@@ -30,6 +30,7 @@ from steward.llm import (
     RequestRecord,
     Telemetry,
     ToolCall,
+    Usage,
     VALID_REASONING_EFFORTS,
     _clean_messages,
 )
@@ -398,6 +399,16 @@ def test_large_image_data_does_not_drive_folding(tmp_path):
         assert not _maybe_fold(store, branch, head, None, None, high_water_bytes=100_000)
 
 
+def test_fold_keeps_one_large_hot_node_when_a_small_cut_suffices(tmp_path):
+    with Store(tmp_path / "s.db") as store:
+        branch = store.create_root(None)
+        store.append_user(branch, "task")
+        store.append_node(branch, [{"role": "assistant", "content": "x" * 20_000}])
+        head = store.append_node(branch, [{"role": "assistant", "content": "y" * 270_000}])
+        assert _maybe_fold(store, branch, head, None, None)
+        assert [nid for nid, _ in store.young_messages(branch)] == [head]
+
+
 def test_fold_receipt_density_and_reasoning_fallback(tmp_path):
     workspace = tmp_path / "ws"
     workspace.mkdir()
@@ -424,6 +435,158 @@ def test_fold_receipt_density_and_reasoning_fallback(tmp_path):
         assert "cmd-6" in receipt
         assert receipt.count(" -> 0") == 6
         assert "R" * 240 in receipt
+
+
+class _FoldClient(OpenAIStreamClient):
+    """Run the real request/telemetry path, substituting only the transport."""
+
+    def __init__(self, replies, **limits):
+        super().__init__("http://offline", "test", **limits)
+        self.replies = iter(replies)
+        self.requests = []
+
+    def _stream_once(self, payload):
+        self.requests.append(payload)
+        return next(self.replies)
+
+
+def test_soft_fold_waits_for_check_and_anchors_verified_claims(tmp_path):
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "app.py").write_text("old\n")
+    (ws / "input.txt").write_text("fixed\n")
+    usage = Usage(prompt_tokens=250_010)
+    model = _FoldClient([
+        ModelReply(text="Work log " * 500, usage=usage, tool_calls=[ToolCall(
+            "write", "write", {"file_path": "app.py", "content": "one\ntwo\n"})]),
+        ModelReply(usage=usage, tool_calls=[ToolCall("check", "bash", {"command": "test -s app.py"})]),
+        ModelReply(usage=usage, text=("SUMMARY: Check passed; review the input next.\n"
+                                     "CLAIM: app.py | app has two lines\n"
+                                     "CLAIM: absent | ignore this\n"
+                                     "CLAIM: input.txt | input is fixed")),
+        ModelReply(tool_calls=[ToolCall("edit", "edit", {
+            "file_path": "app.py", "old_string": "two", "new_string": "three"})]),
+        ModelReply(text="done"),
+    ], fold_tokens=475_000)
+    assert model.soft_fold_tokens == 250_000
+    with Store(tmp_path / "s.db") as store:
+        branch = store.create_root(ws)
+        store.append_user(branch, "check the app")
+        tools = Tools(db=store.db, workspace=ws, spill_dir=tmp_path / "spill")
+
+        def advance():
+            return _run(step(store, branch, model, tools, BatchRunner(1)))
+
+        assert not advance().folded
+        assert len(model.requests) == 1
+        assert advance().folded
+        assert len(model.requests) == 3
+        assert model.requests[2]["tool_choice"] == "none"
+        assert "CLAIM:" in model.requests[2]["messages"][-1]["content"]
+        receipt = store.folds(branch)[0]["receipt"]
+        assert "files changed: app.py (+2/-1)" in receipt
+        assert "handoff: Check passed; review the input next." in receipt
+        assert "\n" not in receipt
+        assert "CLAIM:" not in str(store.raw_chain(branch))
+        assert store.young_messages(branch)[-1][1]["tool_call_id"] == "check"
+
+        store.record_claim(branch, "app and input agree", ["app.py", "input.txt"])
+        (ws / "input.txt").write_text("external change\n")
+        advance()  # Self-edit app.py while the capture also discovers the external change.
+        advance()
+        reminder = model.requests[-1]["messages"][-1]["content"]
+        assert "Stale claim: app has two lines" not in reminder
+        assert "Stale claim: input is fixed" in reminder
+        assert "Stale claim: app and input agree" in reminder
+        assert "input.txt" in reminder and "app.py" not in reminder
+
+
+def test_hard_guard_uses_branch_usage_and_reasoning_growth_before_request(tmp_path):
+    model = _FoldClient([ModelReply(text="prior", usage=Usage(prompt_tokens=225_000)),
+                         ModelReply(text="done", usage=Usage(prompt_tokens=220_000))],
+                        fold_tokens=258_000, max_tokens=32_000, reasoning_mode="all")
+    view = model.with_effort("high")
+    assert view.soft_fold_tokens == view.hard_context_tokens == 226_000
+    with Store(tmp_path / "s.db") as store:
+        branch = store.create_root(None)
+        store.append_user(branch, "original task")
+        store.append_node(branch, [{"role": "assistant", "content": "older work " * 800}])
+        assert view.telemetry.last_record(branch) is None
+        _run(view.complete(store.projection(branch), branch_id=branch))
+        view.telemetry.observe("other", [], RequestRecord("other", 10, 0, 10, 0, 0, 1))
+        assert view.telemetry.last_record(branch).prompt_tokens == 225_000
+        store.append_node(branch, [{"role": "assistant", "content": "latest", "reasoning_content": "R" * 6000}])
+        tools = Tools(db=store.db, workspace=None, spill_dir=tmp_path / "spill")
+        result = _run(step(store, branch, view, tools, BatchRunner(1), default_system_prompt=None))
+        assert result.folded and len(model.requests) == 2  # No side-channel request.
+        original, receipt, tail = model.requests[-1]["messages"]
+        assert original["content"] == "original task"
+        assert receipt["content"].startswith("[Earlier work folded:")
+        assert "handoff:" not in receipt["content"] and tail["content"] == "latest"
+
+
+def test_hard_guard_counts_full_prompt_when_stream_omits_usage(tmp_path):
+    model = _FoldClient([ModelReply(text="prior"), ModelReply(text="done")], fold_tokens=30_000)
+    with Store(tmp_path / "s.db") as store:
+        branch = store.create_root(None)
+        store.append_user(branch, "original task")
+        store.append_node(branch, [{"role": "assistant", "content": "x" * 20_000}])
+        _run(model.complete(store.projection(branch), branch_id=branch))
+        assert model.telemetry.last_record(branch).prompt_tokens == 0
+
+        # Neither the baseline nor the growth alone reaches the 6K guard.
+        prompt = "next task " * 800
+        store.append_user(branch, prompt)
+        tools = Tools(db=store.db, workspace=None, spill_dir=tmp_path / "spill")
+        _run(step(store, branch, model, tools, BatchRunner(1), default_system_prompt=None))
+        assert len(model.requests) == 2
+        original, receipt, latest = model.requests[-1]["messages"]
+        assert original["content"] == "original task"
+        assert receipt["content"].startswith("[Earlier work folded:")
+        assert latest["content"] == prompt
+
+
+def test_new_turn_folds_before_prompt_and_preserves_active_task(tmp_path):
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    model = _FoldClient([ModelReply(text="Verified prior work.", usage=Usage(prompt_tokens=140_000)),
+                         ModelReply(text="done")])
+    previous = "Follow up: " + "more detail " * 90
+    prompt = "  New task, verbatim:\n\n" + "important constraint; " * 100
+    with Store(tmp_path / "s.db") as store:
+        branch = store.create_root(ws)
+        store.append_user(branch, "original task")
+        store.append_node(branch, [{"role": "assistant", "content": "old evidence " * 1000}])
+        store.append_user(branch, previous)
+        tools = Tools(db=store.db, workspace=ws, spill_dir=tmp_path / "spill")
+        _run(step(store, branch, model, tools, BatchRunner(1)))
+        assert not store.folds(branch)
+        result = _run(run_turn_inplace(store, branch, prompt, model, BatchRunner(1), new_turn=True))
+        assert result.folded == 1 and len(model.requests) == 2
+        receipt = store.folds(branch)[0]["receipt"]
+        assert f"active task: {previous[:900]};" in receipt
+        assert "last note: Verified prior work." in receipt
+        assert model.requests[-1]["messages"][-1]["content"] == prompt
+        assert [m["content"] for _, m in store.young_messages(branch)] == [prompt, "done"]
+
+
+def test_new_turn_over_hard_guard_keeps_unsent_prompt_verbatim(tmp_path):
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    model = _FoldClient([], fold_tokens=30_000)
+    with Store(tmp_path / "s.db") as store:
+        branch = store.create_root(ws)
+        store.append_user(branch, "pinned task " * 600)
+        store.append_node(branch, [{"role": "assistant", "content": "prior work " * 1000}])
+        store.set_state(branch, "COMPLETE")
+
+        # The prior turn folds, but its pinned task plus the new prompt still cannot fit.
+        prompt = "new constraint\n" * 1400
+        result = _run(run_turn_inplace(store, branch, prompt, model, BatchRunner(1), new_turn=True))
+        assert result.state == "FAILED" and "hard guard" in result.error
+        assert not model.requests
+        assert len(store.folds(branch)) == 1
+        assert [m["content"] for _, m in store.young_messages(branch)] == [prompt]
 
 
 # ---------------------------------------------------------------------------

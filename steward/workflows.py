@@ -415,6 +415,7 @@ async def run_turn_inplace(
     task = prompt or "Review the current workspace changes."
     spill = _spill_dir(spill_dir)
 
+    boundary_fold = False
     if prompt is not None:
         if not isinstance(prompt, str) or not prompt.strip():
             raise ValueError("prompt must be non-empty text")
@@ -422,6 +423,8 @@ async def run_turn_inplace(
             store.db, workspace, base_tree_id=branch.tree_id,
             protected=snapshots.database_files(store.db),
         )
+        if new_turn:
+            boundary_fold = loop.fold_before_new_turn(store, branch, model, default_system_prompt)
         store.append_user(branch_id, prompt, tree_id=live_tree)
         if new_turn:
             store.clear_verification(branch_id)
@@ -453,7 +456,7 @@ async def run_turn_inplace(
         steps=author.steps + (repair.steps if repair else 0),
         text=final.text or author.text,
         error=final.error or author.error,
-        folded=author.folded + (repair.folded if repair else 0),
+        folded=boundary_fold + author.folded + (repair.folded if repair else 0),
         tool_counts=dict(counts),
         files_changed=files_changed,
         review=review_result,

@@ -8,9 +8,8 @@ batch the workspace is captured into a new Bonsai tree, successful bash
 receipts are registered, and the assistant/tool messages are committed as
 one immutable node.
 
-Folding is deliberately conservative: it only runs when the projected
-context is at least 280 KB and a new one-line receipt can reclaim at least
-32 KB.  Receipts are pinned by rowid ASC; old receipts never change.
+Folds pin immutable receipts. Token-aware clients fold for attention after a
+step and for context safety before a request; other models use a byte gauge.
 """
 from __future__ import annotations
 
@@ -28,7 +27,7 @@ from agent_runtime.task_state import TaskRecord
 
 from . import snapshots
 from .dag import Store, VerificationContract
-from .llm import complete_with_recovery
+from .llm import _serialized_bytes, complete_with_recovery
 from .paths import workspace_relative
 from .tools import DEFAULT_SYSTEM_PROMPT, Invocation, Tools
 
@@ -431,25 +430,32 @@ def _start_heartbeat(model, branch_id: str, step_index: int | None,
     return lambda: handle[0].cancel() if handle[0] is not None else None
 
 
-def _absorb_boundary(store: Store, branch_id: str) -> None:
-    """Consume inbox messages and new stale-claim reminders at a step boundary."""
-    inbox = store.consume_inbox(branch_id)
-    stale = store.stale_claims(branch_id)
-    if not inbox and not stale:
-        return
-    parts = [item["content"] for item in inbox]
-    for claim in stale:
+def _stale_reminders(store: Store, branch_id: str, edited_paths=()) -> list[str]:
+    parts = []
+    for claim in store.stale_claims(branch_id):
         text = " ".join(str(claim["text"]).splitlines()).strip()
-        paths = ", ".join(claim["paths"])
-        parts.append(f"Stale claim: {text} (anchored files changed or deleted: {paths})")
-    store.append_user(branch_id, "\n\n".join(parts))
+        paths = ", ".join(p for p in claim["paths"] if p not in edited_paths)
+        if paths:
+            parts.append(f"Stale claim: {text} (anchored files changed or deleted: {paths})")
+    return parts
 
 
-def _serialized_bytes(message: dict) -> int:
-    visible = {k: v for k, v in message.items()
-               if k not in {"reasoning_content", "response_items", "response_model", "images"}}
-    image_bytes = 4096 * len(message.get("images") or ())
-    return len(json.dumps(visible, ensure_ascii=False).encode("utf-8")) + image_bytes
+def _absorb_boundary(store: Store, branch_id: str) -> None:
+    parts = [item["content"] for item in store.consume_inbox(branch_id)]
+    parts.extend(_stale_reminders(store, branch_id))
+    if parts:
+        store.append_user(branch_id, "\n\n".join(parts))
+
+
+def _estimated_tokens(model, branch_id: str, messages: list[dict]) -> int:
+    mode = getattr(model, "reasoning_mode", "none")
+    size = sum(_serialized_bytes(m, mode) for m in messages)
+    telemetry = getattr(model, "telemetry", None)
+    gauge = telemetry.token_gauge(branch_id) if telemetry else None
+    if gauge is None:
+        return size // 4
+    prompt_tokens, prompt_bytes = gauge
+    return max(0, prompt_tokens + (size - prompt_bytes) // 4)
 
 
 def _extract_read_paths(young: list[tuple[str, dict]], workspace: Path | None) -> list[str]:
@@ -489,12 +495,17 @@ def _extract_read_paths(young: list[tuple[str, dict]], workspace: Path | None) -
     return paths
 
 
-def _join_fold_segments(segments: list[str]) -> str:
-    return " ".join(("; ".join(segments) + "]").splitlines())
+def _file_delta(store, base_tree, tree_id, path):
+    diff = snapshots.file_diff(store.db, base_tree, tree_id, path)
+    _, hunk, lines = diff.partition("\n@@ -")
+    if not hunk:  # Binary, mode-only or external file: no text diff.
+        return path
+    added, removed = lines.count("\n+"), lines.count("\n-")
+    return f"{path} (+{added}/-{removed})"
 
 
 def _fold_receipt(store: Store, branch_id: str, tree_id: str | None,
-                  young: list[tuple[str, dict]], kept_task: dict | None) -> str:
+                  young: list[tuple[str, dict]], kept_task: dict | None, handoff: str = "") -> str:
     folds = store.folds(branch_id)
     base_tree = folds[-1]["tree_id"] if folds and folds[-1].get("tree_id") else store.root_tree(branch_id)
     changed = (snapshots.changed_files(store.db, base_tree, tree_id)
@@ -514,7 +525,8 @@ def _fold_receipt(store: Store, branch_id: str, tree_id: str | None,
         receipts = store.receipts(branch_id, limit=6)
     last_note = ""
     last_reasoning = ""
-    instructions: list[str] = []
+    active_task = ""
+    folded_count = len(young)
     for _node_id, message in young:
         if message.get("role") == "assistant":
             content = message.get("content")
@@ -523,84 +535,50 @@ def _fold_receipt(store: Store, branch_id: str, tree_id: str | None,
             reasoning = message.get("reasoning_content")
             if isinstance(reasoning, str) and reasoning.strip():
                 last_reasoning = reasoning.strip()
-        if (message.get("role") == "user" and isinstance(message.get("content"), str)
-                and message != kept_task and message["content"].strip()):
-            instructions.append(" ".join(message["content"].splitlines()).strip())
+        if message == kept_task:
+            folded_count -= 1
+            kept_task = None
+        elif message.get("role") == "user" and message.get("content"):
+            active_task = " ".join(message["content"].splitlines()).strip()
     if not last_note and last_reasoning:
         last_note = last_reasoning[-240:]
-    folded_count = len(young) - (1 if kept_task is not None and kept_task in [m for _, m in young] else 0)
-    header = f"[Earlier work folded: {folded_count} messages"
-
-    def _build(*, max_files: int, max_reads: int, cmd_cap: int,
-               instr_cap: int, max_instr: int) -> str:
-        parts = [header]
-        if changed:
-            shown = ", ".join(changed[:max_files])
-            parts.append(f"files changed: {shown}" + (" ..." if len(changed) > max_files else ""))
-        else:
-            parts.append("files changed: none")
-        if read_unchanged and max_reads > 0:
-            shown_reads = ", ".join(read_unchanged[:max_reads])
-            parts.append(
-                f"read unchanged: {shown_reads}"
-                + (" ..." if len(read_unchanged) > max_reads else "")
-            )
-        if receipts:
-            commands = "; ".join(f"{row['command'][:cmd_cap]} -> {row['exit_code']}"
-                                 for row in receipts[-6:])
-            parts.append(f"commands: {commands}")
-        if instructions and max_instr > 0 and instr_cap > 0:
-            parts.append(
-                "instructions: "
-                + " | ".join(item[:instr_cap] for item in instructions[-max_instr:])
-            )
-        if last_note:
-            parts.append(f"last note: {last_note[:240]}")
-        return _join_fold_segments(parts)
-
-    budgets = (
-        (8, 6, 120, 160, 3),
-        (8, 6, 120, 80, 2),
-        (8, 4, 120, 40, 1),
-        (8, 3, 120, 0, 0),
-        (8, 0, 120, 0, 0),
-        (8, 0, 60, 0, 0),
-        (4, 0, 32, 0, 0),
-    )
-    receipt = ""
-    for max_files, max_reads, cmd_cap, instr_cap, max_instr in budgets:
-        receipt = _build(
-            max_files=max_files,
-            max_reads=max_reads,
-            cmd_cap=cmd_cap,
-            instr_cap=instr_cap,
-            max_instr=max_instr,
-        )
-        if len(receipt) <= 2000:
-            return receipt
-    return receipt[:1999] + "]"
+    parts = [f"[Earlier work folded: {folded_count} messages"]
+    if active_task:
+        parts.append(f"active task: {active_task[:900]}")
+    if handoff:
+        parts.append(f"handoff: {handoff[:1200]}")
+    files = [_file_delta(store, base_tree, tree_id, p) for p in changed[:8]]
+    if len(changed) > len(files):
+        files.append("...")
+    parts.append("files changed: " + (", ".join(files) or "none"))
+    if receipts:
+        parts.append("commands: " + "; ".join(f"{r['command'][:120]} -> {r['exit_code']}" for r in receipts))
+    if last_note:
+        parts.append(f"last note: {last_note[:240]}")
+    if read_unchanged:
+        parts.append("read unchanged: " + ", ".join(read_unchanged[:6]))
+    return " ".join("; ".join(parts).splitlines())[:3199] + "]"
 
 
 def _maybe_fold(store: Store, branch_id: str, head_id: str, tree_id: str | None,
                 default_system_prompt: str | None,
-                high_water_bytes: int | None = None) -> bool:
+                high_water_bytes: int | None = None, *, min_reclaim: int | None = None,
+                reasoning_mode: str = "none", handoff: str = "", keep_tail: bool = True,
+                preflight: bool = False) -> bool:
     if high_water_bytes is None:
         high_water_bytes = FOLD_HIGH_WATER_BYTES
-    projection = store.projection(branch_id, default_system_prompt=default_system_prompt)
-    total_bytes = sum(_serialized_bytes(message) for message in projection)
-    if total_bytes < high_water_bytes:
-        return False
+    if min_reclaim is None:  # Legacy byte trigger; token callers have already checked their gauge.
+        projection = store.projection(branch_id, default_system_prompt=default_system_prompt)
+        total = sum(_serialized_bytes(m) for m in projection)
+        if total < high_water_bytes:
+            return False
+        # Don't discard a hot node just to reclaim 32 KB if a smaller cut fits.
+        min_reclaim = min(FOLD_MIN_RECLAIM_BYTES, total - high_water_bytes + 1)
     young = store.young_messages(branch_id)
     if not young:
         return False
     has_prior_folds = bool(store.folds(branch_id))
-    kept_task = (
-        None if has_prior_folds else next((
-            message for message in projection
-            if message.get("role") == "user"
-            and not str(message.get("content", "")).startswith("[Earlier work folded:")
-        ), None)
-    )
+    kept_task = None if has_prior_folds else next((m for _, m in young if m["role"] == "user"), None)
 
     node_groups: list[tuple[str, list[dict]]] = []
     for node_id, message in young:
@@ -609,32 +587,102 @@ def _maybe_fold(store: Store, branch_id: str, head_id: str, tree_id: str | None,
         else:
             node_groups.append((node_id, [message]))
 
-    max_tail_bytes = max(FOLD_MAX_TAIL_BYTES, high_water_bytes // 4)
-    max_tail = min(FOLD_HOT_TAIL_NODES, len(node_groups) - 1)
-    for tail_count in range(max_tail, -1, -1):
+    max_tail_bytes = min(high_water_bytes, max(FOLD_MAX_TAIL_BYTES, high_water_bytes // 4))
+    min_tail = 0
+    if preflight:  # Unanswered user turns must reach the model verbatim or not at all.
+        for _, msgs in reversed(node_groups):
+            if msgs[-1]["role"] != "user":
+                break
+            min_tail += 1
+    max_tail = min(max(FOLD_HOT_TAIL_NODES, min_tail), len(node_groups) - 1) if keep_tail else 0
+    for tail_count in range(max_tail, min_tail - 1, -1):
         split_at = len(node_groups) - tail_count
         fold_groups = node_groups[:split_at]
         tail_groups = node_groups[split_at:]
-        tail_bytes = sum(_serialized_bytes(m) for _nid, msgs in tail_groups for m in msgs)
-        if tail_bytes > max_tail_bytes:
+        tail_bytes = sum(_serialized_bytes(m, reasoning_mode) for _nid, msgs in tail_groups for m in msgs)
+        if tail_count > min_tail and tail_bytes > (high_water_bytes if tail_count == 1 else max_tail_bytes):
             continue
         checkpoint_node_id = fold_groups[-1][0]
         checkpoint_tree_id = (
             tree_id if tail_count == 0 else store.node(checkpoint_node_id)["tree_id"]
         )
         fold_slice = [(nid, m) for nid, msgs in fold_groups for m in msgs]
-        fold_slice_msgs = [m for _nid, m in fold_slice]
-        receipt = _fold_receipt(store, branch_id, checkpoint_tree_id, fold_slice, kept_task)
-        reclaimable = sum(_serialized_bytes(m) for m in fold_slice_msgs)
-        if not has_prior_folds:
-            first_user = next((m for m in fold_slice_msgs if m.get("role") == "user"), None)
-            if first_user is not None:
-                reclaimable -= _serialized_bytes(first_user)
+        receipt = _fold_receipt(store, branch_id, checkpoint_tree_id, fold_slice, kept_task, handoff)
+        reclaimable = sum(_serialized_bytes(m, reasoning_mode) for _, m in fold_slice if m is not kept_task)
         reclaimable -= _serialized_bytes({"role": "user", "content": receipt})
-        if reclaimable >= FOLD_MIN_RECLAIM_BYTES:
+        if reclaimable >= min_reclaim:
             store.record_fold(branch_id, checkpoint_node_id, checkpoint_tree_id, receipt)
             return True
     return False
+
+
+_HANDOFF_PROMPT = """Hand off the work so it can resume after a context fold. Use this format:
+SUMMARY: <concise confirmed root causes, key invariants, ruled-out dead ends, and immediate next step>
+CLAIM: <workspace-relative file path> | <concise technical invariant>
+Give one SUMMARY line and zero to five CLAIM lines, only for verified facts."""
+
+
+async def _fold_handoff(store, branch_id, tree_id, model, messages) -> str:
+    handoff_id = f"{branch_id}:handoff"
+    if hasattr(model, "bind_cache_group"):
+        model.bind_cache_group(handoff_id, branch_id)
+    try:
+        reply = await complete_with_recovery(model, messages, tools=None, branch_id=handoff_id)
+    except Exception:  # The optional handoff must not prevent the deterministic fold.
+        return ""
+    files = set(snapshots.list_files(store.db, tree_id)) if tree_id else set()
+    summary = ""
+    claims = 0
+    for line in reply.text.splitlines():
+        label, _, value = line.partition(":")
+        if label == "SUMMARY":
+            summary = value.strip()
+        elif label == "CLAIM" and claims < 5:
+            path, _, text = value.partition("|")
+            path, text = path.strip(), text.strip()
+            if path in files and 0 < len(text) <= 1000:
+                store.record_claim(branch_id, text, [path])
+                claims += 1
+    return summary
+
+
+async def _post_step_fold(store, branch_id, node_id, tree_id, model, system_prompt,
+                          dirty_hint="") -> bool:
+    soft = getattr(model, "soft_fold_tokens", None)
+    if soft is None:
+        return _maybe_fold(store, branch_id, node_id, tree_id, system_prompt,
+                           getattr(model, "fold_high_water_bytes", None))
+    messages = store.projection(branch_id, default_system_prompt=system_prompt)
+    tokens = _estimated_tokens(model, branch_id, messages)
+    hard = model.hard_context_tokens
+    if tokens < soft or (dirty_hint and (hard is None or tokens < min(hard, soft + 32_000))):
+        return False
+
+    prompt = {"role": "user", "content": _HANDOFF_PROMPT}
+    handoff = ""
+    if hard is None or tokens + (_serialized_bytes(prompt) + 3) // 4 < hard:
+        handoff = await _fold_handoff(store, branch_id, tree_id, model, [*messages, prompt])
+    did_fold = _maybe_fold(store, branch_id, node_id, tree_id, system_prompt, (hard or soft) * 4,
+                           min_reclaim=max(1, (tokens - hard + 1) * 4) if hard else 1,
+                           reasoning_mode=getattr(model, "reasoning_mode", "none"), handoff=handoff)
+    if did_fold and getattr(model, "telemetry", None):
+        model.telemetry.clear_gauge(branch_id)
+    return did_fold
+
+
+def fold_before_new_turn(store, branch, model, system_prompt) -> bool:
+    soft = getattr(model, "soft_fold_tokens", FOLD_HIGH_WATER_BYTES // 4)
+    if not store.young_messages(branch.branch_id):
+        return False
+    messages = store.projection(branch.branch_id, default_system_prompt=system_prompt)
+    if _estimated_tokens(model, branch.branch_id, messages) <= soft // 2:
+        return False
+    did_fold = _maybe_fold(store, branch.branch_id, branch.head_id, branch.tree_id, system_prompt,
+                           soft * 4, min_reclaim=1, reasoning_mode=getattr(model, "reasoning_mode", "none"),
+                           keep_tail=False)
+    if did_fold and getattr(model, "telemetry", None):
+        model.telemetry.clear_gauge(branch.branch_id)
+    return did_fold
 
 
 async def _capture_workspace(store: Store, tools: Tools,
@@ -666,31 +714,13 @@ def _warn_verification(store: Store, branch_id: str, contract: VerificationContr
     contract.warned = True
 
 
-async def step(store: Store, branch_id: str, model, tools: Tools, runner: BatchRunner, *,
-               default_system_prompt: str | None = DEFAULT_SYSTEM_PROMPT,
-               step_index: int | None = None,
-               max_steps: int | None = None,
-               _progress: _ProgressTracker | None = None,
-               _lease_hint: str | None = None,
-               _contract: VerificationContract | None = None,
-               _wrote_workspace: bool = False,
-               on_event: Callable[[dict], None] | None = None) -> StepResult:
-    """Advance exactly one model turn."""
-    branch = store.branch(branch_id)
-    if branch.state in HALT_STATES:
-        return StepResult(branch_id, branch.head_id, branch.tree_id, branch.state, "")
-    contract = _contract or _turn_contract(store, branch_id, tools, store.root_tree(branch_id))
-    store.start_running(branch_id)
-    _emit(on_event, {"type": "step.started", "branch_id": branch_id,
-                     "step": step_index})
-    _absorb_boundary(store, branch_id)
-    branch = store.branch(branch_id)
+def _step_messages(store, branch_id, default_system_prompt, tools, contract, lease_hint):
     messages = store.projection(branch_id, default_system_prompt=default_system_prompt)
-    if _lease_hint and messages and messages[-1].get("role") in {"tool", "user"}:
+    if lease_hint and messages and messages[-1].get("role") in {"tool", "user"}:
         last_msg = messages[-1]
         messages[-1] = {
             **last_msg,
-            "content": str(last_msg.get("content") or "") + "\n\n" + _lease_hint,
+            "content": str(last_msg.get("content") or "") + "\n\n" + lease_hint,
         }
     has_nogit_ws = (
         getattr(tools, "snapshot_nogit", False)
@@ -715,10 +745,46 @@ async def step(store: Store, branch_id: str, model, tools: Tools, runner: BatchR
             }
         else:
             messages[0:0] = [{"role": "system", "content": check_note}]
+    return messages
+
+
+async def step(store: Store, branch_id: str, model, tools: Tools, runner: BatchRunner, *,
+               default_system_prompt: str | None = DEFAULT_SYSTEM_PROMPT,
+               step_index: int | None = None,
+               max_steps: int | None = None,
+               _progress: _ProgressTracker | None = None,
+               _lease_hint: str | None = None,
+               _contract: VerificationContract | None = None,
+               _wrote_workspace: bool = False,
+               on_event: Callable[[dict], None] | None = None) -> StepResult:
+    """Advance exactly one model turn."""
+    branch = store.branch(branch_id)
+    if branch.state in HALT_STATES:
+        return StepResult(branch_id, branch.head_id, branch.tree_id, branch.state, "")
+    contract = _contract or _turn_contract(store, branch_id, tools, store.root_tree(branch_id))
+    store.start_running(branch_id)
+    _emit(on_event, {"type": "step.started", "branch_id": branch_id,
+                     "step": step_index})
+    _absorb_boundary(store, branch_id)
+    branch = store.branch(branch_id)
     tools.tree_id = branch.tree_id
 
     definitions = tools.definitions()
+    correction = []
+    folded = False
+    hard = getattr(model, "hard_context_tokens", None)
     while True:
+        messages = _step_messages(store, branch_id, default_system_prompt, tools, contract, _lease_hint)
+        messages.extend(correction)
+        if hard is not None and (tokens := _estimated_tokens(model, branch_id, messages)) >= hard:
+            if not _maybe_fold(store, branch_id, branch.head_id, branch.tree_id, default_system_prompt,
+                               hard * 4, min_reclaim=(tokens - hard + 1) * 4,
+                               reasoning_mode=getattr(model, "reasoning_mode", "none"), preflight=True):
+                raise ValueError("Pinned context exceeds the configured hard guard; start a fresh branch.")
+            if getattr(model, "telemetry", None):
+                model.telemetry.clear_gauge(branch_id)
+            folded = True
+            continue  # Rebuild the request from the new checkpoint, including its transient hints.
         stop_hb = _start_heartbeat(model, branch_id, step_index, on_event)
         try:
             reply = await complete_with_recovery(model, messages, definitions, branch_id=branch_id)
@@ -736,17 +802,17 @@ async def step(store: Store, branch_id: str, model, tools: Tools, runner: BatchR
             if not ledger.allows_complete:
                 if not contract.warned:
                     _warn_verification(store, branch_id, contract)
-                    messages = [*messages, assistant, {"role": "user", "content": ledger.check_hint()}]
+                    correction = [assistant, {"role": "user", "content": ledger.check_hint()}]
                     continue
                 state = "INCOMPLETE"
         node_id = store.append_node(branch_id, [assistant], tree_id=tree)
         store.set_state(branch_id, state)
         event = {"type": "step.committed", "branch_id": branch_id,
-                 "node_id": node_id, "tree_id": tree, "folded": False}
+                 "node_id": node_id, "tree_id": tree, "folded": folded}
         if state == "INCOMPLETE":
             event.update(finalized=True, stop_reason="unverified_complete_rejected", state=state)
         _emit(on_event, event)
-        return StepResult(branch_id, node_id, tree, state, reply.text)
+        return StepResult(branch_id, node_id, tree, state, reply.text, folded=folded)
 
     invocations: list[tuple[object, Invocation]] = []
     for call in reply.tool_calls:
@@ -785,6 +851,7 @@ async def step(store: Store, branch_id: str, model, tools: Tools, runner: BatchR
     bash_results: list[tuple[object, str, int, str | None]] = []
     last_write_index = -1
     last_success_bash_index = -1
+    edited_paths = set()
     for segment in segments:
         for call, _invocation in segment:
             _emit(on_event, {"type": "tool.started", "branch_id": branch_id,
@@ -848,6 +915,8 @@ async def step(store: Store, branch_id: str, model, tools: Tools, runner: BatchR
                 if isinstance(call.arguments, dict):
                     for touched in _touched_paths_in_call(call.name, call.arguments, tools.workspace):
                         prior_reads.pop(touched, None)
+                        if not _tool_result_failed(text):
+                            edited_paths.add(touched)
             if call.name == "bash":
                 rc = _exit_code(text)
                 if rc is not None:
@@ -912,11 +981,14 @@ async def step(store: Store, branch_id: str, model, tools: Tools, runner: BatchR
                         break
 
     node_id = store.append_node(branch_id, [assistant, *tool_messages], tree_id=new_tree)
+    if edited_paths and new_tree != base_tree:
+        for reminder in _stale_reminders(store, branch_id, edited_paths):
+            store.enqueue_inbox(branch_id, reminder)
     for call, text, rc, receipt_tree in bash_results:
         command = str(call.arguments.get("command", ""))
         store.record_receipt(branch_id, node_id, command, rc, receipt_tree, text)
-    high_water = int(getattr(model, "fold_high_water_bytes", FOLD_HIGH_WATER_BYTES))
-    folded = _maybe_fold(store, branch_id, node_id, new_tree, default_system_prompt, high_water)
+    folded |= await _post_step_fold(store, branch_id, node_id, new_tree, model, default_system_prompt,
+                                    dirty_hint)
     _emit(on_event, {"type": "step.committed", "branch_id": branch_id,
                      "node_id": node_id, "tree_id": new_tree, "folded": folded})
     return StepResult(branch_id, node_id, new_tree, "RUNNING", reply.text, tool_names, folded)

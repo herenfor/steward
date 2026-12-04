@@ -72,6 +72,7 @@ async def _to_daemon_thread(fn: Callable[..., Any], *args: Any) -> Any:
 
 VALID_REASONING_EFFORTS = frozenset({"minimal", "low", "medium", "high", "xhigh", "max", "ultra"})
 VALID_REASONING_MODES = frozenset({"active_turn", "none", "all"})
+SOFT_FOLD_TOKENS = 250_000
 API_ALIASES = {
     "chat": "chat",
     "chat-completions": "chat",
@@ -271,6 +272,14 @@ class RequestRecord:
     reasoning_tokens: int = 0
     api: str = "chat"
     service_tier: str | None = None
+    prompt_bytes: int = 0
+
+
+def _serialized_bytes(message: dict, reasoning_mode: str = "none") -> int:
+    visible = {k: v for k, v in message.items()
+               if k not in {"response_items", "response_model", "images"}
+               and (k != "reasoning_content" or reasoning_mode == "all")}
+    return len(json.dumps(visible, ensure_ascii=False).encode()) + 4096 * len(message.get("images") or ())
 
 
 class Telemetry:
@@ -281,6 +290,7 @@ class Telemetry:
         self.records: list[RequestRecord] = []
         self.attempts: list[AttemptRecord] = []
         self._last: dict[str, list[dict]] = {}
+        self._gauge: dict[str, tuple[int, int]] = {}
         self._in_flight: dict[str, dict[str, Any]] = {}
         self.on_change = on_change
 
@@ -342,9 +352,26 @@ class Telemetry:
         with self._lock:
             self.attempts.append(record)
 
-    def observe(self, branch_id: str | None, messages: list[dict], record: RequestRecord) -> None:
+    def last_record(self, branch_id: str | None) -> RequestRecord | None:
+        with self._lock:
+            return next((r for r in reversed(self.records) if r.branch_id == branch_id), None)
+
+    def token_gauge(self, branch_id: str | None) -> tuple[int, int] | None:
+        with self._lock:
+            return self._gauge.get(branch_id or "")
+
+    def clear_gauge(self, branch_id: str | None) -> None:
+        with self._lock:
+            self._gauge.pop(branch_id or "", None)
+
+    def observe(self, branch_id: str | None, messages: list[dict], record: RequestRecord, *,
+                projection: list[dict] | None = None, reasoning_mode: str = "none") -> None:
+        source = messages if projection is None else projection
+        record.prompt_bytes = sum(_serialized_bytes(m, reasoning_mode) for m in source)
         key = branch_id or ""
         with self._lock:
+            if record.prompt_tokens > 0:
+                self._gauge[key] = (record.prompt_tokens, record.prompt_bytes)
             previous = self._last.get(key)
             if previous is None:
                 record.append_only = None
@@ -659,6 +686,21 @@ class OpenAIStreamClient:
         return self.base_url + suffix
 
     @property
+    def reasoning_mode(self) -> str:
+        return self._reasoning_mode
+
+    @property
+    def hard_context_tokens(self) -> int | None:
+        if self.fold_tokens is None:
+            return None
+        reserve = max(self.max_tokens or 0, 24_000)
+        return max(6_000, self.fold_tokens - reserve)
+
+    @property
+    def soft_fold_tokens(self) -> int:
+        return min(SOFT_FOLD_TOKENS, self.hard_context_tokens or SOFT_FOLD_TOKENS)
+
+    @property
     def fold_high_water_bytes(self) -> int:
         if self.fold_tokens is not None:
             return self.fold_tokens * 4
@@ -678,9 +720,12 @@ class OpenAIStreamClient:
         if definitions:
             if branch_id:
                 self._branch_tools[branch_id] = definitions
-        elif branch_id and branch_id in self._branch_tools:
-            effective_defs = self._branch_tools[branch_id]
-            tool_choice = "none"
+        elif branch_id:
+            pinned = self._branch_tools.get(branch_id) or self._branch_tools.get(
+                self._cache_roots.get(branch_id, ""))
+            if pinned:
+                effective_defs = pinned
+                tool_choice = "none"
         if self.api == "responses":
             instructions, items = _responses_input(messages, self.model if replay_items else "")
             payload: dict[str, Any] = {
@@ -878,7 +923,8 @@ class OpenAIStreamClient:
                 api=self.api,
                 service_tier=observed_tier,
             )
-            self.telemetry.observe(branch_id, outbound, record)
+            self.telemetry.observe(branch_id, outbound, record, projection=messages,
+                                   reasoning_mode=sent_reasoning[0])
             return reply
 
     # -- transport ---------------------------------------------------------
@@ -1441,6 +1487,18 @@ class _EffortView:
         return await self._client.complete(
             messages, tools=tools, branch_id=branch_id,
             reasoning_effort=reasoning_effort, on_delta=on_delta)
+
+    @property
+    def reasoning_mode(self) -> str:
+        return self._client.reasoning_mode
+
+    @property
+    def hard_context_tokens(self) -> int | None:
+        return self._client.hard_context_tokens
+
+    @property
+    def soft_fold_tokens(self) -> int:
+        return self._client.soft_fold_tokens
 
     @property
     def fold_high_water_bytes(self) -> int:
