@@ -5,7 +5,7 @@
   "started_at": "2026-11-27T22:18:02-0700",
   "elapsed_seconds": 82.998,
   "model": "deepseek-flash",
-  "base_url": "https://neartoken.cc/v1",
+  "base_url": "https://api.example.com/v1",
   "commit": "cc1c9e7",
   "baseline_files": 1638,
   "step_limit": 24,
@@ -41,7 +41,7 @@
     "mode": "real",
     "runner_returncode": 1,
     "stdout_tail": "",
-    "stderr_tail": "Traceback (most recent call last):\n  File \"/home/herenfor/projects/steward/benchmarks/er0252_mini_runner.py\", line 405, in <module>\n    raise SystemExit(main())\n                     ~~~~^^\n  File \"/home/herenfor/projects/steward/benchmarks/er0252_mini_runner.py\", line 397, in main\n    Path(CONFIG[\"result_path\"]).write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding=\"utf-8\")\n                                           ~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/usr/lib/python3.14/json/__init__.py\", line 242, in dumps\n    **kw).encode(obj)\n          ~~~~~~^^^^^\n  File \"/usr/lib/python3.14/json/encoder.py\", line 202, in encode\n    chunks = self.iterencode(o, _one_shot=True)\n  File \"/usr/lib/python3.14/json/encoder.py\", line 263, in iterencode\n    return _iterencode(o, 0)\nValueError: Circular reference detected\nwhen serializing dict item 'message'\nwhen serializing list item 0\nwhen serializing dict item 'choices'\nwhen serializing dict item 'response'\nwhen serializing dict item 'extra'\nwhen serializing list item 2\nwhen serializing dict item 'messages_tail'\n",
+    "stderr_tail": "Traceback (most recent call last):\n  File \"/workspace/steward/benchmarks/er0252_mini_runner.py\", line 405, in <module>\n    raise SystemExit(main())\n                     ~~~~^^\n  File \"/workspace/steward/benchmarks/er0252_mini_runner.py\", line 397, in main\n    Path(CONFIG[\"result_path\"]).write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding=\"utf-8\")\n                                           ~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/usr/lib/python3.14/json/__init__.py\", line 242, in dumps\n    **kw).encode(obj)\n          ~~~~~~^^^^^\n  File \"/usr/lib/python3.14/json/encoder.py\", line 202, in encode\n    chunks = self.iterencode(o, _one_shot=True)\n  File \"/usr/lib/python3.14/json/encoder.py\", line 263, in iterencode\n    return _iterencode(o, 0)\nValueError: Circular reference detected\nwhen serializing dict item 'message'\nwhen serializing list item 0\nwhen serializing dict item 'choices'\nwhen serializing dict item 'response'\nwhen serializing dict item 'extra'\nwhen serializing list item 2\nwhen serializing dict item 'messages_tail'\n",
     "elapsed_seconds": 1.856,
     "request_log": [],
     "requests": {

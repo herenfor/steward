@@ -19,13 +19,22 @@ from typing import Any
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 _BINARY_LOCK = threading.Lock()
 _BINARY_PATH: Path | None = None
-_FALLBACK_CARGO = Path("/home/herenfor/test/rust-toolchain/bin/cargo")
+
+
+def _find_cargo() -> Path | None:
+    for candidate in (
+        os.environ.get("CARGO"),
+        shutil.which("cargo"),
+        Path.home() / ".cargo" / "bin" / "cargo",
+    ):
+        if candidate and Path(candidate).is_file():
+            return Path(candidate)
+    return None
 
 
 def _build_binary() -> Path:
-    cargo = shutil.which("cargo")
-    cargo_path = Path(cargo) if cargo else _FALLBACK_CARGO
-    if not cargo_path.is_file():
+    cargo_path = _find_cargo()
+    if cargo_path is None:
         raise FileNotFoundError(
             "steward-kernel-bridge is missing and cargo was not found; "
             "set STEWARD_KERNEL_BIN or install the Rust toolchain"

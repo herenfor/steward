@@ -5,7 +5,7 @@ description: Delegates self-contained coding, debugging, speculative multi-candi
 
 # Steward CLI Worker
 
-Steward (`~/.local/bin/steward`) is a headless coding worker backed by a content-addressed Bonsai snapshot DAG and SQLite causal ledger. Invoke it to execute bounded tasks in a clean context window while keeping hard verification gates, transactional workspace snapshots, and instant rollback.
+Steward (`~/.local/bin/steward`) is a headless causal-snapshot coding worker backed by a Rust Bonsai snapshot tree and SQLite causal DAG. Invoke it to execute bounded tasks in an isolated context window with parallel tool batching, dual-limit cognitive folding (`250K` attention soft limit + pre-flight hard window guardrail), SHA-256 anchored file claims, hard verification gates (`--check`), diskless batch `grep`, and instant rollback.
 
 ## When to Use
 
@@ -62,7 +62,7 @@ Skip Steward for trivial 1–2 file lookups or single-line edits that are faster
   ~/.local/bin/steward run --cwd /path/to/repo -c --output json \
     -p "Continue fixing the failing edge case and re-run the check."
   ```
-- **Start an independent task in the same workspace session** (resets task baseline and clears prior turn verification locks):
+- **Start an independent task in the same workspace session** (deterministically folds heavy prior-turn history at the turn boundary, resets task baseline, and clears prior verification locks):
   ```bash
   ~/.local/bin/steward run --cwd /path/to/repo -c --new-turn --output json \
     -p "Now update docs/cli.md to document the new flag."

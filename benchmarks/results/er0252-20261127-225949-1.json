@@ -5,7 +5,7 @@
   "started_at": "2026-11-27T23:03:39-0700",
   "elapsed_seconds": 236.517,
   "model": "deepseek-flash",
-  "base_url": "https://neartoken.cc/v1",
+  "base_url": "https://api.example.com/v1",
   "commit": "cc1c9e7",
   "baseline_files": 1638,
   "step_limit": 30,
@@ -220,9 +220,9 @@
         }
       },
       {
-        "content": "{\n  \"returncode\": 0,\n  \"output\": \"lrwxrwxrwx 1 herenfor herenfor 49 Nov 27 22:59 ../node_modules/vitest -\\u003e /home/herenfor/test/epub-read/node_modules/vitest\\n\\n RUN  v3.2.7 /tmp/er0252-real-r3/20261127-225949-1/arm_a\\n\\n \\u2713 src/ui/useReaderForeground.test.ts (7 tests) 25ms\\n\\n Test Files  1 passed (1)\\n      Tests  7 passed (7)\\n   Start at  23:01:09\\n   Duration  619ms (transform 218ms, setup 0ms, collect 404ms, tests 25ms, environment 0ms, prepare 65ms)\\n\\n\"\n}",
+        "content": "{\n  \"returncode\": 0,\n  \"output\": \"lrwxrwxrwx 1 runner runner 49 Nov 27 22:59 ../node_modules/vitest -\\u003e /workspace/epub-read/node_modules/vitest\\n\\n RUN  v3.2.7 /tmp/er0252-real-r3/20261127-225949-1/arm_a\\n\\n \\u2713 src/ui/useReaderForeground.test.ts (7 tests) 25ms\\n\\n Test Files  1 passed (1)\\n      Tests  7 passed (7)\\n   Start at  23:01:09\\n   Duration  619ms (transform 218ms, setup 0ms, collect 404ms, tests 25ms, environment 0ms, prepare 65ms)\\n\\n\"\n}",
         "extra": {
-          "raw_output": "lrwxrwxrwx 1 herenfor herenfor 49 Nov 27 22:59 ../node_modules/vitest -> /home/herenfor/test/epub-read/node_modules/vitest\n\n RUN  v3.2.7 /tmp/er0252-real-r3/20261127-225949-1/arm_a\n\n ✓ src/ui/useReaderForeground.test.ts (7 tests) 25ms\n\n Test Files  1 passed (1)\n      Tests  7 passed (7)\n   Start at  23:01:09\n   Duration  619ms (transform 218ms, setup 0ms, collect 404ms, tests 25ms, environment 0ms, prepare 65ms)\n\n",
+          "raw_output": "lrwxrwxrwx 1 runner runner 49 Nov 27 22:59 ../node_modules/vitest -> /workspace/epub-read/node_modules/vitest\n\n RUN  v3.2.7 /tmp/er0252-real-r3/20261127-225949-1/arm_a\n\n ✓ src/ui/useReaderForeground.test.ts (7 tests) 25ms\n\n Test Files  1 passed (1)\n      Tests  7 passed (7)\n   Start at  23:01:09\n   Duration  619ms (transform 218ms, setup 0ms, collect 404ms, tests 25ms, environment 0ms, prepare 65ms)\n\n",
           "returncode": 0,
           "timestamp": 1795845670.4546335,
           "exception_info": ""

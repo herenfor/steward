@@ -1,9 +1,9 @@
 # Steward v2 单边验证结果（selis#23）
 
 - 运行：`20261128-v2-real-5`；模式：`real`；基线：`cc1c9e7`；基线文件数：1638
-- 模型：`deepseek-flash`；BASE_URL：`https://neartoken.cc/v1`
+- 模型：`deepseek-flash`；BASE_URL：`https://api.example.com/v1`
 - 运行目录：`/tmp/steward-v2-runs/20261128-v2-real-5`
-- 原始 JSON：[`/home/herenfor/projects/steward/benchmarks/results/selis23-steward-v2-20261128-v2-real-5.json`](../benchmarks/results/selis23-steward-v2-20261128-v2-real-5.json)
+- 原始 JSON：[`/workspace/steward/benchmarks/results/selis23-steward-v2-20261128-v2-real-5.json`](../benchmarks/results/selis23-steward-v2-20261128-v2-real-5.json)
 - 总耗时：437.899s
 
 ## 0. 本轮修复
@@ -28,7 +28,7 @@
 | `steward/workflows.py` | 447 |
 | **合计** | **3358** |
 
-`sha256sum -c /home/herenfor/projects/steward-specs/SHA256SUMS`：**全部 OK**（rc=0）
+`sha256sum -c /workspace/steward-specs/SHA256SUMS`：**全部 OK**（rc=0）
 
 ```text
 docs/architecture-roadmap.md: OK
@@ -378,7 +378,7 @@ docs/v2-microkernel-blueprint.md: OK
 
 ## 8. 边界与局限
 
-- 本任务未修改 `pyproject.toml`、`agent_runtime/` 或已锁定规格文件；v1 `agent/` 已退役。所有读取均通过 `git -C /home/herenfor/test/epub-read archive cc1c9e7`。
+- 本任务未修改 `pyproject.toml`、`agent_runtime/` 或已锁定规格文件；v1 `agent/` 已退役。所有读取均通过 `git -C /workspace/epub-read archive cc1c9e7`。
 - 未执行 `git commit` / `git push`；未运行旧版全量慢速 pytest；未运行 `pi` 双臂对比。
 - 这是单次单边实网运行，模型输出存在随机性，不能据此推断跨臂胜负或未运行轮次。
 - L1 的 cargo 测试在基线树和最终树上分别执行：baseline failures=4, new failures=0。baseline failures 与沙箱环境/基线有关，不作为候选回归；new_failures 为空表示候选没有引入新的 Rust 测试失败。window_state 定向测试与 tsc/vitest/configs 一并记录。

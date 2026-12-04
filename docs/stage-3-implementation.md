@@ -38,7 +38,7 @@ await workbench.step(store.active_head(parent_context_id))
 PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -m pytest -q -p no:cacheprovider --tb=short
 ```
 
-真实实验使用现有 NearToken `deepseek-flash` 配置。双臂都声明探针工具，读取同一组 6 份来源（15,160 字节），在同一父视图依次实现 `settlement.py` 和 `summary.py`。两阶段分别检查，再运行独立最终验收。离线可通过 `model_factory` 注入 FakeModel。
+真实实验使用OpenAI 兼容接口 `deepseek-flash` 配置。双臂都声明探针工具，读取同一组 6 份来源（15,160 字节），在同一父视图依次实现 `settlement.py` 和 `summary.py`。两阶段分别检查，再运行独立最终验收。离线可通过 `model_factory` 注入 FakeModel。
 
 ```bash
 PYTHONPATH=. .venv/bin/python examples/demo_probe_real.py

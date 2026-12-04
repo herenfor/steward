@@ -67,7 +67,7 @@ PYTHONPATH=. .venv/bin/python examples/demo_context.py
 PYTHONPATH=. .venv/bin/python examples/demo_context_steps_real.py
 ```
 
-使用现有 neartoken / `deepseek-flash` 和环境变量 `NEARTOKEN_API_KEY`。
+使用OpenAI 兼容接口 / `deepseek-flash` 和环境变量 `STEWARD_API_KEY`。
 只暴露两个固定实现及验证命令，模型文本不作为代码执行；每轮关闭库并创建新的执行实例。
 实验目录启动时打印，原始节点、产物与 SQLite trace 均保留；测试套件仍不联网。
 

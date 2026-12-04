@@ -1,7 +1,7 @@
 [project]
 name = "steward"
 version = "0.1.0"
-description = "一个长跑 Agent 的执行骨架：模型循环 + 可验证的工具执行层 + 事件记录"
+description = "面向长程编码与自举演进的因果快照微内核：6 个纯文本工具 + Rust Bonsai 快照树 + 无盘盲审与投机竞速"
 license = { text = "Apache-2.0" }
 authors = [{ name = "herenfor" }]
 requires-python = ">=3.12"

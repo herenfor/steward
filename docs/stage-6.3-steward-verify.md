@@ -3,7 +3,7 @@
 # Stage 6.3 Steward 单边实网验证
 
 - 运行：`20261128-034908-1`；模式：`real`；基线提交：`cc1c9e7`；基线文件数：1638
-- 模型：`deepseek-flash`；BASE_URL：`https://neartoken.cc`；代理预检：HTTP 200
+- 模型：`deepseek-flash`；BASE_URL：`https://api.example.com`；代理预检：HTTP 200
 - 原始 JSON：[`benchmarks/results/selis23-steward-only-20261128-034908-1.json`](../benchmarks/results/selis23-steward-only-20261128-034908-1.json)
 - 总耗时：670.172s；代理侧模型耗时：513.442s
 - 结论先行：Stage 6.3 内核机制已通过定向离线测试与 `--fake --steward-only` 自检；本次单边实网作者 **50/50 步 `INCOMPLETE`、0 文件变更**，盲审因无 diff 跳过，修复未启动。不能据此宣称 `selis#23` 修复成功。
@@ -113,6 +113,6 @@
 
 ## 7. 边界核验
 
-- 本任务未写入 `/home/herenfor/test/epub-read`；该目录最终 `git status` 为空。最终检查时其 `HEAD` 已被外部推进到 `8aa2f33`（reflog 显示 03:19–03:45 的 checkout/merge/commit，不是本任务所为）；本任务所有读取均通过 `git archive cc1c9e7` 解包，基线仍是 `cc1c9e7`。
+- 本任务未写入 `/workspace/epub-read`；该目录最终 `git status` 为空。最终检查时其 `HEAD` 已被外部推进到 `8aa2f33`（reflog 显示 03:19–03:45 的 checkout/merge/commit，不是本任务所为）；本任务所有读取均通过 `git archive cc1c9e7` 解包，基线仍是 `cc1c9e7`。
 - 未修改 `pyproject.toml`、`agent_runtime/`、`docs/runtime.md`、`docs/architecture-roadmap.md` 或任何锁定规格。
 - 未执行 `git commit` / `git push`。

@@ -1,7 +1,7 @@
 # Steward v2 纯血微内核蓝图（~2,000 行减法重构规格）
 
 > **唯一核心理念**：水面上给模型最朴素、零内部概念泄漏的标准编码环境（纯文本 6 工具 + 流式 SSE，体验与 `pi` / `dsh` 完全一致）；水面下由 Runtime 将每一次对话步进与完整工作区文件树原子绑定进单文件 SQLite 内容寻址增量快照图（`Bonsai` Snapshot DAG）——回滚、分叉、无盘盲审、前缀缓存对齐与过期事实提醒全部在水下按物理真值自动完成。
-> **结构原则与边界**：在新建包目录 `steward/` 下实现纯血 v2 内核（复用现有 `agent_runtime/{process,batch,task_state}.py`）。**核心是“概念与层次做减法”，而非机械压行数**（自然清晰写下来预计在 2k–3k 行量级即可，**严禁为了凑行数压缩代码可读性或省略边界处理**）；保留旧 `agent/` 目录暂不删除以便对照，严禁修改 `pyproject.toml`、`agent_runtime/` 与 `/home/herenfor/test/epub-read` 原目录。
+> **结构原则与边界**：在新建包目录 `steward/` 下实现纯血 v2 内核（复用现有 `agent_runtime/{process,batch,task_state}.py`）。**核心是“概念与层次做减法”，而非机械压行数**（自然清晰写下来预计在 2k–3k 行量级即可，**严禁为了凑行数压缩代码可读性或省略边界处理**）；保留旧 `agent/` 目录暂不删除以便对照，严禁修改 `pyproject.toml`、`agent_runtime/` 与 `/workspace/epub-read` 原目录。
 
 ---
 

@@ -1,7 +1,7 @@
 # 实网开放式全仓基准规格：`pi` vs `Steward`（`herenfor/selis#23`）
 
-> **定位**：在真实 1,638 文件跨栈开源仓库 `/home/herenfor/test/epub-read`（`herenfor/selis` 基线提交 `cc1c9e7`，Rust + Tauri 2 + TypeScript + React + Android/Linux/Windows 多平台配置）上，用官方原装极简现代编码 Agent **`pi`（`@mariozechner/pi-coding-agent`）** 与 **Steward 微内核**做工具能力完全对齐的同题实测，目标任务为真实未解决开源 Issue **`herenfor/selis#23`**。
-> **硬边界**：严禁修改 `/home/herenfor/test/epub-read` 原目录或查阅其非 `cc1c9e7` 分支；严禁修改 `steward` 的 `pyproject.toml`、`agent_runtime/`、`docs/runtime.md`、`docs/architecture-roadmap.md`、`docs/stage-1..6.md` 及 Stage 1–6 存量 570 项离线测试；`pi` 安装在完全隔离的临时目录 `/tmp/steward-pi-env` 中；不要执行 `git commit` 或 `git push`。
+> **定位**：在真实 1,638 文件跨栈开源仓库 `/workspace/epub-read`（`herenfor/selis` 基线提交 `cc1c9e7`，Rust + Tauri 2 + TypeScript + React + Android/Linux/Windows 多平台配置）上，用官方原装极简现代编码 Agent **`pi`（`@mariozechner/pi-coding-agent`）** 与 **Steward 微内核**做工具能力完全对齐的同题实测，目标任务为真实未解决开源 Issue **`herenfor/selis#23`**。
+> **硬边界**：严禁修改 `/workspace/epub-read` 原目录或查阅其非 `cc1c9e7` 分支；严禁修改 `steward` 的 `pyproject.toml`、`agent_runtime/`、`docs/runtime.md`、`docs/architecture-roadmap.md`、`docs/stage-1..6.md` 及 Stage 1–6 存量 570 项离线测试；`pi` 安装在完全隔离的临时目录 `/tmp/steward-pi-env` 中；不要执行 `git commit` 或 `git push`。
 
 ---
 
@@ -16,18 +16,18 @@
      - 返回 `sha256`、`total_lines`、`start_line`、`end_line`、`truncated`、`next_line` 语义保持不变；同步更新 `tests/test_folding_claims_and_teamwork.py` 中与旧 `250` 行截断相关的 Stage 6.1/6.2 单测并补齐 `2000 行 / 48 KB` 截断断言。
 2. **通用 `BatchRunner` Shell 工具（零仓库定制）**：
    - 在基准宿主注册完全通用的 `bash(command: str)` 工具（`argv = lambda args: ["bash", "-lc", str(args["command"])]`，`timeout = 180.0`，`verifier = True`，经由 `Steward` 自研 `BatchRunner` 执行器调度，严禁在 `agent/` 中直接起子进程）；
-   - 通过受控 `env`（注入 `PATH` 含 `/home/herenfor/test/rust-toolchain/bin` 与当前 `node/pnpm` 路径，以及独立隔离的 `CARGO_TARGET_DIR` 缓存目录）使 Rust `cargo test` 与前端 `tsc`/`vitest` 在两臂工作区中开箱即用。
+   - 通过受控 `env`（注入 `PATH` 含 `/opt/rust-toolchain/bin` 与当前 `node/pnpm` 路径，以及独立隔离的 `CARGO_TARGET_DIR` 缓存目录）使 Rust `cargo test` 与前端 `tsc`/`vitest` 在两臂工作区中开箱即用。
 
 ---
 
 ## 二、100% 工具对等与公平记账设计
 
 1. **隔离工作区与共享只读依赖**：
-   - 两臂均从 `git -C /home/herenfor/test/epub-read archive cc1c9e7` 解包到独立干净目录（无 `.git`）；
-   - 复用只读 `node_modules` 软链农场（含可写 `.vite-temp`）及预热后的隔离 `CARGO_TARGET_DIR`（复制或独立配置，严禁写回原仓库 `/home/herenfor/test/epub-read`）；
+   - 两臂均从 `git -C /workspace/epub-read archive cc1c9e7` 解包到独立干净目录（无 `.git`）；
+   - 复用只读 `node_modules` 软链农场（含可写 `.vite-temp`）及预热后的隔离 `CARGO_TARGET_DIR`（复制或独立配置，严禁写回原仓库 `/workspace/epub-read`）；
    - 两臂工作区各自用隔离的 `CARGO_TARGET_DIR`（如 `/tmp/<run>/cargo-target-pi` 与 `/tmp/<run>/cargo-target-steward`，或先预热基线后各自编译，确保互不锁死 `Cargo.lock` 且不污染原目录）。
 2. **同源透明 HTTP 计费代理（消除协议与统计口径误差）**：
-   - 在基准脚本内启动本地只读记账代理 `http://127.0.0.1:<port>/v1 -> https://neartoken.cc/v1`；
+   - 在基准脚本内启动本地只读记账代理 `http://127.0.0.1:<port>/v1 -> https://api.example.com/v1`；
    - **`pi`（Arm P）** 通过临时 `PI_CODING_AGENT_DIR=/tmp/<run>/pi-agent` 内的 `models.json`（`"api": "openai-completions"`, `"baseUrl": "http://127.0.0.1:<port>/v1"`, `"id": "deepseek-flash"`）接入代理；
    - **`Steward`（Arm S）** 的 `OpenAICompatibleModel` 指向完全相同的代理地址；
    - 代理为两臂分别精确统计每次请求的 `calls`、`request_bytes`、`prompt_tokens`、`cached_tokens`、`uncached_tokens`、`completion_tokens`、单步最大 `prompt_tokens`、总耗时与流式/非流式状态（注意：`pi` 默认使用 SSE `stream: true`，代理必须同时支持透传 SSE 并从末尾 `usage` chunk 提取真实 token 统计，或在 `models.json` / 代理中确保 `stream_options: {"include_usage": true}` 被发送以拿到 100% 真实 usage！）。

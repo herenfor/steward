@@ -5,7 +5,7 @@
   "started_at": "2026-11-28T00:20:20-0700",
   "elapsed_seconds": 457.785,
   "model": "deepseek-flash",
-  "base_url": "https://neartoken.cc/v1",
+  "base_url": "https://api.example.com/v1",
   "commit": "cc1c9e7",
   "baseline_files": 1638,
   "step_limit": 60,

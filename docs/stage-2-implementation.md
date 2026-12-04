@@ -70,7 +70,7 @@ FakeModel 四阶段闭环共 8 步：每阶段首轮写入、次轮检查；零�
 
 ## 2026-11-27 真实 DS 对照
 
-两组均使用现有 neartoken / deepseek-flash 配置、同题四阶段和固定独立检查，无模型传输重试。
+两组均使用OpenAI 兼容接口 / deepseek-flash 配置、同题四阶段和固定独立检查，无模型传输重试。
 热交接现场 `/tmp/steward-warm-handoff-real-log12i3j`；当前控制组 `/tmp/steward-handoff-real-3jdwvmy1`。
 各自保存 contexts.db、trace.db、workflow.json；汇总记录 `/tmp/steward-stage2-comparison.json`。
 

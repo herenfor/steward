@@ -21,7 +21,7 @@ agent_runtime/    工具执行层：进程组、超时、取消、清理、状�
 
 - 2026-11-27：Stage 3 后全量 **508 passed**（原有 478 项与新增 30 项）。验收命令与真实实验结果见第十六节。
 - `PYTHONPATH=. .venv/bin/python examples/demo.py` 用 FakeModel 跑三步：跑测试 → 写文件 → 结束，事件按顺序打印。
-- `examples/demo_real.py` 已用现有 DSH neartoken 配置的 `deepseek-flash` 跑通真实工具调用。
+- `examples/demo_real.py` 已用现有 OpenAI 兼容接口 配置的 `deepseek-flash` 跑通真实工具调用。
 - 工具结果按调用 ID 回填 JSON，区分命令失败和清理未完成；保留 stdout/stderr 各 4096 字节尾部。
 - 已撤回最近 N 轮、摘要、自动继承和整段历史拼接；分支直接使用 context 图及显式节点读取。
 - 单会话消息及失败计数仍随 Job 保存，但这条路径不参与分支协作。
@@ -110,7 +110,7 @@ steward/
 
 ### M1 真实模型适配器
 
-- [x] 严格解析、离线协议测试、neartoken / deepseek-flash 真实工具调用已验收。
+- [x] 严格解析、离线协议测试、openai-compatible / deepseek-flash 真实工具调用已验收。
 - 改：`agent/model.py` 加一个实现 `complete(messages) -> ModelReply` 的类（本地 Ollama 或 OpenAI 兼容接口）。
 - 验收：`examples/demo_real.py` 用真实模型跑通一次工具调用；测试仍只用 `FakeModel`。
 - 注意：**解析失败要报错，不能静默当成「没有工具调用」**——那会让循环以为任务完成了。
@@ -161,7 +161,7 @@ steward/
 
 ## 六、待用户决定
 
-- 已确定：复用 DSH 的 neartoken / `deepseek-flash`，base URL 为 `https://neartoken.cc/v1`，密钥只读环境变量 `NEARTOKEN_API_KEY`。
+- 已确定：复用 OpenAI 兼容接口 / `deepseek-flash`，base URL 为 `https://api.example.com/v1`，密钥只读环境变量 `STEWARD_API_KEY`。
 - 真实演示分别覆盖固定工具、并行代码生成与联合修复、跨来源组合；测试仍全部离线。
 - 要不要 Web UI。
 - 要不要公开这个仓库。

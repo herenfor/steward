@@ -3,7 +3,7 @@
 # ER-0252 实网 A/B 基准结果：mini-swe-agent vs Steward
 
 - 生成时间：2026-11-28 00:41:54 -0700
-- 模型：`deepseek-flash`；BASE_URL：`https://neartoken.cc/v1`；基线提交：`cc1c9e7`
+- 模型：`deepseek-flash`；BASE_URL：`https://api.example.com/v1`；基线提交：`cc1c9e7`
 - 有效轮数：1（本轮）；历史轮次见“运行历史”
 - 同题输入：在双页阅读模式下，当目录（侧边栏）处于固定（docked/pinned）状态时，将固定目录拖拽缩窄触发收起时，阅读页面会短暂变成单页，随后又恢复成双页；而直接点击关闭目录按钮则不会出现该单页闪烁。请定位原因并修复，满足以下交互要求并通过相关 Vitest 定向测试（如 `node ../node_modules/vitest/vitest.mjs run <test_file>`）验证：（1）保留原有的滑出收起过渡体验，且在滑出过渡期间保持双页布局、不触发单页重排；（2）若在滑出收起过渡未结束前再次切换打开侧边栏，应取消收起并保持原有的固定（docked）展开状态；（3）若在滑出收起过渡期间打开了其他面板，过渡结束时不应关闭该新打开的面板，且不破坏直接关闭与窄窗口自动收起逻辑。
 
@@ -4884,12 +4884,12 @@
 
 ## 公平性与反泄漏
 
-- 基线由 `git -C /home/herenfor/test/epub-read archive cc1c9e7` 解包，快照无 `.git`；源码仅来自该 archive，未读取其他分支内容。
+- 基线由 `git -C /workspace/epub-read archive cc1c9e7` 解包，快照无 `.git`；源码仅来自该 archive，未读取其他分支内容。
 - 隐藏裁判 `er0252.oracle.test.ts` 只在两臂都结束后写入独立的 `oracle-check-a` / `oracle-check-b` / `oracle-check-baseline` 目录。
 - 每个 oracle-check 目录都把原版 `src/ui/useReaderForeground.test.ts` 与 `src/test/reactDomHarness.ts` 从基线恢复，再运行原版回归与隐藏裁判；Arm A 与 Arm B 本轮都只改源码，判分时测试文件均为基线版本。
 - 判分前校验：`oracle-check-a` 测试文件 sha256 与基线一致（`8af8682e…`），源码与基线不同（`c6a2ee4e…` vs `4c3e6bc4…`）；`oracle-check-b` 测试文件一致（`8af8682e…`），源码不同（`a9b79493…` vs `4c3e6bc4…`）。
 - 考题与裁判未改：`PROBLEM` 与第五轮原始 JSON 逐字一致，`ORACLE_TEST` 与第五轮 oracle 文件逐字一致；盲审提示词仍只含 `{problem}` 与 `{baseline_context_id}`（本轮 Arm B 免审，未实际发送）。
-- 规格校验：`sha256sum -c /home/herenfor/projects/steward-specs/SHA256SUMS` 全部 `OK`。
+- 规格校验：`sha256sum -c /workspace/steward-specs/SHA256SUMS` 全部 `OK`。
 - 风险门禁：Arm B 的作者 `COMPLETE`、4 条 `VALID` 凭证、单文件源码 diff，满足 clean completion 条件，因此盲审与修复按设计跳过；隐藏裁判随后发现未定义符号，说明该门禁存在假阴性。
 - 基线负对照：在未修复的 `cc1c9e7` 上运行同一隐藏裁判，确认它会失败。
 - 源 `node_modules` 位于只读文件系统；Vite 需要写 `.vite-temp`，因此使用同内容软链农场 + 可写 `.vite-temp`，两臂与 oracle 共用同一依赖树。
@@ -4911,7 +4911,7 @@
 
 - `PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -m pytest -q`：578 passed in 66.47s (0:01:06)，其中 571 项存量全部通过，7 项为 Stage 6.2 验收（5 项 ABI + 2 项折叠/预算）。
 - `PYTHONDONTWRITEBYTECODE=1 .venv/bin/python benchmarks/er0252_miniswe_vs_steward.py --fake`：SELF-CHECK PASSED；Arm A/B oracle 全过，baseline 负对照 3 项失败。
-- `sha256sum -c /home/herenfor/projects/steward-specs/SHA256SUMS`：全部 `OK`。
+- `sha256sum -c /workspace/steward-specs/SHA256SUMS`：全部 `OK`。
 
 ## 交付物
 

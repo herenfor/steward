@@ -34,9 +34,9 @@ PYTHONPATH=. PYTHONDONTWRITEBYTECODE=1 .venv/bin/python examples/demo_long_horiz
 
 离线现场：`/tmp/steward-long-horizon-7zkrzyxx/`，汇总为 `workflow.json`，另有 `contexts.db`、`trace.db`；标准输出在 `/tmp/steward-stage4-fake-output-final.txt`。
 
-## 真实 NearToken / deepseek-flash 实验
+## 真实 OpenAI-compatible / deepseek-flash 实验
 
-环境存在 `NEARTOKEN_API_KEY`，已实际运行以下入口，使用仓库现有 NearToken 配置；密钥不写入记录：
+环境存在 `STEWARD_API_KEY`，已实际运行以下入口，使用仓库OpenAI 兼容接口 配置；密钥不写入记录：
 
 ```bash
 PYTHONPATH=. .venv/bin/python examples/demo_long_horizon_real.py

@@ -1,7 +1,7 @@
 # Stage 6.3 规范：去枷锁运行时人体工学（Frictionless Runtime Ergonomics）
 
 > **核心理念**：微内核的严谨性属于 **Runtime 水下机制**（自动计算哈希、自动固化 `Bonsai` 增量树、自动使过期 `Anchored Claim`/`Attestation` 变 `STALE`、自动按读写屏障调度），绝不应暴露为刁难大模型的表层安检栏杆。吸收 `@herenfor/dsh-tune`（`fs-view`、`tool-use-prompt`）实证经验，一次性拆除面向模型的表层摩擦。
-> **硬边界**：不改 `pyproject.toml`、`agent_runtime/`、`docs/runtime.md` 及 `/home/herenfor/test/epub-read`；不跑慢速全量测试套件与双臂 A/B，仅跑关联单文件离线快测与 Steward 单边快速验证。
+> **硬边界**：不改 `pyproject.toml`、`agent_runtime/`、`docs/runtime.md` 及 `/workspace/epub-read`；不跑慢速全量测试套件与双臂 A/B，仅跑关联单文件离线快测与 Steward 单边快速验证。
 
 ---
 

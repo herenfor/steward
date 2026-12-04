@@ -92,7 +92,7 @@ metrics 增加 coordination_protocol_errors / coordination_proposals / coordinat
 `agent_runtime/` 与 `docs/runtime.md` 未修改。
 
 真实现场：`/tmp/steward-intent-real-gmjb85p8`，含 contexts.db、trace.db、workflow.json 和工作目录。
-初始四个任务由明确标注的 FakeModel fixture 准备；对人 agent 和重组后的实施者使用 neartoken / deepseek-flash。
+初始四个任务由明确标注的 FakeModel fixture 准备；对人 agent 和重组后的实施者使用 openai-compatible / deepseek-flash。
 
 - 三轮正常交流：暂缓发票和副本 → 确认 5% 并重组发票 → 查询结果。
 - 等待期间，审计和独立校验由 fixture 驱动完成真实文件操作；它们没有被重组或停下。

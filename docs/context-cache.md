@@ -61,7 +61,7 @@ continuation 表示同一执行的后续尝试，不表示服务端一定已经�
 
 `examples/demo_cache_real.py`：四项税率任务共享 80 行原始发票数据，每项三轮，
 每轮重开数据库和执行实例。只通过固定写入/独立检查工具执行，模型实际计算并提交结果。
-离线测试用 FakeModel 驱动同一示例，真实联调仅在 examples 中使用 neartoken / deepseek-flash。
+离线测试用 FakeModel 驱动同一示例，真实联调仅在 examples 中使用 openai-compatible / deepseek-flash。
 
 现场 `/tmp/steward-cache-real-iwvjr9kr`：四项结果 3402 / 3564 / 3726 / 3888 CNY 全部通过独立检查。
 13 次真实请求尝试，其中一次传输异常显式重试；8 个工具结果全部成功，原工具没有重放。

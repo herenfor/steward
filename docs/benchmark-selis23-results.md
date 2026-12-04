@@ -3,7 +3,7 @@
 # selis#23 实网对比结果：官方 pi vs Steward
 
 - 生成时间：2026-11-28 17:52 +0800
-- 模型：`deepseek-flash`；BASE_URL：`https://neartoken.cc/v1`；基线提交：`cc1c9e7`
+- 模型：`deepseek-flash`；BASE_URL：`https://api.example.com/v1`；基线提交：`cc1c9e7`
 - 有效轮数：1
 
 ## 同题输入
@@ -596,7 +596,7 @@ warning: function `prepare_document_from_reader` is never used
 
 warning: `epub-reader` (lib test) generated 11 warnings (run `cargo fix --lib -p epub-reader --tests` to apply 1 suggestion)
     Finished `test` profile [unoptimized + debuginfo] target(s) in 20.84s
-     Running unittests src/lib.rs (/home/herenfor/projects/steward/.selis23-cache/cargo-target-pi/debug/deps/epub_reader_lib-6f9975d4cab85489)
+     Running unittests src/lib.rs (/workspace/steward/.selis23-cache/cargo-target-pi/debug/deps/epub_reader_lib-6f9975d4cab85489)
 error: test failed, to rerun pass `--lib`
 ~~~
 - `tsc`：rc=0；elapsed=8.951s
@@ -770,7 +770,7 @@ warning: function `prepare_document_from_reader` is never used
 
 warning: `epub-reader` (lib test) generated 11 warnings (run `cargo fix --lib -p epub-reader --tests` to apply 1 suggestion)
     Finished `test` profile [unoptimized + debuginfo] target(s) in 22.67s
-     Running unittests src/lib.rs (/home/herenfor/projects/steward/.selis23-cache/cargo-target-steward/debug/deps/epub_reader_lib-6f9975d4cab85489)
+     Running unittests src/lib.rs (/workspace/steward/.selis23-cache/cargo-target-steward/debug/deps/epub_reader_lib-6f9975d4cab85489)
 error: test failed, to rerun pass `--lib`
 ~~~
 - `tsc`：rc=0；elapsed=9.712s
@@ -795,7 +795,7 @@ RUN  v3.2.7 /tmp/selis23-pi-vs-steward/20261128-023325-1/l1-steward
 
 ## 公平性与反泄漏
 
-- 两臂均从 `git -C /home/herenfor/test/epub-read archive cc1c9e7` 解包到独立目录；未读取其他分支，未修改原仓库。
+- 两臂均从 `git -C /workspace/epub-read archive cc1c9e7` 解包到独立目录；未读取其他分支，未修改原仓库。
 - 两臂收到逐字相同的 Issue 原文与中性工具链说明；提示中不含文件名、配置键名或实现方案。
 - 两臂共用同一只读 `node_modules` 软链农场（含可写 `.vite-temp` 与复制出的 `.vite` 缓存），各自使用隔离的 `CARGO_TARGET_DIR`。
 - 本地透明代理同时支持非流式 JSON 与 SSE；对 `stream: true` 自动补 `stream_options.include_usage`，从末尾 usage chunk 提取真实 token。

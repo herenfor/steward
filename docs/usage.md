@@ -7,8 +7,8 @@
 从仓库根目录运行，密钥使用已有环境变量，不写入仓库或命令行参数：
 
 ```bash
-OPENAI_BASE_URL=https://neartoken.cc/v1 OPENAI_MODEL=deepseek-flash \
-  OPENAI_API_KEY_ENV=NEARTOKEN_API_KEY PYTHONPATH=. .venv/bin/python examples/demo_real.py
+OPENAI_BASE_URL=https://api.example.com/v1 OPENAI_MODEL=deepseek-flash \
+  OPENAI_API_KEY_ENV=STEWARD_API_KEY PYTHONPATH=. .venv/bin/python examples/demo_real.py
 ```
 
 入口打印 `run_id`，事件默认逐条写入 `steward.db`，可通过 `STEWARD_TRACE_DB` 换路径。
@@ -79,7 +79,7 @@ RuntimeBug（包括异常组）直接抛出，不伪装成工具失败，不请�
 `steward.db`（运行产物，不提交）；工具结局 `SUCCEEDED / DONE / 0`，stdout 标记匹配，
 模型第 2 步结束。该 run_id 的 CLI 时间线也已查询验证。
 
-- 真实 neartoken / deepseek-flash：一次工具调用，结果回填后结束。
+- 真实 openai-compatible / deepseek-flash：一次工具调用，结果回填后结束。
 - 事件写入者真实 SIGKILL：逐条提交的事件保留，恢复时 seq 续号，run_id 隔离。
 - 单会话消息不自动截断或生成摘要，工具调用和结果保持完整。
 - READY 初始、PREPARED、工具完成后的 READY、DONE：逐一 SIGKILL，恢复后计数只增加一次。

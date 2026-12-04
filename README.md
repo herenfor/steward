@@ -1,94 +1,156 @@
-# Steward v2
+# Steward
 
-Steward 是一个长跑编码 Agent 的微内核：模型只面对 6 个纯文本工具，水面之下由确定性状态机维护快照、因果 DAG、证据隔离与可回滚分支。
+**面向长程软件工程与自举演进的因果快照编码微内核（Causal Snapshot Coding Microkernel）**
 
-## 核心理念
+大多数编码 Agent 把状态管理堆进提示词与串行 Shell，跑得越久上下文越脏、重放账单越呈平方级膨胀。**Steward** 选择做减法：向模型**仅暴露 6 个极简纯文本工具**（`read`、`edit`、`write`、`glob`、`grep`、`bash`），而在水面之下由 **Rust 语义内核 + 零第三方依赖 Python 调度层** 确定性维护 **Bonsai 内容寻址快照树、SQLite 因果 DAG、零先验无盘盲审、两阶段投机竞速（`race`），以及绑定文件哈希的双上限认知折叠**。
 
-- 模型不写哈希、不拼 JSON 协议信封、不管理分支号；工具输入输出都是普通文本，错误以 `Error: ...` 返回。
-- 工具只有 6 个：`read`、`edit`、`write`、`glob`、`grep`、`bash`。
-- 每次工具批次后自动捕获不可变快照；快照、分支、折叠、认领、收据和 inbox 都由微内核维护。
-- 模型看到的是“当前分支投影”，不是整个仓库历史；盲审与探针在无盘 fork 中运行，看不到作者历史。
-- 失败、超时、取消和清理状态原样回填，不把不确定的副作用伪装成成功。
+模型只专注读码、改码与跑验证；快照、分支隔离、前缀缓存钉死、验证锁与因果回滚全部由微内核接管。
 
-## 两层结构
+---
+
+## 核心特性
+
+- **极致 LLM 亲和的 6 工具表面**
+  工具固定为 `read` / `edit` / `write` / `glob` / `grep` / `bash`，不让模型拼哈希、写状态信封或管分支号。原生支持 `read(..., outline=True)` 符号骨架速览、同折叠周期重复读取自动去重（`[Unchanged in context]`）、单文件多处 `edits` 与跨文件 `*** Begin Patch` 原子修改，以及**单轮并发工具合批执行**——直接砍掉单线程 Shell Agent 的 $O(N^2)$ 串行重放。
+- **Rust Bonsai 快照树与毫秒级无盘分支**
+  每轮工具批次自动落盘不可变快照（32 步关键帧 + 增量树、Racy-Git 纳秒级 `stat` 缓存、内容寻址去重 Zlib Blob）。`fork(carry_history=False, workspace=None)` 零磁盘拷贝即可派生隔离只读视图；Rust 侧按唯一 Blob 多核并行解压与必含字面量预筛（`grep_candidates`），在 **1,638 文件大仓上无盘 `grep` 仅需 3 次管道 RPC、耗时 `25.5 ms`**。
+- **零先验无盘盲审（`--review`）与先探路后竞速（`race --recon`）**
+  - **独立无盘盲审**：作者收敛后自动派生无历史、无物理目录的只读审查分支，仅凭任务目标与不可变 `tree_diff` 审计补丁；收口轮通过 `tool_choice: "none"` 钉死工具定义，保持 **100% 前缀缓存追加率（`append_only_rate = 1.0`）**，检出缺陷自动 fork 修复闭环。
+  - **共享探路 + 多路竞速**：`steward race --recon -n 3 --check "..."` 先在无盘主干共享定位代码并预热 KV Cache（跨候选分支绑定 `prompt_cache_key`），再分叉多路共享只读依赖的隔离工作树并行实现，仅把首个通过全部验证门禁的胜出增量写回宿主目录。
+- **双上限认知折叠与 SHA-256 锚定不变量**
+  - **注意力软上限（`250K` tokens）+ 硬窗口起飞前护栏**：日常在模型最佳注意力区间择机折叠（持有未决验证锁时自动留出 `+32K` 弹性收尾预算），请求发送前按配置硬上限确定性兜底，绝不截断当前用户指令。
+  - **旁路认知交接 + 哈希锚定（Claims）**：旁路 `handoff` 通道零污染复用主分支缓存前缀，生成单行不可变折叠收据，并将已核实的代码不变量锚定到对应文件的 Bonsai Blob SHA-256；一旦后续外部命令改动底层文件，自动经 `inbox` 投递失效提醒。
+- **硬验证收据锁（`--check`）、因果回滚（`undo`）与自举演进**
+  绑定 `--check` 后，微内核按最新快照树哈希核验测试收据（Receipt），未通过前拒绝标记 `COMPLETE`。支持一键回滚历史节点（`steward undo`）、导出单文件离线 HTML 飞行记录仪（`steward trace --html`）及接入编辑器 ACP 协议（`steward acp`）。Steward 自身的双上限认知折叠、跨 PID 命名空间租约与 Rust 无盘批量 `grep` 均由 Steward 自举实现并通过自身盲审。
+
+---
+
+## 实测开销与基准表现
+
+以下数据来自同一开发机、同一代码库与同一模型档位下的真实账单遥测（详见 [实测与基准报告](docs/benchmarks.md)）。
+
+### 1. 同模型同仓库实战账单：Steward 自举（含无盘盲审）vs 通用单流 Shell Agent
+
+对比模型均为 **`gpt-6.2-astra`（Responses API）**；**等效计费单位**按主流缓存定价权重 `1× 未缓存输入 + 0.1× 缓存输入 + 4× 输出`（单位：Token）折算：
+
+| 运行方式与真实工程任务 | 推理档位 | 请求数 / 工具调用 | 总输入 | 缓存命中率 | 未缓存输入 | 总输出 | **等效计费单位** |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Codex CLI**：Steward 核心统一精炼实现（不含独立盲审） | `xhigh` | 76 / 74 | 9.41M | 95.3% | 444.9K | 51.3K | **1,547K** |
+| **Codex CLI**：Steward 提交区间独立代码审查 | `high` | 88 / 81 | 15.77M | 95.4% | 723.1K | 29.2K | **2,344K** |
+| **Codex CLI**：`SeLis`（1,638 文件）3 笔提交独立盲审 | `xhigh` | 61 / 60 | 11.86M | 93.0% | 831.8K | 27.2K | **2,044K** |
+| **Steward 自举 1**：5+1 项压测缺陷加固（**含盲审 + 自动修复**，9 文件） | `xhigh` | 37 / 117 | 2.31M | 79.3% | 478.9K | 24.1K | **759K** |
+| **Steward 自举 2**：双上限认知折叠与锚定认领（**含盲审 + 自动修复**，4 文件） | `xhigh` | 32 / 88 | 1.86M | 90.6% | 175.8K | 23.0K | **437K** |
+| **Steward 自举 3**：跨 Rust/Python 无盘批量 `grep`（**含盲审**，8 文件） | `xhigh` | **24 / 83** | **0.94M** | 88.2% | **111.0K** | **13.1K** | **246K** |
+| **Steward 三次自举总计**（3 次实现 + 3 次无盘盲审 + 2 次返修，21 文件） | `xhigh` | 93 / 288 | **5.12M** | 85.0% | 765.7K | 60.2K | **1,441K** |
+
+- **三次全闭环自举总成本 < 对照组单跑一次同级实现**：Steward 靠单轮并发工具合批（24 次请求完成 83 次工具调用）与紧凑上下文底座（单步均值 `39K ~ 62K` vs 对照组峰值 `192K ~ 319K`），使单次跨 Rust/Python 改造的等效账单降至对照组的 **约 1/6（`246K` vs `1,547K`）**。
+- **高表观缓存命中率不等于省钱**：70+ 轮串行重刷 200K 上下文即便命中 95% 缓存，仅 `0.1×` 缓存过路费便高达 `900K ~ 1,500K` 等效单位，超过 Steward 含独立盲审在内的整场总开销。
+
+### 2. 关键内核机制微基准（`SeLis` 1,638 文件 Rust + TypeScript 仓库）
+
+| 评估维度 | 实测表现 |
+| :--- | :--- |
+| **无盘快照批量 `grep`（`grep_candidates`）** | 跨进程管道调用从 **1,639 次降至 3 次**，全仓唯一 Blob 去重并行预筛耗时 **`25.5 ms`** |
+| **跨阶段前缀缓存钉死（`tool_choice: "none"`）** | 45 步实现 + 盲审 + 续跑修复连续两轮保持 **`append_only_rate = 1.0`**，续跑缓存命中率达 **`96.39%`** |
+| **投机竞速（`steward race`）** | 3 候选并行实现复杂分页渲染优化，16 步 / 39 次请求内产出通过门禁的胜出补丁，缓存命中率 **`85.58%`** |
+
+---
+
+## 三层架构
 
 ```text
-steward/          微内核：快照、DAG、工具、模型循环、工作流
-agent_runtime/    进程执行底座：进程组、超时、取消、清理、BatchRunner
+crates/
+  steward-kernel/         纯语义内核：因果事件模型、忽略规则、Myers/Bonsai Diff、SHA-256
+  steward-kernel-sqlite/  持久化存储引擎：Bonsai 关键帧/增量快照树、去重压缩 Blob、SQLite 因果账本
+  steward-kernel-bridge/  常驻单连接 JSONL 管道桥接进程（零网络、零外部副作用）
+
+steward/                  Python 零第三方依赖微内核
+  tools.py                6 个纯文本工具（含符号 outline、多处/跨文件 edit、无盘批量 grep）
+  llm.py                  Responses / Chat 双协议 SSE 客户端、缓存组路由与工具前缀钉死、Token 计量表
+  loop.py                 工具分段并发屏障、双上限认知折叠、锚定 Claim 失效提醒、验证收据锁
+  workflows.py            run_probe、blind_review、solve_with_review、speculative_race (--recon)
+  cli.py / acp.py / trace.py  命令行入口、交互式 REPL、ACP 编辑器服务、离线 HTML 飞行记录仪
+
+agent_runtime/            确定性进程执行底座
+  process.py / batch.py   进程组隔离、超时取消、SIGTERM → SIGKILL 清理契约与 BatchRunner 并发屏障
 ```
 
-### `steward/` 模块职责
-
-| 文件 | 职责 |
-|---|---|
-| `steward/__init__.py` | 公共出口：`Store`、`Tools`、`snapshots` 等 |
-| `steward/snapshots.py` | 内容寻址 blob、Bonsai keyframe/delta、`.gitignore`/`.stewardignore` 过滤、已跟踪基线保护 |
-| `steward/dag.py` | SQLite 因果 DAG：节点、分支、fold、claim、receipt、inbox；`fork` 物化或无盘分支 |
-| `steward/tools.py` | 6 个纯文本工具；`bash` 经 `agent_runtime.batch`，输出 12 KB head + 20 KB tail |
-| `steward/llm.py` | OpenAI 兼容 SSE、usage/cache 遥测、同轮 thinking replay、空闲看门狗 |
-| `steward/loop.py` | 单步/分支循环：工具分段屏障、快照、收据、280 KB 折叠、步数提示 |
-| `steward/workflows.py` | `run_probe`、`blind_review`、`solve_with_review`、`speculative_race` |
-
-### `agent_runtime/` 模块职责
-
-| 文件 | 职责 |
-|---|---|
-| `agent_runtime/batch.py` | `BatchRunner` 并发屏障、`CommandSpec` 子进程任务 |
-| `agent_runtime/process.py` | 进程组生命周期、超时/取消、SIGTERM → SIGKILL 清理 |
-| `agent_runtime/task_state.py` | `state` / `cleanup` / `returncode` 三字段状态机 |
-| `agent_runtime/store.py` | SQLite 任务记录与恢复 |
-
-## 关键机制
-
-- **Bonsai 快照**：32 步 keyframe + delta 链；1 秒 racy stat cache；内容寻址 blob；超过 2 MiB 只存哈希。
-- **忽略规则**：`.gitignore` 与 `.stewardignore` 按 last-match-wins 合并，支持 `!` 取反、前导 `/` 根锚定、末尾 `/` 仅目录和 `**`；已跟踪文件即使后来被规则命中仍保留。
-- **因果 DAG**：`fork(node_id, workspace, carry_history)` 复制分支；`carry_history=False` 加 `workspace=None` 得到零磁盘盲审视图。
-- **Thinking replay**：同一 user turn 内的 `reasoning_content` 随 assistant tool-call 消息回放；跨 turn 或折叠后剥离，避免旧推理污染前缀。
-- **确定性折叠**：投影达到 280 KB 且可回收至少 32 KB 时折叠；收据按 rowid 固定，旧收据不改写。
-- **工作流**：作者默认 60 步；盲审默认 8 步、单文件 diff 20 KB、总 diff 120 KB；修复默认 25 步；探针默认 6 步。
-- **盲审收口**：盲审结束仍无 `VERDICT` 时，追加一条无工具 user 消息并做一次 `tools=None` 补全，强制落盘结论。
-- **Bash 契约**：输出上限 32,768 字节，保留 12 KB head + 溢出提示 + 20 KB tail，末尾附 `[exit code: N]`。
-
-## 一次运行里发生什么
-
-1. `solve_with_review` 从基线节点 fork 作者分支，并把基线树物化到工作区。
-2. 作者每步调用模型；工具批次按 `exclusive` 分段，经 `BatchRunner` 执行。
-3. 批次后 `snapshots.capture` 生成新树，节点、收据和 inbox 在同一事务落盘。
-4. 作者结束或步数耗尽后，`blind_review` 在无盘分支读取候选树与 unified diff。
-5. `NEEDS_FIX` 时 fork 修复分支；否则最终树直接进入 L1。
-6. L1 在物化副本上运行 cargo/tsc/vitest，并对比基线失败集合。
+---
 
 ## 快速上手
 
-```bash
-# 全仓极速离线测试
-.venv/bin/python -m pytest -q
+### 1. 环境准备与构建
 
-# 端到端自检：作者 + 无盘盲审 + 分支回滚修复
+要求 **Python >= 3.12** 与 **Rust 工具链**（运行时 Python 层零第三方库依赖）：
+
+```bash
+# 编译 Rust 语义内核桥接二进制
+cargo build --release -p steward-kernel-bridge
+
+# 配置默认或命名 Profile（支持 OpenAI Chat Completions 与 Responses 协议）
+./bin/steward config --profile default \
+  --base-url https://api.openai.com/v1 \
+  --api responses \
+  --api-key "$STEWARD_API_KEY" \
+  --model gpt-5 \
+  --effort high \
+  --fold-tokens 400k \
+  --set-default
+
+# 查看脱敏配置或连通性校验
+./bin/steward config --show
+./bin/steward config --check
+```
+
+### 2. 常用工作流
+
+```bash
+# 单任务执行 + 硬验证门禁 + 零先验无盘盲审（自动修复闭环）
+steward run --cwd /path/to/repo \
+  --check "pytest -q" \
+  --review \
+  "修复分页边界越界问题并补充回归测试"
+
+# 先无盘共享探路预热缓存，再分叉 3 路隔离工作树并行竞速
+steward race --cwd /path/to/repo \
+  --recon -n 3 \
+  --check "cargo test --workspace" \
+  "消除通道关闭时的偶发死锁"
+
+# 在同一会话开启全新独立任务（边界确定性折叠旧上下文并重置验证锁）
+steward run --cwd /path/to/repo -c --new-turn "更新 CLI 参数说明文档"
+
+# 独立盲审 / 查看状态与快照 Diff / 一键因果回滚 / 导出离线 HTML 飞行记录仪
+steward review --cwd /path/to/repo
+steward status --cwd /path/to/repo
+steward diff   --cwd /path/to/repo
+steward undo   --cwd /path/to/repo
+steward trace  --cwd /path/to/repo --html /tmp/steward-trace.html
+```
+
+不带提示词直接运行 `steward` 可进入交互式 REPL（内置 `/review`、`/diff`、`/status`、`/undo`、`/new`、`/model`、`/effort`），或通过 `steward acp` 以 stdio 模式接入支持 Agent Client Protocol 的编辑器。
+
+### 3. 测试与离线自检
+
+```bash
+# Rust 内核单元测试 + 管道协议集成测试
+cargo test
+
+# Python 微内核全量离线测试
+.venv/bin/python -m pytest -W error -q
+
+# 端到端离线闭环自检（作者 -> 无盘盲审 NEEDS_FIX -> 分叉修复 COMPLETE）
 .venv/bin/python benchmarks/verify_v2_selis23.py --fake
 ```
 
-真实网络单边验证需要环境中提供 `STEWARD_API_KEY`（或 `OPENAI_API_KEY`）及可选 `STEWARD_BASE_URL`；脚本只从环境读取密钥，不写入日志、报告或 `bash` 子进程环境。
-
-```bash
-.venv/bin/python benchmarks/verify_v2_selis23.py
-```
+---
 
 ## 文档导航
 
-- [v2 微内核蓝图](docs/v2-microkernel-blueprint.md)：当前实现边界与验收项。
-- [selis#23 实测结果](docs/v2-verify-results.md)：当前 v2 单边验证记录。
-- [执行层语义](docs/runtime.md)：`state` / `cleanup` / `returncode`、进程组与清理流程。
-- [历史文档索引](docs/HISTORICAL.md)：v1 设计、实现与 benchmark 证据；仅作历史参考。
-
-## 边界与现状
-
-- 当前仓库只保留 `steward/` + `agent_runtime/` 双层结构；旧 v1 `agent/`、旧演示和旧双臂脚本已退役。
-- `docs/v2-microkernel-blueprint.md` 中“保留旧 `agent/` 暂不删除”的过渡说明已被 v1 剥离取代；蓝图其余设计仍为当前依据。
-- 运行时不依赖第三方库；模型客户端使用标准库 HTTP/SSE。
-- `benchmarks/verify_v2_selis23.py` 是单边验证，不构成跨臂胜负结论；`benchmarks/results/` 保留历史 JSON。
-- 验证过程不执行 `git commit` / `git push`；真实网络运行按需手动触发。
-- `tools/mutate.py` 保留为执行层变异测试工具；`docs/` 下的规格文档由 `SHA256SUMS` 锁定。
+- [实测与基准报告](docs/benchmarks.md)：同模型跨框架实战账单拆解、无盘微基准与历史对照摘要。
+- [Rust 语义内核契约](docs/rust-kernel-contract.md)：Rust/Python 边界职责与 JSONL 桥接协议。
+- [执行层语义](docs/runtime.md)：`state` / `cleanup` / `returncode` 三元组、进程组隔离与清理保证。
+- [微内核架构蓝图](docs/v2-microkernel-blueprint.md) 与 [历史演进索引](docs/HISTORICAL.md)：早期阶段设计与 A/B 实验归档。
 
 ## 许可证
 
