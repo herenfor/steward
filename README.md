@@ -89,3 +89,7 @@ agent_runtime/    进程执行底座：进程组、超时、取消、清理、Ba
 - `benchmarks/verify_v2_selis23.py` 是单边验证，不构成跨臂胜负结论；`benchmarks/results/` 保留历史 JSON。
 - 验证过程不执行 `git commit` / `git push`；真实网络运行按需手动触发。
 - `tools/mutate.py` 保留为执行层变异测试工具；`docs/` 下的规格文档由 `SHA256SUMS` 锁定。
+
+## 许可证
+
+Copyright 2026 herenfor. 本项目采用 [Apache License 2.0](LICENSE) 开源许可协议。

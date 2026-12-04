@@ -3,7 +3,7 @@ name = "steward-kernel-sqlite"
 version = "0.1.0"
 edition = "2024"
 description = "SQLite storage adapter for the Steward semantic kernel"
-license = "MIT"
+license = "Apache-2.0"
 
 [dependencies]
 steward-kernel = { path = "../steward-kernel" }
