@@ -37,6 +37,7 @@ from steward.loop import _fold_receipt, _maybe_fold, _serialized_bytes, run_bran
 from steward.tools import DEFAULT_SYSTEM_PROMPT, Invocation
 from steward.workflows import (
     REVIEW_SYSTEM_PROMPT,
+    _run_shared_recon,
     blind_review,
     run_probe,
     run_turn_inplace,
@@ -232,6 +233,7 @@ class _RaceModel:
     def __init__(self) -> None:
         self.order: list[str] = []
         self.counts: dict[str, int] = {}
+        self.loser_ready = asyncio.Event()
 
     async def complete(self, messages, tools=None, *, branch_id=None):
         if branch_id not in self.order:
@@ -239,8 +241,13 @@ class _RaceModel:
         position = self.order.index(branch_id)
         count = self.counts.get(branch_id, 0)
         self.counts[branch_id] = count + 1
-        if position == 1 and count == 0:
-            await asyncio.sleep(0.5)
+        if position == 1:
+            if count == 0:
+                return ModelReply(tool_calls=[
+                    ToolCall(f"read-{i}", "read", {"file_path": "a.txt"}) for i in range(2)
+                ])
+            self.loser_ready.set()
+            await asyncio.Future()  # Cancelled during the next, uncommitted step.
         if count == 0:
             return ModelReply(tool_calls=[
                 ToolCall(f"edit-{branch_id[-4:]}", "edit", {
@@ -249,6 +256,7 @@ class _RaceModel:
                 }),
                 ToolCall(f"bash-{branch_id[-4:]}", "bash", {"command": "true"}),
             ])
+        await asyncio.wait_for(self.loser_ready.wait(), 5)
         return ModelReply(text="done")
 
 
@@ -258,16 +266,17 @@ def test_speculative_race_parks_cancelled_losers_incomplete(tmp_path):
     (base / "a.txt").write_text("base\n", encoding="utf-8")
     with Store(tmp_path / "s.db") as store:
         branch = store.create_root(base)
-        node = store.branch(branch).head_id
+        node = store.append_node(branch, [{"role": "assistant", "content": "Earlier turn."}])
         result = _run(speculative_race(
             store, node, "change a.txt", _RaceModel(), BatchRunner(2),
             workspaces=[tmp_path / "w1", tmp_path / "w2"], max_steps=3,
             spill_dir=tmp_path / "spill", verification_commands=("true",),
         ))
         assert result.winner_branch is not None
-        states = {getattr(item, "state", None) for item in result.results.values()}
-        assert "INCOMPLETE" in states
-        assert "RUNNING" not in states
+        loser, = (item for bid, item in result.results.items() if bid != result.winner_branch)
+        assert loser.state == "INCOMPLETE" and loser.error == "cancelled"
+        assert loser.steps == 1
+        assert loser.tool_counts == {"read": 2}
 
 
 # ---------------------------------------------------------------------------
@@ -2209,6 +2218,27 @@ def test_configured_verification_preserves_exact_shell_text_and_ignores_other_re
         ]
 
 
+def test_wrapped_check_hint_only_on_matching_bash_result(tmp_path):
+    from steward.loop import _tree_checks
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    checks = ("false", "false && true")
+    commands = ("false 2>&1 | cat", "true", checks[1])
+    reply = ModelReply(tool_calls=[ToolCall(str(i), "bash", {"command": cmd})
+                                   for i, cmd in enumerate(commands)])
+    with Store(tmp_path / "s.db") as store:
+        branch = store.create_root(ws)
+        store.append_user(branch, "verify")
+        tools = Tools(db=store.db, workspace=ws, verification_commands=checks)
+        res = _run(step(store, branch, ScriptedModel([reply]), tools, BatchRunner(2)))
+        _, wrapped, unrelated, exact = store.node(res.head_id)["messages"]
+        assert wrapped["content"].endswith(
+            "\n[steward: wrapped command does not record a verification receipt; run 'false' verbatim.]")
+        assert "wrapped command" not in unrelated["content"] + exact["content"]
+        assert _tree_checks(store, branch, res.tree_id, checks) == {"false": None, "false && true": 1}
+
+
 def test_multi_turn_base_tree_and_fork_receipt_inheritance(tmp_path):
     workspace = tmp_path / "ws"
     workspace.mkdir()
@@ -3155,6 +3185,17 @@ def test_edit_multi_hunk_edits_and_codex_patch_atomic(tmp_path):
         assert (ws / "pkg" / "new.py").read_text(encoding="utf-8") == ""
 
 
+@pytest.mark.parametrize("suffix, heading", [("py", False), ("sh", False), ("toml", False), ("yaml", False),
+                                            ("md", True), ("markdown", True), ("mdx", True)])
+def test_outline_hash_headings_only_in_markdown(tmp_path, suffix, heading):
+    file = tmp_path / f"example.{suffix}"
+    file.write_text("# Overview\n")
+    with Store(tmp_path / "s.db") as store:
+        tools = Tools(db=store.db, workspace=tmp_path)
+        outline = _call(tools, "read", {"file_path": file.name, "outline": True})
+        assert ("1: # Overview" in outline) if heading else ("No structural symbols" in outline)
+
+
 def test_read_outline_and_fold_aware_causal_dedup(tmp_path, monkeypatch):
     import steward.loop as loop_mod
 
@@ -3385,6 +3426,30 @@ def test_tool_free_turn_preserves_pinned_tools_with_tool_choice_none(tmp_path, a
     assert captured[2]["tools"] == captured[1]["tools"]
     rev_records = [rec for rec in client.telemetry.records if rec.branch_id == rev.branch_id]
     assert len(rev_records) == 2 and rev_records[1].append_only is True
+
+
+def test_shared_recon_retries_until_a_successful_read(tmp_path):
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "bug.py").write_text("value = 1\n")
+    model = ScriptedModel([
+        ModelReply(tool_calls=[ToolCall("g", "glob", {"pattern": "*.py"}), ToolCall("b", "bash", {})]),
+        ModelReply(tool_calls=[ToolCall("bad", "read", {"file_path": "missing"}), ToolCall("e", "edit", {})]),
+        ModelReply(text="Ready to implement."),
+        ModelReply(tool_calls=[ToolCall("src", "read", {"file_path": "bug.py"}), ToolCall("b2", "bash", {})]),
+        ModelReply(tool_calls=[ToolCall("w", "write", {})]),
+    ])
+    with Store(tmp_path / "s.db") as store:
+        base = store.branch(store.create_root(ws))
+        recon, fork_node, steps = _run(_run_shared_recon(
+            store, base.head_id, "Inspect bug.py", model, BatchRunner(2), base_tree=base.tree_id,
+            max_steps=6, spill=tmp_path / "spill", env=None, verification_commands=(),
+            default_system_prompt=DEFAULT_SYSTEM_PROMPT, on_event=None))
+        assert steps == 5
+        retry = model.calls[3][-1]
+        assert retry["role"] == "user" and "read the key target files" in retry["content"].lower()
+        assert store.node(store.branch(recon).head_id)["parent"] == fork_node
+        assert "value = 1" in store.node(fork_node)["messages"][1]["content"]
 
 
 def test_speculative_race_shared_recon_and_cache_group_prefix(tmp_path):

@@ -520,7 +520,8 @@ class Tools:
                 self._open_binary(path, file_path, spill=spill is not None), spill is not None)
 
         if outline:
-            return _format_outline(lines, offset=offset, limit=limit)
+            markdown = Path(file_path).suffix.lower() in {".md", ".markdown", ".mdx"}
+            return _format_outline(lines, offset=offset, limit=limit, markdown=markdown)
 
         selected: list[tuple[int, str]] = []
         total = 0
@@ -900,7 +901,6 @@ _OUTLINE_DECL_RE = re.compile(
     r"(?:function\*?|func|class|interface|type|enum|namespace|object|fun)\s+[A-Za-z_$][\w$]*"
     r"|export\s+(?:const|let|var)\s+[A-Za-z_$][\w$]*"
     r"|(?:const|let|var)\s+[A-Za-z_$][\w$]*\s*(?::[^=\n]+)?=\s*(?:async\s*)?(?:\([^)\n]*\)\s*=>|[A-Za-z_$][\w$]*\s*=>|function\b)"
-    r"|#{1,4}\s+\S"
     r"|\[[A-Za-z0-9_.\"-]+\]\s*$"
     r")"
 )
@@ -915,14 +915,14 @@ _OUTLINE_SKIP_WORDS = frozenset({
 })
 
 
-def _outline_symbol(line: str) -> str | None:
+def _outline_symbol(line: str, markdown: bool) -> str | None:
     expanded = line.expandtabs(4).rstrip()
     if not expanded or len(expanded) - len(expanded.lstrip(" ")) > 8:
         return None
     stripped = expanded.lstrip(" ")
     if stripped.startswith(("//", "/*", "*", "*/")):
         return None
-    if _OUTLINE_DECL_RE.match(expanded):
+    if _OUTLINE_DECL_RE.match(expanded) or (markdown and re.match(r"#{1,4}\s+\S", stripped)):
         return expanded[:160] + (" …" if len(expanded) > 160 else "")
     method = _OUTLINE_METHOD_RE.match(expanded)
     if method and method.group(1) not in _OUTLINE_SKIP_WORDS:
@@ -930,7 +930,7 @@ def _outline_symbol(line: str) -> str | None:
     return None
 
 
-def _format_outline(lines: Iterable[str], *, offset: int, limit: int) -> str:
+def _format_outline(lines: Iterable[str], *, offset: int, limit: int, markdown: bool) -> str:
     selected: list[tuple[int, str]] = []
     total = 0
     used = 0
@@ -939,7 +939,7 @@ def _format_outline(lines: Iterable[str], *, offset: int, limit: int) -> str:
         total += 1
         if line_number < offset:
             continue
-        sig = _outline_symbol(line)
+        sig = _outline_symbol(line, markdown)
         if sig is None:
             continue
         size = len(f"{line_number}: {sig}\n".encode("utf-8"))

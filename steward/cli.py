@@ -17,12 +17,12 @@ from typing import Any
 
 from agent_runtime.batch import BatchRunner
 
-from . import acp, config, snapshots, trace
+from . import acp, config, loop, snapshots, trace
 from .dag import Store
 from .llm import OpenAIStreamClient, Telemetry
 from .race_apply import apply_tree_delta
 from .tools import DEFAULT_SYSTEM_PROMPT
-from .workflows import ReviewResult, blind_review, run_turn_inplace, speculative_race
+from .workflows import RECON_READ_PROMPT, ReviewResult, blind_review, run_turn_inplace, speculative_race
 
 _TEXT_PREVIEW = 160
 _RACE_DEFAULT_STRATEGIES = (
@@ -87,6 +87,24 @@ def _run_async(coro):
 
 def _interrupt_exit_code(exc: KeyboardInterrupt) -> int:
     return 128 + (signal.SIGTERM if isinstance(exc, _SigtermInterrupt) else signal.SIGINT)
+
+
+class _LeaseHeartbeat(threading.Thread):
+    """Renew the owner's lease even while tools or synchronous snapshots are running."""
+
+    def __init__(self, flush):
+        super().__init__(daemon=True)
+        self.flush = flush
+        self.done = threading.Event()
+
+    def run(self) -> None:
+        while not self.done.wait(loop.HEARTBEAT_INTERVAL_SECONDS):
+            self.flush()
+
+    def stop(self) -> None:
+        self.done.set()
+        if self.is_alive():
+            self.join()
 
 
 def _make_model(resolved: dict, telemetry: Telemetry):
@@ -156,9 +174,13 @@ def _reconcile_session_liveness(store: Store, entry: dict, cwd: Path | None, *,
         if live_extra:
             entry.update(live_extra)
     owner_pid = entry.get("owner_pid")
-    owner_token = entry.get("owner_token")
-    if owner_pid is not None and config.is_pid_alive(owner_pid, owner_token):
-        return
+    if owner_pid is not None:
+        owner_ns = entry.get("owner_ns")
+        if owner_ns is not None and owner_ns != config.pid_namespace_id():
+            if int(time.time() * 1000) - entry.get("updated_ms", 0) < 30_000:
+                return
+        elif config.is_pid_alive(owner_pid, entry.get("owner_token")):
+            return
     healed = False
     active_bid = entry.get("branch_id")
     for branch in store.branches():
@@ -175,6 +197,7 @@ def _reconcile_session_liveness(store: Store, entry: dict, cwd: Path | None, *,
     changed_entry = False
     if owner_pid is not None:
         entry["owner_pid"] = None
+        entry["owner_ns"] = None
         entry["owner_token"] = None
         changed_entry = True
     live_tel = entry.get("live_telemetry")
@@ -185,6 +208,7 @@ def _reconcile_session_liveness(store: Store, entry: dict, cwd: Path | None, *,
         try:
             config.write_live_state(sid, {
                 "owner_pid": None,
+                "owner_ns": None,
                 "owner_token": None,
                 "live_unrecorded": bool(entry.get("live_unrecorded")),
                 "live_steps": entry.get("live_steps"),
@@ -626,19 +650,21 @@ def _cmd_run(args) -> int:
     steps_seen = [0]
 
     def flush_live(*, unrecorded: bool | None = None, clear_owner: bool = False) -> None:
+        if clear_owner:
+            heartbeat.stop()
         with index_lock:
             entry["live_steps"] = steps_seen[0]
             entry["live_telemetry"] = _run_telemetry(telemetry)
             if unrecorded is not None:
                 entry["live_unrecorded"] = unrecorded
             if clear_owner:
-                entry["owner_pid"] = None
-                entry["owner_token"] = None
+                entry["owner_pid"] = entry["owner_ns"] = entry["owner_token"] = None
             now_ms = int(time.time() * 1000)
             entry["updated_ms"] = now_ms
             try:
                 config.write_live_state(session_id, {
                     "owner_pid": entry.get("owner_pid"),
+                    "owner_ns": entry.get("owner_ns"),
                     "owner_token": entry.get("owner_token"),
                     "live_unrecorded": bool(entry.get("live_unrecorded")),
                     "live_steps": entry["live_steps"],
@@ -648,6 +674,7 @@ def _cmd_run(args) -> int:
             except Exception:  # noqa: BLE001
                 pass
 
+    heartbeat = _LeaseHeartbeat(flush_live)
     telemetry = Telemetry(on_change=flush_live)
     progress = _TTYProgress(enabled=_progress_enabled(args))
     raw_sink = _make_sink(args, progress)
@@ -657,16 +684,16 @@ def _cmd_run(args) -> int:
         if etype == "step.committed":
             steps_seen[0] += 1
             flush_live()
-        elif etype == "step.heartbeat":
-            flush_live()
         raw_sink(event)
 
     started = time.monotonic()
     try:
         entry["owner_pid"] = os.getpid()
+        entry["owner_ns"] = config.pid_namespace_id()
         entry["owner_token"] = config.proc_start_token(os.getpid())
         entry["live_steps"] = 0
         flush_live(unrecorded=True)
+        heartbeat.start()
         sink({"type": "session.started", "session_id": session_id,
               "branch_id": branch_id, "cwd": str(cwd),
               "model": resolved.get("model"), "review": bool(args.review)})
@@ -680,7 +707,7 @@ def _cmd_run(args) -> int:
         steps_seen[0] = result.steps
         config.update_session_index(cwd, {
             k: v for k, v in entry.items()
-            if k not in {"owner_pid", "owner_token", "live_unrecorded"}
+            if k not in {"owner_pid", "owner_ns", "owner_token", "live_unrecorded"}
         })
         _record_run(session_id=session_id, branch_id=result.branch_id, cwd=cwd,
                     resolved=resolved, review_enabled=bool(args.review),
@@ -760,6 +787,7 @@ def _cmd_run(args) -> int:
         print(f"steward: {type(exc).__name__}: {exc}", file=sys.stderr)
         return 1
     finally:
+        heartbeat.stop()
         progress.clear()
         store.close()
 
@@ -797,19 +825,21 @@ def _cmd_race(args) -> int:
     steps_seen = [0]
 
     def flush_live(*, unrecorded: bool | None = None, clear_owner: bool = False) -> None:
+        if clear_owner:
+            heartbeat.stop()
         with index_lock:
             entry["live_steps"] = steps_seen[0]
             entry["live_telemetry"] = _run_telemetry(telemetry)
             if unrecorded is not None:
                 entry["live_unrecorded"] = unrecorded
             if clear_owner:
-                entry["owner_pid"] = None
-                entry["owner_token"] = None
+                entry["owner_pid"] = entry["owner_ns"] = entry["owner_token"] = None
             now_ms = int(time.time() * 1000)
             entry["updated_ms"] = now_ms
             try:
                 config.write_live_state(session_id, {
                     "owner_pid": entry.get("owner_pid"),
+                    "owner_ns": entry.get("owner_ns"),
                     "owner_token": entry.get("owner_token"),
                     "live_unrecorded": bool(entry.get("live_unrecorded")),
                     "live_steps": entry["live_steps"],
@@ -819,6 +849,7 @@ def _cmd_race(args) -> int:
             except Exception:  # noqa: BLE001
                 pass
 
+    heartbeat = _LeaseHeartbeat(flush_live)
     telemetry = Telemetry(on_change=flush_live)
     progress = _TTYProgress(enabled=_progress_enabled(args))
     raw_sink = _make_sink(args, progress)
@@ -828,8 +859,6 @@ def _cmd_race(args) -> int:
         if etype == "step.committed":
             steps_seen[0] += 1
             flush_live()
-        elif etype == "step.heartbeat":
-            flush_live()
         raw_sink(event)
 
     started = time.monotonic()
@@ -837,9 +866,11 @@ def _cmd_race(args) -> int:
     try:
         race_root = _create_race_root(cwd)
         entry["owner_pid"] = os.getpid()
+        entry["owner_ns"] = config.pid_namespace_id()
         entry["owner_token"] = config.proc_start_token(os.getpid())
         entry["live_steps"] = 0
         flush_live(unrecorded=True)
+        heartbeat.start()
         base_branch = store.branch(branch_id)
         base_node = base_branch.head_id
         baseline_tree = entry.get("base_tree") or base_branch.tree_id
@@ -1089,6 +1120,7 @@ def _cmd_race(args) -> int:
             print(f"steward: {note}", file=sys.stderr)
         return 1
     finally:
+        heartbeat.stop()
         progress.clear()
         if race_root is not None:
             shutil.rmtree(race_root, ignore_errors=True)
@@ -1298,6 +1330,7 @@ def _last_user_task(store: Store, branch_id: str) -> str:
     for message in reversed(store.projection(branch_id)):
         text = str(message.get("content", ""))
         if (message.get("role") == "user"
+                and text != RECON_READ_PROMPT
                 and not text.startswith("[Earlier work folded:")
                 and not text.startswith("[Race candidate ")):
             return text
@@ -1511,6 +1544,7 @@ def _undo_in_store(store: Store, branch_id: str, entry: dict, target: str | None
             node for node in chain
             if any(
                 message.get("role") == "user"
+                and str(message.get("content", "")) != RECON_READ_PROMPT
                 and not str(message.get("content", "")).startswith("[Race candidate ")
                 for message in node["messages"]
             )

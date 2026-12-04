@@ -1406,7 +1406,70 @@ def test_run_json_output_updates_live_telemetry_in_index(isolated_home, monkeypa
     assert out["state"] == "COMPLETE"
     assert seen_mid_run and seen_mid_run[0] is not None
     assert seen_mid_run[0]["live_steps"] == 1
+    assert seen_mid_run[0]["owner_ns"] == config.pid_namespace_id()
     assert seen_mid_run[0]["live_telemetry"]["prompt_tokens"] == 1200
+
+
+@pytest.mark.parametrize("command", ["run", "race"])
+def test_cli_renews_lease_during_bash_check(tmp_path, monkeypatch, capsys, command):
+    from agent_runtime.batch import CommandSpec
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "file.txt").write_text("old")
+    _install_model(monkeypatch, _RaceEditWithoutChecks())
+    now = 1000
+    monkeypatch.setattr(cli.time, "time", lambda: now)
+    monkeypatch.setattr(cli.loop, "HEARTBEAT_INTERVAL_SECONDS", 0.01)
+    monkeypatch.setattr(cli.config, "pid_namespace_id", lambda: 1)
+    run = cli.BatchRunner.run
+    statuses = []
+
+    async def slow_check(runner, specs):
+        nonlocal now
+        if isinstance(specs[0], CommandSpec):
+            now = 1031  # The check outlasts the initial 30-second lease.
+            sid = cli.config.lookup_session(ws)["session_id"]
+            for _ in range(100):
+                if cli.config.read_live_state(sid)["updated_ms"] == now * 1000:
+                    break
+                await asyncio.sleep(0.01)
+            if not statuses:
+                with monkeypatch.context() as observer:
+                    observer.setattr(cli.config, "pid_namespace_id", lambda: 2)
+                    assert cli.main(["status", "--cwd", str(ws), "--output", "json"]) == 0
+                statuses.append(json.loads(capsys.readouterr().out))
+        return await run(runner, specs)
+
+    monkeypatch.setattr(cli.BatchRunner, "run", slow_check)
+    assert cli.main([command, "edit", "--cwd", str(ws), "--check", "true"]) == 0
+    status, = statuses
+    assert status["owner_pid"] == os.getpid() and status["state"] == "RUNNING"
+    assert cli.config.lookup_session(ws)["owner_pid"] is None
+
+
+@pytest.mark.parametrize("owner_ns, age_ms, alive", [(2, 29_999, True), (2, 30_001, False), (1, 0, False)])
+def test_reconcile_uses_heartbeat_only_across_pid_namespaces(tmp_path, monkeypatch, owner_ns, age_ms, alive):
+    from unittest.mock import Mock
+
+    monkeypatch.setattr(cli.config, "pid_namespace_id", lambda: 1)
+    pid_check = Mock(return_value=False)
+    monkeypatch.setattr(cli.config, "is_pid_alive", pid_check)
+    monkeypatch.setattr(cli.time, "time", lambda: 1000)
+    sid = cli.config.new_session_id()
+    with Store(cli.config.session_db_path(sid)) as store:
+        branch = store.create_root(None)
+        store.set_state(branch, "RUNNING")
+        entry = {"session_id": sid, "branch_id": branch}
+        cli.config.write_live_state(sid, {"owner_pid": 42, "owner_ns": owner_ns,
+                                          "owner_token": "token", "updated_ms": 1_000_000 - age_ms})
+        cli._reconcile_session_liveness(store, entry, tmp_path)
+        assert store.branch(branch).state == ("RUNNING" if alive else "INCOMPLETE")
+        assert cli.config.read_live_state(sid)["owner_pid"] == (42 if alive else None)
+        if owner_ns == 1:
+            pid_check.assert_called_once_with(42, "token")
+        else:
+            pid_check.assert_not_called()
 
 
 def test_zombie_running_owner_reaped_and_race_live_status_same_device(

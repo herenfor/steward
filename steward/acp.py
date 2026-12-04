@@ -256,6 +256,7 @@ class _Session:
     bash_approved: bool = False
     turn: asyncio.Task | None = None
     turn_request: dict | None = None
+    heartbeat: asyncio.TimerHandle | None = None
 
     @property
     def sid(self) -> str:
@@ -270,6 +271,24 @@ class _Session:
                  "updated_ms": int(time.time() * 1000)}
         config.update_session_index(self.cwd, entry)
         self.entry = entry
+
+    def flush_live(self, active: bool) -> None:
+        try:
+            config.write_live_state(self.sid, {
+                "owner_pid": os.getpid() if active else None,
+                "owner_ns": config.pid_namespace_id() if active else None,
+                "owner_token": config.proc_start_token(os.getpid()) if active else None,
+                "updated_ms": int(time.time() * 1000),
+                "live_unrecorded": active,
+            })
+        except OSError:
+            pass
+        if active:
+            self.heartbeat = asyncio.get_running_loop().call_later(
+                loop.HEARTBEAT_INTERVAL_SECONDS, self.flush_live, True)
+        elif self.heartbeat is not None:
+            self.heartbeat.cancel()
+            self.heartbeat = None
 
     def interrupt(self) -> None:
         for branch_id in self.store.running_here:
@@ -638,14 +657,7 @@ class _Server:
         if not text.strip():
             text = "" if images else "[Unsupported non-text prompt content]" if blocks else "[Empty prompt]"
         session.turn_request = request
-        try:
-            config.write_live_state(session.sid, {
-                "owner_pid": os.getpid(),
-                "owner_token": config.proc_start_token(os.getpid()),
-                "live_unrecorded": True,
-            })
-        except Exception:  # noqa: BLE001
-            pass
+        session.flush_live(True)
         session.turn = asyncio.create_task(self.prompt(session, text, images))
         session.turn.add_done_callback(lambda task: self.finish_prompt(session, task))
 
@@ -655,14 +667,7 @@ class _Server:
         if task.cancelled():
             session.interrupt()
         session.store.running_here.clear()
-        try:
-            config.write_live_state(session.sid, {
-                "owner_pid": None,
-                "owner_token": None,
-                "live_unrecorded": False,
-            })
-        except Exception:  # noqa: BLE001
-            pass
+        session.flush_live(False)
         try:
             result = task.result() if not task.cancelled() else {"stopReason": "cancelled"}
         except Exception as exc:

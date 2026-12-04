@@ -33,6 +33,7 @@ REVIEW_SYSTEM_PROMPT = """You are an independent code reviewer. You have a read-
 
 MAX_REVIEW_DIFF_BYTES = 120_000
 MAX_REVIEW_FILE_DIFF_BYTES = 20_000
+RECON_READ_PROMPT = "Read the key target files before concluding shared recon."
 
 
 @dataclass
@@ -497,7 +498,13 @@ async def _run_shared_recon(store: Store, base_node: str, task: str, model,
     )
     loop._emit(on_event, {"type": "recon.started", "branch_id": recon_branch, "max_steps": max_steps})
 
+    has_read = prompted = False
+
     def _recon_event(event: dict) -> None:
+        nonlocal has_read
+        if (event["type"] == "tool.finished" and event["name"] == "read"
+                and not event["preview"].startswith("Error:")):
+            has_read = True
         if on_event is not None:
             wrapped = dict(event)
             wrapped["stage"] = "recon"
@@ -526,10 +533,13 @@ async def _run_shared_recon(store: Store, base_node: str, task: str, model,
             on_event=_recon_event,
         )
         steps_used += 1
-        blocked_only = bool(res.tool_calls) and set(res.tool_calls) <= {"edit", "write", "bash"}
-        fork_node = prev_head if blocked_only else res.head_id
-        if res.state != "RUNNING" or progress.stop_requested or any(
-                t in {"edit", "write", "bash"} for t in res.tool_calls):
+        calls = set(res.tool_calls)
+        fork_node = prev_head if calls and calls <= {"edit", "write", "bash"} else res.head_id
+        if not calls and not has_read and not prompted and idx < max_steps:
+            store.append_user(recon_branch, RECON_READ_PROMPT, tree_id=base_tree)
+            prompted = True
+            continue
+        if res.state != "RUNNING" or progress.stop_requested or (has_read and calls & {"edit", "write"}):
             break
     if store.branch(recon_branch).state == "RUNNING":
         store.set_state(recon_branch, "COMPLETE")
@@ -696,11 +706,18 @@ async def speculative_race(store: Store, base_node: str, task: str, model,
             continue
         if store.branch(branch).state == "RUNNING":
             store.set_state(branch, "INCOMPLETE")
-        results.setdefault(
-            branch,
-            loop.RunResult(branch, store.branch(branch).state, 0, "",
-                           store.tree_id(branch), "cancelled", 0, {}),
-        )
+        if branch not in results:
+            steps = 0
+            counts = Counter()
+            for node in reversed(store.raw_chain(branch)):
+                if node["id"] == fork_node:
+                    break
+                for msg in node["messages"]:
+                    if msg["role"] == "assistant":
+                        steps += 1
+                        counts.update(call["function"]["name"] for call in msg.get("tool_calls", ()))
+            results[branch] = loop.RunResult(branch, store.branch(branch).state, steps, "",
+                                             store.tree_id(branch), "cancelled", 0, dict(counts))
         if cleanup_losers:
             workspace = store.branch(branch).workspace
             if workspace is not None:

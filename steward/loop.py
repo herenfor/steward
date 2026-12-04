@@ -899,6 +899,18 @@ async def step(store: Store, branch_id: str, model, tools: Tools, runner: BatchR
                 tool_messages=tool_messages,
             )
 
+    if contract.commands and bash_results:
+        outputs = {msg["tool_call_id"]: msg for msg in tool_messages}
+        for call, *_ in bash_results:
+            command = call.arguments["command"]
+            if command not in contract.commands:
+                for check in contract.commands:
+                    if check in command:
+                        outputs[call.call_id]["content"] += (
+                            "\n[steward: wrapped command does not record a verification receipt; "
+                            f"run '{check}' verbatim.]")
+                        break
+
     node_id = store.append_node(branch_id, [assistant, *tool_messages], tree_id=new_tree)
     for call, text, rc, receipt_tree in bash_results:
         command = str(call.arguments.get("command", ""))

@@ -119,6 +119,13 @@ def new_session_id() -> str:
     return time.strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:8]
 
 
+def pid_namespace_id() -> int | None:
+    try:
+        return os.stat("/proc/self/ns/pid").st_ino
+    except OSError:
+        return None
+
+
 def proc_start_token(pid: int) -> str | None:
     """OS process-creation token (Linux /proc/<pid>/stat field 22) when available."""
     try:
