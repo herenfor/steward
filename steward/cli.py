@@ -1194,7 +1194,7 @@ def _cmd_config(args) -> int:
         return 0
     if args.check:
         try:
-            resolved = config.resolve_profile(cfg, profile, {
+            resolved = config.resolve_profile(cfg, args.profile, {
                 "base_url": args.base_url, "api_key": args.api_key,
                 "model": args.model, "effort": args.effort,
             })

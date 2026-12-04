@@ -42,7 +42,6 @@ EXCLUSIVE_TOOLS = frozenset({"edit", "write", "bash"})
 SENSITIVE_ENV_KEYS = frozenset({
     "STEWARD_API_KEY",
     "OPENAI_API_KEY",
-    "NEARTOKEN_API_KEY",
     "DEEPSEEK_API_KEY",
     "ANTHROPIC_API_KEY",
 })

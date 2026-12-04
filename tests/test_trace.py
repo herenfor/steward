@@ -28,7 +28,7 @@ def isolated_home(tmp_path, monkeypatch):
     monkeypatch.setenv("STEWARD_HOME", str(home))
     for name in (
         "STEWARD_BASE_URL", "OPENAI_BASE_URL",
-        "STEWARD_API_KEY", "OPENAI_API_KEY", "NEARTOKEN_API_KEY",
+        "STEWARD_API_KEY", "OPENAI_API_KEY",
         "DEEPSEEK_API_KEY", "ANTHROPIC_API_KEY",
         "STEWARD_MODEL", "OPENAI_MODEL", "STEWARD_EFFORT",
         "STEWARD_NO_PROGRESS",

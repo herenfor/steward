@@ -68,7 +68,7 @@ agent_runtime/    进程执行底座：进程组、超时、取消、清理、Ba
 .venv/bin/python benchmarks/verify_v2_selis23.py --fake
 ```
 
-真实网络单边验证需要环境中提供 `NEARTOKEN_API_KEY`；脚本只从环境读取密钥，不写入日志、报告或 `bash` 子进程环境。
+真实网络单边验证需要环境中提供 `STEWARD_API_KEY`（或 `OPENAI_API_KEY`）及可选 `STEWARD_BASE_URL`；脚本只从环境读取密钥，不写入日志、报告或 `bash` 子进程环境。
 
 ```bash
 .venv/bin/python benchmarks/verify_v2_selis23.py

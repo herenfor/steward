@@ -22,7 +22,7 @@ def workspace(tmp_path, monkeypatch):
     monkeypatch.setenv("STEWARD_HOME", str(tmp_path / "state"))
     for key in ("STEWARD_BASE_URL", "OPENAI_BASE_URL", "STEWARD_MODEL", "OPENAI_MODEL",
                 "STEWARD_API", "STEWARD_SERVICE_TIER", "STEWARD_API_KEY", "OPENAI_API_KEY",
-                "NEARTOKEN_API_KEY", "STEWARD_EFFORT", "STEWARD_MAX_TOKENS", "STEWARD_FOLD_TOKENS"):
+                "STEWARD_EFFORT", "STEWARD_MAX_TOKENS", "STEWARD_FOLD_TOKENS"):
         monkeypatch.delenv(key, raising=False)
     config_path = config.config_path()
     config_path.parent.mkdir(parents=True, exist_ok=True)

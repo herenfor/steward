@@ -9,8 +9,9 @@ isolated cargo target and a ``../node_modules`` symlink farm, runs one real
 ``solve_with_review`` pass with ``deepseek-flash``, then runs the L1 checks.
 
 The script never writes to the source repository and never prints the API
-key.  The real model client reads ``NEARTOKEN_API_KEY`` directly from the
-environment; the key is deliberately not passed into the bash tool env.
+key.  The real model client reads ``STEWARD_API_KEY`` (or ``OPENAI_API_KEY``)
+directly from the environment; the key is deliberately not passed into the
+bash tool env.
 """
 from __future__ import annotations
 
@@ -47,7 +48,11 @@ from steward.workflows import REVIEW_SYSTEM_PROMPT, solve_with_review
 
 SOURCE_REPO = Path("/home/herenfor/test/epub-read")
 COMMIT = "cc1c9e7"
-BASE_URL = "https://neartoken.cc/v1"
+BASE_URL = (
+    os.environ.get("STEWARD_BASE_URL")
+    or os.environ.get("OPENAI_BASE_URL")
+    or "https://api.openai.com/v1"
+)
 MODEL = "deepseek-flash"
 RUST_BIN = Path("/home/herenfor/test/rust-toolchain/bin")
 NODE_BIN = Path("/home/herenfor/.nvm/versions/node/v24.22.3/bin")
@@ -897,14 +902,15 @@ def main() -> int:
                           "checks": payload["checks"]}, ensure_ascii=False, indent=2))
         return 0
 
-    api_key = os.environ.get("NEARTOKEN_API_KEY")
+    api_key = os.environ.get("STEWARD_API_KEY") or os.environ.get("OPENAI_API_KEY")
     if not api_key:
-        print("NEARTOKEN_API_KEY is not set in the environment; refusing to start "
-              "the real network run.", file=sys.stderr)
+        print("STEWARD_API_KEY (or OPENAI_API_KEY) is not set in the environment; "
+              "refusing to start the real network run.", file=sys.stderr)
         return 2
     # The client receives the key as an argument.  Remove it from the process
     # environment before any subprocess or bash tool can inherit it.
-    os.environ.pop("NEARTOKEN_API_KEY", None)
+    os.environ.pop("STEWARD_API_KEY", None)
+    os.environ.pop("OPENAI_API_KEY", None)
     try:
         payload = run_real(api_key, args)
     except Exception as error:  # noqa: BLE001 - a failed verification is data

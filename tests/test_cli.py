@@ -27,7 +27,7 @@ def isolated_home(tmp_path, monkeypatch):
     monkeypatch.setenv("STEWARD_HOME", str(home))
     for name in (
         "STEWARD_BASE_URL", "OPENAI_BASE_URL",
-        "STEWARD_API_KEY", "OPENAI_API_KEY", "NEARTOKEN_API_KEY",
+        "STEWARD_API_KEY", "OPENAI_API_KEY",
         "DEEPSEEK_API_KEY", "ANTHROPIC_API_KEY",
         "STEWARD_MODEL", "OPENAI_MODEL", "STEWARD_EFFORT",
     ):
@@ -1362,6 +1362,47 @@ def test_config_api_responses_and_service_tier_fast(isolated_home, monkeypatch, 
     assert resolved2["api"] == "chat"
     assert resolved2["service_tier"] is None
     assert resolved2["fold_tokens"] is None
+
+
+def test_resolve_profile_precedence_protects_configured_profiles(isolated_home, monkeypatch, capsys):
+    from steward import config
+
+    assert cli.main([
+        "config", "--profile", "default-grp",
+        "--base-url", "https://default.example/v1",
+        "--api-key", "sk-default-profile",
+        "--model", "default-model",
+        "--set-default",
+    ]) == 0
+    assert cli.main([
+        "config", "--profile", "sol",
+        "--base-url", "https://sol.example/v1",
+        "--api-key", "sk-sol-profile",
+        "--model", "sol-model",
+    ]) == 0
+    capsys.readouterr()
+
+    # Ambient OPENAI_* must never hijack a configured profile, only fill missing fields.
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-ambient-openai")
+    monkeypatch.setenv("OPENAI_MODEL", "ambient-model")
+    default_resolved = config.resolve_profile()
+    assert default_resolved["api_key"] == "sk-default-profile"
+    assert default_resolved["model"] == "default-model"
+    assert config.resolve_profile(profile="sol")["api_key"] == "sk-sol-profile"
+
+    # Zero-config profile falls back to ambient OPENAI_*.
+    empty_resolved = config.resolve_profile(profile="unconfigured")
+    assert empty_resolved["api_key"] == "sk-ambient-openai"
+    assert empty_resolved["model"] == "ambient-model"
+
+    # Explicit STEWARD_* overrides implicit default profile, but NOT explicit --profile,
+    # while explicit CLI overrides always win.
+    monkeypatch.setenv("STEWARD_API_KEY", "sk-steward-env")
+    assert config.resolve_profile()["api_key"] == "sk-steward-env"
+    assert config.resolve_profile(profile="sol")["api_key"] == "sk-sol-profile"
+    assert config.resolve_profile(
+        profile="sol", overrides={"api_key": "sk-cli-flag"}
+    )["api_key"] == "sk-cli-flag"
 
 
 def test_run_json_output_updates_live_telemetry_in_index(isolated_home, monkeypatch, tmp_path, capsys):

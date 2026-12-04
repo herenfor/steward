@@ -303,43 +303,55 @@ def resolve_profile(config: dict | None = None, profile: str | None = None,
                     overrides: dict | None = None) -> dict:
     cfg = config if config is not None else load_config()
     overrides = overrides or {}
+    explicit_profile = bool(profile)
     name = profile or cfg.get("default_profile") or "default"
     profiles = cfg.get("profiles") or {}
     selected = profiles.get(name)
     if not isinstance(selected, dict):
         selected = {}
 
-    def pick(cli_key: str, env_names: tuple[str, ...], cfg_key: str,
-             default: Any = None) -> Any:
+    def pick(cli_key: str, steward_env: str, cfg_key: str,
+             fallback_env: tuple[str, ...] = (), default: Any = None) -> Any:
         value = overrides.get(cli_key)
         if value is not None and value != "":
             return value
-        env_value = _first_env(env_names)
-        if env_value is not None:
-            return env_value
-        value = selected.get(cfg_key, default)
-        return value
+        cfg_value = selected.get(cfg_key)
+        has_cfg = cfg_value is not None and cfg_value != ""
+        env_value = _first_env((steward_env,))
+        if explicit_profile:
+            if has_cfg:
+                return cfg_value
+            if env_value is not None:
+                return env_value
+        else:
+            if env_value is not None:
+                return env_value
+            if has_cfg:
+                return cfg_value
+        fallback = _first_env(fallback_env)
+        if fallback is not None:
+            return fallback
+        return cfg_value if cfg_value is not None else default
 
-    base_url = pick("base_url", ("STEWARD_BASE_URL", "OPENAI_BASE_URL"), "base_url", "")
+    base_url = pick("base_url", "STEWARD_BASE_URL", "base_url", ("OPENAI_BASE_URL",), "")
     url_api = (
         "responses"
         if isinstance(base_url, str) and base_url.strip().rstrip("/").endswith("/responses")
         else None
     )
-    api = normalise_api(pick("api", ("STEWARD_API",), "api", url_api))
+    api = normalise_api(pick("api", "STEWARD_API", "api", (), url_api))
     service_tier = normalise_service_tier(
-        pick("service_tier", ("STEWARD_SERVICE_TIER",), "service_tier", None))
-    api_key = pick("api_key", ("STEWARD_API_KEY", "OPENAI_API_KEY", "NEARTOKEN_API_KEY"),
-                   "api_key", "")
-    model = pick("model", ("STEWARD_MODEL", "OPENAI_MODEL"), "model", "")
-    effort = pick("effort", ("STEWARD_EFFORT",), "reasoning_effort", None)
-    max_tokens = pick("max_tokens", ("STEWARD_MAX_TOKENS",), "max_tokens")
+        pick("service_tier", "STEWARD_SERVICE_TIER", "service_tier", (), None))
+    api_key = pick("api_key", "STEWARD_API_KEY", "api_key", ("OPENAI_API_KEY",), "")
+    model = pick("model", "STEWARD_MODEL", "model", ("OPENAI_MODEL",), "")
+    effort = pick("effort", "STEWARD_EFFORT", "reasoning_effort", (), None)
+    max_tokens = pick("max_tokens", "STEWARD_MAX_TOKENS", "max_tokens")
     if isinstance(max_tokens, str) and max_tokens.isdecimal():
         max_tokens = int(max_tokens)
     if max_tokens is not None and (type(max_tokens) is not int or max_tokens < 1):
         raise ValueError("max_tokens must be a positive integer")
     fold_tokens = normalise_fold_tokens(
-        pick("fold_tokens", ("STEWARD_FOLD_TOKENS",), "fold_tokens"))
+        pick("fold_tokens", "STEWARD_FOLD_TOKENS", "fold_tokens"))
     commands = overrides.get("verification_commands")
     if commands is None:
         commands = selected.get("verification_commands", [])
