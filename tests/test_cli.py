@@ -1407,3 +1407,119 @@ def test_run_json_output_updates_live_telemetry_in_index(isolated_home, monkeypa
     assert seen_mid_run and seen_mid_run[0] is not None
     assert seen_mid_run[0]["live_steps"] == 1
     assert seen_mid_run[0]["live_telemetry"]["prompt_tokens"] == 1200
+
+
+def test_zombie_running_owner_reaped_and_race_live_status_same_device(
+    isolated_home, tmp_path, monkeypatch, capsys
+):
+    _configure()
+    capsys.readouterr()
+
+    # 1. Zombie RUNNING session with a dead owner_pid is automatically reaped to INCOMPLETE,
+    # and `steward trace` preserves unrecorded `live_telemetry` instead of reporting zeros.
+    ws_dead = tmp_path / "dead_ws"
+    ws_dead.mkdir()
+    (ws_dead / "f.py").write_text("x = 1\n", encoding="utf-8")
+    sid = "20261204-000001-deadbeef"
+    with Store(cli.config.session_db_path(sid)) as store:
+        b_id = store.create_root(ws_dead)
+        store.append_user(b_id, "stalled task")
+        store.set_state(b_id, "RUNNING")
+        head_id = store.branch(b_id).head_id
+        tree_id = store.tree_id(b_id)
+    cli.config.update_session_index(ws_dead, {
+        "session_id": sid,
+        "branch_id": b_id,
+        "base_node": head_id,
+        "base_tree": tree_id,
+        "workspace": str(ws_dead),
+        "updated_ms": 1,
+    })
+    cli.config.write_live_state(sid, {
+        "owner_pid": 999_999_999,
+        "owner_token": "dead_token",
+        "live_unrecorded": True,
+        "live_steps": 10,
+        "live_telemetry": {
+            "calls": 10,
+            "attempts": 11,
+            "failed_attempts": 0,
+            "retries": 0,
+            "prompt_tokens": 206568,
+            "cached_tokens": 159744,
+            "uncached_tokens": 46824,
+            "completion_tokens": 4100,
+            "reasoning_tokens": 1200,
+            "in_flight": {"attempt": 1, "phase": "tool_arguments", "elapsed_ms": 154000.0, "stream_chars": 8000},
+        },
+        "updated_ms": 1,
+    })
+
+    assert cli.main(["status", "--cwd", str(ws_dead), "--output", "json"]) == 0
+    st = json.loads(capsys.readouterr().out)
+    assert st["state"] == "INCOMPLETE"
+    assert st["owner_pid"] is None
+    assert st["live_telemetry"]["in_flight"] is None
+    assert st["live_telemetry"]["calls"] == 10
+
+    assert cli.main(["trace", "--cwd", str(ws_dead), "--output", "json"]) == 0
+    tr = json.loads(capsys.readouterr().out)
+    assert tr["session"]["active_state"] == "INCOMPLETE"
+    assert tr["summary"]["telemetry"]["calls"] == 10
+    assert tr["summary"]["telemetry"]["prompt_tokens"] == 206568
+    assert tr["summary"]["telemetry"]["cached_tokens"] == 159744
+
+    # 2. Live `race` stages candidate workspaces on the same filesystem (`st_dev`) as `cwd`
+    # and exposes live `RUNNING` state + `candidates` list via `steward status` mid-race!
+    ws_race = tmp_path / "race_ws"
+    ws_race.mkdir()
+    (ws_race / "app.py").write_text("VAL = 1\n", encoding="utf-8")
+    mid_race_statuses: list[dict] = []
+    candidate_devs: list[int] = []
+
+    def make_race_model(resolved, telemetry):
+        class LiveRaceModel:
+            def __init__(self):
+                self.counts: dict[str, int] = {}
+
+            async def complete(self, messages, tools=None, *, branch_id=None, **kwargs):
+                c = self.counts.get(branch_id, 0) + 1
+                self.counts[branch_id] = c
+                req_id = f"{branch_id}-{c}"
+                telemetry.begin_attempt(req_id, branch_id, 1)
+                try:
+                    user_msg = next((str(m.get("content", "")) for m in messages if m.get("role") == "user"), "")
+                    if "Minimal surgical fix" in user_msg:
+                        if c == 1:
+                            return ModelReply(tool_calls=[
+                                ToolCall("e1", "edit", {"file_path": "app.py", "old_string": "1", "new_string": "2"}),
+                                ToolCall("b1", "bash", {"command": "python3 -c 'import os; print(\"DEV=\" + str(os.stat(\".\").st_dev))'"}),
+                            ])
+                        for m in messages:
+                            if m.get("role") == "tool" and "DEV=" in str(m.get("content", "")):
+                                for ln in str(m["content"]).splitlines():
+                                    if ln.startswith("DEV="):
+                                        candidate_devs.append(int(ln[4:]))
+                        # Inspect `steward status` from outside while all 3 race branches exist!
+                        with Store(cli.config.session_db_path(cli.config.lookup_session(ws_race)["session_id"])) as obs_store:
+                            obs_entry = cli.config.lookup_session(ws_race)
+                            mid_race_statuses.append(cli._status_payload(obs_store, obs_entry["branch_id"], obs_entry))
+                        return ModelReply(text="done")
+                    import asyncio
+                    await asyncio.sleep(1.5)
+                    return ModelReply(text="slow")
+                finally:
+                    telemetry.finish_attempt(req_id)
+
+        return LiveRaceModel()
+
+    monkeypatch.setattr(cli, "_make_model", make_race_model)
+    assert cli.main(["race", "bump val", "-n", "3", "--cwd", str(ws_race), "--output", "json"]) == 0
+    capsys.readouterr()
+    assert candidate_devs and candidate_devs[0] == os.stat(ws_race).st_dev
+    assert mid_race_statuses
+    mid = mid_race_statuses[0]
+    assert mid["state"] == "RUNNING"
+    assert mid["owner_pid"] == os.getpid()
+    assert len(mid["candidates"]) == 3
+    assert any(c["steps"] >= 1 for c in mid["candidates"])

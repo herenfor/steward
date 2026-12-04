@@ -3153,3 +3153,191 @@ def test_edit_multi_hunk_edits_and_codex_patch_atomic(tmp_path):
         })
         assert strict_del.startswith("Updated pkg/new.py")
         assert (ws / "pkg" / "new.py").read_text(encoding="utf-8") == ""
+
+
+def test_read_outline_and_fold_aware_causal_dedup(tmp_path, monkeypatch):
+    import steward.loop as loop_mod
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    ts_code = "\n".join([
+        "export interface LayoutConfig {",
+        "  gapPx: number;",
+        "}",
+        "",
+        "export const clampGap = (v: number): number => {",
+        "  if (v < 0) {",
+        "    return 0;",
+        "  }",
+        "  return v;",
+        "};",
+        "",
+        "export class Paginator {",
+        "  private state = 0;",
+        "  async renderSpread(page: number): Promise<void> {",
+        "    if (page > 0) {",
+        "      this.state = page;",
+        "    }",
+        "  }",
+        "}",
+    ]) + "\n"
+    (ws / "paginator.ts").write_text(ts_code, encoding="utf-8")
+    big_lines = [f"def fn_{i:02d}(x: int) -> int:\n    return x + {i}  # padding_line_for_size_{i:02d}" for i in range(40)]
+    (ws / "big.py").write_text("\n\n".join(big_lines) + "\n", encoding="utf-8")
+
+    with Store(tmp_path / "s.db") as store:
+        branch = store.create_root(ws)
+        tools = Tools(db=store.db, workspace=ws, spill_dir=tmp_path / "spill")
+
+        # 1. Structural outline extracts interfaces, arrow exports, classes & methods while skipping `if` blocks
+        outline = _call(tools, "read", {"file_path": "paginator.ts", "outline": True})
+        assert "1: export interface LayoutConfig {" in outline
+        assert "5: export const clampGap = (v: number): number => {" in outline
+        assert "12: export class Paginator {" in outline
+        assert "14:   async renderSpread(page: number): Promise<void> {" in outline
+        assert "if (" not in outline
+        assert "Outline complete - 4 symbols across 19 lines" in outline
+
+        # Snapshot diskless view also supports outline=True and offset/limit pagination
+        snap_tools = Tools(db=store.db, tree_id=store.tree_id(branch), spill_dir=tools.spill_dir)
+        paged_outline = _call(snap_tools, "read", {"file_path": "paginator.ts", "outline": True, "offset": 10, "limit": 1})
+        assert "12: export class Paginator {" in paged_outline
+        assert "Outline showing 1 symbols through line 12 of 19 lines" in paged_outline
+
+        # 2. Causal read deduplication in step():
+        # Step 1: read full big.py -> full numbered output
+        # Step 2: read subset offset=10, limit=20 -> deduplicated 1-line notice!
+        # Step 3: edit big.py, then read subset offset=1, limit=6 -> fresh lines returned (edit invalidated cache)!
+        store.append_user(branch, "inspect and edit big.py")
+        calls_seq = [
+            ModelReply(tool_calls=[ToolCall("r1", "read", {"file_path": "big.py"})]),
+            ModelReply(tool_calls=[ToolCall("r2", "read", {"file_path": "big.py", "offset": 10, "limit": 20})]),
+            ModelReply(tool_calls=[
+                ToolCall("e1", "edit", {"file_path": "big.py", "old_string": "return x + 0", "new_string": "return x + 999"}),
+                ToolCall("r3", "read", {"file_path": "big.py", "offset": 1, "limit": 6}),
+            ]),
+            ModelReply(text="all done"),
+        ]
+        seen_prompts: list[list[dict]] = []
+
+        class SeqModel:
+            def __init__(self):
+                self.idx = 0
+
+            async def complete(self, messages, tools=None, *, branch_id=None):
+                seen_prompts.append(list(messages))
+                reply = calls_seq[self.idx]
+                self.idx += 1
+                return reply
+
+        res = _run(run_branch(store, branch, SeqModel(), tools, BatchRunner(2), max_steps=6))
+        assert res.state == "COMPLETE"
+        assert "Workspace note: this directory has no .git repository" in seen_prompts[0][0]["content"]
+
+        young = [msg for _nid, msg in store.young_messages(branch) if msg.get("role") == "tool"]
+        assert "1: def fn_00" in young[0]["content"] and len(young[0]["content"]) > 2000
+        assert young[1]["content"].startswith("[Unchanged in context: big.py lines 10-29")
+        assert len(young[1]["content"]) < 160
+        assert "return x + 999" in young[3]["content"]
+
+        # 3. Once `_maybe_fold` folds earlier reads out of `young_messages`, re-reading returns full content again!
+        monkeypatch.setattr(loop_mod, "FOLD_HIGH_WATER_BYTES", 500)
+        monkeypatch.setattr(loop_mod, "FOLD_MIN_RECLAIM_BYTES", 200)
+        monkeypatch.setattr(loop_mod, "FOLD_HOT_TAIL_NODES", 0)
+        assert _maybe_fold(store, branch, store.branch(branch).head_id, store.tree_id(branch), DEFAULT_SYSTEM_PROMPT) is True
+        monkeypatch.setattr(loop_mod, "FOLD_HIGH_WATER_BYTES", 280_000)
+
+        store.append_user(branch, "read big.py again after fold")
+        after_fold_model = ScriptedModel([
+            ModelReply(tool_calls=[ToolCall("r4", "read", {"file_path": "big.py", "offset": 10, "limit": 20})]),
+            ModelReply(text="post-fold done"),
+        ])
+        res2 = _run(run_branch(store, branch, after_fold_model, tools, BatchRunner(2), max_steps=4))
+        assert res2.state == "COMPLETE"
+        young_after = [msg for _nid, msg in store.young_messages(branch) if msg.get("role") == "tool"]
+        assert any("10: " in m["content"] and not m["content"].startswith("[Unchanged") for m in young_after)
+
+
+def test_step_heartbeat_and_inflight_tool_argument_telemetry(tmp_path, monkeypatch):
+    import http.server
+    import threading
+    import time
+    import steward.loop as loop_mod
+
+    monkeypatch.setattr(loop_mod, "HEARTBEAT_INTERVAL_SECONDS", 0.03)
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / ".git").mkdir()
+    (ws / "note.txt").write_text("ok\n", encoding="utf-8")
+
+    in_flight_snapshots: list[dict] = []
+    telemetry = Telemetry(on_change=lambda: in_flight_snapshots.append(telemetry.summary()))
+
+    class SlowArgsHandler(http.server.BaseHTTPRequestHandler):
+        step_no = 0
+
+        def log_message(self, *_args):
+            pass
+
+        def do_POST(self):
+            SlowArgsHandler.step_no += 1
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            if SlowArgsHandler.step_no == 1:
+                events = [
+                    {"type": "response.output_item.added", "output_index": 0,
+                     "item": {"type": "function_call", "id": "fc_slow", "call_id": "call_slow", "name": "read", "arguments": ""}},
+                    {"type": "response.function_call_arguments.delta", "output_index": 0, "delta": '{"file_path": '},
+                    {"type": "response.function_call_arguments.delta", "output_index": 0, "delta": '"note.txt"}'},
+                    {"type": "response.completed", "response": {
+                        "status": "completed",
+                        "usage": {"input_tokens": 100, "output_tokens": 12},
+                        "output": [{"type": "function_call", "id": "fc_slow", "call_id": "call_slow",
+                                    "name": "read", "arguments": '{"file_path": "note.txt"}'}],
+                    }},
+                ]
+                for item in events:
+                    self.wfile.write(f"data: {json.dumps(item)}\n\n".encode("utf-8"))
+                    self.wfile.flush()
+                    time.sleep(0.035)
+            else:
+                done = {
+                    "type": "response.completed",
+                    "response": {
+                        "status": "completed",
+                        "usage": {"input_tokens": 120, "output_tokens": 5},
+                        "output": [{"type": "message", "role": "assistant", "status": "completed",
+                                    "content": [{"type": "output_text", "text": "finished", "annotations": []}]}],
+                    },
+                }
+                self.wfile.write(f"data: {json.dumps(done)}\n\n".encode("utf-8"))
+                self.wfile.flush()
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), SlowArgsHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        client = OpenAIStreamClient(
+            f"http://127.0.0.1:{server.server_port}/v1", "gpt-6.2-sol",
+            api="responses", telemetry=telemetry,
+        )
+        events: list[dict] = []
+        with Store(tmp_path / "s.db") as store:
+            branch = store.create_root(ws)
+            store.append_user(branch, "read note.txt")
+            tools = Tools(db=store.db, workspace=ws, spill_dir=tmp_path / "spill")
+            res = _run(run_branch(store, branch, client, tools, BatchRunner(2), max_steps=4, on_event=events.append))
+        assert res.state == "COMPLETE"
+        # `on_change` captured immediate attempt increment on request start
+        assert in_flight_snapshots and in_flight_snapshots[0]["attempts"] == 1
+        assert in_flight_snapshots[0]["in_flight"]["phase"] == "waiting"
+        heartbeats = [e for e in events if e.get("type") == "step.heartbeat"]
+        assert heartbeats, f"expected step.heartbeat events, got {[e.get('type') for e in events]}"
+        assert any(hb.get("phase") == "tool_arguments" and hb.get("stream_chars", 0) > 0 for hb in heartbeats)
+        final_summary = telemetry.summary()
+        assert final_summary["in_flight"] is None
+        assert final_summary["attempts"] == 2
+    finally:
+        server.shutdown()
+        server.server_close()

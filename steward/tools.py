@@ -31,7 +31,7 @@ from . import snapshots
 from .paths import file_parent, workspace_relative
 
 DEFAULT_SYSTEM_PROMPT = """You are a pragmatic software engineer working in the repository at the current working directory.
-- Use `read`, `glob`, and `grep` for file inspection and search. During unknown-code investigation, follow the trail with parallel `read`/`glob`/`grep` calls in a single turn.
+- Use `read`, `glob`, and `grep` for file inspection and search. During unknown-code investigation, follow the trail with parallel `read`/`glob`/`grep` calls in a single turn; on large files, use `read(..., outline=true)` to map symbol line numbers before reading target `offset`/`limit` slices.
 - Use `edit` for targeted replacements (including multi-hunk `edits` or multi-file `*** Begin Patch` via `patch`) and `write` for new files or full rewrites. Any file modification must go through `edit` or `write`.
 - Use `bash` for compilers, typechecks, test suites, git status/diff, or CLI tools. Long `bash` output is automatically saved to a session spill file (`full output at <path>`) that `read` and `grep` can inspect directly — do not redirect command logs to `/tmp`. Always check `[exit code: N]`.
 - Every tool round trip waits for a model call: batch independent `read`, `glob`, and `grep` calls together in one reply, and combine multi-region or multi-file changes into one `edit(patch=...)` or `edit(file_path=..., edits=[...])` call instead of sequential single-hunk edits.
@@ -274,12 +274,15 @@ class Tools:
         definitions = {
             "read": _definition(
                 "read",
-                "Read a UTF-8 text file with 1-based line numbers. Returns at most 2000 lines or 50 KB. "
-                "Use offset to continue. Accepts workspace paths and absolute session spill paths.",
+                "Read a UTF-8 text file with 1-based line numbers. Returns at most 2000 lines or 50 KB; "
+                "use offset/limit to paginate, or set outline=true on large files to inspect symbol declarations "
+                "and line numbers before reading specific slices. Accepts workspace paths and absolute session spill paths.",
                 {"file_path": _string("Path in the workspace, or an absolute spill file path."),
                  "offset": _integer("First 1-based line to return.", minimum=1, default=1),
-                 "limit": _integer("Maximum number of lines to return.", minimum=1,
-                                   maximum=MAX_READ_LINES, default=MAX_READ_LINES)},
+                 "limit": _integer("Maximum number of lines (or outline symbols) to return.", minimum=1,
+                                   maximum=MAX_READ_LINES, default=MAX_READ_LINES),
+                 "outline": {"type": "boolean", "default": False,
+                             "description": "Return a compact line-numbered symbol map (classes, functions, types, methods, headings) instead of full text."}},
                 ["file_path"]),
             "edit": _definition(
                 "edit",
@@ -499,6 +502,11 @@ class Tools:
         file_path = _req_str(arguments, "file_path", "read requires file_path")
         offset = _int_arg(arguments, "offset", 1, minimum=1)
         limit = min(_int_arg(arguments, "limit", MAX_READ_LINES, minimum=1), MAX_READ_LINES)
+        outline = arguments.get("outline", False)
+        if outline is None:
+            outline = False
+        if type(outline) is not bool:
+            raise ValueError("outline must be a boolean")
 
         spill = self._spill_path(file_path)
         if spill is None and self.workspace is None:
@@ -510,6 +518,9 @@ class Tools:
             path = spill or self._workspace_path(file_path)
             lines = self._iter_lines(
                 self._open_binary(path, file_path, spill=spill is not None), spill is not None)
+
+        if outline:
+            return _format_outline(lines, offset=offset, limit=limit)
 
         selected: list[tuple[int, str]] = []
         total = 0
@@ -533,8 +544,10 @@ class Tools:
             raise ValueError(f"offset {offset} is beyond end of file ({total} lines)")
         first = selected[0][0]
         last = selected[-1][0]
-        footer = (f"(End of file - total {total} lines)" if last >= total
-                  else f"(Showing lines {first}-{last} of {total}. Use offset={last + 1} to continue.)")
+        footer = (
+            f"(End of file - total {total} lines)" if last >= total
+            else f"(Showing lines {first}-{last} of {total}. Use offset={last + 1} to continue, or outline=true for symbol map.)"
+        )
         body = "\n".join(f"{number}: {line}" for number, line in selected)
         return f"{body}\n\n{footer}"
 
@@ -875,8 +888,82 @@ class Tools:
 
 
 # ---------------------------------------------------------------------------
-# Glob matching: braces, directory prefixes and zero-or-more **/
+# Structural outline extraction & Glob matching
 # ---------------------------------------------------------------------------
+
+_OUTLINE_DECL_RE = re.compile(
+    r"^[ ]{0,8}(?:"
+    r"(?:async\s+def|def|class)\s+[A-Za-z_]\w*"
+    r"|(?:pub(?:\([^)]*\))?\s+)?(?:async\s+|unsafe\s+|const\s+)*(?:fn|struct|enum|trait|impl|mod|type)\b"
+    r"|(?:export\s+)?(?:default\s+)?(?:declare\s+)?(?:abstract\s+)?"
+    r"(?:public\s+|private\s+|protected\s+|internal\s+|static\s+|readonly\s+|async\s+|suspend\s+|data\s+|sealed\s+|open\s+)*"
+    r"(?:function\*?|func|class|interface|type|enum|namespace|object|fun)\s+[A-Za-z_$][\w$]*"
+    r"|export\s+(?:const|let|var)\s+[A-Za-z_$][\w$]*"
+    r"|(?:const|let|var)\s+[A-Za-z_$][\w$]*\s*(?::[^=\n]+)?=\s*(?:async\s*)?(?:\([^)\n]*\)\s*=>|[A-Za-z_$][\w$]*\s*=>|function\b)"
+    r"|#{1,4}\s+\S"
+    r"|\[[A-Za-z0-9_.\"-]+\]\s*$"
+    r")"
+)
+_OUTLINE_METHOD_RE = re.compile(
+    r"^[ ]{2,6}(?:(?:public|private|protected|readonly|static|async|override|get|set)\s+)*"
+    r"([A-Za-z_$][\w$]*)\s*(?:<[^>\n]{1,80}>)?\s*\([^;\n]{0,160}\)\s*(?::\s*[^{;=\n]{1,100})?\{\s*$"
+)
+_OUTLINE_SKIP_WORDS = frozenset({
+    "if", "else", "for", "while", "switch", "catch", "return", "throw",
+    "try", "finally", "do", "with", "new", "super", "import", "export",
+    "describe", "it", "test", "expect", "beforeEach", "afterEach",
+})
+
+
+def _outline_symbol(line: str) -> str | None:
+    expanded = line.expandtabs(4).rstrip()
+    if not expanded or len(expanded) - len(expanded.lstrip(" ")) > 8:
+        return None
+    stripped = expanded.lstrip(" ")
+    if stripped.startswith(("//", "/*", "*", "*/")):
+        return None
+    if _OUTLINE_DECL_RE.match(expanded):
+        return expanded[:160] + (" …" if len(expanded) > 160 else "")
+    method = _OUTLINE_METHOD_RE.match(expanded)
+    if method and method.group(1) not in _OUTLINE_SKIP_WORDS:
+        return expanded[:160] + (" …" if len(expanded) > 160 else "")
+    return None
+
+
+def _format_outline(lines: Iterable[str], *, offset: int, limit: int) -> str:
+    selected: list[tuple[int, str]] = []
+    total = 0
+    used = 0
+    more_symbols = False
+    for line_number, line in enumerate(lines, 1):
+        total += 1
+        if line_number < offset:
+            continue
+        sig = _outline_symbol(line)
+        if sig is None:
+            continue
+        size = len(f"{line_number}: {sig}\n".encode("utf-8"))
+        if len(selected) == limit or used + size > MAX_READ_BYTES:
+            more_symbols = True
+            total += sum(1 for _ in lines)
+            break
+        selected.append((line_number, sig))
+        used += size
+    if total == 0:
+        return "(End of file - total 0 lines)"
+    if offset > total:
+        raise ValueError(f"offset {offset} is beyond end of file ({total} lines)")
+    if not selected:
+        return f"(No structural symbols found in lines {offset}-{total} of {total}; call read without outline=true.)"
+    last = selected[-1][0]
+    body = "\n".join(f"{num}: {sig}" for num, sig in selected)
+    footer = (
+        f"(Outline showing {len(selected)} symbols through line {last} of {total} lines. "
+        f"Use offset={last + 1} for more symbols, or read with offset/limit to inspect code.)"
+        if more_symbols
+        else f"(Outline complete - {len(selected)} symbols across {total} lines. Use read with offset/limit to inspect code.)"
+    )
+    return f"{body}\n\n{footer}"
 
 def _split_brace(inner: str) -> list[str]:
     parts: list[str] = []

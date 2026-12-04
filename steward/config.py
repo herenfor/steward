@@ -91,8 +91,58 @@ def session_db_path(session_id: str) -> Path:
     return sessions_dir() / f"{session_id}.db"
 
 
+def session_live_path(session_id: str) -> Path:
+    if not isinstance(session_id, str) or not _SESSION_ID.fullmatch(session_id):
+        raise ValueError(f"invalid session id: {session_id!r}")
+    return sessions_dir() / f"{session_id}.live.json"
+
+
+def read_live_state(session_id: str | None) -> dict:
+    if not isinstance(session_id, str) or not session_id:
+        return {}
+    try:
+        path = session_live_path(session_id)
+        if not path.is_file():
+            return {}
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def write_live_state(session_id: str, state: dict) -> None:
+    path = session_live_path(session_id)
+    _atomic_write(path, json.dumps(_sanitize(state), ensure_ascii=False) + "\n", 0o600)
+
+
 def new_session_id() -> str:
     return time.strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:8]
+
+
+def proc_start_token(pid: int) -> str | None:
+    """OS process-creation token (Linux /proc/<pid>/stat field 22) when available."""
+    try:
+        raw = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+        return raw.rsplit(")", 1)[1].split()[19]
+    except (OSError, IndexError, ValueError):
+        return None
+
+
+def is_pid_alive(pid: Any, token: str | None = None) -> bool:
+    """True when ``pid`` exists and matches ``token`` if process-start tracking is available."""
+    if type(pid) is not int or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        pass
+    if token is not None:
+        observed = proc_start_token(pid)
+        if observed is not None and observed != token:
+            return False
+    return True
 
 
 def ensure_state_dir() -> None:
@@ -349,7 +399,10 @@ def update_session_index(workspace: str | Path, entry: dict) -> None:
 
 def lookup_session(workspace: str | Path) -> dict | None:
     entry = load_index().get(str(Path(workspace).resolve()))
-    return entry if isinstance(entry, dict) else None
+    if not isinstance(entry, dict):
+        return None
+    live = read_live_state(entry.get("session_id"))
+    return {**entry, **live} if live else dict(entry)
 
 
 def _sanitize(value: Any) -> Any:

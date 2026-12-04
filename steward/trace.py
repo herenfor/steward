@@ -13,7 +13,7 @@ from collections import Counter
 from pathlib import Path
 from typing import Any
 
-from . import snapshots, workflows
+from . import config, snapshots, workflows
 from .dag import Branch, Store
 
 TRACE_SCHEMA = "steward.trace.v1"
@@ -600,12 +600,26 @@ def build_session_trace(
     }
 
     session_id = entry_dict.get("session_id")
+    if isinstance(session_id, str) and session_id:
+        live_extra = config.read_live_state(session_id)
+        if live_extra:
+            entry_dict = {**entry_dict, **live_extra}
     workspace = (
         entry_dict.get("workspace")
         or (str(active_branch.workspace) if active_branch and active_branch.workspace else None)
     )
     matching_runs = _read_session_runs(runs_path, session_id)
-    telemetry = _aggregate_telemetry(matching_runs)
+    live_tel = entry_dict.get("live_telemetry")
+    runs_for_telemetry = list(matching_runs)
+    if isinstance(live_tel, dict) and (live_tel.get("calls") or live_tel.get("attempts")):
+        if not matching_runs or entry_dict.get("live_unrecorded") or entry_dict.get("owner_pid"):
+            in_flight = live_tel.get("in_flight")
+            extra_ms = float(in_flight.get("elapsed_ms") or 0.0) if isinstance(in_flight, dict) else 0.0
+            runs_for_telemetry.append({
+                "telemetry": live_tel,
+                "elapsed_ms": float(live_tel.get("elapsed_ms") or 0.0) + extra_ms,
+            })
+    telemetry = _aggregate_telemetry(runs_for_telemetry)
 
     unique_fold_count = sum(len(items) for items in node_folds.values())
     unique_receipt_count = sum(len(items) for items in node_receipts.values())

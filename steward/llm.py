@@ -81,6 +81,7 @@ API_ALIASES = {
 }
 _SERVICE_TIER_RE = re.compile(r"[a-z][a-z0-9_-]{0,31}")
 _ACTIVE_BRANCH: contextvars.ContextVar[str | None] = contextvars.ContextVar("_ACTIVE_BRANCH", default=None)
+_ACTIVE_REQUEST: contextvars.ContextVar[str | None] = contextvars.ContextVar("_ACTIVE_REQUEST", default=None)
 _UNSET = object()
 
 
@@ -275,39 +276,115 @@ class RequestRecord:
 class Telemetry:
     """In-memory request ledger; one entry per successful model request."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, on_change: Callable[[], None] | None = None) -> None:
+        self._lock = threading.Lock()
         self.records: list[RequestRecord] = []
         self.attempts: list[AttemptRecord] = []
         self._last: dict[str, list[dict]] = {}
+        self._in_flight: dict[str, dict[str, Any]] = {}
+        self.on_change = on_change
+
+    def begin_attempt(self, req_id: str, branch_id: str | None, attempt: int) -> None:
+        now_ms = int(time.time() * 1000)
+        with self._lock:
+            self._in_flight[req_id] = {
+                "branch_id": branch_id,
+                "attempt": attempt,
+                "phase": "waiting",
+                "since_ms": now_ms,
+                "started_mono": time.monotonic(),
+                "stream_chars": 0,
+            }
+        if self.on_change is not None:
+            try:
+                self.on_change()
+            except Exception:  # noqa: BLE001
+                pass
+
+    def progress_attempt(self, req_id: str | None, phase: str, chars: int = 0) -> None:
+        if not req_id:
+            return
+        with self._lock:
+            state = self._in_flight.get(req_id)
+            if state is not None:
+                state["phase"] = phase
+                if chars > 0:
+                    state["stream_chars"] += chars
+
+    def finish_attempt(self, req_id: str | None, record: AttemptRecord | None = None) -> None:
+        with self._lock:
+            if req_id:
+                self._in_flight.pop(req_id, None)
+            if record is not None:
+                self.attempts.append(record)
+
+    def in_flight_for(self, branch_id: str | None = None) -> dict[str, Any] | None:
+        now = time.monotonic()
+        with self._lock:
+            items = [
+                v for v in self._in_flight.values()
+                if branch_id is None or v.get("branch_id") == branch_id
+            ]
+            if not items:
+                return None
+            oldest = min(items, key=lambda v: v["started_mono"])
+            latest = max(items, key=lambda v: v["started_mono"])
+            return {
+                "count": len(items),
+                "attempt": latest["attempt"],
+                "phase": latest["phase"],
+                "since_ms": oldest["since_ms"],
+                "elapsed_ms": round(max(0.0, (now - oldest["started_mono"]) * 1000.0), 1),
+                "stream_chars": sum(v["stream_chars"] for v in items),
+            }
 
     def observe_attempt(self, record: AttemptRecord) -> None:
-        self.attempts.append(record)
+        with self._lock:
+            self.attempts.append(record)
 
     def observe(self, branch_id: str | None, messages: list[dict], record: RequestRecord) -> None:
         key = branch_id or ""
-        previous = self._last.get(key)
-        if previous is None:
-            record.append_only = None
-            record.prefix_ratio = None
-        else:
-            common = 0
-            for left, right in zip(previous, messages):
-                if left == right:
-                    common += 1
-                else:
-                    break
-            record.append_only = common == len(previous)
-            record.prefix_ratio = (common / len(previous)) if previous else 1.0
-        self.records.append(record)
-        self._last[key] = list(messages)
+        with self._lock:
+            previous = self._last.get(key)
+            if previous is None:
+                record.append_only = None
+                record.prefix_ratio = None
+            else:
+                common = 0
+                for left, right in zip(previous, messages):
+                    if left == right:
+                        common += 1
+                    else:
+                        break
+                record.append_only = common == len(previous)
+                record.prefix_ratio = (common / len(previous)) if previous else 1.0
+            self.records.append(record)
+            self._last[key] = list(messages)
 
     def summary(self) -> dict:
-        prompt = sum(record.prompt_tokens for record in self.records)
-        cached = sum(record.cached_tokens for record in self.records)
-        completion = sum(record.completion_tokens for record in self.records)
-        compared = [record for record in self.records if record.append_only is not None]
+        now = time.monotonic()
+        with self._lock:
+            records = list(self.records)
+            attempts_done = list(self.attempts)
+            active = list(self._in_flight.values())
+        in_flight = None
+        if active:
+            oldest = min(active, key=lambda v: v["started_mono"])
+            latest = max(active, key=lambda v: v["started_mono"])
+            in_flight = {
+                "count": len(active),
+                "attempt": latest["attempt"],
+                "phase": latest["phase"],
+                "since_ms": oldest["since_ms"],
+                "elapsed_ms": round(max(0.0, (now - oldest["started_mono"]) * 1000.0), 1),
+                "stream_chars": sum(v["stream_chars"] for v in active),
+            }
+        prompt = sum(record.prompt_tokens for record in records)
+        cached = sum(record.cached_tokens for record in records)
+        completion = sum(record.completion_tokens for record in records)
+        compared = [record for record in records if record.append_only is not None]
         append_only = sum(1 for record in compared if record.append_only)
-        failed = [attempt for attempt in self.attempts if not attempt.ok]
+        failed = [attempt for attempt in attempts_done if not attempt.ok]
         last_failure = failed[-1] if failed else None
         last_error = None
         if last_failure is not None:
@@ -315,17 +392,18 @@ class Telemetry:
                           if last_failure.error_type and last_failure.error
                           else last_failure.error or last_failure.error_type)
         return {
-            "requests": len(self.records),
-            "attempts": len(self.attempts),
+            "requests": len(records),
+            "attempts": len(attempts_done) + len(active),
             "failed_attempts": len(failed),
-            "retries": sum(1 for attempt in self.attempts if attempt.attempt > 1),
+            "retries": sum(1 for attempt in attempts_done if attempt.attempt > 1) + sum(
+                1 for item in active if item["attempt"] > 1),
             "last_error": last_error,
             "prompt_tokens": prompt,
             "cached_tokens": cached,
-            "uncached_tokens": sum(record.uncached_tokens for record in self.records),
+            "uncached_tokens": sum(record.uncached_tokens for record in records),
             "completion_tokens": completion,
             "total_tokens": prompt + completion,
-            "elapsed_ms": round(sum(record.elapsed_ms for record in self.records), 3),
+            "elapsed_ms": round(sum(record.elapsed_ms for record in records), 3),
             "cache_hit_rate": round(cached / prompt, 4) if prompt else 0.0,
             "append_only_checks": len(compared),
             "append_only_requests": append_only,
@@ -334,10 +412,11 @@ class Telemetry:
                 round(sum(record.prefix_ratio or 0.0 for record in compared) / len(compared), 4)
                 if compared else None
             ),
-            "tool_calls": sum(record.tool_calls for record in self.records),
-            "reasoning_chars": sum(record.reasoning_chars for record in self.records),
-            "reasoning_tokens": sum(record.reasoning_tokens for record in self.records),
-            "service_tier": next((r.service_tier for r in reversed(self.records) if r.service_tier), None),
+            "tool_calls": sum(record.tool_calls for record in records),
+            "reasoning_chars": sum(record.reasoning_chars for record in records),
+            "reasoning_tokens": sum(record.reasoning_tokens for record in records),
+            "service_tier": next((r.service_tier for r in reversed(records) if r.service_tier), None),
+            "in_flight": in_flight,
         }
 
 
@@ -647,19 +726,23 @@ class OpenAIStreamClient:
         while True:
             attempts += 1
             started = time.monotonic()
+            req_id = uuid.uuid4().hex
+            self.telemetry.begin_attempt(req_id, branch_id, attempts)
             try:
                 callback = self.on_delta if on_delta is None else on_delta
                 token = _ACTIVE_BRANCH.set(branch_id)
+                req_token = _ACTIVE_REQUEST.set(req_id)
                 try:
                     if callback is None:
                         reply = await _to_daemon_thread(self._stream_once, payload)
                     else:
                         reply = await _to_daemon_thread(self._stream_once, payload, callback)
                 finally:
+                    _ACTIVE_REQUEST.reset(req_token)
                     _ACTIVE_BRANCH.reset(token)
             except ModelTransportError as exc:
                 elapsed_ms = (time.monotonic() - started) * 1000.0
-                self.telemetry.observe_attempt(AttemptRecord(
+                self.telemetry.finish_attempt(req_id, AttemptRecord(
                     branch_id=branch_id,
                     attempt=attempts,
                     ok=False,
@@ -709,7 +792,7 @@ class OpenAIStreamClient:
             except ModelResponseError as exc:
                 elapsed_ms = (time.monotonic() - started) * 1000.0
                 retryable = str(exc) == "empty streamed reply"
-                self.telemetry.observe_attempt(AttemptRecord(
+                self.telemetry.finish_attempt(req_id, AttemptRecord(
                     branch_id=branch_id,
                     attempt=attempts,
                     ok=False,
@@ -727,24 +810,27 @@ class OpenAIStreamClient:
                     raise
                 await asyncio.sleep(min(2.0, 0.5 * attempts))
                 continue
-            except Exception as exc:
+            except BaseException as exc:
                 elapsed_ms = (time.monotonic() - started) * 1000.0
-                self.telemetry.observe_attempt(AttemptRecord(
-                    branch_id=branch_id,
-                    attempt=attempts,
-                    ok=False,
-                    elapsed_ms=elapsed_ms,
-                    error_type=type(exc).__name__,
-                    error=str(exc),
-                    retryable=False,
-                    reasoning_effort=effort,
-                    api=self.api,
-                    service_tier=self.service_tier,
-                ))
+                if isinstance(exc, Exception):
+                    self.telemetry.finish_attempt(req_id, AttemptRecord(
+                        branch_id=branch_id,
+                        attempt=attempts,
+                        ok=False,
+                        elapsed_ms=elapsed_ms,
+                        error_type=type(exc).__name__,
+                        error=str(exc),
+                        retryable=False,
+                        reasoning_effort=effort,
+                        api=self.api,
+                        service_tier=self.service_tier,
+                    ))
+                else:
+                    self.telemetry.finish_attempt(req_id)
                 raise
             elapsed_ms = (time.monotonic() - started) * 1000.0
             observed_tier = reply.service_tier or self.service_tier
-            self.telemetry.observe_attempt(AttemptRecord(
+            self.telemetry.finish_attempt(req_id, AttemptRecord(
                 branch_id=branch_id,
                 attempt=attempts,
                 ok=True,
@@ -910,6 +996,7 @@ class OpenAIStreamClient:
                 text = delta.get("content")
                 if isinstance(text, str) and text:
                     content.append(text)
+                    self.telemetry.progress_attempt(_ACTIVE_REQUEST.get(), "text", len(text))
                     if on_delta is not None:
                         on_delta("text", text)
                     activity = True
@@ -918,6 +1005,7 @@ class OpenAIStreamClient:
                     reasoning_piece = delta.get("reasoning")
                 if isinstance(reasoning_piece, str) and reasoning_piece:
                     reasoning_parts.append(reasoning_piece)
+                    self.telemetry.progress_attempt(_ACTIVE_REQUEST.get(), "reasoning", len(reasoning_piece))
                     if on_delta is not None:
                         on_delta("reasoning", reasoning_piece)
                     activity = True
@@ -939,6 +1027,8 @@ class OpenAIStreamClient:
                             arguments = function.get("arguments")
                             if isinstance(arguments, str):
                                 entry["arguments"] += arguments
+                                self.telemetry.progress_attempt(
+                                    _ACTIVE_REQUEST.get(), "tool_arguments", len(arguments))
                         activity = True
                 finish = choice.get("finish_reason")
                 if isinstance(finish, str) and finish:
@@ -1135,8 +1225,11 @@ class OpenAIStreamClient:
                         "arguments": str(item.get("arguments") or ""),
                         "done": False,
                     }
+                    self.telemetry.progress_attempt(_ACTIVE_REQUEST.get(), "tool_arguments", 0)
                 elif itype in {"message", "reasoning"}:
                     slots[idx] = {"type": itype, "deltas": 0}
+                    self.telemetry.progress_attempt(
+                        _ACTIVE_REQUEST.get(), "reasoning" if itype == "reasoning" else "text", 0)
                 activity = True
             elif kind in {"response.output_text.delta", "response.refusal.delta"}:
                 delta = chunk.get("delta")
@@ -1144,6 +1237,7 @@ class OpenAIStreamClient:
                     content.append(delta)
                     entry = slots.setdefault(idx, {"type": "message", "deltas": 0})
                     entry["deltas"] = entry.get("deltas", 0) + 1
+                    self.telemetry.progress_attempt(_ACTIVE_REQUEST.get(), "text", len(delta))
                     if on_delta is not None:
                         on_delta("text", delta)
                     activity = True
@@ -1153,6 +1247,7 @@ class OpenAIStreamClient:
                     reasoning_parts.append(delta)
                     entry = slots.setdefault(idx, {"type": "reasoning", "deltas": 0})
                     entry["deltas"] = entry.get("deltas", 0) + 1
+                    self.telemetry.progress_attempt(_ACTIVE_REQUEST.get(), "reasoning", len(delta))
                     if on_delta is not None:
                         on_delta("reasoning", delta)
                     activity = True
@@ -1167,6 +1262,7 @@ class OpenAIStreamClient:
                     entry = slots.setdefault(
                         idx, {"type": "function_call", "id": "", "call_id": "", "name": "", "arguments": "", "done": False})
                     entry["arguments"] += delta
+                    self.telemetry.progress_attempt(_ACTIVE_REQUEST.get(), "tool_arguments", len(delta))
                     activity = True
             elif kind == "response.function_call_arguments.done":
                 args = chunk.get("arguments")

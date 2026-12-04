@@ -36,6 +36,8 @@ FOLD_HIGH_WATER_BYTES = 280_000
 FOLD_MIN_RECLAIM_BYTES = 32_000
 FOLD_HOT_TAIL_NODES = 4
 FOLD_MAX_TAIL_BYTES = 180_000
+READ_DEDUP_MIN_BYTES = 400
+HEARTBEAT_INTERVAL_SECONDS = 5.0
 EXPLORE_LEASE_STEPS = 25
 EDIT_INITIAL_LEASE_STEPS = 50
 LEASE_RENEWAL_STEPS = 35
@@ -302,6 +304,133 @@ def _exit_code(text: str) -> int | None:
     return int(match.group(1)) if match else None
 
 
+_READ_TOTAL_RE = re.compile(r"(?:total (\d+) lines|Showing lines \d+-\d+ of (\d+)\.)")
+
+
+def _parse_read_result(text: str) -> tuple[int, int, int, dict[int, str]] | None:
+    if not text or text.startswith(("Error:", "[Unchanged in context:", "(")):
+        return None
+    body, sep, tail = text.rpartition("\n\n(")
+    if not sep or tail.startswith("Outline"):
+        return None
+    match = _READ_TOTAL_RE.search(tail)
+    if match is None:
+        return None
+    total = int(match.group(1) or match.group(2))
+    lines_map: dict[int, str] = {}
+    for raw_line in body.split("\n"):
+        num_s, colon, content = raw_line.partition(": ")
+        if not colon or not num_s.isdecimal():
+            return None
+        lines_map[int(num_s)] = content
+    if not lines_map:
+        return None
+    first, last = min(lines_map), max(lines_map)
+    if len(lines_map) != last - first + 1:
+        return None
+    return first, last, total, lines_map
+
+
+def _touched_paths_in_call(name: str, args: dict, workspace: Path | None) -> list[str]:
+    out: list[str] = []
+    if name in {"write", "edit"} and isinstance(args.get("file_path"), str) and args["file_path"].strip():
+        try:
+            out.append(workspace_relative(args["file_path"], workspace))
+        except ValueError:
+            pass
+    if name == "edit" and isinstance(args.get("patch"), str):
+        for raw_ln in args["patch"].splitlines():
+            ln = raw_ln.strip()
+            for prefix in ("*** Update File: ", "*** Add File: ", "*** Delete File: ", "*** Move to: "):
+                if ln.startswith(prefix):
+                    try:
+                        out.append(workspace_relative(ln[len(prefix):], workspace))
+                    except ValueError:
+                        pass
+    return out
+
+
+def _collect_context_reads(store: Store, branch_id: str,
+                           tools: Tools) -> dict[str, list[tuple[int, int, int, dict[int, str]]]]:
+    prior: dict[str, list[tuple[int, int, int, dict[int, str]]]] = {}
+    pending_reads: dict[str, str] = {}
+    for _nid, msg in store.young_messages(branch_id):
+        role = msg.get("role")
+        if role == "assistant":
+            for tc in msg.get("tool_calls") or []:
+                if not isinstance(tc, dict):
+                    continue
+                fn = tc.get("function") or {}
+                tname = fn.get("name", "")
+                raw_args = fn.get("arguments")
+                if isinstance(raw_args, str):
+                    try:
+                        args = json.loads(raw_args)
+                    except ValueError:
+                        args = {}
+                elif isinstance(raw_args, dict):
+                    args = raw_args
+                else:
+                    args = {}
+                if not isinstance(args, dict):
+                    continue
+                if tname == "read" and not args.get("outline"):
+                    fp = args.get("file_path")
+                    if isinstance(fp, str) and fp.strip() and tools._spill_path(fp) is None:
+                        try:
+                            pending_reads[str(tc.get("id") or "")] = workspace_relative(fp, tools.workspace)
+                        except ValueError:
+                            pass
+                elif tname in {"edit", "write"}:
+                    for touched in _touched_paths_in_call(tname, args, tools.workspace):
+                        prior.pop(touched, None)
+        elif role == "tool":
+            cid = str(msg.get("tool_call_id") or "")
+            norm_path = pending_reads.pop(cid, None)
+            if norm_path is None:
+                continue
+            parsed = _parse_read_result(str(msg.get("content") or ""))
+            if parsed is not None:
+                prior.setdefault(norm_path, []).append(parsed)
+    return prior
+
+
+def _start_heartbeat(model, branch_id: str, step_index: int | None,
+                     on_event: Callable[[dict], None] | None) -> Callable[[], None]:
+    interval = HEARTBEAT_INTERVAL_SECONDS
+    if on_event is None or interval is None or interval <= 0:
+        return lambda: None
+    ev_loop = asyncio.get_running_loop()
+    started = time.monotonic()
+    telemetry = getattr(model, "telemetry", None)
+    handle: list[asyncio.TimerHandle | None] = [None]
+
+    def _tick() -> None:
+        info = (telemetry.in_flight_for(branch_id)
+                if telemetry is not None and hasattr(telemetry, "in_flight_for")
+                else None)
+        event: dict = {
+            "type": "step.heartbeat",
+            "branch_id": branch_id,
+            "step": step_index,
+            "elapsed_ms": round((time.monotonic() - started) * 1000.0, 1),
+        }
+        if info:
+            event.update(
+                attempt=info["attempt"],
+                phase=info["phase"],
+                stream_chars=info["stream_chars"],
+                since_ms=info["since_ms"],
+            )
+        else:
+            event.update(attempt=1, phase="waiting", stream_chars=0)
+        _emit(on_event, event)
+        handle[0] = ev_loop.call_later(interval, _tick)
+
+    handle[0] = ev_loop.call_later(interval, _tick)
+    return lambda: handle[0].cancel() if handle[0] is not None else None
+
+
 def _absorb_boundary(store: Store, branch_id: str) -> None:
     """Consume inbox messages and new stale-claim reminders at a step boundary."""
     inbox = store.consume_inbox(branch_id)
@@ -563,6 +692,14 @@ async def step(store: Store, branch_id: str, model, tools: Tools, runner: BatchR
             **last_msg,
             "content": str(last_msg.get("content") or "") + "\n\n" + _lease_hint,
         }
+    if tools.workspace is not None and "bash" in tools.allowed and not (tools.workspace / ".git").exists():
+        nogit_note = ("Workspace note: this directory has no .git repository; "
+                      "use read/glob/grep instead of git commands.")
+        if messages and messages[0].get("role") == "system":
+            messages[0] = {
+                **messages[0],
+                "content": str(messages[0].get("content") or "") + "\n\n" + nogit_note,
+            }
     if contract.commands and "bash" in tools.allowed:
         checks = json.dumps(contract.commands, ensure_ascii=False)
         check_note = ("To verify workspace changes, pass each configured command to "
@@ -578,7 +715,11 @@ async def step(store: Store, branch_id: str, model, tools: Tools, runner: BatchR
 
     definitions = tools.definitions()
     while True:
-        reply = await complete_with_recovery(model, messages, definitions, branch_id=branch_id)
+        stop_hb = _start_heartbeat(model, branch_id, step_index, on_event)
+        try:
+            reply = await complete_with_recovery(model, messages, definitions, branch_id=branch_id)
+        finally:
+            stop_hb()
         assistant = _assistant_message(reply)
         if reply.tool_calls:
             break
@@ -625,6 +766,12 @@ async def step(store: Store, branch_id: str, model, tools: Tools, runner: BatchR
     if parallel:
         segments.append(parallel)
 
+    prior_reads = (
+        _collect_context_reads(store, branch_id, tools)
+        if any(call.name == "read" and not (isinstance(call.arguments, dict) and call.arguments.get("outline"))
+               for call in reply.tool_calls)
+        else {}
+    )
     base_tree = branch.tree_id
     step_tree = base_tree
     dirty_since_capture = False
@@ -659,6 +806,33 @@ async def step(store: Store, branch_id: str, model, tools: Tools, runner: BatchR
                     text = f"Error: {exc}"
             else:
                 text = batch_error or "Error: tool batch produced no record"
+            if (call.name == "read" and isinstance(call.arguments, dict)
+                    and not call.arguments.get("outline")):
+                fp = call.arguments.get("file_path")
+                if isinstance(fp, str) and fp.strip() and tools._spill_path(fp) is None:
+                    try:
+                        norm_fp = workspace_relative(fp, tools.workspace)
+                    except ValueError:
+                        norm_fp = None
+                    parsed = _parse_read_result(text) if norm_fp is not None else None
+                    if norm_fp is not None and parsed is not None:
+                        first_ln, last_ln, total_ln, curr_map = parsed
+                        matched_range: tuple[int, int] | None = None
+                        if len(text.encode("utf-8")) >= READ_DEDUP_MIN_BYTES:
+                            for p_first, p_last, p_total, p_map in prior_reads.get(norm_fp, ()):
+                                if (p_total == total_ln and p_first <= first_ln and last_ln <= p_last
+                                        and all(p_map.get(ln) == curr_map[ln]
+                                                for ln in range(first_ln, last_ln + 1))):
+                                    matched_range = (p_first, p_last)
+                                    break
+                        if matched_range is not None:
+                            text = (
+                                f"[Unchanged in context: {norm_fp} lines {first_ln}-{last_ln} "
+                                f"(of {total_ln} lines) are identical to the earlier read of "
+                                f"lines {matched_range[0]}-{matched_range[1]} above.]"
+                            )
+                        else:
+                            prior_reads.setdefault(norm_fp, []).append(parsed)
             tool_messages.append({"role": "tool", "tool_call_id": call.call_id, "content": text})
             tool_names.append(call.name)
             _emit(on_event, {"type": "tool.finished", "branch_id": branch_id,
@@ -667,6 +841,9 @@ async def step(store: Store, branch_id: str, model, tools: Tools, runner: BatchR
             if call.name in {"edit", "write"}:
                 last_write_index = len(tool_names) - 1
                 segment_wrote = True
+                if isinstance(call.arguments, dict):
+                    for touched in _touched_paths_in_call(call.name, call.arguments, tools.workspace):
+                        prior_reads.pop(touched, None)
             if call.name == "bash":
                 rc = _exit_code(text)
                 if rc is not None:

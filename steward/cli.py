@@ -131,7 +131,8 @@ def _cwd(args) -> Path:
 def _find_session_entry(session_id: str) -> tuple[Path, dict] | None:
     for workspace, entry in config.load_index().items():
         if isinstance(entry, dict) and entry.get("session_id") == session_id:
-            return Path(workspace), entry
+            live = config.read_live_state(session_id)
+            return Path(workspace), ({**entry, **live} if live else dict(entry))
     return None
 
 
@@ -145,6 +146,74 @@ def _new_entry(cwd: Path, session_id: str, branch_id: str, head_id: str,
         "workspace": str(cwd),
         "updated_ms": int(time.time() * 1000),
     }
+
+
+def _reconcile_session_liveness(store: Store, entry: dict, cwd: Path | None, *,
+                                persist: bool = True) -> None:
+    sid = entry.get("session_id")
+    if isinstance(sid, str) and sid:
+        live_extra = config.read_live_state(sid)
+        if live_extra:
+            entry.update(live_extra)
+    owner_pid = entry.get("owner_pid")
+    owner_token = entry.get("owner_token")
+    if owner_pid is not None and config.is_pid_alive(owner_pid, owner_token):
+        return
+    healed = False
+    active_bid = entry.get("branch_id")
+    for branch in store.branches():
+        if branch.branch_id in store.running_here or branch.state != "RUNNING":
+            continue
+        is_owned = (
+            branch.branch_id == active_bid
+            or trace._is_race_workspace(branch.workspace)
+            or (owner_pid is not None and branch.workspace is not None)
+        )
+        if is_owned:
+            store.set_state(branch.branch_id, "INCOMPLETE")
+            healed = True
+    changed_entry = False
+    if owner_pid is not None:
+        entry["owner_pid"] = None
+        entry["owner_token"] = None
+        changed_entry = True
+    live_tel = entry.get("live_telemetry")
+    if isinstance(live_tel, dict) and live_tel.get("in_flight") is not None:
+        live_tel["in_flight"] = None
+        changed_entry = True
+    if persist and (healed or changed_entry) and isinstance(sid, str) and sid:
+        try:
+            config.write_live_state(sid, {
+                "owner_pid": None,
+                "owner_token": None,
+                "live_unrecorded": bool(entry.get("live_unrecorded")),
+                "live_steps": entry.get("live_steps"),
+                "live_telemetry": live_tel,
+                "updated_ms": int(time.time() * 1000),
+            })
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def _create_race_root(cwd: Path) -> Path:
+    try:
+        target_dev = os.stat(cwd).st_dev
+    except OSError:
+        target_dev = None
+    candidates: list[Path] = []
+    try:
+        state_race = config.state_dir() / "race"
+        state_race.mkdir(mode=0o700, parents=True, exist_ok=True)
+        candidates.append(state_race)
+    except OSError:
+        pass
+    for staging in candidates:
+        try:
+            if target_dev is None or os.stat(staging).st_dev == target_dev:
+                return Path(tempfile.mkdtemp(prefix="steward-race-", dir=staging)).resolve()
+        except OSError:
+            continue
+    return Path(tempfile.mkdtemp(prefix="steward-race-")).resolve()
 
 
 def _open_store(path: Path) -> Store:
@@ -200,6 +269,7 @@ def _open_session(args, resolved: dict) -> tuple[Store, str, dict, Path]:
     except (KeyError, ValueError):
         store.close()
         raise ValueError("session branch no longer exists") from None
+    _reconcile_session_liveness(store, entry, cwd, persist=True)
     return store, branch_id, entry, cwd
 
 
@@ -208,6 +278,11 @@ def _event_text(event: dict) -> str:
     kind = event.get("type", "event")
     if kind == "step.started":
         return f"{prefix}[step {event.get('step')}]"
+    if kind == "step.heartbeat":
+        phase = event.get("phase", "waiting")
+        chars = event.get("stream_chars", 0)
+        elapsed_s = (event.get("elapsed_ms") or 0.0) / 1000.0
+        return f"{prefix}  ⋯ [step {event.get('step')} · {phase} {chars} chars ({elapsed_s:.1f}s)]"
     if kind == "tool.started":
         arguments = json.dumps(event.get("arguments"), ensure_ascii=False)
         return f"{prefix}  -> {event.get('name')} {arguments[:_TEXT_PREVIEW]}"
@@ -308,6 +383,18 @@ class _TTYProgress:
                     self._last_draw = 0.0
                     self._waiting = True
                     self._ensure_ticker_locked()
+                elif kind == "step.heartbeat":
+                    if self.enabled:
+                        phase = event.get("phase", "waiting")
+                        chars = event.get("stream_chars", 0)
+                        elapsed_s = (event.get("elapsed_ms") or 0.0) / 1000.0
+                        step_label = f"step {event.get('step') or self._step or 1}"
+                        status = f"  ⋯ {step_label} · {phase} {chars:,} chars ({elapsed_s:.1f}s)"
+                        sys.stderr.write(f"\r\x1b[2K{status}")
+                        sys.stderr.flush()
+                        self._dirty = True
+                        self._last_draw = time.monotonic()
+                        return
                 elif kind in {"tool.started", "step.committed", "turn.completed", "review.finished"}:
                     self._waiting = False
             print(line, file=sys.stderr, flush=True)
@@ -441,6 +528,7 @@ _RUN_TELEMETRY_KEYS = (
     "calls", "attempts", "failed_attempts", "retries", "last_error",
     "prompt_tokens", "cached_tokens", "uncached_tokens", "cache_hit_rate",
     "append_only_rate", "completion_tokens", "reasoning_tokens", "service_tier",
+    "in_flight",
 )
 
 
@@ -523,23 +611,52 @@ def _cmd_run(args) -> int:
     except Exception as exc:  # noqa: BLE001 - CLI reports cleanly
         print(f"steward: {exc}", file=sys.stderr)
         return 1
-    telemetry = Telemetry()
-    progress = _TTYProgress(enabled=_progress_enabled(args))
+    session_id = entry["session_id"]
+    index_lock = threading.Lock()
     steps_seen = [0]
+
+    def flush_live(*, unrecorded: bool | None = None, clear_owner: bool = False) -> None:
+        with index_lock:
+            entry["live_steps"] = steps_seen[0]
+            entry["live_telemetry"] = _run_telemetry(telemetry)
+            if unrecorded is not None:
+                entry["live_unrecorded"] = unrecorded
+            if clear_owner:
+                entry["owner_pid"] = None
+                entry["owner_token"] = None
+            now_ms = int(time.time() * 1000)
+            entry["updated_ms"] = now_ms
+            try:
+                config.write_live_state(session_id, {
+                    "owner_pid": entry.get("owner_pid"),
+                    "owner_token": entry.get("owner_token"),
+                    "live_unrecorded": bool(entry.get("live_unrecorded")),
+                    "live_steps": entry["live_steps"],
+                    "live_telemetry": entry["live_telemetry"],
+                    "updated_ms": now_ms,
+                })
+            except Exception:  # noqa: BLE001
+                pass
+
+    telemetry = Telemetry(on_change=flush_live)
+    progress = _TTYProgress(enabled=_progress_enabled(args))
     raw_sink = _make_sink(args, progress)
 
     def sink(event: dict) -> None:
-        if event.get("type") == "step.committed":
+        etype = event.get("type")
+        if etype == "step.committed":
             steps_seen[0] += 1
-            entry["live_steps"] = steps_seen[0]
-            entry["live_telemetry"] = _run_telemetry(telemetry)
-            entry["updated_ms"] = int(time.time() * 1000)
-            config.update_session_index(cwd, entry)
+            flush_live()
+        elif etype == "step.heartbeat":
+            flush_live()
         raw_sink(event)
 
-    session_id = entry["session_id"]
     started = time.monotonic()
     try:
+        entry["owner_pid"] = os.getpid()
+        entry["owner_token"] = config.proc_start_token(os.getpid())
+        entry["live_steps"] = 0
+        flush_live(unrecorded=True)
         sink({"type": "session.started", "session_id": session_id,
               "branch_id": branch_id, "cwd": str(cwd),
               "model": resolved.get("model"), "review": bool(args.review)})
@@ -550,13 +667,15 @@ def _cmd_run(args) -> int:
         progress.clear()
         elapsed_ms = (time.monotonic() - started) * 1000.0
         entry["branch_id"] = result.branch_id
-        entry["live_steps"] = result.steps
-        entry["live_telemetry"] = _run_telemetry(telemetry)
-        entry["updated_ms"] = int(time.time() * 1000)
-        config.update_session_index(cwd, entry)
+        steps_seen[0] = result.steps
+        config.update_session_index(cwd, {
+            k: v for k, v in entry.items()
+            if k not in {"owner_pid", "owner_token", "live_unrecorded"}
+        })
         _record_run(session_id=session_id, branch_id=result.branch_id, cwd=cwd,
                     resolved=resolved, review_enabled=bool(args.review),
                     result=result, telemetry=telemetry, elapsed_ms=elapsed_ms)
+        flush_live(unrecorded=False, clear_owner=True)
         if result.review is not None:
             sink({"type": "review.finished", "branch_id": result.review.branch_id,
                   "verdict": result.review.verdict, "reason": result.review.reason,
@@ -602,8 +721,9 @@ def _cmd_run(args) -> int:
                 "telemetry": _run_telemetry(telemetry),
                 "error": "SIGTERM" if isinstance(exc, _SigtermInterrupt) else "KeyboardInterrupt",
             })
+            flush_live(unrecorded=False, clear_owner=True)
         except Exception:  # noqa: BLE001
-            pass
+            flush_live(clear_owner=True)
         print(
             f'steward: interrupted; session {session_id} saved as INCOMPLETE '
             '(resume with: steward -c -p "...")',
@@ -624,8 +744,9 @@ def _cmd_run(args) -> int:
                 "telemetry": _run_telemetry(telemetry),
                 "error": f"{type(exc).__name__}: {exc}",
             })
+            flush_live(unrecorded=False, clear_owner=True)
         except Exception:  # noqa: BLE001 - never mask the original error
-            pass
+            flush_live(clear_owner=True)
         print(f"steward: {type(exc).__name__}: {exc}", file=sys.stderr)
         return 1
     finally:
@@ -653,20 +774,54 @@ def _cmd_race(args) -> int:
         print(f"steward: {exc}", file=sys.stderr)
         return 1
 
-    telemetry = Telemetry()
-    progress = _TTYProgress(enabled=_progress_enabled(args))
+    session_id = entry["session_id"]
+    index_lock = threading.Lock()
     steps_seen = [0]
+
+    def flush_live(*, unrecorded: bool | None = None, clear_owner: bool = False) -> None:
+        with index_lock:
+            entry["live_steps"] = steps_seen[0]
+            entry["live_telemetry"] = _run_telemetry(telemetry)
+            if unrecorded is not None:
+                entry["live_unrecorded"] = unrecorded
+            if clear_owner:
+                entry["owner_pid"] = None
+                entry["owner_token"] = None
+            now_ms = int(time.time() * 1000)
+            entry["updated_ms"] = now_ms
+            try:
+                config.write_live_state(session_id, {
+                    "owner_pid": entry.get("owner_pid"),
+                    "owner_token": entry.get("owner_token"),
+                    "live_unrecorded": bool(entry.get("live_unrecorded")),
+                    "live_steps": entry["live_steps"],
+                    "live_telemetry": entry["live_telemetry"],
+                    "updated_ms": now_ms,
+                })
+            except Exception:  # noqa: BLE001
+                pass
+
+    telemetry = Telemetry(on_change=flush_live)
+    progress = _TTYProgress(enabled=_progress_enabled(args))
     raw_sink = _make_sink(args, progress)
 
     def sink(event: dict) -> None:
-        if event.get("type") == "step.committed":
+        etype = event.get("type")
+        if etype == "step.committed":
             steps_seen[0] += 1
+            flush_live()
+        elif etype == "step.heartbeat":
+            flush_live()
         raw_sink(event)
 
-    session_id = entry["session_id"]
     started = time.monotonic()
-    race_root = Path(tempfile.mkdtemp(prefix="steward-race-")).resolve()
+    race_root: Path | None = None
     try:
+        race_root = _create_race_root(cwd)
+        entry["owner_pid"] = os.getpid()
+        entry["owner_token"] = config.proc_start_token(os.getpid())
+        entry["live_steps"] = 0
+        flush_live(unrecorded=True)
         base_branch = store.branch(branch_id)
         base_node = base_branch.head_id
         baseline_tree = entry.get("base_tree") or base_branch.tree_id
@@ -709,7 +864,7 @@ def _cmd_race(args) -> int:
             spill_dir=config.state_dir() / "spill",
             cleanup_losers=True,
             setup_workspace=_link_heavy_deps if share_deps else None,
-            on_event=sink if args.output != "json" else None,
+            on_event=sink,
             base_tree=live_tree,
             verification_commands=verification_commands,
         ))
@@ -788,6 +943,8 @@ def _cmd_race(args) -> int:
             winner_error = "no complete candidate passed every configured verification command"
         else:
             winner_error = "no complete candidate"
+        steps_seen[0] = total_steps
+        entry["branch_id"] = active_branch
         config.append_run({
             "session_id": session_id,
             "branch_id": active_branch,
@@ -811,6 +968,7 @@ def _cmd_race(args) -> int:
             "review_verdict": None,
             "telemetry": _run_telemetry(telemetry),
         })
+        flush_live(unrecorded=False, clear_owner=True)
         sink({"type": "turn.completed", "session_id": session_id,
               "branch_id": active_branch, "winner_branch": race.winner_branch,
               "state": final_state, "steps": total_steps,
@@ -850,15 +1008,11 @@ def _cmd_race(args) -> int:
         for note in getattr(exc, "__notes__", ()):
             print(f"steward: {note}", file=sys.stderr)
         if entry.get("branch_id") != branch_id:
+            flush_live(clear_owner=True)
             print(f"steward: interrupted after applying winner {entry['branch_id']}", file=sys.stderr)
             return _interrupt_exit_code(exc)
         elapsed_ms = (time.monotonic() - started) * 1000.0
         _mark_running_incomplete(store)
-        try:
-            entry["updated_ms"] = int(time.time() * 1000)
-            config.update_session_index(cwd, entry)
-        except Exception:  # noqa: BLE001
-            pass
         try:
             baseline = entry.get("base_tree")
             curr_tree = store.tree_id(branch_id)
@@ -878,8 +1032,9 @@ def _cmd_race(args) -> int:
                 "telemetry": _run_telemetry(telemetry),
                 "error": "SIGTERM" if isinstance(exc, _SigtermInterrupt) else "KeyboardInterrupt",
             })
+            flush_live(unrecorded=False, clear_owner=True)
         except Exception:  # noqa: BLE001
-            pass
+            flush_live(clear_owner=True)
         print(
             f'steward: interrupted; session {session_id} saved as INCOMPLETE '
             '(resume with: steward -c -p "...")',
@@ -901,15 +1056,17 @@ def _cmd_race(args) -> int:
                 "telemetry": _run_telemetry(telemetry),
                 "error": f"{type(exc).__name__}: {exc}",
             })
+            flush_live(unrecorded=False, clear_owner=True)
         except Exception:  # noqa: BLE001
-            pass
+            flush_live(clear_owner=True)
         print(f"steward: {type(exc).__name__}: {exc}", file=sys.stderr)
         for note in getattr(exc, "__notes__", ()):
             print(f"steward: {note}", file=sys.stderr)
         return 1
     finally:
         progress.clear()
-        shutil.rmtree(race_root, ignore_errors=True)
+        if race_root is not None:
+            shutil.rmtree(race_root, ignore_errors=True)
         store.close()
 
 
@@ -1079,6 +1236,7 @@ def _open_existing(args) -> tuple[Store, str, dict, Path]:
                 "workspace": str(ws),
                 "updated_ms": chosen.created_ms or 0,
             }
+            _reconcile_session_liveness(store, entry, ws.resolve(), persist=False)
             return store, chosen.branch_id, entry, ws.resolve()
         raise ValueError(f"unknown session: {session_id}")
     if found is None:
@@ -1107,6 +1265,7 @@ def _open_existing(args) -> tuple[Store, str, dict, Path]:
     except (KeyError, ValueError):
         store.close()
         raise ValueError("session branch no longer exists") from None
+    _reconcile_session_liveness(store, entry, cwd.resolve(), persist=True)
     return store, branch_id, entry, cwd.resolve()
 
 
@@ -1181,13 +1340,52 @@ def _status_payload(store: Store, branch_id: str, entry: dict) -> dict:
     files = (snapshots.changed_files(store.db, baseline, branch.tree_id)
              if baseline and branch.tree_id else [])
     verification_required = store.verification_contract(branch_id) is not None
-    return {
+    candidates: list[dict[str, Any]] = []
+    cand_idx = 0
+    for item in store.branches():
+        if item.branch_id == branch_id:
+            continue
+        chain = store.raw_chain(item.branch_id)
+        if trace._classify_branch(item, chain, branch_id) != "candidate":
+            continue
+        ancestors = {node["id"] for node in chain}
+        if item.state != "RUNNING" and branch.head_id not in ancestors:
+            continue
+        cand_steps = 0
+        seen_strategy = False
+        last_ts = item.created_ms or 0
+        for node in chain:
+            if node.get("created_ms"):
+                last_ts = max(last_ts, int(node["created_ms"]))
+            msgs = node.get("messages", [])
+            if not seen_strategy:
+                if any(m.get("role") == "user" and "\n\nStrategy: " in str(m.get("content", ""))
+                       for m in msgs):
+                    seen_strategy = True
+                continue
+            if any(m.get("role") == "assistant" for m in msgs):
+                cand_steps += 1
+        candidates.append({
+            "candidate": cand_idx,
+            "branch_id": item.branch_id,
+            "state": item.state,
+            "steps": cand_steps,
+            "head_id": item.head_id,
+            "tree_id": item.tree_id,
+            "last_ts_ms": last_ts,
+        })
+        cand_idx += 1
+    effective_state = (
+        "RUNNING" if any(c["state"] == "RUNNING" for c in candidates) else branch.state
+    )
+    payload: dict[str, Any] = {
         "session_id": entry.get("session_id"),
         "branch_id": branch_id,
         "head_id": branch.head_id,
         "tree_id": branch.tree_id,
         "workspace": str(branch.workspace) if branch.workspace else None,
-        "state": branch.state,
+        "state": effective_state,
+        "owner_pid": entry.get("owner_pid"),
         "verification_required": verification_required,
         "base_tree": baseline,
         "files_changed": files,
@@ -1195,6 +1393,9 @@ def _status_payload(store: Store, branch_id: str, entry: dict) -> dict:
         "live_telemetry": entry.get("live_telemetry"),
         "receipts": store.receipts(branch_id, limit=5),
     }
+    if candidates:
+        payload["candidates"] = candidates
+    return payload
 
 
 def _cmd_status(args) -> int:
