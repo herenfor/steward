@@ -25,7 +25,7 @@ from agent_runtime.batch import BatchRunner
 from . import loop, snapshots
 from .dag import Store
 from .llm import complete_with_recovery
-from .tools import DEFAULT_SYSTEM_PROMPT, Tools
+from .tools import DEFAULT_SYSTEM_PROMPT, Invocation, Tools
 
 PROBE_SYSTEM_PROMPT = """You are a read-only investigator. Explore the repository snapshot and answer the investigation goal concisely. Do not modify files. Use `read`, `glob`, and `grep` only."""
 
@@ -94,6 +94,8 @@ class RaceResult:
     results: dict[str, loop.RunResult]
     cleaned: list[str]
     verification: dict[str, str] = field(default_factory=dict)
+    recon_branch: str | None = None
+    recon_steps: int = 0
 
 
 @dataclass
@@ -457,16 +459,101 @@ async def run_turn_inplace(
     )
 
 
+class _ReconTools(Tools):
+    """Diskless read-only tool view that keeps the full 6-tool schema prefix intact."""
+
+    snapshot_nogit = True
+
+    def invocation(self, name: str, arguments: dict, task_id: str) -> Invocation:
+        if name in {"edit", "write", "bash"}:
+            return self._error_invocation(
+                task_id,
+                f"[steward: {name} is disabled during shared read-only recon; "
+                "finish gathering context with read/glob/grep or summarize findings without tools.]",
+            )
+        return super().invocation(name, arguments, task_id)
+
+
+async def _run_shared_recon(store: Store, base_node: str, task: str, model,
+                            runner: BatchRunner, *, base_tree: str | None,
+                            max_steps: int, spill: Path,
+                            env: dict[str, str] | None,
+                            verification_commands: tuple[str, ...],
+                            default_system_prompt: str,
+                            on_event: Callable[[dict], None] | None) -> tuple[str, str, int]:
+    recon_branch = store.fork(base_node, workspace=None,
+                              system_prompt=default_system_prompt, carry_history=True)
+    if hasattr(model, "bind_cache_group"):
+        model.bind_cache_group(recon_branch, recon_branch)
+    store.append_user(recon_branch, task, tree_id=base_tree)
+    tools = _ReconTools(
+        db=store.db,
+        workspace=None,
+        tree_id=base_tree,
+        spill_dir=spill,
+        env=env,
+        protected=snapshots.database_files(store.db),
+        verification_commands=verification_commands,
+    )
+    loop._emit(on_event, {"type": "recon.started", "branch_id": recon_branch, "max_steps": max_steps})
+
+    def _recon_event(event: dict) -> None:
+        if on_event is not None:
+            wrapped = dict(event)
+            wrapped["stage"] = "recon"
+            wrapped.setdefault("branch_id", recon_branch)
+            on_event(wrapped)
+
+    steps_used = 0
+    fork_node = store.branch(recon_branch).head_id
+    progress = loop._ProgressTracker()
+    contract = loop._turn_contract(store, recon_branch, tools, base_tree)
+    for idx in range(1, max_steps + 1):
+        prev_head = store.branch(recon_branch).head_id
+        hint = (
+            f"[steward: shared read-only recon ({idx}/{max_steps}) — batch parallel "
+            "`read`/`glob`/`grep` calls (use `read(..., outline=true)` on large files) to load "
+            "relevant code and tests into this shared prefix. Do not call `edit`, `write`, or "
+            "`bash` yet; once key locations and root causes are clear, reply with a concise "
+            "technical map without tool calls so implementation candidates can fork.]"
+        )
+        res = await loop.step(
+            store, recon_branch, model, tools, runner,
+            default_system_prompt=default_system_prompt,
+            step_index=idx, max_steps=max_steps,
+            _progress=progress, _lease_hint=hint,
+            _contract=contract, _wrote_workspace=False,
+            on_event=_recon_event,
+        )
+        steps_used += 1
+        blocked_only = bool(res.tool_calls) and set(res.tool_calls) <= {"edit", "write", "bash"}
+        fork_node = prev_head if blocked_only else res.head_id
+        if res.state != "RUNNING" or progress.stop_requested or any(
+                t in {"edit", "write", "bash"} for t in res.tool_calls):
+            break
+    if store.branch(recon_branch).state == "RUNNING":
+        store.set_state(recon_branch, "COMPLETE")
+    loop._emit(on_event, {
+        "type": "recon.completed",
+        "branch_id": recon_branch,
+        "fork_node": fork_node,
+        "steps": steps_used,
+    })
+    return recon_branch, fork_node, steps_used
+
+
 async def speculative_race(store: Store, base_node: str, task: str, model,
                            runner: BatchRunner, *, workspaces: list[str | Path],
                            strategies: list[str] | None = None, max_steps: int = 120,
+                           recon_steps: int = 0,
                            env: dict[str, str] | None = None,
                            spill_dir: str | Path | None = None,
                            cleanup_losers: bool = False,
                            setup_workspace: Callable[[Path], None] | None = None,
                            on_event: Callable[[dict], None] | None = None,
                            base_tree: str | None = None,
-                           verification_commands: tuple[str, ...] = ()) -> RaceResult:
+                           verification_commands: tuple[str, ...] = (),
+                           default_system_prompt: str = DEFAULT_SYSTEM_PROMPT) -> RaceResult:
     """Run isolated candidate workspaces concurrently; first verified non-empty diff wins."""
     paths = [Path(workspace) for workspace in workspaces]
     if len(paths) < 2:
@@ -481,33 +568,60 @@ async def speculative_race(store: Store, base_node: str, task: str, model,
         labels = [""] * len(paths)
     if type(max_steps) is not int or max_steps < 1:
         raise ValueError("max_steps must be a positive integer")
+    if type(recon_steps) is not int or recon_steps < 0:
+        raise ValueError("recon_steps must be a non-negative integer")
     node_tree = store.node(base_node)["tree_id"]
     resolved_base_tree = node_tree if base_tree is None else base_tree
     if resolved_base_tree is not None:
         resolved_base_tree = snapshots.race_base(store.db, resolved_base_tree)
     spill = _spill_dir(spill_dir)
+
+    recon_branch: str | None = None
+    recon_used = 0
+    fork_node = base_node
+    if recon_steps > 0 and resolved_base_tree is not None:
+        recon_branch, fork_node, recon_used = await _run_shared_recon(
+            store, base_node, task, model, runner,
+            base_tree=resolved_base_tree, max_steps=recon_steps,
+            spill=spill, env=env, verification_commands=verification_commands,
+            default_system_prompt=default_system_prompt,
+            on_event=on_event,
+        )
+    cache_group = recon_branch or f"race:{base_node}"
+    fork_node_tree = store.node(fork_node)["tree_id"]
+
     tasks: dict[asyncio.Task, str] = {}
     for index, (path, label) in enumerate(zip(paths, labels)):
-        text = task + (f"\n\nStrategy: {label}" if label else "")
-        if resolved_base_tree is not None and resolved_base_tree != node_tree:
+        if recon_branch is not None:
+            text = (
+                f"[Race candidate {index + 1}/{len(paths)}] "
+                "Shared read-only recon is already in context above. "
+                "Implement and verify the fix in this isolated workspace now."
+                + (f"\n\nStrategy: {label}" if label else "")
+            )
+        else:
+            text = task + (f"\n\nStrategy: {label}" if label else "")
+        if resolved_base_tree is not None and resolved_base_tree != fork_node_tree:
             if path.exists() and any(path.iterdir()):
                 raise ValueError("fork workspace must be empty")
             path.mkdir(parents=True, exist_ok=True)
             snapshots.materialize(store.db, resolved_base_tree, path)
-            branch = store.fork_in_place(base_node, path,
-                                         system_prompt=DEFAULT_SYSTEM_PROMPT,
+            branch = store.fork_in_place(fork_node, path,
+                                         system_prompt=default_system_prompt,
                                          carry_history=True)
             bound_ws = store.branch(branch).workspace or Path(path).resolve()
             if setup_workspace is not None and bound_ws is not None:
                 setup_workspace(bound_ws)
             store.append_user(branch, text, tree_id=resolved_base_tree)
         else:
-            branch = store.fork(base_node, workspace=path,
-                                system_prompt=DEFAULT_SYSTEM_PROMPT, carry_history=True)
+            branch = store.fork(fork_node, workspace=path,
+                                system_prompt=default_system_prompt, carry_history=True)
             bound_ws = store.branch(branch).workspace or Path(path).resolve()
             if setup_workspace is not None and bound_ws is not None:
                 setup_workspace(bound_ws)
             store.append_user(branch, text)
+        if hasattr(model, "bind_cache_group"):
+            model.bind_cache_group(branch, cache_group)
         tools = _tools_for(store, store.branch(branch).workspace, store.tree_id(branch),
                            env=env, spill_dir=spill,
                            verification_commands=verification_commands)
@@ -521,7 +635,7 @@ async def speculative_race(store: Store, base_node: str, task: str, model,
             candidate_on_event = _wrap_event
         coroutine = loop.run_branch(store, branch, model, tools, runner,
                                     max_steps=max_steps,
-                                    default_system_prompt=DEFAULT_SYSTEM_PROMPT,
+                                    default_system_prompt=default_system_prompt,
                                     on_event=candidate_on_event)
         tasks[asyncio.create_task(coroutine)] = branch
 
@@ -595,4 +709,5 @@ async def speculative_race(store: Store, base_node: str, task: str, model,
     winner_tree = store.tree_id(winner) if winner else None
     winner_diff = (snapshots.tree_diff(store.db, resolved_base_tree, winner_tree)
                    if winner and resolved_base_tree and winner_tree else "")
-    return RaceResult(winner, winner_tree, winner_diff, results, cleaned, verification)
+    return RaceResult(winner, winner_tree, winner_diff, results, cleaned, verification,
+                      recon_branch=recon_branch, recon_steps=recon_used)

@@ -274,8 +274,18 @@ def _open_session(args, resolved: dict) -> tuple[Store, str, dict, Path]:
 
 
 def _event_text(event: dict) -> str:
-    prefix = f"[c{event['candidate']}] " if event.get("candidate") is not None else ""
+    if event.get("candidate") is not None:
+        prefix = f"[c{event['candidate']}] "
+    elif event.get("stage") == "recon":
+        prefix = "[recon] "
+    else:
+        prefix = ""
     kind = event.get("type", "event")
+    if kind == "recon.started":
+        return f"[recon max_steps={event.get('max_steps')}]"
+    if kind == "recon.completed":
+        return (f"[recon completed steps={event.get('steps')} "
+                f"fork={str(event.get('fork_node', ''))[:10]}]")
     if kind == "step.started":
         return f"{prefix}[step {event.get('step')}]"
     if kind == "step.heartbeat":
@@ -766,6 +776,14 @@ def _cmd_race(args) -> int:
     except ValueError as exc:
         print(str(exc), file=sys.stderr)
         return 2
+    raw_recon_steps = getattr(args, "recon_steps", None)
+    if raw_recon_steps is not None:
+        if type(raw_recon_steps) is not int or raw_recon_steps < 0:
+            print("steward race: --recon-steps must be an integer >= 0", file=sys.stderr)
+            return 2
+        recon_steps = raw_recon_steps
+    else:
+        recon_steps = 6 if bool(getattr(args, "recon", False)) else 0
     n = len(strategies)
     try:
         resolved = _resolved_for_run(args)
@@ -852,7 +870,8 @@ def _cmd_race(args) -> int:
         share_deps = not bool(getattr(args, "no_share_deps", False))
         sink({"type": "session.started", "session_id": session_id,
               "branch_id": branch_id, "cwd": str(cwd),
-              "model": resolved.get("model"), "mode": "race", "candidates": n})
+              "model": resolved.get("model"), "mode": "race",
+              "candidates": n, "recon_steps": recon_steps})
         client = _make_model(resolved, telemetry)
         _attach_progress(client, progress)
         race = _run_async(speculative_race(
@@ -860,6 +879,7 @@ def _cmd_race(args) -> int:
             workspaces=workspaces,
             strategies=strategies,
             max_steps=int(getattr(args, "max_steps", 120)),
+            recon_steps=recon_steps,
             env=None,
             spill_dir=config.state_dir() / "spill",
             cleanup_losers=True,
@@ -867,6 +887,7 @@ def _cmd_race(args) -> int:
             on_event=sink,
             base_tree=live_tree,
             verification_commands=verification_commands,
+            default_system_prompt=base_branch.system_prompt or DEFAULT_SYSTEM_PROMPT,
         ))
         progress.clear()
         elapsed_ms = (time.monotonic() - started) * 1000.0
@@ -909,7 +930,7 @@ def _cmd_race(args) -> int:
             )
         files_changed = (snapshots.changed_files(store.db, baseline_tree, final_tree)
                          if baseline_tree and final_tree else [])
-        total_steps = sum(r.steps for r in race.results.values())
+        total_steps = race.recon_steps + sum(r.steps for r in race.results.values())
         total_folded = sum(r.folded for r in race.results.values())
         tool_counts: dict[str, int] = {}
         candidates_payload: list[dict[str, Any]] = []
@@ -951,6 +972,8 @@ def _cmd_race(args) -> int:
             "cwd": str(cwd),
             "mode": "race",
             "candidates": n,
+            "recon_branch": race.recon_branch,
+            "recon_steps": race.recon_steps,
             "winner_branch": race.winner_branch,
             "tree_id": final_tree,
             "verification": active_verification,
@@ -979,6 +1002,8 @@ def _cmd_race(args) -> int:
                 "schema": "steward.race.v1",
                 "session_id": session_id,
                 "branch_id": active_branch,
+                "recon_branch": race.recon_branch,
+                "recon_steps": race.recon_steps,
                 "winner_branch": race.winner_branch,
                 "tree_id": final_tree,
                 "verification": active_verification,
@@ -1271,9 +1296,11 @@ def _open_existing(args) -> tuple[Store, str, dict, Path]:
 
 def _last_user_task(store: Store, branch_id: str) -> str:
     for message in reversed(store.projection(branch_id)):
+        text = str(message.get("content", ""))
         if (message.get("role") == "user"
-                and not str(message.get("content", "")).startswith("[Earlier work folded:")):
-            return str(message.get("content", ""))
+                and not text.startswith("[Earlier work folded:")
+                and not text.startswith("[Race candidate ")):
+            return text
     return "Review the current workspace changes."
 
 
@@ -1341,30 +1368,48 @@ def _status_payload(store: Store, branch_id: str, entry: dict) -> dict:
              if baseline and branch.tree_id else [])
     verification_required = store.verification_contract(branch_id) is not None
     candidates: list[dict[str, Any]] = []
+    recon_running = False
     cand_idx = 0
     for item in store.branches():
         if item.branch_id == branch_id:
             continue
         chain = store.raw_chain(item.branch_id)
+        ancestors = {node["id"] for node in chain}
+        if item.workspace is None and item.state == "RUNNING" and branch.head_id in ancestors:
+            recon_running = True
         if trace._classify_branch(item, chain, branch_id) != "candidate":
             continue
-        ancestors = {node["id"] for node in chain}
         if item.state != "RUNNING" and branch.head_id not in ancestors:
             continue
-        cand_steps = 0
-        seen_strategy = False
         last_ts = item.created_ms or 0
-        for node in chain:
+        fork_idx = None
+        for idx, node in enumerate(chain):
             if node.get("created_ms"):
                 last_ts = max(last_ts, int(node["created_ms"]))
             msgs = node.get("messages", [])
-            if not seen_strategy:
-                if any(m.get("role") == "user" and "\n\nStrategy: " in str(m.get("content", ""))
-                       for m in msgs):
-                    seen_strategy = True
-                continue
-            if any(m.get("role") == "assistant" for m in msgs):
-                cand_steps += 1
+            if any(
+                m.get("role") == "user"
+                and (
+                    str(m.get("content", "")).startswith("[Race candidate ")
+                    or "\n\nStrategy: " in str(m.get("content", ""))
+                )
+                for m in msgs
+            ):
+                fork_idx = idx
+        if fork_idx is None:
+            base_idx = next(
+                (i for i, node in enumerate(chain) if node["id"] == branch.head_id),
+                -1,
+            )
+            for idx in range(base_idx + 1, len(chain)):
+                if any(m.get("role") == "user" for m in chain[idx].get("messages", [])):
+                    fork_idx = idx
+                    break
+        cand_slice = chain[(fork_idx + 1) if fork_idx is not None else 0:]
+        cand_steps = sum(
+            1 for node in cand_slice
+            if any(m.get("role") == "assistant" for m in node.get("messages", []))
+        )
         candidates.append({
             "candidate": cand_idx,
             "branch_id": item.branch_id,
@@ -1376,7 +1421,9 @@ def _status_payload(store: Store, branch_id: str, entry: dict) -> dict:
         })
         cand_idx += 1
     effective_state = (
-        "RUNNING" if any(c["state"] == "RUNNING" for c in candidates) else branch.state
+        "RUNNING"
+        if (recon_running or any(c["state"] == "RUNNING" for c in candidates))
+        else branch.state
     )
     payload: dict[str, Any] = {
         "session_id": entry.get("session_id"),
@@ -1460,8 +1507,14 @@ def _undo_in_store(store: Store, branch_id: str, entry: dict, target: str | None
     chain = store.raw_chain(branch_id)
     chain_ids = {node["id"] for node in chain}
     if target is None:
-        user_nodes = [node for node in chain
-                      if any(message.get("role") == "user" for message in node["messages"])]
+        user_nodes = [
+            node for node in chain
+            if any(
+                message.get("role") == "user"
+                and not str(message.get("content", "")).startswith("[Race candidate ")
+                for message in node["messages"]
+            )
+        ]
         if not user_nodes:
             raise ValueError("no user turn to undo")
         target = user_nodes[-1].get("parent")
@@ -1774,6 +1827,12 @@ def _parser() -> argparse.ArgumentParser:
     race_parser.add_argument(
         "--strategy", action="append", dest="strategies", default=None,
         help="Repeatable strategy hint for each candidate.")
+    race_parser.add_argument(
+        "--recon", action="store_true", default=False,
+        help="Run a shared diskless read-only recon stage (6 steps) before forking candidates.")
+    race_parser.add_argument(
+        "--recon-steps", type=int, default=None, dest="recon_steps",
+        help="Explicit step budget (>= 0) for shared read-only recon before forking candidates.")
     race_parser.add_argument(
         "--no-share-deps", action="store_true", dest="no_share_deps",
         help="Do not symlink node_modules/.venv into candidate workspaces.")

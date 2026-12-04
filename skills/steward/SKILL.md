@@ -50,6 +50,7 @@ Skip Steward for trivial 1–2 file lookups or single-line edits that are faster
   -p "Eliminate the deadlock when closing idle channels."
 ```
 
+- Pass `--recon` (or `--recon-steps <N>`) on unfamiliar or multi-file bugs so Steward runs a shared diskless read-only exploration trunk first, warming the KV cache and loading key files once before forking the candidate worktrees.
 - Pass repeatable `--strategy "<hint>"` to steer each candidate explicitly (when both `-n` and `--strategy` are given, counts must match).
 - By default, `race` shares host `node_modules` / `.venv` read-only across isolated candidate worktrees. Pass **`--no-share-deps`** whenever the task installs, upgrades, or mutates packages.
 - Delta-only publication writes **only** paths changed by the winning candidate back to `--cwd` and preserves unrelated concurrent edits on the host.
@@ -96,5 +97,5 @@ Skip Steward for trivial 1–2 file lookups or single-line edits that are faster
 | `130` / `143` | Gracefully interrupted (`SIGINT` / `SIGTERM`); active branches saved as `INCOMPLETE` (resumable with `-c`). |
 
 - **`run --output json` (`steward.result.v1`)**: `session_id`, `branch_id`, `head_id`, `tree_id`, `state`, `steps`, `files_changed`, `text`, `error`, `review`, `telemetry`, `elapsed_ms`.
-- **`race --output json` (`steward.race.v1`)**: `session_id`, `branch_id`, `winner_branch`, `tree_id`, `state`, `verification` (`passed` | `failed` | `unverified` | `unknown`), `winner_verification`, `files_changed`, `candidates`, `text`, `error`.
+- **`race --output json` (`steward.race.v1`)**: `session_id`, `branch_id`, `recon_branch`, `recon_steps`, `winner_branch`, `tree_id`, `state`, `verification` (`passed` | `failed` | `unverified` | `unknown`), `winner_verification`, `files_changed`, `candidates`, `text`, `error`.
 - **`review --output json` (`steward.review.v1`)**: `verdict` (`APPROVED` | `ISSUES`), `reason`, `steps`, `state`, `skipped`.

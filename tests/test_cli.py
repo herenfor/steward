@@ -1523,3 +1523,69 @@ def test_zombie_running_owner_reaped_and_race_live_status_same_device(
     assert mid["owner_pid"] == os.getpid()
     assert len(mid["candidates"]) == 3
     assert any(c["steps"] >= 1 for c in mid["candidates"])
+
+
+def test_race_cli_recon_trace_role_review_task_and_undo(tmp_path, monkeypatch, capsys):
+    _configure()
+    ws = tmp_path / "ws_recon"
+    ws.mkdir()
+    (ws / "calc.py").write_text("ANSWER = 0\n")
+
+    mid_recon_statuses: list[dict] = []
+
+    def make_recon_race_model(resolved, telemetry):
+        class ReconRaceModel:
+            def __init__(self):
+                self.counts: dict[str, int] = {}
+
+            async def complete(self, messages, tools=None, *, branch_id=None, **kwargs):
+                c = self.counts.get(branch_id, 0) + 1
+                self.counts[branch_id] = c
+                last_user = ""
+                for m in reversed(messages):
+                    if m.get("role") == "user":
+                        last_user = str(m.get("content", ""))
+                        break
+                if "[Race candidate " not in last_user:
+                    if c == 1:
+                        with Store(cli.config.session_db_path(cli.config.lookup_session(ws)["session_id"])) as obs:
+                            obs_entry = cli.config.lookup_session(ws)
+                            mid_recon_statuses.append(cli._status_payload(obs, obs_entry["branch_id"], obs_entry))
+                        return ModelReply(tool_calls=[ToolCall("r1", "read", {"file_path": "calc.py"})])
+                    return ModelReply(text="calc.py defines ANSWER = 0 at line 1.")
+                if "[Race candidate 1/" in last_user:
+                    if c == 1:
+                        assert any("ANSWER = 0" in str(m.get("content", "")) for m in messages if m.get("role") == "tool")
+                        return ModelReply(tool_calls=[
+                            ToolCall("e1", "edit", {"file_path": "calc.py", "old_string": "0", "new_string": "7"}),
+                        ])
+                    return ModelReply(text="Updated ANSWER to 7.")
+                import asyncio
+                await asyncio.sleep(0.5)
+                return ModelReply(text="other candidate")
+
+        return ReconRaceModel()
+
+    monkeypatch.setattr(cli, "_make_model", make_recon_race_model)
+    assert cli.main(["race", "--recon-steps", "-1", "fix calc", "--cwd", str(ws)]) == 2
+    capsys.readouterr()
+
+    assert cli.main(["race", "--recon", "fix calc", "-n", "2", "--cwd", str(ws), "--output", "json"]) == 0
+    race_out = json.loads(capsys.readouterr().out)
+    assert race_out["state"] == "COMPLETE"
+    assert race_out["recon_branch"]
+    assert race_out["recon_steps"] == 2
+    assert (ws / "calc.py").read_text() == "ANSWER = 7\n"
+    assert mid_recon_statuses and mid_recon_statuses[0]["state"] == "RUNNING"
+
+    assert cli.main(["trace", "--cwd", str(ws), "--output", "json"]) == 0
+    trace_out = json.loads(capsys.readouterr().out)
+    roles = {b["branch_id"]: b["role"] for b in trace_out["branches"]}
+    assert roles[race_out["recon_branch"]] == "probe"
+
+    with Store(cli.config.session_db_path(race_out["session_id"])) as store:
+        assert cli._last_user_task(store, race_out["branch_id"]) == "fix calc"
+
+    assert cli.main(["undo", "--cwd", str(ws)]) == 0
+    capsys.readouterr()
+    assert (ws / "calc.py").read_text() == "ANSWER = 0\n"

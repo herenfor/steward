@@ -692,7 +692,11 @@ async def step(store: Store, branch_id: str, model, tools: Tools, runner: BatchR
             **last_msg,
             "content": str(last_msg.get("content") or "") + "\n\n" + _lease_hint,
         }
-    if tools.workspace is not None and "bash" in tools.allowed and not (tools.workspace / ".git").exists():
+    has_nogit_ws = (
+        getattr(tools, "snapshot_nogit", False)
+        or (tools.workspace is not None and not (tools.workspace / ".git").exists())
+    )
+    if has_nogit_ws and "bash" in tools.allowed:
         nogit_note = ("Workspace note: this directory has no .git repository; "
                       "use read/glob/grep instead of git commands.")
         if messages and messages[0].get("role") == "system":

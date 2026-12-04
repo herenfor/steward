@@ -3341,3 +3341,130 @@ def test_step_heartbeat_and_inflight_tool_argument_telemetry(tmp_path, monkeypat
     finally:
         server.shutdown()
         server.server_close()
+
+
+@pytest.mark.parametrize("api_mode", ["responses", "chat"])
+def test_tool_free_turn_preserves_pinned_tools_with_tool_choice_none(tmp_path, api_mode):
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "mod.py").write_text("X = 1\n")
+
+    captured: list[dict] = []
+    client = OpenAIStreamClient("http://localhost/v1", "gpt-6.2-sol", api=api_mode)
+
+    def fake_stream(payload, *_args):
+        captured.append(json.loads(json.dumps(payload)))
+        if len(captured) == 1:
+            return ModelReply(text="plain unpinned")
+        if len(captured) == 2:
+            return ModelReply(tool_calls=[ToolCall("r1", "read", {"file_path": "mod.py"})])
+        return ModelReply(text="VERDICT: APPROVED looks good")
+
+    client._stream_once = fake_stream
+    # Unpinned branch with tools=None omits tools completely.
+    r0 = _run(client.complete([{"role": "user", "content": "hello"}], tools=None, branch_id="plain"))
+    assert r0.text == "plain unpinned"
+    assert "tools" not in captured[0]
+    assert "tool_choice" not in captured[0]
+
+    # blind_review with max_steps=1 forces the final tool-free verdict turn (tools=None) on the same branch.
+    with Store(tmp_path / "s.db") as store:
+        b = store.create_root(ws)
+        base_tree = store.tree_id(b)
+        (ws / "mod.py").write_text("X = 2\n")
+        cand_tree = snapshots.capture(store.db, ws, base_tree_id=base_tree)
+        store.append_node(b, [{"role": "user", "content": "bump"}], tree_id=cand_tree)
+        rev = _run(blind_review(
+            store, store.branch(b).head_id, "bump X to 2", client, BatchRunner(2),
+            baseline_tree=base_tree, max_steps=1, spill_dir=tmp_path / "spill",
+        ))
+    assert rev.verdict == "APPROVED"
+    assert len(captured) == 3
+    assert captured[1]["tool_choice"] == "auto"
+    assert captured[2]["tool_choice"] == "none"
+    assert captured[2]["tools"] == captured[1]["tools"]
+    rev_records = [rec for rec in client.telemetry.records if rec.branch_id == rev.branch_id]
+    assert len(rev_records) == 2 and rev_records[1].append_only is True
+
+
+def test_speculative_race_shared_recon_and_cache_group_prefix(tmp_path):
+    from steward.llm import _ACTIVE_BRANCH
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "bug.py").write_text("VAL = 0\n")
+
+    wire_calls: list[tuple[str | None, dict[str, str], dict]] = []
+    client = OpenAIStreamClient("http://localhost/v1", "gpt-6.2-sol", api="responses")
+    call_Lock = threading.Lock()
+    per_branch_calls: dict[str, int] = {}
+
+    def fake_stream(payload, *_args):
+        bid = _ACTIVE_BRANCH.get()
+        headers = client._headers()
+        snapshot = json.loads(json.dumps(payload))
+        with call_Lock:
+            wire_calls.append((bid, headers, snapshot))
+            step_n = per_branch_calls.get(bid or "", 0) + 1
+            per_branch_calls[bid or ""] = step_n
+
+        # Recon branch: user message does NOT start with "[Race candidate "
+        last_user = ""
+        for item in reversed(snapshot.get("input", [])):
+            if item.get("role") == "user":
+                parts = item.get("content") or []
+                last_user = parts[0].get("text", "") if parts else ""
+                break
+        if not last_user.startswith("[Race candidate "):
+            if step_n == 1:
+                return ModelReply(tool_calls=[ToolCall("rc_read", "read", {"file_path": "bug.py"})])
+            # Step 2 jumps early to `edit`: _ReconTools blocks it AND _run_shared_recon strips this step!
+            return ModelReply(tool_calls=[
+                ToolCall("rc_edit", "edit", {"file_path": "bug.py", "old_string": "0", "new_string": "1"})
+            ])
+
+        if "Strategy: fast" in last_user:
+            if step_n == 1:
+                return ModelReply(tool_calls=[
+                    ToolCall("c_edit", "edit", {"file_path": "bug.py", "old_string": "0", "new_string": "42"}),
+                    ToolCall("c_chk", "bash", {"command": "python3 -c 'import bug; assert bug.VAL == 42'"}),
+                ])
+            return ModelReply(text="Fixed VAL=42 and verified.")
+        time.sleep(0.25)
+        return ModelReply(text="slow candidate")
+
+    client._stream_once = fake_stream
+    events: list[dict] = []
+    with Store(tmp_path / "s.db") as store:
+        root = store.create_root(ws)
+        race = _run(speculative_race(
+            store, store.branch(root).head_id, "set VAL to 42", client, BatchRunner(4),
+            workspaces=[tmp_path / "c0", tmp_path / "c1"],
+            strategies=["fast", "slow"],
+            recon_steps=4,
+            spill_dir=tmp_path / "spill",
+            on_event=events.append,
+            verification_commands=("python3 -c 'import bug; assert bug.VAL == 42'",),
+        ))
+
+    assert race.winner_branch is not None
+    assert race.recon_branch is not None
+    assert race.recon_steps == 2
+    assert "VAL = 42" in race.winner_diff
+    assert any(e.get("type") == "recon.started" for e in events)
+    assert any(e.get("type") == "recon.completed" and e.get("steps") == 2 for e in events)
+
+    recon_calls = [(h, p) for bid, h, p in wire_calls if bid == race.recon_branch]
+    cand_calls = [(bid, h, p) for bid, h, p in wire_calls if bid != race.recon_branch]
+    assert len(recon_calls) == 2
+    assert cand_calls
+    recon_headers, recon_first = recon_calls[0]
+    for _bid, c_headers, c_payload in cand_calls:
+        # Candidates share identical cache routing key, system instructions, and 6-tool schema with recon.
+        assert c_payload["prompt_cache_key"] == recon_first["prompt_cache_key"]
+        assert c_headers["session_id"] == recon_headers["session_id"]
+        assert c_payload["instructions"] == recon_first["instructions"]
+        assert c_payload["tools"] == recon_first["tools"]
+        serialized = json.dumps(c_payload["input"])
+        assert "VAL = 0" in serialized
+        assert "disabled during shared read-only recon" not in serialized

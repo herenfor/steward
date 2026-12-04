@@ -641,6 +641,17 @@ class OpenAIStreamClient:
         self.on_delta = on_delta
         self._reasoning_mode = _validate_reasoning_mode(reasoning_mode)
         self._fill_missing_reasoning = False
+        self._branch_tools: dict[str, list[dict]] = {}
+        self._cache_roots: dict[str, str] = {}
+
+    def bind_cache_group(self, branch_id: str, group_id: str) -> None:
+        if branch_id and group_id:
+            self._cache_roots[branch_id] = group_id
+
+    def _cache_key_for(self, branch_id: str | None) -> str | None:
+        if not branch_id:
+            return None
+        return _cache_session_id(self._cache_roots.get(branch_id, branch_id))
 
     @property
     def url(self) -> str:
@@ -661,7 +672,15 @@ class OpenAIStreamClient:
                        effort: str | None, branch_id: str | None,
                        sent_reasoning: tuple[str, bool], *,
                        replay_items: bool = True) -> tuple[dict[str, Any], list[dict]]:
-        cache_id = _cache_session_id(branch_id)
+        cache_id = self._cache_key_for(branch_id)
+        effective_defs = definitions
+        tool_choice = "auto"
+        if definitions:
+            if branch_id:
+                self._branch_tools[branch_id] = definitions
+        elif branch_id and branch_id in self._branch_tools:
+            effective_defs = self._branch_tools[branch_id]
+            tool_choice = "none"
         if self.api == "responses":
             instructions, items = _responses_input(messages, self.model if replay_items else "")
             payload: dict[str, Any] = {
@@ -682,9 +701,9 @@ class OpenAIStreamClient:
             if effort is not None:
                 payload["reasoning"] = {"effort": effort, "summary": "auto"}
                 payload["include"] = ["reasoning.encrypted_content"]
-            if definitions:
-                payload["tools"] = _responses_tools(definitions)
-                payload["tool_choice"] = "auto"
+            if effective_defs:
+                payload["tools"] = _responses_tools(effective_defs)
+                payload["tool_choice"] = tool_choice
             observed = [{"role": "system", "content": instructions}, *items] if instructions else items
             return payload, observed
 
@@ -705,9 +724,9 @@ class OpenAIStreamClient:
             payload["service_tier"] = self.service_tier
         if effort is not None:
             payload["reasoning_effort"] = effort
-        if definitions:
-            payload["tools"] = definitions
-            payload["tool_choice"] = "auto"
+        if effective_defs:
+            payload["tools"] = effective_defs
+            payload["tool_choice"] = tool_choice
         return payload, outbound
 
     async def complete(self, messages: list[dict], tools: list[dict] | None = None, *,
@@ -872,7 +891,7 @@ class OpenAIStreamClient:
         }
         if self.api_key:
             headers["Authorization"] = f"Bearer {self.api_key}"
-        cache_id = _cache_session_id(_ACTIVE_BRANCH.get())
+        cache_id = self._cache_key_for(_ACTIVE_BRANCH.get())
         if cache_id:
             headers["session_id"] = cache_id
             headers["session-id"] = cache_id
@@ -1429,3 +1448,6 @@ class _EffortView:
 
     def with_effort(self, reasoning_effort: str | None) -> "_EffortView":
         return self._client.with_effort(reasoning_effort)
+
+    def bind_cache_group(self, branch_id: str, group_id: str) -> None:
+        self._client.bind_cache_group(branch_id, group_id)

@@ -61,8 +61,9 @@ def _classify_branch(branch: Branch, chain: list[dict],
         return "candidate"
     for node in chain:
         for message in node.get("messages", []):
+            text = str(message.get("content", ""))
             if (message.get("role") == "user"
-                    and "\n\nStrategy: " in str(message.get("content", ""))):
+                    and ("\n\nStrategy: " in text or text.startswith("[Race candidate "))):
                 return "candidate"
     return "fork"
 
@@ -385,6 +386,26 @@ def build_session_trace(
             if fid is not None:
                 seen_ids.add(fid)
             node_folds.setdefault(nid, []).append(fold)
+
+    recon_fork_nodes: set[str] = set()
+    for node in raw_nodes.values():
+        if any(
+            isinstance(m, dict)
+            and m.get("role") == "user"
+            and str(m.get("content", "")).startswith("[Race candidate ")
+            for m in node.get("messages", [])
+        ):
+            anc = node.get("parent")
+            while anc and anc in raw_nodes and not raw_nodes[anc].get("messages"):
+                anc = raw_nodes[anc].get("parent")
+            if anc:
+                recon_fork_nodes.add(anc)
+    if recon_fork_nodes:
+        for branch in all_branches:
+            bid = branch.branch_id
+            if roles_by_branch.get(bid) == "fork" and branch.workspace is None:
+                if any(n["id"] in recon_fork_nodes for n in chains_by_branch.get(bid, [])):
+                    roles_by_branch[bid] = "probe"
 
     ordered_ids = _topological_order(raw_nodes, children, first_seen)
 
