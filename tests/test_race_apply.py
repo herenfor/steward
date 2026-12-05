@@ -54,6 +54,20 @@ def test_race_apply_only_writes_delta_and_captures_the_merged_tree(trees):
     assert snapshots.read_text(db, merged, "new-from-editor.txt") == "new from editor"
 
 
+def test_race_base_keeps_regular_venv_files_through_publication(trees):
+    db, host, candidate = trees
+    for path in (".venv", "pkg/.venv"):
+        _write(host, path, "tracked file")
+    base = snapshots.capture(db, host)
+    snapshots.materialize(db, snapshots.race_base(db, base), candidate)
+    _write(candidate, "unrelated", "winner")
+    winner = snapshots.capture(db, candidate)
+
+    assert apply_tree_delta(db, host, base, winner, lambda _: None) == winner
+    for path in (".venv", "pkg/.venv"):
+        assert (host / path).read_text() == "tracked file"
+
+
 @pytest.mark.parametrize("collision", ["same-path", "untracked", "ignored", "symlink", "topology"])
 def test_race_apply_fails_closed_on_host_collision(trees, collision):
     db, host, candidate = trees
@@ -110,13 +124,20 @@ def test_race_apply_supports_file_directory_transitions(trees):
 def test_race_apply_stages_external_file_failure_before_deleting_host(trees):
     db, host, candidate = trees
     _write(host, "removed.txt", "keep")
-    (candidate / "large.bin").write_bytes(b"x" * (2 * 1024 * 1024 + 1))
+    data = b"x" * (2 * 1024 * 1024 + 1)
+    (candidate / "large.bin").write_bytes(data)
     base = snapshots.capture(db, host)
     winner = snapshots.capture(db, candidate)
 
-    with pytest.raises(ValueError, match="external file"):
-        apply_tree_delta(db, host, base, winner, lambda _: pytest.fail("published an external file"))
+    (candidate / "large.bin").unlink()
+    with pytest.raises(ValueError, match="did not materialize the full tree delta"):
+        apply_tree_delta(db, host, base, winner, lambda _: pytest.fail("published an incomplete delta"))
     assert (host / "removed.txt").read_text() == "keep"
+
+    (candidate / "large.bin").write_bytes(data)
+    assert apply_tree_delta(db, host, base, winner, lambda _: None) == winner
+    assert (host / "large.bin").read_bytes() == data
+    assert not (host / "removed.txt").exists()
 
 
 @pytest.mark.parametrize("problem", [RuntimeError, KeyboardInterrupt])

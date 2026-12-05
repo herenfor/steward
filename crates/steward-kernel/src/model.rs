@@ -105,15 +105,17 @@ pub struct Branch {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ForkOptions {
+pub struct ForkOptions<'a> {
     pub carry_history: bool,
     pub system_prompt: Option<String>,
+    pub source_branch: Option<&'a str>,
 }
-impl Default for ForkOptions {
+impl Default for ForkOptions<'_> {
     fn default() -> Self {
         Self {
             carry_history: true,
             system_prompt: None,
+            source_branch: None,
         }
     }
 }

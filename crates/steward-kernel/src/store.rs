@@ -33,7 +33,7 @@ pub trait EventStore {
         workspace: Option<WorkspaceRef>,
         system_prompt: Option<String>,
     ) -> Result<BranchId, Self::Error>;
-    fn fork(&mut self, node: &NodeId, options: ForkOptions) -> Result<BranchId, Self::Error>;
+    fn fork(&mut self, node: &NodeId, options: ForkOptions<'_>) -> Result<BranchId, Self::Error>;
     fn append(
         &mut self,
         branch: &BranchId,
@@ -167,14 +167,22 @@ impl EventStore for MemoryStore {
         );
         Ok(branch_id)
     }
-    fn fork(&mut self, node: &NodeId, options: ForkOptions) -> Result<BranchId, Self::Error> {
+    fn fork(&mut self, node: &NodeId, options: ForkOptions<'_>) -> Result<BranchId, Self::Error> {
         let source = self.node(node)?;
         let now = now_ms();
         let node_id = new_id("n");
         let branch_id = new_id("b");
         let mut prompt = options.system_prompt;
         if options.carry_history {
-            let branch = self.branch_at(node)?;
+            let branch = if let Some(id) = options.source_branch {
+                let branch = self.branch(&id.to_owned())?;
+                if !self.chain_ids(&branch.head)?.contains(node) {
+                    return Err(StoreError::NotAncestor(node.clone()));
+                }
+                branch
+            } else {
+                self.branch_at(node)?
+            };
             prompt = prompt.or(branch.system_prompt);
             let ancestors: HashSet<_> = self.chain_ids(node)?.into_iter().collect();
             for mut fold in self
@@ -268,10 +276,13 @@ impl EventStore for MemoryStore {
         if receipt.trim().is_empty() {
             return Err(StoreError::EmptyReceipt);
         }
-        if !self
-            .chain(branch)?
-            .iter()
-            .any(|node| &node.id == checkpoint)
+        let current = self.branch(branch)?;
+        let chain = self.chain_ids(&current.head)?;
+        let Some(index) = chain.iter().position(|id| id == checkpoint) else {
+            return Err(StoreError::NotAncestor(checkpoint.clone()));
+        };
+        if let Some(prior) = self.folds.get(branch).and_then(|folds| folds.last())
+            && !chain[..=index].contains(&prior.checkpoint_node_id)
         {
             return Err(StoreError::NotAncestor(checkpoint.clone()));
         }
@@ -280,7 +291,7 @@ impl EventStore for MemoryStore {
             id: self.next_fold,
             branch_id: branch.clone(),
             checkpoint_node_id: checkpoint.clone(),
-            workspace: workspace.or(self.node(&self.branch(branch)?.head)?.workspace),
+            workspace: workspace.or(current.workspace),
             receipt,
             created_ms: now_ms(),
         };

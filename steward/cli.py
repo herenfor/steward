@@ -907,6 +907,7 @@ def _cmd_race(args) -> int:
         _attach_progress(client, progress)
         race = _run_async(speculative_race(
             store, base_node, prompt, client, BatchRunner(max(4, n * 2)),
+            source_branch=branch_id,
             workspaces=workspaces,
             strategies=strategies,
             max_steps=int(getattr(args, "max_steps", 120)),
@@ -935,7 +936,7 @@ def _cmd_race(args) -> int:
                 merged_branch = store.fork_in_place(
                     winner_branch_obj.head_id, cwd,
                     system_prompt=base_branch.system_prompt,
-                    carry_history=True, tree_id=merged_tree,
+                    source_branch=race.winner_branch, tree_id=merged_tree,
                 )
                 if verification_commands and merged_tree != race.winner_tree:
                     store.require_verification(merged_branch, live_tree, verification_commands, warned=False)
@@ -1564,7 +1565,7 @@ def _undo_in_store(store: Store, branch_id: str, entry: dict, target: str | None
         raise ValueError("current branch has no snapshot")
 
     def publish(merged: str) -> None:
-        new_branch = store.fork_in_place(target, cwd, carry_history=True, tree_id=merged)
+        new_branch = store.fork_in_place(target, cwd, source_branch=branch_id, tree_id=merged)
         updated = {**entry, "branch_id": new_branch, "updated_ms": int(time.time() * 1000)}
         config.update_session_index(cwd, updated)
         entry.update(updated)

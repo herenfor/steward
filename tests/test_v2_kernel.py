@@ -206,6 +206,50 @@ def test_bonsai_delta_and_fork_rollback(tmp_path):
         assert not any(message.get("content") == "changed" for message in projection)
 
 
+@pytest.mark.skipif(os.name != "posix", reason="POSIX filename bytes")
+def test_capture_tolerates_unrepresentable_names_and_keeps_source_targets(tmp_path):
+    ws = tmp_path / "ws"
+    (ws / "src/target").mkdir(parents=True)
+    for path in ("src/target/x86.rs", "target", "node_modules", ".venv", "a:b", "snap:1.txt",
+                 "trailing ", "back\\slash", os.fsdecode(b"bad-\xff"), ".steward-tmp-1"):
+        (ws / path).write_bytes(b"data")
+    with Store(tmp_path / "state.db") as store:
+        kept = [".venv", "a:b", "node_modules", "snap:1.txt", "src/target/x86.rs"]
+        base = snapshots.capture(store.db, ws)
+        assert snapshots.list_files(store.db, base) == kept + ["target"]
+        (ws / "target").unlink()
+        (ws / "target").mkdir()
+        (ws / "target/bin").touch()
+        (ws / "target/keep").touch()
+        assert snapshots.list_files(store.db, snapshots.capture(store.db, ws)) == kept
+        (ws / ".stewardignore").write_text("!target/keep\n!.steward-tmp-*\n")
+        tree = snapshots.capture(store.db, ws, base_tree_id=base)
+        assert snapshots.list_files(store.db, tree) == [".stewardignore", *kept, "target/keep"]
+
+
+@pytest.mark.parametrize("in_place", [False, True])
+def test_fork_explicit_source_at_shared_prefix(tmp_path, in_place):
+    with Store(tmp_path / "state.db") as store:
+        author = store.create_root(None, system_prompt="author")
+        prefix = store.append_user(author, "shared task")
+        other = store.fork(prefix, system_prompt="other")
+        for branch in [author, other]:
+            store.record_fold(branch, prefix, None, branch)
+            store.record_receipt(branch, prefix, branch, 0, None)
+        tail = store.append_user(author, "author only")
+        store.record_fold(author, tail, None, "after prefix")
+        store.record_receipt(author, tail, "after prefix", 0, None)
+        fork = store.fork_in_place if in_place else store.fork
+        child = fork(prefix, tmp_path if in_place else tmp_path / "child", source_branch=author)
+        assert store.branch(child).system_prompt == "author"
+        assert [f["receipt"] for f in store.folds(child)] == [author]
+        assert [r["command"] for r in store.receipts(child)] == [author]
+        with pytest.raises(ValueError, match="not an ancestor"):
+            fork(tail, tmp_path, source_branch=other)
+        with pytest.raises(ValueError, match="not an ancestor"):
+            store.record_fold(author, prefix, None, "backwards")
+
+
 def test_rust_kernel_bridge_integration(tmp_path):
     workspace = tmp_path / "ws"
     workspace.mkdir()

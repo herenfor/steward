@@ -43,6 +43,7 @@ where
     s.record_fold(&b, &n, None, "first".into()).unwrap();
     let next = s.append(&b, vec![task("obsolete")], None, None).unwrap();
     s.record_fold(&b, &next, None, "second".into()).unwrap();
+    assert!(s.record_fold(&b, &n, None, "backwards".into()).is_err());
     let end = s
         .append(&b, vec![task("tail")], None, Some(n.clone()))
         .unwrap();
@@ -69,12 +70,21 @@ where
     assert_eq!(s.folds(&child).unwrap().len(), 1);
     assert!(s.record_fold(&child, &end, None, "wrong".into()).is_err());
     assert!(s.record_fold(&child, &n, None, String::new()).is_err());
+    s.record_fold(&child, &n, None, "child only".into())
+        .unwrap();
+    let from = |branch| ForkOptions {
+        source_branch: Some(branch),
+        ..Default::default()
+    };
+    assert!(s.fork(&end, from(&child)).is_err());
+    let sibling = s.fork(&n, from(&b)).unwrap();
+    assert_eq!(s.folds(&sibling).unwrap().len(), 1);
     let blind = s
         .fork(
             &end,
             ForkOptions {
                 carry_history: false,
-                system_prompt: None,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -213,15 +223,16 @@ fn ignore_negations_protection_and_tracked_files() {
         "src-tauri/gen/ios/b",
         "protected/secret",
         "target/bin",
+        "target/keep",
     ] {
         fs::write(dir.join(file), "x").unwrap();
     }
-    fs::write(dir.join(".gitignore"), "src-tauri/gen/*\n").unwrap();
+    fs::write(dir.join(".gitignore"), "src-tauri/gen/*\n!target/keep\n").unwrap();
     fs::write(dir.join(".stewardignore"), "!src-tauri/gen/android/**\n").unwrap();
     let mut s = SqliteStore::in_memory().unwrap();
     let excluded = ["protected".into()];
     let base = s.capture(dir, None, &excluded).unwrap();
-    fs::write(dir.join(".gitignore"), "tracked\nsrc-tauri/gen/*\n").unwrap();
+    fs::write(dir.join(".gitignore"), "tracked\nsrc-tauri/gen/*\n!target/keep\n").unwrap();
     let id = s.capture(dir, Some(&base), &excluded).unwrap();
     assert_eq!(
         steward_kernel_sqlite::list_files(s.connection(), &id).unwrap(),
@@ -229,6 +240,7 @@ fn ignore_negations_protection_and_tracked_files() {
             ".gitignore",
             ".stewardignore",
             "src-tauri/gen/android/a",
+            "target/keep",
             "tracked"
         ]
     );
@@ -240,6 +252,8 @@ fn fork_rolls_back_materialization_and_sql_failure() {
     let src = tmp.0.join("w");
     fs::create_dir(&src).unwrap();
     fs::write(src.join("a"), "ok").unwrap();
+    fs::create_dir(src.join("sub")).unwrap();
+    fs::write(src.join("sub/z"), "last").unwrap();
     let mut s = SqliteStore::in_memory().unwrap();
     let b = s
         .create_root_input(WorkspaceInput::Path(src.clone()), None)
@@ -248,37 +262,140 @@ fn fork_rolls_back_materialization_and_sql_failure() {
     let dst = tmp.0.join("fork");
     s.connection().execute_batch("CREATE TRIGGER fail_fork BEFORE INSERT ON branches BEGIN SELECT RAISE(ABORT,'forced error'); END").unwrap();
     assert!(
-        s.fork_with_workspace(&head, Some(&dst), None, false)
+        s.fork_with_workspace(&head, Some(&dst), None, false, None)
             .is_err()
     );
     assert!(!dst.exists());
+    fs::create_dir(&dst).unwrap();
+    assert!(
+        s.fork_with_workspace(&head, Some(&dst), None, false, None)
+            .is_err()
+    );
+    assert_eq!(fs::read_dir(&dst).unwrap().count(), 0);
     s.connection()
         .execute_batch("DROP TRIGGER fail_fork")
         .unwrap();
+    // Fail on the second blob, after the first path was already published.
+    s.connection()
+        .execute_batch("UPDATE artifact_blobs SET content=X'00' WHERE size=4")
+        .unwrap();
+    assert!(
+        s.fork_with_workspace(&head, Some(&dst), None, false, None)
+            .is_err()
+    );
+    assert_eq!(fs::read_dir(&dst).unwrap().count(), 0);
+    s.connection()
+        .execute(
+            "UPDATE artifact_blobs SET content=?1 WHERE size=4",
+            [b"last".as_slice()],
+        )
+        .unwrap();
     let fork = s
-        .fork_with_workspace(&head, Some(&dst), None, false)
+        .fork_with_workspace(&head, Some(&dst), None, false, None)
         .unwrap();
     assert_eq!(fs::read(dst.join("a")).unwrap(), b"ok");
     assert_eq!(
         s.branch(&fork).unwrap().workspace_root,
         Some(dst.to_str().unwrap().into())
     );
-    fs::write(src.join("z"), vec![0; (MAX_BLOB_BYTES + 1) as usize]).unwrap();
-    let tree = s.capture(&src, None, &[]).unwrap();
-    let node = s
-        .append(&b, vec![task("big")], Some(WorkspaceRef::new(&tree)), None)
+}
+
+#[test]
+fn failed_fork_preserves_concurrent_files() {
+    use std::time::{Duration, Instant};
+
+    let tmp = Temp::new();
+    let db = tmp.0.join("state.db");
+    let src = tmp.0.join("src");
+    fs::create_dir_all(src.join("sub")).unwrap();
+    for name in ["a", "b", "sub/z"] {
+        fs::write(src.join(name), "fork").unwrap();
+    }
+    let mut store = SqliteStore::open(&db).unwrap();
+    let branch = store
+        .create_root_input(WorkspaceInput::Path(src), None)
         .unwrap();
+    let head = store.branch(&branch).unwrap().head;
+    let dst = tmp.0.join("dst");
+    fs::create_dir(&dst).unwrap();
+
+    // Hold the writer lock so the fork cannot finish its insert until after the saves.
+    let lock = rusqlite::Connection::open(db).unwrap();
+    lock.execute_batch("CREATE TRIGGER fail BEFORE INSERT ON branches BEGIN SELECT RAISE(ABORT,'forced error'); END; BEGIN IMMEDIATE").unwrap();
+    thread::scope(|scope| {
+        let fork = scope.spawn(|| store.fork_with_workspace(&head, Some(&dst), None, false, None));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !dst.join("sub/z").exists() {
+            assert!(
+                Instant::now() < deadline,
+                "fork did not finish materialization"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+        fs::write(dst.join("other"), "unrelated").unwrap();
+        fs::write(dst.join("sub/other"), "nested").unwrap();
+        fs::write(dst.join("saved"), "edit").unwrap();
+        fs::rename(dst.join("saved"), dst.join("a")).unwrap();
+        lock.execute_batch("COMMIT").unwrap();
+        let error = fork.join().unwrap().unwrap_err();
+        assert!(error.to_string().contains("forced error"), "{error}");
+    });
+    assert_eq!(fs::read(dst.join("other")).unwrap(), b"unrelated");
+    assert_eq!(fs::read(dst.join("sub/other")).unwrap(), b"nested");
+    assert_eq!(fs::read(dst.join("a")).unwrap(), b"edit");
+    assert!(!dst.join("b").exists());
+    assert!(!dst.join("sub/z").exists());
+}
+
+#[test]
+fn external_materialization_uses_only_intact_cached_sources() {
+    let tmp = Temp::new();
+    let src = tmp.0.join("src");
+    fs::create_dir(&src).unwrap();
+    let bytes = vec![42; MAX_BLOB_BYTES as usize + 1];
+    fs::write(src.join("z"), &bytes).unwrap();
+    fs::write(src.join("small"), "ok").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(src.join("z"), fs::Permissions::from_mode(0o751)).unwrap();
+    }
+    let mut s = SqliteStore::in_memory().unwrap();
+    let b = s
+        .create_root_input(WorkspaceInput::Path(src.clone()), None)
+        .unwrap();
+    let branch = s.branch(&b).unwrap();
+    let tree = branch.workspace.unwrap().id;
     assert!(
         file_diff(s.connection(), None, Some(&tree), "z")
             .unwrap()
             .contains("External")
     );
-    let target = tmp.0.join("fail");
-    assert!(
-        s.fork_with_workspace(&node, Some(&target), None, true)
-            .is_err()
+    let target = tmp.0.join("fork");
+    s.fork_with_workspace(&branch.head, Some(&target), None, true, Some(&b))
+        .unwrap();
+    assert_eq!(fs::read(target.join("z")).unwrap(), bytes);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(target.join("z")).unwrap().permissions().mode() & 0o777,
+            0o751
+        );
+    }
+    fs::write(src.join("z"), vec![0; bytes.len()]).unwrap();
+    fs::write(target.join("z"), "do not replace").unwrap();
+    assert_eq!(
+        materialize(s.connection(), &tree, &target, &[]).unwrap(),
+        ["small"]
     );
-    assert!(!target.exists());
+    assert_eq!(fs::read(target.join("z")).unwrap(), b"do not replace");
+    fs::remove_file(src.join("z")).unwrap();
+    let sparse = tmp.0.join("sparse");
+    s.fork_with_workspace(&branch.head, Some(&sparse), None, true, Some(&b))
+        .unwrap();
+    assert_eq!(fs::read_dir(&sparse).unwrap().count(), 1);
+    assert_eq!(fs::read(sparse.join("small")).unwrap(), b"ok");
 }
 
 #[cfg(unix)]

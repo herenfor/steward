@@ -46,6 +46,8 @@ pub struct SqliteStore {
     pub(crate) connection: Connection,
 }
 
+pub type VerificationLock = (Option<String>, String, bool);
+
 impl SqliteStore {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, SqliteStoreError> {
         Self::from_connection(Connection::open(path)?)
@@ -113,65 +115,46 @@ impl SqliteStore {
         workspace_dir: Option<&Path>,
         system_prompt: Option<String>,
         carry_history: bool,
+        source_branch: Option<&str>,
     ) -> Result<BranchId, SqliteStoreError> {
         let source = self.node(node)?;
-        let source_branch = carry_history.then(|| self.branch_at(node)).transpose()?;
-        let prompt = system_prompt.or_else(|| {
-            source_branch
-                .as_ref()
-                .and_then(|branch| branch.system_prompt.clone())
-        });
-        let mut created_dir = false;
-        let root = if let Some(path) = workspace_dir {
-            snapshot::reject_symlink_ancestors(path)?;
-            if path.is_symlink() || (path.exists() && !path.is_dir()) {
-                return Err(StoreError::InvalidPath(
-                    "fork workspace must be a non-symlink directory".to_owned(),
-                )
-                .into());
-            }
-            if path.exists() && fs::read_dir(path).map_err(io_error)?.next().is_some() {
-                return Err(
-                    StoreError::InvalidPath("fork workspace must be empty".to_owned()).into(),
-                );
-            }
-            if !path.exists() {
-                if let Some(parent) = path.parent() {
-                    fs::create_dir_all(parent).map_err(io_error)?;
-                }
-                fs::create_dir(path).map_err(io_error)?;
-                created_dir = true;
-            }
-            if let Some(workspace) = &source.workspace
-                && let Err(error) =
-                    snapshot::materialize(&self.connection, &workspace.id, path, &[])
-            {
-                if created_dir {
-                    fs::remove_dir_all(path).map_err(io_error)?;
-                }
-                return Err(error.into());
-            }
-            Some(
-                fs::canonicalize(path)
-                    .map_err(io_error)?
-                    .to_string_lossy()
-                    .into_owned(),
-            )
-        } else {
-            None
+        let parent = self.fork_parent(node, carry_history, source_branch)?;
+        let Some(path) = workspace_dir else {
+            return self.insert_fork(&source, None, system_prompt, parent);
         };
-        let result = self.insert_fork(
-            &source,
-            root,
-            prompt,
-            carry_history,
-            source_branch.as_ref().map(|branch| branch.id.as_str()),
-        );
-        if result.is_err()
-            && created_dir
-            && let Some(path) = workspace_dir
-        {
-            fs::remove_dir_all(path).map_err(io_error)?;
+        snapshot::reject_symlink_ancestors(path)?;
+        let mut writes = snapshot::ForkWrites::default();
+        if !path.exists() {
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent).map_err(io_error)?;
+            }
+            writes.create_dir(path)?;
+        } else if !path.is_dir() {
+            return Err(StoreError::InvalidPath(
+                "fork workspace must be a non-symlink directory".into(),
+            )
+            .into());
+        } else if fs::read_dir(path).map_err(io_error)?.next().is_some() {
+            return Err(StoreError::InvalidPath("fork workspace must be empty".into()).into());
+        }
+        let result = (|| {
+            if let Some(workspace) = &source.workspace {
+                snapshot::materialize_into(
+                    &self.connection,
+                    &workspace.id,
+                    path,
+                    &[],
+                    Some(&mut writes),
+                )?;
+            }
+            let root = fs::canonicalize(path)
+                .map_err(io_error)?
+                .to_string_lossy()
+                .into_owned();
+            self.insert_fork(&source, Some(root), system_prompt, parent)
+        })();
+        if result.is_err() {
+            writes.rollback()?;
         }
         result
     }
@@ -182,8 +165,16 @@ impl SqliteStore {
         workspace_root: &Path,
         system_prompt: Option<String>,
         carry_history: bool,
+        source_branch: Option<&str>,
     ) -> Result<BranchId, SqliteStoreError> {
-        self.fork_in_place_with_snapshot(node, workspace_root, system_prompt, carry_history, None)
+        self.fork_in_place_with_snapshot(
+            node,
+            workspace_root,
+            system_prompt,
+            carry_history,
+            None,
+            source_branch,
+        )
     }
 
     pub fn fork_in_place_with_snapshot(
@@ -193,26 +184,40 @@ impl SqliteStore {
         system_prompt: Option<String>,
         carry_history: bool,
         workspace: Option<WorkspaceRef>,
+        source_branch: Option<&str>,
     ) -> Result<BranchId, SqliteStoreError> {
         let mut source = self.node(node)?;
         if let Some(workspace) = workspace {
             snapshot::entries(&self.connection, &workspace.id)?;
             source.workspace = Some(workspace);
         }
-        let source_branch = carry_history.then(|| self.branch_at(node)).transpose()?;
-        let prompt = system_prompt.or_else(|| {
-            source_branch
-                .as_ref()
-                .and_then(|branch| branch.system_prompt.clone())
-        });
+        let parent = self.fork_parent(node, carry_history, source_branch)?;
         let root = snapshot::validate_workspace(workspace_root)?;
         self.insert_fork(
             &source,
             Some(root.to_string_lossy().into_owned()),
-            prompt,
-            carry_history,
-            source_branch.as_ref().map(|branch| branch.id.as_str()),
+            system_prompt,
+            parent,
         )
+    }
+
+    fn fork_parent(
+        &self,
+        node: &NodeId,
+        carry: bool,
+        source_branch: Option<&str>,
+    ) -> Result<Option<Branch>, SqliteStoreError> {
+        if !carry {
+            return Ok(None);
+        }
+        let Some(id) = source_branch else {
+            return self.branch_at(node).map(Some);
+        };
+        let branch = self.read_branch(id)?;
+        if !is_ancestor(&self.connection, node, &branch.head)? {
+            return Err(StoreError::NotAncestor(node.clone()).into());
+        }
+        Ok(Some(branch))
     }
 
     pub fn record_claim(
@@ -354,7 +359,7 @@ impl SqliteStore {
     pub fn verification_lock(
         &self,
         branch: &BranchId,
-    ) -> Result<Option<(Option<String>, String, bool)>, SqliteStoreError> {
+    ) -> Result<Option<VerificationLock>, SqliteStoreError> {
         Ok(self
             .connection
             .query_row(
@@ -519,9 +524,9 @@ impl SqliteStore {
         source: &Node,
         root: Option<String>,
         prompt: Option<String>,
-        carry: bool,
-        source_branch: Option<&str>,
+        parent: Option<Branch>,
     ) -> Result<BranchId, SqliteStoreError> {
+        let prompt = prompt.or_else(|| parent.as_ref().and_then(|b| b.system_prompt.clone()));
         let now = now_ms();
         let node_id = steward_kernel::new_id("n");
         let branch_id = steward_kernel::new_id("b");
@@ -530,13 +535,13 @@ impl SqliteStore {
             "INSERT INTO nodes(id,parent,workspace_id,created_ms) VALUES (?1,?2,?3,?4)",
             params![
                 node_id,
-                carry.then_some(&source.id),
+                parent.as_ref().map(|_| &source.id),
                 source.workspace.as_ref().map(|value| &value.id),
                 now
             ],
         )?;
         transaction.execute("INSERT INTO branches(id,head_id,workspace_root,system_prompt,state,created_ms) VALUES (?1,?2,?3,?4,'READY',?5)", params![branch_id,node_id,root,prompt,now])?;
-        if let Some(parent_branch) = source_branch.filter(|_| carry) {
+        if let Some(parent_branch) = parent.map(|b| b.id) {
             transaction.execute("WITH RECURSIVE ancestors(id,depth) AS (
                 VALUES (?1,0) UNION ALL SELECT n.parent,a.depth+1 FROM nodes n JOIN ancestors a ON n.id=a.id
                 WHERE n.parent IS NOT NULL AND a.depth < 100000) INSERT INTO folds(branch_id,checkpoint_node_id,workspace_id,receipt,created_ms) SELECT ?2,checkpoint_node_id,workspace_id,receipt,created_ms FROM folds WHERE branch_id=?3 AND checkpoint_node_id IN (SELECT id FROM ancestors) ORDER BY id", params![source.id,branch_id,parent_branch])?;
@@ -653,12 +658,21 @@ impl SqliteStore {
         }
         let transaction = self.connection.transaction()?;
         let (head, inherited): (String, Option<String>) = transaction.query_row("SELECT n.id,n.workspace_id FROM branches b JOIN nodes n ON n.id=b.head_id WHERE b.id=?1", [branch], |r| Ok((r.get(0)?,r.get(1)?))).optional()?.ok_or_else(|| StoreError::UnknownBranch(branch.to_owned()))?;
-        let inserted = transaction.execute("WITH RECURSIVE ancestors(id,depth) AS (
-                VALUES (?1,0) UNION ALL SELECT n.parent,a.depth+1 FROM nodes n JOIN ancestors a ON n.id=a.id
-                WHERE n.parent IS NOT NULL AND a.depth < 100000) INSERT INTO folds(branch_id,checkpoint_node_id,workspace_id,receipt,created_ms) SELECT ?2,?3,?4,?5,?6 WHERE ?3 IN (SELECT id FROM ancestors)", params![head,branch,checkpoint,workspace.map(|w| w.id).or(inherited),receipt,now_ms()])?;
-        if inserted == 0 {
+        let prior: Option<String> = transaction
+            .query_row(
+                "SELECT checkpoint_node_id FROM folds WHERE branch_id=?1 ORDER BY id DESC LIMIT 1",
+                [branch],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let monotonic = match prior {
+            Some(prior) => is_ancestor(&transaction, &prior, checkpoint)?,
+            None => true,
+        };
+        if !monotonic || !is_ancestor(&transaction, checkpoint, &head)? {
             return Err(StoreError::NotAncestor(checkpoint.to_owned()).into());
         }
+        transaction.execute("INSERT INTO folds(branch_id,checkpoint_node_id,workspace_id,receipt,created_ms) VALUES (?1,?2,?3,?4,?5)", params![branch,checkpoint,workspace.map(|w| w.id).or(inherited),receipt,now_ms()])?;
         let id = transaction.last_insert_rowid();
         transaction.commit()?;
         Ok(id)
@@ -700,8 +714,14 @@ impl EventStore for SqliteStore {
     ) -> Result<BranchId, Self::Error> {
         self.insert_root(workspace, None, system_prompt)
     }
-    fn fork(&mut self, node: &NodeId, options: ForkOptions) -> Result<BranchId, Self::Error> {
-        self.fork_with_workspace(node, None, options.system_prompt, options.carry_history)
+    fn fork(&mut self, node: &NodeId, options: ForkOptions<'_>) -> Result<BranchId, Self::Error> {
+        self.fork_with_workspace(
+            node,
+            None,
+            options.system_prompt,
+            options.carry_history,
+            options.source_branch,
+        )
     }
     fn append(
         &mut self,
@@ -776,6 +796,12 @@ impl EventStore for SqliteStore {
             .first()
             .and_then(|node| node.workspace.clone()))
     }
+}
+
+fn is_ancestor(connection: &Connection, ancestor: &str, head: &str) -> rusqlite::Result<bool> {
+    connection.query_row("WITH RECURSIVE ancestors(id,depth) AS (
+        VALUES (?1,0) UNION ALL SELECT n.parent,a.depth+1 FROM nodes n JOIN ancestors a ON n.id=a.id
+        WHERE n.parent IS NOT NULL AND a.depth < 100000) SELECT EXISTS(SELECT 1 FROM ancestors WHERE id=?2)", params![head,ancestor], |row| row.get(0))
 }
 
 fn encode_anchors(anchors: &[Anchor]) -> String {

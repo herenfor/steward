@@ -1,3 +1,4 @@
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
@@ -10,6 +11,8 @@ use steward_kernel_sqlite::{
 #[derive(Debug, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Request {
+    #[cfg(test)]
+    Panic,
     Ping,
     CreateRoot {
         workspace: Option<String>,
@@ -25,12 +28,14 @@ pub enum Request {
     },
     Fork {
         node: String,
+        source_branch: Option<String>,
         carry_history: bool,
         workspace_dir: Option<String>,
         system_prompt: Option<String>,
     },
     ForkInPlace {
         node: String,
+        source_branch: Option<String>,
         carry_history: bool,
         workspace_root: String,
         system_prompt: Option<String>,
@@ -204,29 +209,30 @@ impl Bridge {
         })
     }
     pub fn handle_json(&mut self, line: &str) -> Response {
-        match serde_json::from_str::<Request>(line) {
-            Ok(request) => match self.handle(request) {
-                Ok(result) => Response {
-                    ok: true,
-                    result: Some(result),
-                    error: None,
-                },
-                Err(error) => Response {
-                    ok: false,
-                    result: None,
-                    error: Some(error),
-                },
+        let result = serde_json::from_str(line)
+            .map_err(|error| format!("invalid request: {error}"))
+            .and_then(|request| {
+                catch_unwind(AssertUnwindSafe(|| self.handle(request)))
+                    .map_err(|_| "kernel request panicked".to_owned())?
+            });
+        match result {
+            Ok(result) => Response {
+                ok: true,
+                result: Some(result),
+                error: None,
             },
             Err(error) => Response {
                 ok: false,
                 result: None,
-                error: Some(format!("invalid request: {error}")),
+                error: Some(error),
             },
         }
     }
 
     pub fn handle(&mut self, request: Request) -> Result<serde_json::Value, String> {
         match request {
+            #[cfg(test)]
+            Request::Panic => panic!("forced handler panic"),
             Request::Ping => Ok(serde_json::json!({"service":"steward-kernel","version":1})),
             Request::CreateRoot {
                 workspace,
@@ -270,6 +276,7 @@ impl Bridge {
             }
             Request::Fork {
                 node,
+                source_branch,
                 carry_history,
                 workspace_dir,
                 system_prompt,
@@ -279,11 +286,13 @@ impl Bridge {
                     workspace_dir.as_deref().map(std::path::Path::new),
                     system_prompt,
                     carry_history,
+                    source_branch.as_deref(),
                 );
                 Ok(serde_json::json!({"branch": branch.map_err(display_error)?}))
             }
             Request::ForkInPlace {
                 node,
+                source_branch,
                 carry_history,
                 workspace_root,
                 system_prompt,
@@ -295,6 +304,7 @@ impl Bridge {
                     system_prompt,
                     carry_history,
                     workspace.map(WorkspaceRef::new),
+                    source_branch.as_deref(),
                 );
                 Ok(serde_json::json!({"branch": branch.map_err(display_error)?}))
             }
@@ -553,6 +563,14 @@ fn wire_entry(entry: &TreeEntry) -> serde_json::Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn handler_panic_does_not_end_session() {
+        let mut bridge = Bridge::open(":memory:").unwrap();
+        let response = bridge.handle_json(r#"{"op":"panic"}"#);
+        assert!(!response.ok);
+        assert_eq!(response.error.as_deref(), Some("kernel request panicked"));
+        assert!(bridge.handle_json(r#"{"op":"ping"}"#).ok);
+    }
     #[test]
     fn bridge_handles_core_and_bad_requests() {
         let path =

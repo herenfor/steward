@@ -8,7 +8,12 @@ pub fn normalise_path(path: &str) -> Result<String, String> {
     while let Some(rest) = text.strip_prefix("./") {
         text = rest.to_owned();
     }
-    if text.starts_with('/') || text.as_bytes().get(1) == Some(&b':') {
+    let b = text.as_bytes();
+    let drive = b.len() >= 2
+        && b[0].is_ascii_alphabetic()
+        && b[1] == b':'
+        && (b.len() == 2 || b[2] == b'/');
+    if text.starts_with('/') || drive {
         return Err(format!("invalid absolute path: {path}"));
     }
     let parts: Vec<&str> = text
@@ -24,4 +29,19 @@ pub fn normalise_path(path: &str) -> Result<String, String> {
 pub fn is_safe_relative(path: &Path) -> bool {
     path.to_str()
         .is_some_and(|text| normalise_path(text).is_ok())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn colons_are_not_necessarily_drive_prefixes() {
+        for path in ["C:", "c:/path", r"Z:\absolute"] {
+            assert!(normalise_path(path).is_err());
+        }
+        for path in ["a:b", "snap:1.txt", "1:/file"] {
+            assert_eq!(normalise_path(path).as_deref(), Ok(path));
+        }
+    }
 }

@@ -156,6 +156,7 @@ def _stage_model(model, effort: str | None):
 
 
 async def run_probe(store: Store, node_id: str, goal: str, model, runner: BatchRunner, *,
+                    source_branch: str | None = None,
                     max_steps: int = 6, spill_dir: str | Path | None = None,
                     env: dict[str, str] | None = None,
                     reasoning_effort: str | None = None) -> ProbeResult:
@@ -164,7 +165,7 @@ async def run_probe(store: Store, node_id: str, goal: str, model, runner: BatchR
         raise ValueError("probe goal must be non-empty text")
     model = _stage_model(model, reasoning_effort)
     branch_id = store.fork(node_id, workspace=None, system_prompt=PROBE_SYSTEM_PROMPT,
-                           carry_history=True)
+                           carry_history=True, source_branch=source_branch)
     store.append_user(branch_id, f"Investigation goal: {goal.strip()}\n\n"
                                  "Return a concise conclusion, then stop.")
     tools = _tools_for(store, None, store.tree_id(branch_id),
@@ -292,7 +293,7 @@ async def _reviewed_turn(store, branch_id, task, model, runner, *, baseline, spi
         return author, verdict, None
     if repair_workspace is not None:
         branch_id = store.fork(head.head_id, workspace=repair_workspace,
-                               system_prompt=default_system_prompt, carry_history=True)
+                               system_prompt=default_system_prompt, source_branch=branch_id)
     reason = (verdict.reason or verdict.text)[-4000:]
     store.append_user(branch_id, f"Original task:\n{task}\n\n"
                       f"An independent review found problems with the current candidate:\n{reason}\n\n"
@@ -331,7 +332,7 @@ async def solve_with_review(store: Store, base_node: str, task: str, model,
     if probe_goal:
         probe = await run_probe(store, store.branch(author_branch).head_id, probe_goal,
                                 model, runner, spill_dir=spill, env=env,
-                                reasoning_effort=probe_effort)
+                                reasoning_effort=probe_effort, source_branch=author_branch)
         if probe.text.strip():
             store.append_user(author_branch,
                               "Read-only investigation conclusion:\n" + probe.text.strip())
@@ -480,13 +481,14 @@ class _ReconTools(Tools):
 
 async def _run_shared_recon(store: Store, base_node: str, task: str, model,
                             runner: BatchRunner, *, base_tree: str | None,
+                            source_branch: str | None = None,
                             max_steps: int, spill: Path,
                             env: dict[str, str] | None,
                             verification_commands: tuple[str, ...],
                             default_system_prompt: str,
                             on_event: Callable[[dict], None] | None) -> tuple[str, str, int]:
     recon_branch = store.fork(base_node, workspace=None,
-                              system_prompt=default_system_prompt, carry_history=True)
+                              system_prompt=default_system_prompt, source_branch=source_branch)
     if hasattr(model, "bind_cache_group"):
         model.bind_cache_group(recon_branch, recon_branch)
     store.append_user(recon_branch, task, tree_id=base_tree)
@@ -557,6 +559,7 @@ async def _run_shared_recon(store: Store, base_node: str, task: str, model,
 
 async def speculative_race(store: Store, base_node: str, task: str, model,
                            runner: BatchRunner, *, workspaces: list[str | Path],
+                           source_branch: str | None = None,
                            strategies: list[str] | None = None, max_steps: int = 120,
                            recon_steps: int = 0,
                            env: dict[str, str] | None = None,
@@ -595,6 +598,7 @@ async def speculative_race(store: Store, base_node: str, task: str, model,
     if recon_steps > 0 and resolved_base_tree is not None:
         recon_branch, fork_node, recon_used = await _run_shared_recon(
             store, base_node, task, model, runner,
+            source_branch=source_branch,
             base_tree=resolved_base_tree, max_steps=recon_steps,
             spill=spill, env=env, verification_commands=verification_commands,
             default_system_prompt=default_system_prompt,
@@ -621,14 +625,14 @@ async def speculative_race(store: Store, base_node: str, task: str, model,
             snapshots.materialize(store.db, resolved_base_tree, path)
             branch = store.fork_in_place(fork_node, path,
                                          system_prompt=default_system_prompt,
-                                         carry_history=True)
+                                         source_branch=recon_branch or source_branch)
             bound_ws = store.branch(branch).workspace or Path(path).resolve()
             if setup_workspace is not None and bound_ws is not None:
                 setup_workspace(bound_ws)
             store.append_user(branch, text, tree_id=resolved_base_tree)
         else:
-            branch = store.fork(fork_node, workspace=path,
-                                system_prompt=default_system_prompt, carry_history=True)
+            branch = store.fork(fork_node, workspace=path, system_prompt=default_system_prompt,
+                                source_branch=recon_branch or source_branch)
             bound_ws = store.branch(branch).workspace or Path(path).resolve()
             if setup_workspace is not None and bound_ws is not None:
                 setup_workspace(bound_ws)

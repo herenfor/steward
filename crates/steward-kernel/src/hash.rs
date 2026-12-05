@@ -19,6 +19,14 @@ pub struct Sha256 {
 }
 
 impl Sha256 {
+    pub fn finalize_hex(self) -> String {
+        let mut output = String::with_capacity(64);
+        for byte in self.finalize() {
+            write!(output, "{byte:02x}").expect("writing to String cannot fail");
+        }
+        output
+    }
+
     pub fn new() -> Self {
         Self {
             state: [
@@ -142,11 +150,9 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
 }
 
 pub fn sha256_hex(data: &[u8]) -> String {
-    let mut output = String::with_capacity(64);
-    for byte in sha256(data) {
-        write!(output, "{byte:02x}").expect("writing to String cannot fail");
-    }
-    output
+    let mut hasher = Sha256::new();
+    hasher.update(data);
+    hasher.finalize_hex()
 }
 
 #[cfg(test)]

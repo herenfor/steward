@@ -1,9 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
+use std::fs::{self, File};
+use std::io::{Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::thread;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use flate2::Compression;
 use flate2::read::ZlibDecoder;
@@ -18,6 +18,7 @@ pub const MAX_BLOB_BYTES: u64 = 2 * 1024 * 1024;
 pub const COMPRESS_THRESHOLD: usize = 4 * 1024;
 pub const CHECKPOINT_INTERVAL: u32 = 32;
 const RACY_WINDOW_NS: u64 = 1_000_000_000;
+const CAPTURE_CHANGED: &str = "workspace changed during snapshot capture";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TreeEntry {
@@ -134,13 +135,38 @@ pub fn capture(
     base_tree_id: Option<&str>,
     protected: &[PathBuf],
 ) -> Result<String, StoreError> {
+    let mut retries = 0;
+    loop {
+        match capture_once(connection, workspace, base_tree_id, protected) {
+            Err(StoreError::Backend(message))
+                if message.starts_with(CAPTURE_CHANGED) && retries < 3 =>
+            {
+                retries += 1;
+                thread::sleep(Duration::from_millis(15));
+            }
+            result => return result,
+        }
+    }
+}
+
+fn capture_once(
+    connection: &mut Connection,
+    workspace: &Path,
+    base_tree_id: Option<&str>,
+    protected: &[PathBuf],
+) -> Result<String, StoreError> {
     let root = validate_workspace(workspace)?;
     let excluded = excluded_paths(connection, &root, protected)?;
     let base_entries = match base_tree_id {
         Some(id) => load_entries(connection, id)?,
         None => BTreeMap::new(),
     };
-    let tracked: HashSet<String> = base_entries.keys().cloned().collect();
+    // Keep tracked files through user ignore changes, but not through kernel exclusions.
+    let tracked = base_entries
+        .keys()
+        .filter(|p| !is_ignored(p, &[], false))
+        .cloned()
+        .collect();
     let captured_ns = now_ns();
     let transaction = connection.transaction().map_err(sql_error)?;
     let cache = read_cache(&transaction, &root)?;
@@ -173,9 +199,7 @@ pub fn capture(
         });
     }
     if files != scan(&root, &excluded, &tracked)?.files {
-        return Err(StoreError::Backend(
-            "workspace changed during snapshot capture".to_owned(),
-        ));
+        return Err(StoreError::Backend(CAPTURE_CHANGED.into()));
     }
     let full_json = encode_keyframe(&entries);
     let tree_id = sha256_hex(full_json.as_bytes());
@@ -239,17 +263,13 @@ pub fn capture(
 }
 
 pub(crate) fn without_venv(connection: &Connection, tree_id: &str) -> Result<String, StoreError> {
-    let entries = load_entries(connection, tree_id)?;
-    if !entries
-        .keys()
-        .any(|path| path.split('/').any(|part| part == ".venv"))
-    {
+    let mut entries = load_entries(connection, tree_id)?;
+    let count = entries.len();
+    entries.retain(|path, _| !path.rsplit('/').skip(1).any(|part| part == ".venv"));
+    if entries.len() == count {
         return Ok(tree_id.to_owned());
     }
-    let filtered: Vec<_> = entries
-        .into_values()
-        .filter(|entry| !entry.path.split('/').any(|part| part == ".venv"))
-        .collect();
+    let filtered: Vec<_> = entries.into_values().collect();
     let json = encode_keyframe(&filtered);
     let id = sha256_hex(json.as_bytes());
     connection
@@ -353,7 +373,10 @@ pub fn grep_candidates(
                 .collect();
             let mut blobs = BTreeMap::new();
             for task in tasks {
-                blobs.extend(task.join().unwrap()?);
+                blobs.extend(
+                    task.join()
+                        .map_err(|_| StoreError::Backend("grep worker panicked".into()))??,
+                );
             }
             Ok::<_, StoreError>(blobs)
         })?
@@ -437,11 +460,74 @@ pub fn tree_diff(
     Ok(output)
 }
 
+// Fork destinations may gain other writers after the initial emptiness check.
+#[derive(Default)]
+pub(crate) struct ForkWrites(Vec<(PathBuf, fs::Metadata)>);
+
+impl ForkWrites {
+    pub(crate) fn create_dir(&mut self, path: &Path) -> Result<(), StoreError> {
+        fs::create_dir(path).map_err(io_error)?;
+        let metadata = path.symlink_metadata().map_err(io_error)?;
+        if !metadata.is_dir() {
+            return Err(StoreError::InvalidPath(path.display().to_string()));
+        }
+        self.0.push((path.to_owned(), metadata));
+        Ok(())
+    }
+
+    pub(crate) fn rollback(self) -> Result<(), StoreError> {
+        use std::io::ErrorKind::{DirectoryNotEmpty, NotFound};
+        for (path, original) in self.0.into_iter().rev() {
+            if reject_symlink_ancestors(&path).is_err() {
+                continue;
+            }
+            let current = match path.symlink_metadata() {
+                Err(e) if e.kind() == NotFound => continue,
+                result => result.map_err(io_error)?,
+            };
+            if !same_fork_output(&current, &original) {
+                continue;
+            }
+            let removed = if original.is_dir() {
+                fs::remove_dir(path)
+            } else {
+                fs::remove_file(path)
+            };
+            if let Err(e) = removed
+                && !matches!(e.kind(), NotFound | DirectoryNotEmpty)
+            {
+                return Err(io_error(e));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn same_fork_output(current: &fs::Metadata, original: &fs::Metadata) -> bool {
+    current.file_type() == original.file_type()
+        && metadata_dev(current) == metadata_dev(original)
+        && metadata_ino(current) == metadata_ino(original)
+        && current.created().ok() == original.created().ok()
+        && (original.is_dir()
+            || (current.len() == original.len()
+                && current.modified().ok() == original.modified().ok()))
+}
+
 pub fn materialize(
     connection: &Connection,
     tree_id: &str,
     target: &Path,
     paths: &[String],
+) -> Result<Vec<String>, StoreError> {
+    materialize_into(connection, tree_id, target, paths, None)
+}
+
+pub(crate) fn materialize_into(
+    connection: &Connection,
+    tree_id: &str,
+    target: &Path,
+    paths: &[String],
+    mut fork: Option<&mut ForkWrites>,
 ) -> Result<Vec<String>, StoreError> {
     reject_symlink_ancestors(target)?;
     if target.exists() && !target.is_dir() {
@@ -470,33 +556,90 @@ pub fn materialize(
         }) {
             continue;
         }
-        if entry.external {
-            return Err(StoreError::Backend(format!(
-                "cannot materialize external file: {path}"
-            )));
-        }
-        let destination = safe_destination(target, &path)?;
+        let destination = safe_destination(target, &path, fork.as_deref_mut())?;
         let temporary = tempfile_path(&destination);
-        let data = load_blob(connection, &entry.sha256)?;
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temporary)
-            .map_err(io_error)?;
+        let mut file = File::create_new(&temporary).map_err(io_error)?;
         let write_result = (|| {
-            file.write_all(&data).map_err(io_error)?;
+            if entry.external {
+                if !copy_external(connection, &entry, &mut file)? {
+                    return Ok(false);
+                }
+            } else {
+                let data = load_blob(connection, &entry.sha256)?;
+                file.write_all(&data).map_err(io_error)?;
+            }
             set_mode(&temporary, entry.mode)?;
             file.sync_all().map_err(io_error)?;
-            drop(file);
-            fs::rename(&temporary, &destination).map_err(io_error)
+            if let Some(fork) = fork.as_deref_mut() {
+                let metadata = file.metadata().map_err(io_error)?;
+                // Install without replacing a concurrent writer's file.
+                fs::hard_link(&temporary, &destination).map_err(io_error)?;
+                fork.0.push((destination, metadata));
+                fs::remove_file(&temporary).map_err(io_error)?;
+            } else {
+                drop(file);
+                fs::rename(&temporary, &destination).map_err(io_error)?;
+            }
+            Ok(true)
         })();
-        if let Err(error) = write_result {
-            let _ = fs::remove_file(&temporary);
-            return Err(error);
+        match write_result {
+            Ok(true) => written.push(path),
+            Ok(false) => fs::remove_file(&temporary).map_err(io_error)?,
+            Err(error) => {
+                let _ = fs::remove_file(&temporary);
+                return Err(error);
+            }
         }
-        written.push(path);
     }
     Ok(written)
+}
+
+fn copy_external(
+    connection: &Connection,
+    entry: &TreeEntry,
+    output: &mut File,
+) -> Result<bool, StoreError> {
+    let mut query = connection
+        .prepare("SELECT workspace, path FROM workspace_stat_cache WHERE sha256 = ?1")
+        .map_err(sql_error)?;
+    let sources = query
+        .query_map([&entry.sha256], |row| {
+            Ok(Path::new(&row.get::<_, String>(0)?).join(row.get::<_, String>(1)?))
+        })
+        .map_err(sql_error)?;
+    let mut buffer = [0; 64 * 1024];
+    for path in sources {
+        let path = path.map_err(sql_error)?;
+        if reject_symlink_ancestors(&path).is_err()
+            || !path
+                .metadata()
+                .is_ok_and(|m| m.is_file() && m.len() == entry.size)
+        {
+            continue;
+        }
+        let Ok(mut source) = File::open(path) else {
+            continue;
+        };
+        let mut hash = Sha256::new();
+        let mut size = 0;
+        output.set_len(0).map_err(io_error)?;
+        output.rewind().map_err(io_error)?;
+        while let Ok(count) = source.read(&mut buffer) {
+            if count == 0 {
+                if size == entry.size && hash.finalize_hex() == entry.sha256 {
+                    return Ok(true);
+                }
+                break;
+            }
+            size += count as u64;
+            if size > entry.size {
+                break;
+            }
+            hash.update(&buffer[..count]);
+            output.write_all(&buffer[..count]).map_err(io_error)?;
+        }
+    }
+    Ok(false)
 }
 
 pub fn tree_stats(connection: &Connection) -> Result<TreeStats, StoreError> {
@@ -839,30 +982,28 @@ fn scan_dir(
     result: &mut Scan,
 ) -> Result<(), StoreError> {
     let mut children: Vec<_> = fs::read_dir(current)
-        .map_err(io_error)?
+        .map_err(scan_error)?
         .collect::<Result<Vec<_>, _>>()
-        .map_err(io_error)?;
+        .map_err(scan_error)?;
     children.sort_by_key(|entry| entry.file_name());
     for child in children {
         let path = child.path();
-        let relative = path
-            .strip_prefix(root)
-            .map_err(|e| StoreError::InvalidPath(e.to_string()))?
-            .to_str()
-            .ok_or_else(|| StoreError::InvalidPath("workspace filename is not UTF-8".into()))?
-            .replace(std::path::MAIN_SEPARATOR, "/");
-        if child.file_name() == ".venv"
-            || relative.starts_with(".steward-race-apply-")
-            || excluded.contains(&path)
-        {
+        if excluded.contains(&path) {
             continue;
         }
-        let metadata = fs::symlink_metadata(&path).map_err(io_error)?;
+        let metadata = fs::symlink_metadata(&path).map_err(scan_error)?;
         if metadata.file_type().is_symlink() {
             continue;
         }
+        let relative = path
+            .strip_prefix(root)
+            .map_err(|e| StoreError::InvalidPath(e.to_string()))?;
+        let Some(relative) = relative.to_str() else {
+            continue;
+        };
+        let relative = relative.replace(std::path::MAIN_SEPARATOR, "/");
         if metadata.is_dir() {
-            let ignored = is_ignored(&relative, rules, true) && !tracked.contains(&relative);
+            let ignored = is_ignored(&relative, rules, true);
             if !ignored
                 || may_reinclude(&relative, rules)
                 || tracked
@@ -880,7 +1021,10 @@ fn scan_dir(
             && (!is_ignored(&relative, rules, false) || tracked.contains(&relative))
         {
             if normalise_path(&relative).as_deref() != Ok(relative.as_str()) {
-                return Err(StoreError::InvalidPath(relative));
+                if tracked.contains(&relative) {
+                    return Err(StoreError::InvalidPath(relative));
+                }
+                continue;
             }
             result.files.push(file_meta(&path, relative, &metadata)?);
         }
@@ -904,11 +1048,11 @@ fn file_meta(
     })
 }
 fn read_stable(path: &Path, expected: &FileMeta) -> Result<(String, Option<Vec<u8>>), StoreError> {
-    let mut file = File::open(path).map_err(io_error)?;
+    let mut file = File::open(path).map_err(scan_error)?;
     let before = file.metadata().map_err(io_error)?;
     if !same_metadata(&before, expected) {
         return Err(StoreError::Backend(format!(
-            "workspace changed during snapshot capture: {}",
+            "{CAPTURE_CHANGED}: {}",
             path.display()
         )));
     }
@@ -929,21 +1073,16 @@ fn read_stable(path: &Path, expected: &FileMeta) -> Result<(String, Option<Vec<u
             data.extend_from_slice(&buffer[..count]);
         }
     }
-    let after = fs::symlink_metadata(path).map_err(io_error)?;
+    let after = fs::symlink_metadata(path).map_err(scan_error)?;
     if !same_metadata(&file.metadata().map_err(io_error)?, expected)
         || !same_metadata(&after, expected)
     {
         return Err(StoreError::Backend(format!(
-            "workspace changed during snapshot capture: {}",
+            "{CAPTURE_CHANGED}: {}",
             path.display()
         )));
     }
-    let digest = hasher.finalize();
-    let mut hash = String::with_capacity(64);
-    for byte in digest {
-        hash.push_str(&format!("{byte:02x}"));
-    }
-    Ok((hash, payload))
+    Ok((hasher.finalize_hex(), payload))
 }
 fn same_metadata(metadata: &fs::Metadata, expected: &FileMeta) -> bool {
     metadata_dev(metadata) == expected.dev
@@ -1011,8 +1150,16 @@ pub fn database_files(connection: &Connection) -> Result<Vec<PathBuf>, StoreErro
     }
     Ok(result.into_iter().collect())
 }
-fn safe_destination(root: &Path, relative: &str) -> Result<PathBuf, StoreError> {
+fn safe_destination(
+    root: &Path,
+    relative: &str,
+    mut fork: Option<&mut ForkWrites>,
+) -> Result<PathBuf, StoreError> {
     let relative = normalise_path(relative).map_err(StoreError::InvalidPath)?;
+    // POSIX colons are data, not Windows drive-relative paths or NTFS streams.
+    if cfg!(windows) && relative.contains(':') {
+        return Err(StoreError::InvalidPath(relative));
+    }
     let path = root.join(
         relative
             .split('/')
@@ -1031,13 +1178,20 @@ fn safe_destination(root: &Path, relative: &str) -> Result<PathBuf, StoreError> 
                 "refusing to traverse symlink: {relative}"
             )));
         }
+        if let Some(fork) = fork.as_deref_mut()
+            && !current.is_dir()
+        {
+            fork.create_dir(&current)?;
+        }
     }
     if path.is_symlink() {
         return Err(StoreError::InvalidPath(format!(
             "refusing to materialize over symlink: {relative}"
         )));
     }
-    if let Some(parent) = path.parent() {
+    if fork.is_none()
+        && let Some(parent) = path.parent()
+    {
         fs::create_dir_all(parent).map_err(io_error)?;
     }
     Ok(path)
@@ -1059,6 +1213,13 @@ fn set_mode(path: &Path, mode: u32) -> Result<(), StoreError> {
 }
 fn io_error(error: std::io::Error) -> StoreError {
     StoreError::Backend(error.to_string())
+}
+fn scan_error(error: std::io::Error) -> StoreError {
+    if error.kind() == std::io::ErrorKind::NotFound {
+        StoreError::Backend(CAPTURE_CHANGED.into())
+    } else {
+        io_error(error)
+    }
 }
 fn sql_error(error: rusqlite::Error) -> StoreError {
     StoreError::Backend(error.to_string())

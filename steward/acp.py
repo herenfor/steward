@@ -390,7 +390,8 @@ class _Server:
                 branch = store.branch(entry["branch_id"])
                 cwd = cwd or _workspace(entry.get("workspace") or str(branch.workspace))
                 if cwd != branch.workspace:
-                    entry = {**entry, "branch_id": store.fork_in_place(branch.head_id, cwd)}
+                    fork = store.fork_in_place(branch.head_id, cwd, source_branch=branch.branch_id)
+                    entry = {**entry, "branch_id": fork}
                 elif branch.state == "RUNNING":
                     store.set_state(branch.branch_id, "INCOMPLETE")
             else:
@@ -526,7 +527,7 @@ class _Server:
             return "No turn to undo."
 
         def publish(merged: str) -> None:
-            new_id = store.fork_in_place(target, session.cwd, carry_history=True,
+            new_id = store.fork_in_place(target, session.cwd, source_branch=branch_id,
                                          system_prompt=branch.system_prompt, tree_id=merged)
             session.save(branch_id=new_id, base_node=store.branch(new_id).head_id,
                          base_tree=merged, undo_tree=None)

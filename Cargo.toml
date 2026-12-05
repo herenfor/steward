@@ -5,3 +5,6 @@ members = [
     "crates/steward-kernel-sqlite",
     "crates/steward-kernel-bridge",
 ]
+
+[workspace.package]
+rust-version = "1.88"

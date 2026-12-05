@@ -2,7 +2,8 @@ use std::path::Path;
 
 #[derive(Clone, Debug)]
 pub struct IgnoreRule {
-    pub pattern: String,
+    pattern: String,
+    tokens: Vec<Token>,
     pub negated: bool,
     pub dir_only: bool,
     pub anchored: bool,
@@ -36,6 +37,7 @@ pub fn parse_rule(raw: &str) -> Option<IgnoreRule> {
         return None;
     }
     Some(IgnoreRule {
+        tokens: tokens(&text),
         pattern: text,
         negated,
         dir_only,
@@ -44,40 +46,44 @@ pub fn parse_rule(raw: &str) -> Option<IgnoreRule> {
 }
 
 pub fn is_ignored(relative: &str, rules: &[IgnoreRule], is_dir: bool) -> bool {
-    if default_ignored(relative) {
+    if hard_excluded(relative) {
         return true;
     }
     let mut candidates = relative
         .match_indices('/')
         .map(|(i, _)| (&relative[..i], true))
-        .collect::<Vec<_>>();
-    candidates.push((relative, is_dir));
+        .chain(std::iter::once((relative, is_dir)));
     for rule in rules.iter().rev() {
-        if candidates.iter().any(|&(candidate, directory)| {
+        if candidates.clone().any(|(candidate, directory)| {
             let name = if rule.anchored {
                 candidate
             } else {
                 candidate.rsplit('/').next().unwrap_or(candidate)
             };
-            (!rule.dir_only || directory) && glob_match(&rule.pattern, name)
+            (!rule.dir_only || directory) && glob_match(&rule.tokens, name)
         }) {
             return !rule.negated;
         }
     }
-    false
-}
-
-fn default_ignored(relative: &str) -> bool {
-    relative.split('/').any(|part| {
-        matches!(
-            part,
-            ".git" | "node_modules" | "target" | "__pycache__" | ".vite-temp" | ".venv"
-        )
+    candidates.any(|(candidate, directory)| {
+        directory
+            && (candidate == "target"
+                || matches!(
+                    candidate.rsplit('/').next(),
+                    Some("node_modules" | ".venv" | "__pycache__" | ".vite-temp")
+                ))
     })
 }
 
+pub fn hard_excluded(relative: &str) -> bool {
+    relative.starts_with(".steward-race-apply-")
+        || relative
+            .split('/')
+            .any(|part| part == ".git" || part.starts_with(".steward-tmp"))
+}
+
 pub fn may_reinclude(relative: &str, rules: &[IgnoreRule]) -> bool {
-    if default_ignored(relative) {
+    if hard_excluded(relative) {
         return false;
     }
     let subtree = format!("{relative}/");
@@ -122,15 +128,17 @@ pub fn read_ignore_rules(root: &Path) -> Vec<IgnoreRule> {
     parse_rules(directory_patterns(root, ""))
 }
 
-enum Token<'a> {
+#[derive(Clone, Debug)]
+enum Token {
     Literal(char),
     One,
     Star { cross_slash: bool },
     Directories,
-    Class { members: &'a [char], negated: bool },
+    Class { members: Vec<char>, negated: bool },
 }
 
-fn tokens(pattern: &[char]) -> Vec<Token<'_>> {
+fn tokens(pattern: &str) -> Vec<Token> {
+    let pattern: Vec<_> = pattern.chars().collect();
     let mut result = Vec::new();
     let mut i = 0;
     while i < pattern.len() {
@@ -163,7 +171,7 @@ fn tokens(pattern: &[char]) -> Vec<Token<'_>> {
                     let end = search + offset;
                     i = end + 1;
                     Token::Class {
-                        members: &pattern[first..end],
+                        members: pattern[first..end].to_vec(),
                         negated,
                     }
                 } else {
@@ -193,18 +201,17 @@ fn class_contains(mut members: &[char], ch: char) -> bool {
     false
 }
 
-fn glob_match(pattern: &str, text: &str) -> bool {
-    let pattern: Vec<_> = pattern.chars().collect();
+fn glob_match(tokens: &[Token], text: &str) -> bool {
     let text: Vec<_> = text.chars().collect();
     let mut next = vec![false; text.len() + 1];
     next[text.len()] = true;
-    for token in tokens(&pattern).into_iter().rev() {
+    for token in tokens.iter().rev() {
         let mut row = vec![false; next.len()];
         match token {
             Token::Star { cross_slash } => {
                 row[text.len()] = next[text.len()];
                 for j in (0..text.len()).rev() {
-                    row[j] = next[j] || ((cross_slash || text[j] != '/') && row[j + 1]);
+                    row[j] = next[j] || ((*cross_slash || text[j] != '/') && row[j + 1]);
                 }
             }
             Token::Directories => {
@@ -220,10 +227,10 @@ fn glob_match(pattern: &str, text: &str) -> bool {
                 for (j, &ch) in text.iter().enumerate() {
                     row[j] = next[j + 1]
                         && match token {
-                            Token::Literal(c) => c == ch,
+                            Token::Literal(c) => *c == ch,
                             Token::One => ch != '/',
                             Token::Class { members, negated } => {
-                                ch != '/' && class_contains(members, ch) != negated
+                                ch != '/' && class_contains(members, ch) != *negated
                             }
                             _ => unreachable!(),
                         };
@@ -248,15 +255,37 @@ mod tests {
             ("[]-]", "]", "a"),
             ("x[abc", "x[abc", "xa"),
         ] {
-            assert!(glob_match(pattern, yes), "{pattern}");
-            assert!(!glob_match(pattern, no), "{pattern}");
+            let compiled = tokens(pattern);
+            assert!(glob_match(&compiled, yes), "{pattern}");
+            assert!(!glob_match(&compiled, no), "{pattern}");
         }
-        assert!(!glob_match("a[!x]b", "a/b"));
-        assert!(!glob_match("a[/]b", "a/b"));
+        assert!(!glob_match(&tokens("a[!x]b"), "a/b"));
+        assert!(!glob_match(&tokens("a[/]b"), "a/b"));
         let rules = parse_rules(["generated/", "!generated/v[12]/keep"].map(str::to_owned));
         assert!(may_reinclude("generated/v1", &rules));
         assert!(!is_ignored("generated/v1/keep", &rules, false));
         assert!(is_ignored(".venv/bin/python", &[], false));
+    }
+    #[test]
+    fn directory_defaults_and_hard_excludes() {
+        for path in [
+            "target",
+            "src/target/x86.rs",
+            "node_modules",
+            ".venv",
+            "src/.steward-race-apply-a",
+        ] {
+            assert!(!is_ignored(path, &[], false), "{path}");
+        }
+        for path in ["target/bin", "src/node_modules/dep", "sub/.venv/bin/python"] {
+            assert!(is_ignored(path, &[], false), "{path}");
+            assert!(!is_ignored(path, &parse_rules(["!**"]), false));
+        }
+        let all = parse_rules(["!**"]);
+        for path in ["a/.git", "a/.steward-tmp1/file", ".steward-race-apply-a"] {
+            assert!(is_ignored(path, &all, false));
+            assert!(!may_reinclude(path, &all));
+        }
     }
     #[test]
     fn directories_negation_and_literal_markers() {

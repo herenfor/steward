@@ -185,7 +185,8 @@ class Store:
         return self._kernel().request("create_root", **payload)["branch"]
 
     def fork(self, node_id: str | None, workspace: str | Path | None = None, *,
-             system_prompt: str | None = None, carry_history: bool = True) -> str:
+             system_prompt: str | None = None, carry_history: bool = True,
+             source_branch: str | None = None) -> str:
         """Fork a node into a new branch, optionally materializing its snapshot."""
         if node_id is None:
             if workspace is None:
@@ -195,6 +196,7 @@ class Store:
         return self._kernel().request(
             "fork",
             node=node_id,
+            source_branch=source_branch,
             carry_history=carry_history,
             workspace_dir=workspace_dir,
             system_prompt=system_prompt,
@@ -203,11 +205,12 @@ class Store:
     def fork_in_place(self, node_id: str, workspace: str | Path, *,
                       system_prompt: str | None = None,
                       carry_history: bool = True,
-                      tree_id: str | None = None) -> str:
+                      tree_id: str | None = None, source_branch: str | None = None) -> str:
         """Fork a historical node while binding the existing non-empty workspace."""
         return self._kernel().request(
             "fork_in_place",
             node=node_id,
+            source_branch=source_branch,
             workspace_root=str(Path(workspace).resolve()),
             system_prompt=system_prompt,
             carry_history=carry_history,
