@@ -29,7 +29,7 @@ from .context import (
     fold_receipt as _fold_receipt,
 )
 from .dag import Store, VerificationContract
-from .llm import ToolCall, _serialized_bytes, complete_with_recovery
+from .llm import ToolCall, _serialized_bytes, complete_with_recovery, request_with_recovery
 from .tools import DEFAULT_SYSTEM_PROMPT, Invocation, Tools
 
 FOLD_HIGH_WATER_BYTES = context.DEFAULT_FOLD_LIMITS.high_water_bytes
@@ -424,17 +424,19 @@ async def step(store: Store, branch_id: str, model, tools: Tools, runner: BatchR
     correction = []
     folded = False
     while True:
-        messages = _step_messages(store, branch_id, default_system_prompt, tools, contract, _lease_hint)
+        messages, pending_note = context.prepare_step_messages(
+            store, branch_id, default_system_prompt, tools, contract, _lease_hint)
         messages.extend(correction)
         if context.preflight_fold(store, branch, model, default_system_prompt, messages, limits=_fold_limits()):
             folded = True
             continue  # Rebuild the request including transient hints and corrections.
         stop_hb = _start_heartbeat(model, branch_id, step_index, on_event)
         try:
-            reply = await complete_with_recovery(model, messages, definitions, branch_id=branch_id)
+            sent_messages, reply = await request_with_recovery(model, messages, definitions, branch_id=branch_id)
         finally:
             stop_hb()
         assistant = _assistant_message(reply)
+        prefix = [pending_note] if pending_note else []
         if reply.tool_calls:
             break
 
@@ -453,7 +455,7 @@ async def step(store: Store, branch_id: str, model, tools: Tools, runner: BatchR
                     correction = [assistant, {"role": "user", "content": ledger.check_hint()}]
                     continue
                 state = "INCOMPLETE"
-        node_id = store.append_node(branch_id, [assistant], tree_id=tree)
+        node_id = store.append_node(branch_id, [*prefix, assistant], tree_id=tree)
         store.set_state(branch_id, state)
         event = {"type": "step.committed", "branch_id": branch_id,
                  "node_id": node_id, "tree_id": tree, "folded": folded}
@@ -469,7 +471,7 @@ async def step(store: Store, branch_id: str, model, tools: Tools, runner: BatchR
         new_tree=batch.tree_id, step_index=step_index,
         max_steps=max_steps, progress=_progress, commands=contract.commands)
 
-    node_id = store.append_node(branch_id, [assistant, *batch.messages], tree_id=batch.tree_id)
+    node_id = store.append_node(branch_id, [*prefix, assistant, *batch.messages], tree_id=batch.tree_id)
     if batch.edited_paths and batch.tree_id != branch.tree_id:
         for reminder in _stale_reminders(store, branch_id, batch.edited_paths):
             store.enqueue_inbox(branch_id, reminder)
@@ -482,7 +484,9 @@ async def step(store: Store, branch_id: str, model, tools: Tools, runner: BatchR
         if index == boundary:
             contract.min_receipt_id = receipt_id
     folded |= await context.post_step_fold(store, branch_id, node_id, batch.tree_id, model,
-                                           default_system_prompt, batch.wrote_after_receipt, limits=_fold_limits())
+                                           default_system_prompt, batch.wrote_after_receipt,
+                                           sent_messages=sent_messages, result_count=1 + len(batch.messages),
+                                           tool_definitions=definitions, limits=_fold_limits())
     _emit(on_event, {"type": "step.committed", "branch_id": branch_id,
                      "node_id": node_id, "tree_id": batch.tree_id, "folded": folded})
     return StepResult(branch_id, node_id, batch.tree_id, "RUNNING", reply.text,
@@ -579,6 +583,8 @@ async def _closing_turn(store: Store, branch_id: str, model, tools: Tools,
 
     messages = _step_messages(store, branch_id, default_system_prompt, tools, contract, None)
     messages.append({"role": "user", "content": spec.prompt(stop_reason, ledger)})
+    if hasattr(model, "pin_tools"):
+        model.pin_tools(branch_id, tools.definitions())
     reply = await complete_with_recovery(model, messages, None, branch_id=branch_id)
     tree_id, ledger = await _live_ledger(
         store, branch_id, tools, wrote_workspace, contract, tree_id)
@@ -608,6 +614,8 @@ async def _lease_checkpoint(store: Store, branch_id: str, model, tools: Tools,
     messages.append({"role": "user", "content": context.lease_checkpoint_prompt(
         steps, max_steps, wrote_workspace, ledger.has_changes, ledger.verified,
         last_bash_exit=ledger.last_bash_exit)})
+    if hasattr(model, "pin_tools"):
+        model.pin_tools(branch_id, tools.definitions())
     reply = await complete_with_recovery(model, messages, None, branch_id=branch_id)
     tree_id, ledger = await _live_ledger(
         store, branch_id, tools, wrote_workspace, contract, tree_id)

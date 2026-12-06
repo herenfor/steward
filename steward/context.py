@@ -26,6 +26,10 @@ class FoldLimits:
 
 
 DEFAULT_FOLD_LIMITS = FoldLimits()
+NOGIT_NOTE = ("Workspace note: this directory has no .git repository; "
+              "use read/glob/grep instead of git commands.")
+CHECK_NOTE_PREFIX = ("To verify workspace changes, pass each configured command to "
+                     "bash verbatim. The configured commands are ")
 ONE_STEP_HINT = (
     "[steward: 1 tool step remaining in current lease — run any final check if "
     "needed; a tool-free closing summary turn will follow automatically if the "
@@ -55,15 +59,13 @@ def closing_prompt(stop_reason: str, has_changes: bool,
                    verified_on_current_tree: bool, *, last_bash_exit: int | None = None) -> str:
     note = _ledger_note(has_changes, verified_on_current_tree, last_bash_exit)
     return (
-        "[steward: closing turn — the tool loop has stopped "
-        f"({stop_reason}); tool use is disabled. Kernel ledger: {note}. "
-        "If the user's request is fully answered or completed (for example a "
-        "read-only investigation has enough evidence, or code changes are "
-        "verified), return the complete final report or delivery summary. If the "
-        "task is unfinished, verification failed, or you are blocked, return a "
-        "clear stage handoff: what is done, what just happened, the blocker, and "
-        "what remains. End with one final line exactly "
-        "STEWARD_STATUS: COMPLETE or STEWARD_STATUS: INCOMPLETE. Do not call tools.]"
+        f"[steward: closing turn ({stop_reason}); tools are disabled.]\n"
+        f"Kernel ledger: {note}\n"
+        "If the task is complete and any changes are verified, give the final report. "
+        "Otherwise report what is done, what is blocked, and what remains.\n"
+        "Required final line (choose exactly one):\n"
+        "- STEWARD_STATUS: COMPLETE\n"
+        "- STEWARD_STATUS: INCOMPLETE"
     )
 
 
@@ -123,38 +125,36 @@ def renewed_lease_hint(steps: int, max_steps: int, new_limit: int, note: str) ->
     )
 
 
-def build_step_messages(store, branch_id, default_system_prompt, tools, contract, lease_hint) -> list[dict]:
+def pending_context_note(messages, tools, contract) -> dict | None:
+    if "bash" not in tools.allowed:
+        return None
+    blocks = [block for msg in messages if msg.get("role") == "context"
+              for block in msg["content"].split("\n\n")]
+    notes = []
+    nogit = getattr(tools, "snapshot_nogit", False) or (
+        tools.workspace is not None and not (tools.workspace / ".git").exists())
+    if nogit and NOGIT_NOTE not in blocks:
+        notes.append(NOGIT_NOTE)
+    if contract.commands:
+        check = CHECK_NOTE_PREFIX + json.dumps(contract.commands, ensure_ascii=False)
+        if check != next((b for b in reversed(blocks) if b.startswith(CHECK_NOTE_PREFIX)), None):
+            notes.append(check)
+    return {"role": "context", "content": "\n\n".join(notes)} if notes else None
+
+
+def prepare_step_messages(store, branch_id, default_system_prompt, tools, contract, lease_hint) -> tuple[list[dict], dict | None]:
     messages = store.projection(branch_id, default_system_prompt=default_system_prompt)
-    if lease_hint and messages and messages[-1].get("role") in {"tool", "user"}:
-        last_msg = messages[-1]
-        messages[-1] = {
-            **last_msg,
-            "content": str(last_msg.get("content") or "") + "\n\n" + lease_hint,
-        }
-    has_nogit_ws = (
-        getattr(tools, "snapshot_nogit", False)
-        or (tools.workspace is not None and not (tools.workspace / ".git").exists())
-    )
-    if has_nogit_ws and "bash" in tools.allowed:
-        nogit_note = ("Workspace note: this directory has no .git repository; "
-                      "use read/glob/grep instead of git commands.")
-        if messages and messages[0].get("role") == "system":
-            messages[0] = {
-                **messages[0],
-                "content": str(messages[0].get("content") or "") + "\n\n" + nogit_note,
-            }
-    if contract.commands and "bash" in tools.allowed:
-        checks = json.dumps(contract.commands, ensure_ascii=False)
-        check_note = ("To verify workspace changes, pass each configured command to "
-                      "bash verbatim. The configured commands are " + checks)
-        if messages and messages[0].get("role") == "system":
-            messages[0] = {
-                **messages[0],
-                "content": str(messages[0].get("content") or "") + "\n\n" + check_note,
-            }
-        else:
-            messages[0:0] = [{"role": "system", "content": check_note}]
-    return messages
+    note = pending_context_note(messages, tools, contract)
+    if note:
+        messages.append(note)
+    if lease_hint and messages and messages[-1].get("role") in {"tool", "user", "context"}:
+        last = messages[-1]
+        messages[-1] = {**last, "content": f"{last.get('content') or ''}\n\n{lease_hint}"}
+    return messages, note
+
+
+def build_step_messages(store, branch_id, default_system_prompt, tools, contract, lease_hint) -> list[dict]:
+    return prepare_step_messages(store, branch_id, default_system_prompt, tools, contract, lease_hint)[0]
 
 
 def append_tool_hint(tool_messages: list[dict], hint: str) -> None:
@@ -559,11 +559,13 @@ def preflight_fold(store, branch, model, system_prompt, messages, *, limits=DEFA
     return True
 
 
-async def _fold_handoff(store, branch_id, tree_id, model, messages) -> str:
+async def _fold_handoff(store, branch_id, tree_id, model, messages, tool_definitions: list[dict] | None = None) -> str:
     handoff_id = f"{branch_id}:handoff"
     if hasattr(model, "bind_cache_group"):
         model.bind_cache_group(handoff_id, branch_id)
     try:
+        if tool_definitions is not None and hasattr(model, "pin_tools"):
+            model.pin_tools(handoff_id, tool_definitions)
         reply = await complete_with_recovery(model, messages, tools=None, branch_id=handoff_id)
     except Exception:  # The optional handoff must not prevent the deterministic fold.
         return ""
@@ -584,7 +586,9 @@ async def _fold_handoff(store, branch_id, tree_id, model, messages) -> str:
 
 
 async def post_step_fold(store, branch_id, node_id, tree_id, model, system_prompt,
-                         defer_soft_fold: bool = False, *, limits=DEFAULT_FOLD_LIMITS) -> bool:
+                         defer_soft_fold: bool = False, *, sent_messages: list[dict], result_count: int,
+                         tool_definitions: list[dict] | None = None,
+                         limits=DEFAULT_FOLD_LIMITS) -> bool:
     soft = getattr(model, "soft_fold_tokens", None)
     if soft is None:
         return maybe_fold(store, branch_id, node_id, tree_id, system_prompt,
@@ -595,10 +599,12 @@ async def post_step_fold(store, branch_id, node_id, tree_id, model, system_promp
     if tokens < soft or (defer_soft_fold and (hard is None or tokens < min(hard, soft + 32_000))):
         return False
 
+    # Fold the stored history, but hand off the live request plus its committed assistant/tool results.
+    history = [*sent_messages, *messages[-result_count:]]
     prompt = {"role": "user", "content": HANDOFF_PROMPT}
     handoff = ""
-    if hard is None or tokens + (_serialized_bytes(prompt) + 3) // 4 < hard:
-        handoff = await _fold_handoff(store, branch_id, tree_id, model, [*messages, prompt])
+    if hard is None or estimated_tokens(model, branch_id, history) + (_serialized_bytes(prompt) + 3) // 4 < hard:
+        handoff = await _fold_handoff(store, branch_id, tree_id, model, [*history, prompt], tool_definitions)
     did_fold = maybe_fold(store, branch_id, node_id, tree_id, system_prompt, (hard or soft) * 4,
                           min_reclaim=max(1, (tokens - hard + 1) * 4) if hard else 1,
                           reasoning_mode=getattr(model, "reasoning_mode", "none"), handoff=handoff, limits=limits)

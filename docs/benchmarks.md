@@ -52,12 +52,12 @@
 
 在 `v0.1.0`（commit `3051c4d`）上完成了统一 `/v1/responses` 协议 + `bwrap --unshare-net` 断网单提交沙箱的 2×2 跨模型（`gpt-6.2-sol` / `deepseek-flash`）× 跨底座（Native / Steward）受控评测，覆盖 **Stage 1（短程探针）**、**Stage 2（长程实战）** 与 **Stage 2 Bonus（`steward race --recon -n 3` 投机竞速加赛）**：
 
-- **完整数据、分阶段账单/速度分析与该版本暴露的内核缺陷**：详见 [`benchmark-cross-harness-3051c4d.md`](benchmark-cross-harness-3051c4d.md)。
+- **完整数据、分阶段账单/速度分析与该版本暴露的内核缺陷**：详见 [`benchmark-cross-harness-3051c4d.md`](benchmark-cross-harness-3051c4d.md)；设计哲学与底层物理现象复盘详见 [`engineering-notes.md`](engineering-notes.md)。
 - **核心亮点**：
   - **Stage 1**：`D-Steward` 获 **29/30 全场最高**（`888.5s`，`-18.7%`，含 16 步盲审总费 ¥0.4262 低于无盲审 `D-Native` ¥0.4482）；`G-Steward` 盲审自动抓出并修复损坏测试 helper。
   - **Stage 2**：`D-Steward` 提速 **34.2%**（`1217.1s`）、diff 收紧至 **`5f +549/-118`** 并列第一（206/212）；`G-Steward` 因 101/112 次请求落入慢池 `resp_ft*`（decode 25.8 t/s vs 69.2 t/s）触发超时。
   - **Stage 2 Bonus（`D-Steward-Race`）**：**`844.2s`（14.1 分钟）全场最快**（比 `D-Native` 快 54.3%、比 `G-Native` 快 30.7%），共享 6 步 Recon 在胜出候选与候选 2 上实现 **99.6% 跨分支 KV 复用**，Oracle **206/212**，diff 仅 **`5f +510/-85`**。
-  - **暴露的关键缺陷**：`_fold_handoff` 传 `tools=None` 导致 Stage 2 全部 4 次折叠 0% 缓存命中（单流多烧 ¥0.126 / 18.4%，3 路竞速多烧 ¥0.386 / 20.9%）；`soft_fold_tokens` 硬截断在 250K 忽略 `--fold-tokens 800k`；默认 `max_steps=120` 导致已过审任务在收尾步返回 `rc=1`。
+  - **暴露并已在后续 Phase 7 修复的关键缺陷**：`messages[0]` 动态注记拼接与折叠投影不一致导致 Stage 2 全部 4 次 `:handoff` 仅首部 224 Token 命中（`0.0%～0.09%`，单流多烧 ¥0.126 / 18.4%，3 路竞速多烧 ¥0.386 / 20.9%）；`soft_fold_tokens` 硬截断在 250K 忽略 `--fold-tokens 800k`；收尾触达 `max_steps=120` 未完成状态仍触发盲审导致状态不一致。
 
 ---
 

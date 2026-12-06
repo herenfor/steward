@@ -22,6 +22,7 @@ import pytest
 
 from agent_runtime.batch import BatchRunner, TaskSpec
 from steward import Store, Tools, snapshots
+from steward.context import NOGIT_NOTE
 from steward.llm import (
     ModelReply,
     ModelResponseError,
@@ -501,7 +502,7 @@ def test_soft_fold_waits_for_check_and_anchors_verified_claims(tmp_path):
     ws.mkdir()
     (ws / "app.py").write_text("old\n")
     (ws / "input.txt").write_text("fixed\n")
-    usage = Usage(prompt_tokens=250_010)
+    usage = Usage(prompt_tokens=360_810)
     model = _FoldClient([
         ModelReply(text="Work log " * 500, usage=usage, tool_calls=[ToolCall(
             "write", "write", {"file_path": "app.py", "content": "one\ntwo\n"})]),
@@ -514,7 +515,7 @@ def test_soft_fold_waits_for_check_and_anchors_verified_claims(tmp_path):
             "file_path": "app.py", "old_string": "two", "new_string": "three"})]),
         ModelReply(text="done"),
     ], fold_tokens=475_000)
-    assert model.soft_fold_tokens == 250_000
+    assert model.soft_fold_tokens == 360_800
     with Store(tmp_path / "s.db") as store:
         branch = store.create_root(ws)
         store.append_user(branch, "check the app")
@@ -552,7 +553,7 @@ def test_hard_guard_uses_branch_usage_and_reasoning_growth_before_request(tmp_pa
                          ModelReply(text="done", usage=Usage(prompt_tokens=220_000))],
                         fold_tokens=258_000, max_tokens=32_000, reasoning_mode="all")
     view = model.with_effort("high")
-    assert view.soft_fold_tokens == view.hard_context_tokens == 226_000
+    assert view.soft_fold_tokens == 180_800 and view.hard_context_tokens == 226_000
     with Store(tmp_path / "s.db") as store:
         branch = store.create_root(None)
         store.append_user(branch, "original task")
@@ -612,8 +613,8 @@ def test_new_turn_folds_before_prompt_and_preserves_active_task(tmp_path):
         receipt = store.folds(branch)[0]["receipt"]
         assert f"active task: {previous[:900]};" in receipt
         assert "last note: Verified prior work." in receipt
-        assert model.requests[-1]["messages"][-1]["content"] == prompt
-        assert [m["content"] for _, m in store.young_messages(branch)] == [prompt, "done"]
+        assert model.requests[-1]["messages"][-2]["content"] == prompt
+        assert [m["content"] for _, m in store.young_messages(branch)] == [prompt, NOGIT_NOTE, "done"]
 
 
 def test_new_turn_over_hard_guard_keeps_unsent_prompt_verbatim(tmp_path):
@@ -736,7 +737,7 @@ def test_step_retries_truncated_replies_without_persisting_them(tmp_path, stream
             assert failure.value is model.errors[-1]
 
         first, retry, last = model.requests
-        assert first[-1]["content"] == "Make a change"
+        assert first[-2:] == [{"role": "user", "content": "Make a change"}, {"role": "context", "content": NOGIT_NOTE}]
         assert retry[:-2] == first
         assert retry[-2]["role"] == "assistant" and "write" in retry[-2]["content"]
         assert retry[-1]["role"] == "user"
@@ -746,7 +747,7 @@ def test_step_retries_truncated_replies_without_persisting_them(tmp_path, stream
         assert all(error.truncated for error in model.errors)
         assert runner.calls == []
         assert [msg["content"] for msg in store.projection(branch)] == (
-            ["Make a change", "finished"] if stream else ["Make a change"]
+            ["Make a change", NOGIT_NOTE, "finished"] if stream else ["Make a change"]
         )
 
 
@@ -1510,7 +1511,7 @@ def test_empty_closing_reply_is_incomplete_without_empty_node(tmp_path):
         nodes = store.raw_chain(branch)
         assert len(nodes) == before + 1
         assert [message["role"] for message in nodes[-1]["messages"]] == [
-            "assistant", "tool"]
+            "context", "assistant", "tool"]
         assert not [event for event in events
                     if event.get("type") == "step.committed"
                     and event.get("finalized")]
@@ -2433,7 +2434,7 @@ def test_wrapped_check_hint_only_on_matching_bash_result(tmp_path):
         store.append_user(branch, "verify")
         tools = Tools(db=store.db, workspace=ws, verification_commands=checks)
         res = _run(step(store, branch, ScriptedModel([reply]), tools, BatchRunner(2)))
-        _, wrapped, unrelated, exact = store.node(res.head_id)["messages"]
+        wrapped, unrelated, exact = (m for m in store.node(res.head_id)["messages"] if m["role"] == "tool")
         assert wrapped["content"].endswith(
             "\n[steward: wrapped command does not record a verification receipt; run 'false' verbatim.]")
         assert "wrapped command" not in unrelated["content"] + exact["content"]
@@ -2884,7 +2885,7 @@ def test_review_repair_keeps_checks_and_original_baseline(tmp_path, fork_repair)
         async def complete(self, messages, tools=None, **kwargs):
             if messages[0]["content"] == REVIEW_SYSTEM_PROMPT:
                 return ModelReply(text="VERDICT: NEEDS_FIX\nRecheck generated output")
-            assert check in messages[0]["content"]
+            assert any(check in m["content"] for m in messages if m["role"] == "context")
             if any("An independent review found problems" in (m.get("content") or "") for m in messages):
                 (repair_ws / "made").write_text("editor save")
                 return ModelReply(text="repair handoff")
@@ -3536,7 +3537,7 @@ def test_read_outline_and_fold_aware_causal_dedup(tmp_path, monkeypatch):
 
         res = _run(run_branch(store, branch, SeqModel(), tools, BatchRunner(2), max_steps=6))
         assert res.state == "COMPLETE"
-        assert "Workspace note: this directory has no .git repository" in seen_prompts[0][0]["content"]
+        assert seen_prompts[0][-1] == {"role": "context", "content": NOGIT_NOTE}
 
         young = [msg for _nid, msg in store.young_messages(branch) if msg.get("role") == "tool"]
         assert "1: def fn_00" in young[0]["content"] and len(young[0]["content"]) > 2000

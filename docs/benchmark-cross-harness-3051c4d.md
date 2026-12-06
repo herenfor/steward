@@ -11,8 +11,8 @@
 - **协议统一**：全 9 组统一走 `/v1/responses` 流式协议，消除协议差异引发的缓存失真。
 - **沙箱隔离**：每组从单提交 `git archive` 解包至独立无 `.git` 工作区，并运行在 `bwrap --unshare-net` 断网沙箱与敏感目录遮罩之下。
 - **参测模型与底座**：
-  - `G` = `gpt-6.2-sol`（Native 底座：`codex`；实验组：Steward）
-  - `D` = `deepseek-flash`（Native 底座：`claude`；实验组：Steward）
+  - `G` = `gpt-6.2-sol`（Native 底座：`codex exec`；实验组：Steward）
+  - `D` = `deepseek-flash`（`DeepSeek-V4.1-Flash-1017`，Native 底座：`dsh headless`；实验组：Steward）
 - **三阶段任务范围**（真实 TypeScript 阅读器仓库 `SeLis`）：
   - **Stage 1（短程探针）**：`278cdce` → `b04177c`（真值 `6f +317/-67`，Reference Oracle 共 30 项）。
   - **Stage 2（长程实战）**：`b04177c` → `712a22f`（真值 `9f +479/-85`，Reference Oracle 共 212 项，其中 2 项属范围外测试，范围内满分 210 项）。
@@ -111,17 +111,17 @@
 
 以下缺陷均在本次 9 组实测中被台账与源码逐行复现，按实测影响列出：
 
-1. **Bug 1（高危缓存失效）：`_fold_handoff` 折叠时传 `tools=None` 击穿整条 KV 前缀缓存**
-   - **源码位置**：[`steward/context.py`](../steward/context.py#L562-L567)
-   - **现象与影响**：`_fold_handoff` 先调用 `model.bind_cache_group(handoff_id, branch_id)` 声明复用父分支缓存组，随后调用 `complete_with_recovery(..., tools=None)`。由于 `tools` schema 位于前缀最头部，移除 `tools` 直接打碎前缀哈希，导致 Stage 2 全部 4 次 `:handoff` 命中率为 **0%**——在 DeepSeek 50:1 缓存价差下，单流 `D-Steward` 单次折叠额外产生 **¥0.1262（占总账单 18.4%）**，`D-Steward-Race` 3 次折叠额外产生 **¥0.3863（占总账单 20.9%）**。
+1. **Bug 1（高危缓存失效，已在后续 Phase 7 修复）：`build_step_messages` 动态修改 `messages[0]` 导致 `:handoff` 折叠整条 KV 前缀分叉**
+   - **源码位置**：[`steward/context.py`](../steward/context.py)
+   - **现象与影响**：抓包证实 `_pin_tools` 已正确发出 `tools=6, tool_choice="none"`，但常规步在内存中向 `messages[0]`（224 Token 裸系统提示词）尾部动态拼接了环境与 `--check` 验证注记，而 `post_step_fold` 直接投影未带注记的裸 `messages[0]`，导致第 0 条消息在第 224 个 Token 处直接分叉，Stage 2 全部 4 次 `:handoff` 命中率跌至 **`0.0%～0.09%`**——在 DeepSeek 50:1 缓存价差下，单流 `D-Steward` 单次折叠额外产生 **¥0.1262（占总账单 18.4%）**，`D-Steward-Race` 3 次折叠额外产生 **¥0.3863（占总账单 20.9%）**。
 
-2. **Bug 2（配置上限被硬截断）：`soft_fold_tokens` 硬锁死在 250K，忽略 `--fold-tokens 800k`**
-   - **源码位置**：[`steward/llm.py`](../steward/llm.py#L38)、[`steward/llm.py`](../steward/llm.py#L1265-L1266)
-   - **现象与影响**：`soft_fold_tokens` 实现为 `min(SOFT_FOLD_TOKENS, self.hard_context_tokens or SOFT_FOLD_TOKENS)`（`SOFT_FOLD_TOKENS = 250_000`）。传入 `--fold-tokens 800k` 仅抬高了 `hard_context_tokens`，软折叠阈值仍锁死在 250K，导致 Stage 2 `D-Steward` 与 `D-Steward-Race` 在 250K–257K 过早触发折叠（并放大了 Bug 1 的破缓存损失）。
+2. **Bug 2（配置上限被硬截断，已在后续 Phase 7 修复）：`soft_fold_tokens` 硬锁死在 250K，忽略 `--fold-tokens 800k`**
+   - **源码位置**：[`steward/llm.py`](../steward/llm.py)
+   - **现象与影响**：`3051c4d` 中 `soft_fold_tokens` 实现为 `min(SOFT_FOLD_TOKENS, self.hard_context_tokens or SOFT_FOLD_TOKENS)`（`SOFT_FOLD_TOKENS = 250_000`）。传入 `--fold-tokens 800k` 仅抬高了 `hard_context_tokens`，软折叠阈值仍锁死在 250K，导致 Stage 2 `D-Steward` 与 `D-Steward-Race` 在 250K–257K 过早触发折叠（并放大了 Bug 1 的破缓存损失）。
 
-3. **Bug 3（步数上限误杀收尾）：默认 `max_steps=120` 导致已过审任务以 `INCOMPLETE (rc=1)` 退出**
-   - **源码位置**：[`steward/loop.py`](../steward/loop.py#L662)、[`steward/workflows.py`](../steward/workflows.py#L270) / [`steward/workflows.py`](../steward/workflows.py#L364)
-   - **现象与影响**：Stage 2 `D-Steward` 构建通过、自测通过且 17 步独立盲审给出 `APPROVED`，但在最终收尾步触及默认 120 步上限，导致进程以 `state=INCOMPLETE`、`exit_code=1` 结束；`D-Steward-Race` 胜出分支同样刚好踩在第 120 步才完成提交。
+3. **Bug 3（收尾与盲审状态门禁未对齐，已在后续 Phase 7 修复）：触达 `max_steps=120` 漏写状态行仍触发盲审并返回 `INCOMPLETE (rc=1)`**
+   - **源码位置**：[`steward/context.py`](../steward/context.py)、[`steward/workflows.py`](../steward/workflows.py)
+   - **现象与影响**：Stage 2 `D-Steward` 构建与自测均已通过，在触达默认 120 步上限进入强制收尾轮时输出了完整总结但漏写末尾 `STEWARD_STATUS: COMPLETE` 标记（判为 `INCOMPLETE`），而 `_reviewed_turn` 未拦截 `INCOMPLETE` 分支仍继续执行 17 步独立盲审拿到 `APPROVED`，最终以 `state=INCOMPLETE`、`exit_code=1` 结束。
 
 4. **观察性短板（非崩溃 Bug）**
    - **DeepSeek 工具并行密度低**：同在 Steward 下，`gpt-6.2-sol` 并发密度达 **2.08–3.48 tools/call**，而 `deepseek-flash` 仅 **1.23–1.33 tools/call**，推高了总往返轮次。

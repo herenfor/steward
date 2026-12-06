@@ -247,7 +247,7 @@ async def _reviewed_turn(store, branch_id, task, model, runner, *, baseline, spi
     head = store.branch(branch_id)
     if destroy_author_workspace:
         shutil.rmtree(head.workspace, ignore_errors=True)
-    if not review or author.state == "FAILED" or author.error is not None:
+    if not review or author.state != "COMPLETE" or author.error is not None:
         return author, None, None
     verdict = await blind_review(store, head.head_id, task, model, runner, baseline_tree=baseline,
                                  max_steps=review_max_steps, spill_dir=spill, env=env,

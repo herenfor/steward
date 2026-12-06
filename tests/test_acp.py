@@ -621,7 +621,7 @@ def test_image_prompts_and_history_replay(workspace, monkeypatch):
                 prompt = [*blocks(text), image] if text else [fallback]
                 result = await wire.call("session/prompt", sessionId=sid, prompt=prompt)
                 assert result["stopReason"] == "end_turn" and result["usage"]["calls"] == 1
-                user = requests[-1][1]["messages"][-1]
+                user = next(m for m in reversed(requests[-1][1]["messages"]) if isinstance(m["content"], list))
                 assert user == {"role": "user", "content": [*blocks(text), image_part] if text else [image_part]}
             assert not any(u["sessionUpdate"] == "compaction_update" for u in wire.updates)
             await wire.call("session/close", sessionId=sid)

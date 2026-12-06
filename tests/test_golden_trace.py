@@ -32,11 +32,11 @@ SYSTEM = r'''You are a pragmatic software engineer working in the repository at 
 - Use `edit` for targeted replacements (including multi-hunk `edits` or multi-file `*** Begin Patch` via `patch`) and `write` for new files or full rewrites. Any file modification must go through `edit` or `write`.
 - Use `bash` for compilers, typechecks, test suites, git status/diff, or CLI tools. Long `bash` output is automatically saved to a session spill file (`full output at <path>`) that `read` and `grep` can inspect directly — do not redirect command logs to `/tmp`. Always check `[exit code: N]`.
 - Every tool round trip waits for a model call: batch independent `read`, `glob`, and `grep` calls together in one reply, and combine multi-region or multi-file changes into one `edit(patch=...)` or `edit(file_path=..., edits=[...])` call instead of sequential single-hunk edits.
-- Fix the root cause cleanly with minimal, idiomatic code, run the relevant checks/tests to verify, and stop with a concise summary once checks pass.
+- Fix the root cause cleanly with minimal, idiomatic code, run the relevant checks/tests to verify, and stop with a concise summary once checks pass.'''
 
-Workspace note: this directory has no .git repository; use read/glob/grep instead of git commands.
+CONTEXT = {"role": "context", "content": r'''Workspace note: this directory has no .git repository; use read/glob/grep instead of git commands.
 
-To verify workspace changes, pass each configured command to bash verbatim. The configured commands are ["python3 -c \"assert True\""]'''
+To verify workspace changes, pass each configured command to bash verbatim. The configured commands are ["python3 -c \"assert True\""]'''}
 
 
 @pytest.fixture
@@ -110,7 +110,7 @@ def test_loop_golden_trace(repo):
     assert [(r["command"], r["exit_code"], r["tree_id"]) for r in store.receipts(branch)] == [
         (WRAPPED, 0, edited), (CHECK, 0, edited)]
 
-    start = [{"role": "system", "content": SYSTEM}, user(task)]
+    start = [{"role": "system", "content": SYSTEM}, user(task), CONTEXT]
     reads = [*start, assistant(big, small), tool(big, f"1: old\n2: {PAD}\n\n(End of file - total 2 lines)"),
              tool(small, "1: ok\n\n(End of file - total 1 lines)")]
     changed = [*reads, assistant(sub, edit), tool(sub, "[Unchanged in context: big lines 2-2 (of 2 lines) "
@@ -150,7 +150,7 @@ def test_soft_fold_handoff_and_anchored_claim(repo):
         ModelReply(text="Read it.\nNo change.", tool_calls=[ToolCall("r", "read", {"file_path": "big"})]),
         ModelReply(text="SUMMARY: Inspected big.\nCLAIM: big | First line is old."),
     )
-    model.seed_gauge(branch, [{"role": "system", "content": SYSTEM}, user("Inspect big.")], 3000)
+    model.seed_gauge(branch, [{"role": "system", "content": SYSTEM}, user("Inspect big."), CONTEXT], 3000)
     result = asyncio.run(step(store, branch, model, tools, BatchRunner(4)))
     assert result.folded
     main, handoff = model.requests
@@ -166,7 +166,7 @@ def test_soft_fold_handoff_and_anchored_claim(repo):
     assert model.telemetry.token_gauge(branch) is None
     fold, = store.folds(branch)
     assert "\n" not in fold["receipt"]
-    assert fold["receipt"] == ("[Earlier work folded: 2 messages; handoff: Inspected big.; files changed: none; "
+    assert fold["receipt"] == ("[Earlier work folded: 3 messages; handoff: Inspected big.; files changed: none; "
                                "last note: Read it. No change.; read unchanged: big]")
 
     assert store.stale_claims(branch) == []
@@ -180,20 +180,23 @@ def test_preflight_at_hard_limit_rebuilds_transient_hints(repo):
     store, branch, tools = repo
     old = {"role": "assistant", "content": "old work " * 200}
     store.append_user(branch, "Original task.")
-    store.append_node(branch, [old])
+    store.append_node(branch, [CONTEXT, old])
     store.append_user(branch, "Continue.")
     hint = "[steward: lease renewed]"
     system = {"role": "system", "content": SYSTEM}
     latest = user("Continue.\n\n" + hint)
     model = FoldModel(ModelReply(text="Done."))
     # Exactly at the guard including transient bytes; without the gauge this prompt fits.
-    model.seed_gauge(branch, [system, user("Original task."), old, latest], model.hard_context_tokens)
+    model.seed_gauge(branch, [system, user("Original task."), CONTEXT, old, latest], model.hard_context_tokens)
     result = asyncio.run(step(store, branch, model, tools, BatchRunner(4), _lease_hint=hint))
     assert result.folded and result.state == "COMPLETE"
     model.telemetry.clear_gauge.assert_called_once_with(branch)
     assert model.telemetry.token_gauge(branch) is None
-    receipt = "[Earlier work folded: 1 messages; files changed: none; last note: " + old["content"][:240] + "]"
-    assert model.requests == [(branch, [system, user("Original task."), user(receipt), latest], tools.definitions())]
+    receipt = "[Earlier work folded: 2 messages; files changed: none; last note: " + old["content"][:240] + "]"
+    rebuilt = [system, user("Original task."), user(receipt), user("Continue."),
+               {**CONTEXT, "content": CONTEXT["content"] + "\n\n" + hint}]
+    assert model.requests == [(branch, rebuilt, tools.definitions())]
+    assert store.node(result.head_id)["messages"] == [CONTEXT, {"role": "assistant", "content": "Done."}]
 
 
 class WireClient(OpenAIStreamClient):

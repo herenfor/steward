@@ -118,12 +118,14 @@ class ModelResponseError(ValueError):
                    truncated=True, part=part, tool=tool)
 
 
-async def complete_with_recovery(model, messages: list[dict], tools: list[dict] | None, *,
-                                 branch_id: str):
+async def request_with_recovery(model, messages: list[dict], tools: list[dict] | None, *,
+                                branch_id: str):
+    """Return the successful request and reply, including any transient retry turns."""
     request = messages
     for attempt in range(3):
         try:
-            return await model.complete(request, tools=tools, branch_id=branch_id)
+            reply = await model.complete(request, tools=tools, branch_id=branch_id)
+            return request, reply
         except ModelResponseError as exc:
             if not exc.truncated or attempt == 2:
                 raise
@@ -137,6 +139,12 @@ async def complete_with_recovery(model, messages: list[dict], tools: list[dict] 
                 hint = first if attempt == 0 else "Finish in at most two sentences."
             request = [*request, {"role": "assistant", "content": report},
                        {"role": "user", "content": hint}]
+
+
+async def complete_with_recovery(model, messages: list[dict], tools: list[dict] | None, *,
+                                 branch_id: str):
+    _, reply = await request_with_recovery(model, messages, tools, branch_id=branch_id)
+    return reply
 
 
 @dataclass
@@ -457,6 +465,8 @@ def _clean_messages(messages: list[dict], *,
                 if key not in {"reasoning", "response_items", "response_model"}}
         reasoning = message.get("reasoning_content")
         role = message.get("role")
+        if role == "context":
+            item["role"] = "user"
         if reasoning_mode == "none":
             item.pop("reasoning_content", None)
         elif reasoning_mode == "all":
@@ -522,7 +532,7 @@ def _responses_input(messages: list[dict], model: str) -> tuple[str, list[dict]]
                     items.append({"role": "system", "content": text})
             continue
         leading_system = False
-        if role == "user":
+        if role in {"user", "context"}:
             text = str(message.get("content") or "")
             images = message.get("images") or ()
             content = [{"type": "input_text", "text": text}] if text or not images else []
@@ -1176,6 +1186,10 @@ def _cache_session_id(branch_id: str | None) -> str | None:
     return str(uuid.uuid5(uuid.NAMESPACE_OID, branch_id))
 
 
+def _sorted_tools(tools: list[dict] | None) -> list[dict]:
+    return sorted(tools or [], key=lambda item: item.get("function", {}).get("name", ""))
+
+
 class OpenAIStreamClient:
     """Minimal OpenAI Chat Completions & Responses streaming client."""
 
@@ -1263,7 +1277,8 @@ class OpenAIStreamClient:
 
     @property
     def soft_fold_tokens(self) -> int:
-        return min(SOFT_FOLD_TOKENS, self.hard_context_tokens or SOFT_FOLD_TOKENS)
+        hard = self.hard_context_tokens
+        return SOFT_FOLD_TOKENS if hard is None else hard * 4 // 5
 
     @property
     def fold_high_water_bytes(self) -> int:
@@ -1275,22 +1290,22 @@ class OpenAIStreamClient:
         """Return a lightweight view sharing this client's telemetry ledger."""
         return _EffortView(self, reasoning_effort)
 
-    def _pin_tools(self, branch_id: str | None, definitions: list[dict]) -> tuple[list[dict], str]:
-        if branch_id:
-            if definitions:
-                self._branch_tools[branch_id] = definitions
-            else:
-                pinned = self._branch_tools.get(branch_id) or self._branch_tools.get(
-                    self._cache_roots.get(branch_id, ""))
-                if pinned:
-                    return pinned, "none"
-        return definitions, "auto"
+    def pin_tools(self, branch_id: str | None, tools: list[dict] | None) -> None:
+        if branch_id and tools is not None:
+            self._branch_tools[branch_id] = _sorted_tools(tools)
 
-    def _build_request(self, messages: list[dict], definitions: list[dict],
+    def _build_request(self, messages: list[dict], tools: list[dict] | None,
                        effort: str | None, branch_id: str | None,
                        sent_reasoning: tuple[str, bool], *,
                        replay_items: bool = True) -> tuple[dict[str, Any], list[dict]]:
-        definitions, tool_choice = self._pin_tools(branch_id, definitions)
+        if branch_id:
+            if tools:
+                self.pin_tools(branch_id, tools)
+            group = self._cache_roots.get(branch_id, "")
+            definitions = self._branch_tools.get(branch_id, self._branch_tools.get(group, []))
+        else:
+            definitions = _sorted_tools(tools)
+        tool_choice = "none" if definitions and not tools else "auto"
         if self.api == "responses":
             return _build_responses_request(
                 messages, definitions, model=self.model, tool_choice=tool_choice, effort=effort,
@@ -1307,8 +1322,7 @@ class OpenAIStreamClient:
         effort = self.reasoning_effort if reasoning_effort is _UNSET else reasoning_effort
         effort = _validate_effort(effort)  # type: ignore[arg-type]
         sent_reasoning = (self._reasoning_mode, self._fill_missing_reasoning)
-        definitions = sorted(tools or [], key=lambda item: item.get("function", {}).get("name", ""))
-        payload, outbound = self._build_request(messages, definitions, effort, branch_id, sent_reasoning)
+        payload, outbound = self._build_request(messages, tools, effort, branch_id, sent_reasoning)
 
         attempts = 0
         negotiated_reasoning = False
@@ -1350,14 +1364,14 @@ class OpenAIStreamClient:
                         self.api = "responses"
                         self._api_locked = True
                         payload, outbound = self._build_request(
-                            messages, definitions, effort, branch_id, sent_reasoning)
+                            messages, tools, effort, branch_id, sent_reasoning)
                         attempts -= 1
                         continue
                     if (self.api == "responses" and exc.status == 400 and replay_items
                             and any(tok in detail for tok in ("encrypted_content", "decrypt", "reasoning", "rs_", "fc_"))):
                         replay_items = False
                         payload, outbound = self._build_request(
-                            messages, definitions, effort, branch_id, sent_reasoning, replay_items=False)
+                            messages, tools, effort, branch_id, sent_reasoning, replay_items=False)
                         attempts -= 1
                         continue
                     if self.api == "chat" and exc.status == 400 and not negotiated_reasoning and "reasoning_content" in detail:
@@ -1367,7 +1381,7 @@ class OpenAIStreamClient:
                             self._reasoning_mode, self._fill_missing_reasoning = negotiated
                             sent_reasoning = negotiated
                             payload, outbound = self._build_request(
-                                messages, definitions, effort, branch_id, sent_reasoning)
+                                messages, tools, effort, branch_id, sent_reasoning)
                             negotiated_reasoning = True
                             attempts -= 1
                             continue
@@ -1522,3 +1536,6 @@ class _EffortView:
 
     def bind_cache_group(self, branch_id: str, group_id: str) -> None:
         self._client.bind_cache_group(branch_id, group_id)
+
+    def pin_tools(self, branch_id: str | None, tools: list[dict] | None) -> None:
+        self._client.pin_tools(branch_id, tools)
