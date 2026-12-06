@@ -222,9 +222,10 @@ def apply_tree_delta(db: KernelBridge, workspace: Path, base_tree: str, target_t
     changed = set(snapshots.changed_files(db, base_tree, target_tree))
     removed = changed & base.keys()
     added = changed & target.keys()
-    protected = snapshots.database_files(db)
+    protected = snapshots.database_files(db) | snapshots.sensitive_in_workspace(workspace)
     for path in changed:
-        if (workspace / path in protected or ".venv" in PurePosixPath(path).parts
+        location = workspace / path
+        if (location in protected or not protected.isdisjoint(location.parents) or ".venv" in PurePosixPath(path).parts
                 or path.startswith(".steward-race-apply-")):
             raise _conflict(path)
 

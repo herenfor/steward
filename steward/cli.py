@@ -17,6 +17,7 @@ from agent_runtime.batch import BatchRunner
 
 from . import acp, config, loop, session, trace
 from .llm import Telemetry
+from .paths import VALID_PERMISSIONS, normalise_permissions
 from .session import (
     _LeaseHeartbeat, last_user_task as _last_user_task, mark_running_incomplete as _mark_running_incomplete,
     reconcile_session_liveness as _reconcile_session_liveness, status_payload as _status_payload,
@@ -96,7 +97,7 @@ def _resolved_for_run(args) -> dict:
         cfg, args.profile,
         {key: getattr(args, key, None) for key in (
             "base_url", "api", "service_tier", "api_key", "model", "effort", "max_tokens",
-            "fold_tokens", "verification_commands",
+            "fold_tokens", "verification_commands", "permissions",
         )},
     )
 
@@ -403,8 +404,10 @@ def _run_command(args, prompt, run, **options) -> int:
         else:
             if outcome.result.error:
                 print(f"steward: run failed: {outcome.result.error}", file=sys.stderr)
+            _review_notice(outcome.result.review)
             text = outcome.result.text
-            complete = outcome.result.state == "COMPLETE"
+            review = outcome.result.review
+            complete = outcome.result.state == "COMPLETE" and not (review and review.verdict == "ERROR")
         if args.output == "json":
             print(json.dumps(outcome.payload, ensure_ascii=False))
         elif args.output == "text" and text:
@@ -423,6 +426,8 @@ def _print_config(cfg: dict) -> None:
         if profile.get("api"):
             print(f"  api: {profile['api']}")
         print(f"  model: {profile.get('model', '')}")
+        if profile.get("permissions"):
+            print(f"  permissions: {profile['permissions']}")
         if profile.get("service_tier"):
             print(f"  service_tier: {profile['service_tier']}")
         if profile.get("max_tokens") is not None:
@@ -493,7 +498,7 @@ def _cmd_config(args) -> int:
     updates = any(
         value is not None
         for value in (args.base_url, args.api, args.service_tier, args.api_key,
-                      args.model, args.effort, args.max_tokens, args.fold_tokens)
+                      args.model, args.effort, args.max_tokens, args.fold_tokens, args.permissions)
     )
     if not updates and not args.set_default:
         if sys.stdin.isatty() and sys.stdout.isatty():
@@ -501,6 +506,10 @@ def _cmd_config(args) -> int:
         print("no config changes requested; use --base-url/--model/--api-key or --show", file=sys.stderr)
         return 2
     profile_cfg = cfg.setdefault("profiles", {}).setdefault(profile, {})
+    if args.permissions == "none":
+        profile_cfg.pop("permissions", None)
+    elif args.permissions is not None:
+        profile_cfg["permissions"] = args.permissions
     if args.base_url:
         if args.base_url.strip().rstrip("/").endswith("/responses") and args.api is None:
             profile_cfg["api"] = "responses"
@@ -540,6 +549,13 @@ def _cmd_config(args) -> int:
     return 0
 
 
+def _review_notice(review, *, standalone=False) -> None:
+    if review and review.verdict in {"ERROR", "NO_VERDICT"}:
+        detail = review.error or "reviewer did not return a verdict"
+        suffix = "" if standalone else "; no repair attempted (re-run with: steward review)"
+        print(f"steward: review {review.verdict}: {detail}{suffix}", file=sys.stderr)
+
+
 def _cmd_review(args) -> int:
     handle = _open_existing(args)
     if handle is None:
@@ -551,6 +567,7 @@ def _cmd_review(args) -> int:
                 return 0
             review = _run_async(session.review_in_store(
                 handle.store, handle.branch_id, handle.entry, _resolved_for_run(args), model_factory=_make_model))
+            _review_notice(review, standalone=True)
             if args.output == "json":
                 print(json.dumps({"schema": "steward.review.v1", **session.review_payload(review)}, ensure_ascii=False))
             else:
@@ -722,7 +739,7 @@ def _cmd_repl(args) -> int:
                     break
                 if command == "/help":
                     print("/review /diff /status /undo /effort <level|none> "
-                          "/model <id> /new <prompt> /help /exit")
+                          "/model <id> /permissions [mode] /new <prompt> /help /exit")
                 elif command == "/diff":
                     print(session.diff_text(store, handle.branch_id, entry) or "No changes.")
                 elif command == "/status":
@@ -733,6 +750,7 @@ def _cmd_repl(args) -> int:
                     try:
                         review = _run_async(session.review_in_store(
                             store, handle.branch_id, entry, resolved, model_factory=_make_model))
+                        _review_notice(review, standalone=True)
                         print(f"{review.verdict}: {review.reason}")
                     except _SigtermInterrupt:
                         raise
@@ -756,6 +774,12 @@ def _cmd_repl(args) -> int:
                         print(f"effort: {resolved['reasoning_effort']}")
                     except ValueError as exc:
                         print(str(exc), file=sys.stderr)
+                elif command == "/permissions":
+                    try:
+                        resolved["permissions"] = normalise_permissions(rest.strip(), default=resolved["permissions"])
+                        print(f"permissions: {resolved['permissions']}")
+                    except ValueError as exc:
+                        print(exc, file=sys.stderr)
                 elif command == "/model":
                     if rest.strip():
                         resolved["model"] = rest.strip()
@@ -766,6 +790,8 @@ def _cmd_repl(args) -> int:
             store.reconnect()
             started = time.monotonic()
             store.running_here.clear()
+            telemetry.on_record = session.make_usage_sink(
+                handle.session_id, handle.cwd, resolved, main_branch_id=handle.branch_id)
             try:
                 result = _run_async(session.execute_turn(
                     handle, text, resolved, telemetry, review=args.review, max_steps=args.max_steps,
@@ -784,8 +810,11 @@ def _cmd_repl(args) -> int:
                 store.reconnect()
                 print(f"steward: {type(exc).__name__}: {exc}", file=sys.stderr)
                 continue
+            finally:
+                telemetry.on_record = None
             elapsed_ms = (time.monotonic() - started) * 1000.0
             session.record_run(handle, resolved, result, telemetry, elapsed_ms, review_enabled=args.review)
+            _review_notice(result.review)
             if result.text:
                 print(result.text)
     except _SigtermInterrupt as exc:
@@ -829,6 +858,7 @@ def _add_run_args(parser: argparse.ArgumentParser, *, top_level: bool,
 
 
 def _add_model_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--permissions", choices=VALID_PERMISSIONS, help="File access and tool permissions.")
     parser.add_argument("--base-url", default=None, help="Override OpenAI-compatible base URL.")
     parser.add_argument("--api", default=None, help="Wire API protocol (chat or responses).")
     parser.add_argument("--service-tier", default=None, help="Request service_tier (e.g. fast, priority, flex, none).")
@@ -855,6 +885,7 @@ def _parser() -> argparse.ArgumentParser:
 
     config_parser = sub.add_parser("config", help="Manage OpenAI-compatible profiles.")
     config_parser.add_argument("--profile", default=None)
+    config_parser.add_argument("--permissions", choices=(*VALID_PERMISSIONS, "none"))
     config_parser.add_argument("--base-url", default=None)
     config_parser.add_argument("--api", default=None)
     config_parser.add_argument("--service-tier", default=None)

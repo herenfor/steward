@@ -7,6 +7,7 @@ import shutil
 import tempfile
 import threading
 import time
+from collections.abc import Callable
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -16,11 +17,12 @@ from agent_runtime.batch import BatchRunner
 
 from . import config, loop, snapshots, trace
 from .dag import Store
-from .llm import OpenAIStreamClient, Telemetry
+from .llm import OpenAIStreamClient, RequestRecord, Telemetry
+from .paths import DEFAULT_PERMISSIONS
 from .race_apply import apply_tree_delta
 from .tools import DEFAULT_SYSTEM_PROMPT
 from .workflows import (
-    RECON_READ_PROMPT, InplaceResult, ReviewResult, blind_review, run_turn_inplace, speculative_race,
+    DEFAULT_REVIEW_MAX_STEPS, RECON_READ_PROMPT, InplaceResult, ReviewResult, blind_review, run_turn_inplace, speculative_race,
 )
 
 
@@ -84,6 +86,37 @@ def make_model(resolved: dict, telemetry: Telemetry) -> OpenAIStreamClient:
         telemetry=telemetry, max_tokens=resolved.get("max_tokens"),
         fold_tokens=resolved.get("fold_tokens"), reasoning_effort=resolved.get("reasoning_effort"),
     )
+
+
+def make_usage_sink(session_id: str, cwd: str | Path, resolved: dict, *,
+                    main_branch_id: str | None = None) -> Callable[[RequestRecord], None]:
+    """Bind transport records to one user turn, including its side branches."""
+    lock = threading.Lock()
+    turn_started = False
+
+    def emit(record: RequestRecord) -> None:
+        nonlocal turn_started
+        is_main = main_branch_id is not None and record.branch_id == main_branch_id
+        with lock:
+            is_turn_start = not turn_started and (is_main or main_branch_id is None)
+            turn_started |= is_turn_start
+            row = {
+                "schema": "steward.usage.v1", "ts_ms": record.ts_ms or int(time.time() * 1000),
+                "request_id": record.request_id, "session_id": session_id, "branch_id": record.branch_id,
+                "cwd": str(cwd), "model": record.model or resolved.get("model") or "",
+                "api": record.api, "service_tier": record.service_tier, "reasoning_effort": record.reasoning_effort,
+                "prompt_tokens": record.prompt_tokens, "uncached_tokens": record.uncached_tokens,
+                "cached_tokens": record.cached_tokens, "cache_write_tokens": record.cache_write_tokens,
+                "completion_tokens": record.completion_tokens, "reasoning_tokens": record.reasoning_tokens,
+                "duration_ms": round(record.elapsed_ms, 3), "context_window": resolved.get("fold_tokens"),
+                "is_main_branch": is_main, "is_turn_start": is_turn_start,
+            }
+            try:
+                config.append_usage(session_id, row)
+            except Exception:  # Usage reporting is best effort.
+                pass
+
+    return emit
 
 
 def find_session_entry(session_id: str) -> tuple[Path, dict] | None:
@@ -255,7 +288,7 @@ def review_payload(review: ReviewResult | None) -> dict | None:
     if review is None:
         return None
     return {"branch_id": review.branch_id, "verdict": review.verdict, "reason": review.reason,
-            "text": review.text, "steps": review.steps, "state": review.state,
+            "text": review.text, "steps": review.steps, "state": review.state, "error": review.error,
             "skipped": review.skipped, "tool_counts": review.tool_counts}
 
 
@@ -340,13 +373,13 @@ class _LeaseHeartbeat(threading.Thread):
 
 
 class SessionLease:
-    def __init__(self, handle: SessionHandle, on_event):
+    def __init__(self, handle: SessionHandle, on_event, *, on_record=None):
         self.handle = handle
         self.on_event = on_event
         self.steps = 0
         self.lock = threading.Lock()
         self.heartbeat = _LeaseHeartbeat(self.flush)
-        self.telemetry = Telemetry(on_change=self.flush)
+        self.telemetry = Telemetry(on_change=self.flush, on_record=on_record)
         self.started = time.monotonic()
 
     def elapsed_ms(self) -> float:
@@ -441,6 +474,7 @@ async def execute_turn(handle: SessionHandle, prompt: str, resolved: dict, telem
             handle.store, handle.branch_id, prompt, client, BatchRunner(4),
             baseline_tree=handle.entry.get("base_tree"), review=review, max_steps=max_steps,
             spill_dir=config.state_dir() / "spill", on_event=on_event,
+            permissions=resolved.get("permissions", DEFAULT_PERMISSIONS),
             verification_commands=resolved.get("verification_commands", ()), new_turn=new_turn,
         )
 
@@ -448,7 +482,8 @@ async def execute_turn(handle: SessionHandle, prompt: str, resolved: dict, telem
 async def run_turn(handle: SessionHandle, prompt: str, resolved: dict, *, review: bool = False,
                    max_steps: int = 120, new_turn: bool = False, on_event=None,
                    model_factory=make_model, attach_client=None, interrupted_reason=None) -> TurnOutcome:
-    lease = SessionLease(handle, on_event)
+    lease = SessionLease(handle, on_event, on_record=make_usage_sink(
+        handle.session_id, handle.cwd, resolved, main_branch_id=handle.branch_id))
     telemetry = lease.telemetry
     try:
         lease.start()
@@ -524,7 +559,7 @@ async def run_race(handle: SessionHandle, prompt: str, resolved: dict, *, strate
                    model_factory=make_model, attach_client=None, interrupted_reason=None) -> RaceOutcome:
     store, initial_branch_id, entry, cwd = handle.store, handle.branch_id, handle.entry, handle.cwd
     n = len(strategies)
-    lease = SessionLease(handle, on_event)
+    lease = SessionLease(handle, on_event, on_record=make_usage_sink(handle.session_id, cwd, resolved))
     telemetry = lease.telemetry
     race_root = None
     try:
@@ -536,7 +571,10 @@ async def run_race(handle: SessionHandle, prompt: str, resolved: dict, *, strate
             baseline = snapshots.race_base(store.db, baseline)
         checks = resolved.get("verification_commands", ())
         locked = store.verification_contract(initial_branch_id)
-        if locked is not None:
+        permissions = resolved.get("permissions", DEFAULT_PERMISSIONS)
+        if permissions == "read-only":
+            checks = ()
+        elif locked is not None:
             checks = locked.commands or checks
             if not checks:
                 raise ValueError("the pending task requires verification; supply --check for the race "
@@ -560,7 +598,7 @@ async def run_race(handle: SessionHandle, prompt: str, resolved: dict, *, strate
                 strategies=strategies, max_steps=max_steps, recon_steps=recon_steps,
                 spill_dir=config.state_dir() / "spill", cleanup_losers=True,
                 setup_workspace=link_heavy_deps if share_deps else None, on_event=lease.emit,
-                base_tree=live_tree, verification_commands=checks,
+                base_tree=live_tree, permissions=permissions, verification_commands=checks,
                 default_system_prompt=base.system_prompt or DEFAULT_SYSTEM_PROMPT,
             )
         # Deliver pending cancellation before publishing anything to the live workspace.
@@ -753,10 +791,12 @@ def undo_in_store(store: Store, branch_id: str, entry: dict, target: str | None,
 
 
 async def review_in_store(store: Store, branch_id: str, entry: dict, resolved: dict, *,
-                          max_steps: int = 8, model_factory=make_model) -> ReviewResult:
+                          max_steps: int = DEFAULT_REVIEW_MAX_STEPS, model_factory=make_model) -> ReviewResult:
     branch = store.branch(branch_id)
+    sid = entry.get("session_id")
+    on_record = make_usage_sink(sid, entry.get("workspace") or branch.workspace or "", resolved) if sid else None
     return await blind_review(
         store, branch.head_id, last_user_task(store, branch_id),
-        model_factory(resolved, Telemetry()), BatchRunner(4),
+        model_factory(resolved, Telemetry(on_record=on_record)), BatchRunner(4),
         baseline_tree=entry.get("base_tree"), max_steps=max_steps, spill_dir=config.state_dir() / "spill",
     )

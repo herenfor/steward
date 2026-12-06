@@ -23,17 +23,18 @@ from . import config, loop, snapshots, workflows
 from .dag import Store
 from .llm import OpenAIStreamClient, Telemetry, VALID_REASONING_EFFORTS, _to_daemon_thread
 from .race_apply import apply_tree_delta
+from .session import make_usage_sink
 from .tools import DEFAULT_SYSTEM_PROMPT, Invocation, Tools, _definition, _opt_str, _req_str
 
 VERSION = "2.0.0"
 _MODES = {"read-only": "Read only", "accept-edits": "Workspace", "bypass": "Full access"}
+_PERMISSIONS = {"read-only": "read-only", "accept-edits": "workspace-write", "bypass": "full-access"}
 _MODE_ALIASES = dict.fromkeys(("plan", "ask", "readonly"), "read-only") | dict.fromkeys(
     ("accept_edits", "acceptEdits"), "accept-edits") | dict.fromkeys(
-    ("full-access", "yolo", "bypassPermissions"), "bypass")
+    ("yolo", "bypassPermissions"), "bypass") | {value: mode for mode, value in _PERMISSIONS.items()}
 _EFFORTS = {value: value.title() for value in (
     "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra")}
 _EFFORTS["xhigh"] = "Extra high"
-_READ_ONLY = ("read", "glob", "grep")
 _DSBOT_LIST = "dsbot_list_tools"
 _DSBOT_CALL = "dsbot_call_tool"
 _DSBOT_NOTE = (
@@ -252,11 +253,14 @@ class _Session:
     resolved: dict
     model_key: str
     dsbot: _Dsbot | None
-    mode: str = "accept-edits"
     bash_approved: bool = False
     turn: asyncio.Task | None = None
     turn_request: dict | None = None
     heartbeat: asyncio.TimerHandle | None = None
+
+    @property
+    def mode(self) -> str:
+        return _MODE_ALIASES[self.resolved["permissions"]]
 
     @property
     def sid(self) -> str:
@@ -377,7 +381,7 @@ class _Server:
         resolved = config.resolve_profile(cfg, self.args.profile, {
             key: vars(self.args)[key] for key in (
                 "base_url", "api", "service_tier", "api_key", "model",
-                "effort", "max_tokens", "fold_tokens")})
+                "effort", "max_tokens", "fold_tokens", "permissions")})
         model_key = (resolved["profile"] if resolved["profile"] in cfg.get("profiles", {})
                      and resolved["model"] == cfg["profiles"][resolved["profile"]].get("model")
                      else resolved["model"] or resolved["profile"])
@@ -464,7 +468,7 @@ class _Server:
             mode = _MODE_ALIASES.get(value, value)
             if mode not in _MODES:
                 raise ValueError(f"unknown mode: {value}")
-            session.mode = mode
+            session.resolved["permissions"] = _PERMISSIONS[mode]
             if mode != "accept-edits":
                 session.bash_approved = False
         elif key == "model":
@@ -552,7 +556,9 @@ class _Server:
             return response
 
         started = time.monotonic()
-        telemetry = Telemetry()
+        resolved = session.resolved
+        telemetry = Telemetry(on_record=make_usage_sink(
+            sid, session.cwd, resolved, main_branch_id=None if command == "!review" else branch_id))
         active = threading.Event()
         active.set()
         event_loop = asyncio.get_running_loop()
@@ -572,7 +578,6 @@ class _Server:
             if active.is_set():
                 event_loop.call_soon_threadsafe(emit_delta, kind, piece, len(telemetry.attempts))
 
-        resolved = session.resolved
         model = OpenAIStreamClient(
             resolved["base_url"], resolved["model"], api=resolved["api"],
             service_tier=resolved["service_tier"], api_key=resolved["api_key"],
@@ -586,7 +591,7 @@ class _Server:
                             "") or "Review the current workspace changes."
                 result = await workflows.blind_review(
                     store, branch.head_id, task, model, runner, baseline_tree=session.entry["base_tree"],
-                    spill_dir=session.spill.name, max_steps=self.args.max_steps)
+                    spill_dir=session.spill.name, max_steps=min(self.args.max_steps, workflows.DEFAULT_REVIEW_MAX_STEPS))
                 message = f"{result.verdict}: {result.reason}"
             else:
                 result = await self.run_turn(session, text, images, branch, model, runner)
@@ -631,11 +636,10 @@ class _Server:
             session.save(base_node=branch.head_id, base_tree=tree, undo_tree=None)
             store.clear_verification(branch_id)
         store.append_user(branch_id, text, tree_id=tree, images=images)
-        commands = session.resolved["verification_commands"] if not read_only else ()
         approve_bash = partial(self.approve_bash, session) if session.mode == "accept-edits" else None
-        tools = AcpTools(db=store.db, workspace=None if read_only else session.cwd, tree_id=tree,
-                         allowed=_READ_ONLY if read_only else None, spill_dir=session.spill.name,
-                         verification_commands=commands, dsbot=session.dsbot, approve_bash=approve_bash)
+        tools = AcpTools(db=store.db, workspace=None if read_only else session.cwd, tree_id=tree, spill_dir=session.spill.name,
+                         permissions=session.resolved["permissions"], verification_commands=session.resolved["verification_commands"],
+                         dsbot=session.dsbot, approve_bash=approve_bash)
         return await loop.run_branch(store, branch_id, model, tools, runner, baseline_tree=tree,
                                      max_steps=self.args.max_steps,
                                      on_event=lambda event: self.event(session.sid, event))

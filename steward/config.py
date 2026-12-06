@@ -9,6 +9,7 @@ import tempfile
 import time
 import uuid
 from collections import Counter
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 from urllib.error import HTTPError, URLError
@@ -16,6 +17,7 @@ from urllib.parse import urlparse
 from urllib.request import ProxyHandler, Request, build_opener, urlopen
 
 from .llm import VALID_REASONING_EFFORTS as VALID_EFFORTS, normalise_api, normalise_service_tier
+from .paths import normalise_permissions
 
 _CONFIG_NAME = "config.json"
 _SESSION_ID = re.compile(r"[A-Za-z0-9_.-]{1,120}")
@@ -38,17 +40,32 @@ def config_path() -> Path:
     return root / "steward" / _CONFIG_NAME
 
 
-def state_dir() -> Path:
+def _configured_state_dir() -> Path:
     home = _home_override()
     xdg = os.environ.get("XDG_STATE_HOME")
     base = Path(xdg).expanduser() if xdg else Path.home() / ".local" / "state"
-    path = home / "state" if home else base / "steward"
+    return home / "state" if home else base / "steward"
+
+
+def _private_state_dir() -> Path:
+    # Unlike gettempdir(), computing protected paths must not probe disk.
+    tmp = tempfile.tempdir or _first_env(("TMPDIR", "TEMP", "TMP")) or "/tmp"
+    return Path(tmp) / f"steward-state-{os.getuid()}"
+
+
+def sensitive_paths() -> tuple[Path, ...]:
+    return (config_path(), *(root / name for root in (_configured_state_dir(), _private_state_dir())
+                             for name in ("sessions", "usage", "runs.jsonl")))
+
+
+def state_dir() -> Path:
+    path = _configured_state_dir()
     try:
         _prepare_state(path)
         return path
     except OSError as exc:
-        if home or xdg:
-            source = "STEWARD_HOME" if home else "XDG_STATE_HOME"
+        if os.environ.get("STEWARD_HOME") or os.environ.get("XDG_STATE_HOME"):
+            source = "STEWARD_HOME" if _home_override() else "XDG_STATE_HOME"
             raise PermissionError(f"state directory {path} is not writable ({source})") from exc
 
     uid = os.getuid()
@@ -58,7 +75,7 @@ def state_dir() -> Path:
 
 
 def _prepare_state(root: Path, *, owner: int | None = None) -> None:
-    for index, path in enumerate((root, root / "sessions")):
+    for index, path in enumerate((root, root / "sessions", root / "usage")):
         if not path.is_symlink():
             path.mkdir(mode=0o700, parents=(index == 0 and owner is None), exist_ok=True)
         info = path.lstat()
@@ -69,12 +86,29 @@ def _prepare_state(root: Path, *, owner: int | None = None) -> None:
             path.chmod(0o700)
         if not os.access(path, os.W_OK):
             raise PermissionError(path)
-    with tempfile.TemporaryFile(dir=root / "sessions"):
-        pass
+        if path == root / "sessions":
+            _probe_sessions(path, info.st_dev, info.st_ino)
+
+
+@lru_cache(maxsize=1)
+def _probe_sessions(path: Path, device: int, inode: int) -> None:
+    # Some sandboxes allow access(W_OK) but deny creation. Probe once at setup
+    # with mkdir/rmdir so even a cold usage append opens only the ledger file.
+    os.rmdir(tempfile.mkdtemp(dir=path))
 
 
 def sessions_dir() -> Path:
     return state_dir() / "sessions"
+
+
+def usage_dir() -> Path:
+    return state_dir() / "usage"
+
+
+def session_usage_path(session_id: str) -> Path:
+    if not isinstance(session_id, str) or not _SESSION_ID.fullmatch(session_id):
+        raise ValueError(f"invalid session id: {session_id!r}")
+    return usage_dir() / f"{session_id}.jsonl"
 
 
 def index_path() -> Path:
@@ -361,6 +395,7 @@ def resolve_profile(config: dict | None = None, profile: str | None = None,
         raise ValueError("verification_commands must list exact shell commands of 1–3999 characters")
     resolved = {
         "profile": name,
+        "permissions": normalise_permissions(pick("permissions", "STEWARD_PERMISSIONS", "permissions")),
         "base_url": normalise_base_url(base_url) if base_url else "",
         "api": api,
         "service_tier": service_tier,
@@ -434,6 +469,22 @@ def _sanitize(value: Any) -> Any:
     if isinstance(value, list):
         return [_sanitize(item) for item in value]
     return value
+
+
+def append_usage(session_id: str, record: dict) -> None:
+    if not isinstance(record, dict):
+        raise ValueError("usage record must be a JSON object")
+    line = json.dumps(_sanitize(record), ensure_ascii=False, separators=(",", ":")) + "\n"
+    data = memoryview(line.encode("utf-8"))
+    fd = os.open(session_usage_path(session_id), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    try:
+        while data:
+            written = os.write(fd, data)
+            if not written:
+                raise OSError("empty write to usage ledger")
+            data = data[written:]
+    finally:
+        os.close(fd)
 
 
 def append_run(record: dict) -> None:

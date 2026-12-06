@@ -102,6 +102,16 @@ cargo build --release -p steward-kernel-bridge
 ./bin/steward config --check
 ```
 
+`--permissions`（也可用 `STEWARD_PERMISSIONS`、profile 或 REPL 的 `/permissions` 设置）控制文件工具和工具集：
+
+| 模式 | 文件访问 |
+| --- | --- |
+| `read-only` | 只有 `read`、`glob`、`grep`；限工作区内非符号链接的文件及会话 spill。 |
+| `workspace-write`（默认） | 显式读取可访问宿主文件（包括 `~/` 和依赖链接）；`edit`、`write` 只能写工作区，拒绝符号链接。 |
+| `full-access` | 额外允许显式写工作区外的普通文件，不替换符号链接。竞速候选自动降为 `workspace-write`。 |
+
+无盘审查和探查始终只读快照及 spill。可写模式的 `bash` 以宿主进程权限运行；文件工具的路径检查不是 shell 沙箱。如需限制命令的文件或网络访问，请使用外部 OS 沙箱。
+
 ### 2. 常用工作流
 
 ```bash

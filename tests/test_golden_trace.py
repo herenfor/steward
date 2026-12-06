@@ -115,9 +115,7 @@ def test_loop_golden_trace(repo):
              tool(small, "1: ok\n\n(End of file - total 1 lines)")]
     changed = [*reads, assistant(sub, edit), tool(sub, "[Unchanged in context: big lines 2-2 (of 2 lines) "
                                                       "are identical to the earlier read of lines 1-2 above.]"),
-               tool(edit, f"Updated big (lines 1-1):\n1: new\n2: {PAD}\n\n"
-                    "[steward: dirty-after-last-receipt — workspace changed after the last successful "
-                    "bash receipt; run the relevant tests/checks now, then summarize.]")]
+               tool(edit, f"Updated big (lines 1-1):\n1: new\n2: {PAD}")]
     wrapped = [*changed, assistant(fresh, wrap), tool(fresh, f"2: {PAD}\n\n(End of file - total 2 lines)"),
                tool(wrap, "wrap\n[exit code: 0]\n[steward: wrapped command does not record a verification "
                     f"receipt; run '{CHECK}' verbatim.]")]

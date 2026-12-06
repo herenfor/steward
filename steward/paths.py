@@ -4,6 +4,18 @@ from contextlib import contextmanager
 from pathlib import Path, PurePosixPath
 
 DIRECTORY_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+VALID_PERMISSIONS = ("read-only", "workspace-write", "full-access")
+DEFAULT_PERMISSIONS = "workspace-write"
+
+
+def normalise_permissions(value, *, default=DEFAULT_PERMISSIONS):
+    if value is None or value == "":
+        value = default
+    if isinstance(value, str):
+        value = value.strip().lower()
+    if value not in VALID_PERMISSIONS:
+        raise ValueError(f"invalid permissions: {value!r}; expected one of {', '.join(VALID_PERMISSIONS)}")
+    return value
 
 
 def workspace_relative(raw: str, workspace: Path | None) -> str:
@@ -17,13 +29,17 @@ def workspace_relative(raw: str, workspace: Path | None) -> str:
     if not lexical.is_relative_to(workspace):
         raise ValueError(f"path or symlink is outside workspace {workspace}: {raw}. "
                          "Use a file inside this workspace or start a session with --cwd at the intended repository.")
-    rel = lexical.relative_to(workspace)
-    cur = workspace
-    for part in rel.parts:
+    cur = Path(path.anchor) if path.is_absolute() else workspace
+    for part in (path.parts[1:] if path.is_absolute() else path.parts):
+        if part in ("", "."):
+            continue
+        if part == "..":
+            cur = cur.parent
+            continue
         cur = cur / part
         if cur.is_symlink():
             raise ValueError(f"refusing to follow a symlink: {raw}")
-    return rel.as_posix()
+    return lexical.relative_to(workspace).as_posix()
 
 
 @contextmanager
@@ -44,3 +60,10 @@ def file_parent(root: int | Path, path: str, *, create: bool = False):
         yield fd, parts[-1]
     finally:
         os.close(fd)
+
+
+def absolute_parent(path: Path, *, create: bool = False):
+    """Pin every component of a canonical absolute path, including its ancestors."""
+    if not path.name:
+        raise ValueError(f"not a file: {path}")
+    return file_parent(path.anchor, path.relative_to(path.anchor).as_posix(), create=create)

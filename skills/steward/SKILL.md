@@ -36,7 +36,11 @@ Skip Steward for trivial 1–2 file lookups or single-line edits that are faster
   -p "Fix the off-by-one pagination bug in src/pager.py and add a regression test."
 ```
 
-- Add `--review` to run an automatic zero-history blind review (plus a bounded repair turn if `ISSUES` are found) before returning.
+- Add `--review` to run an automatic zero-history blind review (plus a bounded repair turn if `NEEDS_FIX` is found) before returning.
+- Control file-tool scope with `--permissions read-only|workspace-write|full-access` (also configurable via `STEWARD_PERMISSIONS` or `steward config --permissions ...`):
+  - `read-only`: closed workspace/snapshot audit (`read`, `glob`, `grep` only; refuses symlinks and external paths).
+  - `workspace-write` (default): writes stay locked inside `--cwd` (refusing symlinks), while explicit `read`/`glob`/`grep` can inspect host files (`~/...`, sibling worktrees, symlinked dependencies).
+  - `full-access`: allows explicit external `edit`/`write` when running inside an outer OS sandbox (`race` candidates clamp back to `workspace-write`; diskless `review`/`recon` always stay snapshot-only).
 - Override model settings per call only when requested (`--profile <name>`, `--model <id>`, `--effort low|medium|high|xhigh`).
 
 ### 2. Speculative Multi-Candidate Race (`race`)
@@ -71,7 +75,7 @@ Skip Steward for trivial 1–2 file lookups or single-line edits that are faster
 ### 4. Blind Review, Inspection, Rollback, & Trace
 
 ```bash
-# Zero-history review of current session changes against baseline (0 = APPROVED, 1 = ISSUES)
+# Zero-history review of current session changes against baseline (0 = APPROVED, 1 = NEEDS_FIX / NO_VERDICT / ERROR)
 ~/.local/bin/steward review --cwd /path/to/repo --output json
 
 # Inspect active session state, changed files, verification_required, and recent receipts
@@ -91,11 +95,11 @@ Skip Steward for trivial 1–2 file lookups or single-line edits that are faster
 
 | Exit Code | Meaning |
 | :--- | :--- |
-| `0` | Task reached `COMPLETE` (or `review` verdict is `APPROVED`). |
-| `1` | Task ended `INCOMPLETE` / `FAILED`, no verified `race` winner, or `review` found `ISSUES`. |
+| `0` | Task reached `COMPLETE` (without `--review` hitting `ERROR`), or `review` verdict is `APPROVED`. |
+| `1` | Task ended `INCOMPLETE` / `FAILED`, `run --review` hit review `ERROR` (author branch remains `COMPLETE`; re-run `steward review`), no verified `race` winner, or `review` returned non-`APPROVED`. |
 | `2` | CLI usage / argument validation error. |
 | `130` / `143` | Gracefully interrupted (`SIGINT` / `SIGTERM`); active branches saved as `INCOMPLETE` (resumable with `-c`). |
 
 - **`run --output json` (`steward.result.v1`)**: `session_id`, `branch_id`, `head_id`, `tree_id`, `state`, `steps`, `files_changed`, `text`, `error`, `review`, `telemetry`, `elapsed_ms`.
 - **`race --output json` (`steward.race.v1`)**: `session_id`, `branch_id`, `recon_branch`, `recon_steps`, `winner_branch`, `tree_id`, `state`, `verification` (`passed` | `failed` | `unverified` | `unknown`), `winner_verification`, `files_changed`, `candidates`, `text`, `error`.
-- **`review --output json` (`steward.review.v1`)**: `verdict` (`APPROVED` | `ISSUES`), `reason`, `steps`, `state`, `skipped`.
+- **`review --output json` (`steward.review.v1`)**: `verdict` (`APPROVED` | `NEEDS_FIX` | `NO_DIFF` | `NO_VERDICT` | `ERROR`), `reason`, `steps`, `state`, `error`, `skipped`.

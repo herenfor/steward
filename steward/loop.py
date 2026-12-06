@@ -16,6 +16,7 @@ import re
 import time
 from collections import Counter
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Callable
 
 from agent_runtime.batch import BatchRunner, TaskSpec
@@ -129,9 +130,30 @@ class RunResult:
 
 
 @dataclass(frozen=True)
-class _ClosingOutcome:
+class ClosingOutcome:
     text: str
     state: str
+    declared: str | None = None
+
+
+@dataclass(frozen=True)
+class ClosingSpec:
+    prompt: Callable[[str, _ClosingLedger], str]
+    evaluate: Callable[[str, _ClosingLedger | None], ClosingOutcome]
+    allow_lease_checkpoints: bool = True
+
+
+def _author_outcome(text, ledger):
+    if ledger is None:  # A natural stop, subject to the ordinary --check gate.
+        return ClosingOutcome(text, "COMPLETE")
+    summary, declared = _split_closing_status(text)
+    complete = summary and declared == "COMPLETE" and ledger.allows_complete
+    return ClosingOutcome(summary, "COMPLETE" if complete else "INCOMPLETE", declared)
+
+
+AUTHOR_CLOSING = ClosingSpec(
+    lambda reason, ledger: context.closing_prompt(reason, ledger.has_changes, ledger.verified,
+                                                 last_bash_exit=ledger.last_bash_exit), _author_outcome)
 
 
 @dataclass(frozen=True)
@@ -237,12 +259,36 @@ async def _capture_workspace(store: Store, tools: Tools,
 
 
 def _turn_contract(store: Store, branch_id: str, tools: Tools,
-                   baseline: str | None) -> VerificationContract:
-    contract = store.verification_contract(branch_id) or VerificationContract(baseline, ())
+                    baseline: str | None) -> VerificationContract:
+    if tools.permissions == "read-only":
+        return VerificationContract(baseline, ())
+    contract = store.verification_contract(branch_id)
+    if contract is None:
+        contract = VerificationContract(baseline, ())
+    else:
+        contract.min_receipt_id = _resume_receipt_floor(store, branch_id)
     if not contract.commands and tools.verification_commands:
         contract.commands = tools.verification_commands
         store.require_verification(branch_id, contract.baseline, contract.commands, warned=contract.warned)
     return contract
+
+
+def _external_write_after(messages):
+    return next((m["external_write_after"] for m in reversed(messages) if "external_write_after" in m), None)
+
+
+def _resume_receipt_floor(store, branch_id):
+    """Recover the last off-tree write boundary, including a partially recorded batch."""
+    later = set()
+    for node in reversed(store.raw_chain(branch_id)):
+        later.add(node["id"])
+        boundary = _external_write_after(node["messages"])
+        if boundary is not None:
+            receipts = store.receipts(branch_id)
+            batch = [r for r in receipts if r["node_id"] == node["id"]]
+            stale = [r for r in receipts if r["node_id"] not in later]
+            return max((r["id"] for r in stale + batch[:boundary]), default=0)
+    return None
 
 
 def _warn_verification(store: Store, branch_id: str, contract: VerificationContract) -> None:
@@ -327,10 +373,15 @@ async def _execute_segments(store: Store, branch_id: str, base_tree: str | None,
             if call.name in _WRITE_TOOLS:
                 needs_capture = wrote_after_receipt = True
                 if isinstance(call.arguments, dict):
-                    for touched in context.touched_paths_in_call(call.name, call.arguments, tools.workspace):
+                    failed = context.tool_result_failed(text)
+                    is_patch = call.name == "edit" and isinstance(call.arguments.get("patch"), str)
+                    for touched in context.touched_paths_in_call(call.name, call.arguments, tools):
                         prior_reads.pop(touched, None)
-                        if not context.tool_result_failed(text):
+                        if not failed:
                             edited_paths.add(touched)
+                        if (not failed or is_patch) and Path(touched).is_absolute():
+                            # Receipts are published after this batch's immutable node.
+                            tool_messages[-1]["external_write_after"] = len(bash_results)
             if call.name == "bash":
                 rc = context.exit_code(text)
                 if rc is not None:
@@ -355,6 +406,7 @@ async def step(store: Store, branch_id: str, model, tools: Tools, runner: BatchR
                _progress: _ProgressTracker | None = None,
                _lease_hint: str | None = None,
                _contract: VerificationContract | None = None,
+               closing_spec: ClosingSpec = AUTHOR_CLOSING,
                _wrote_workspace: bool = False,
                on_event: Callable[[dict], None] | None = None) -> StepResult:
     """Advance exactly one model turn."""
@@ -387,7 +439,11 @@ async def step(store: Store, branch_id: str, model, tools: Tools, runner: BatchR
             break
 
         tree = branch.tree_id
-        state = "COMPLETE"
+        terminal = closing_spec.evaluate(reply.text, None)
+        # A missing role-specific conclusion gets one transient tool-free turn.
+        state = "RUNNING" if terminal.state == "INCOMPLETE" else terminal.state
+        if state != "RUNNING" and terminal.text != reply.text:
+            assistant = _assistant_message(reply, terminal.text)
         if contract.commands or contract.warned:
             tree, ledger = await _live_ledger(
                 store, branch_id, tools, _wrote_workspace or contract.warned, contract, tree)
@@ -404,24 +460,29 @@ async def step(store: Store, branch_id: str, model, tools: Tools, runner: BatchR
         if state == "INCOMPLETE":
             event.update(finalized=True, stop_reason="unverified_complete_rejected", state=state)
         _emit(on_event, event)
-        return StepResult(branch_id, node_id, tree, state, reply.text, folded=folded)
+        return StepResult(branch_id, node_id, tree, state, terminal.text, folded=folded)
 
     segments = _segment_invocations(branch_id, reply.tool_calls, tools)
     batch = await _execute_segments(store, branch_id, branch.tree_id, tools, runner, segments, on_event)
-    dirty_hint = context.annotate_step_observations(
-        store, branch_id, reply.tool_calls, batch.messages, batch.bash_results, prev_tree=branch.tree_id,
-        new_tree=batch.tree_id, wrote_after_receipt=batch.wrote_after_receipt, step_index=step_index,
+    context.annotate_step_observations(
+        reply.tool_calls, batch.messages, batch.bash_results, prev_tree=branch.tree_id,
+        new_tree=batch.tree_id, step_index=step_index,
         max_steps=max_steps, progress=_progress, commands=contract.commands)
 
     node_id = store.append_node(branch_id, [assistant, *batch.messages], tree_id=batch.tree_id)
     if batch.edited_paths and batch.tree_id != branch.tree_id:
         for reminder in _stale_reminders(store, branch_id, batch.edited_paths):
             store.enqueue_inbox(branch_id, reminder)
-    for call, text, rc, receipt_tree in batch.bash_results:
+    boundary = _external_write_after(batch.messages)
+    if boundary == 0:
+        contract.min_receipt_id = max((r["id"] for r in store.receipts(branch_id, limit=1)), default=0)
+    for index, (call, text, rc, receipt_tree) in enumerate(batch.bash_results, 1):
         command = str(call.arguments.get("command", ""))
-        store.record_receipt(branch_id, node_id, command, rc, receipt_tree, text)
+        receipt_id = store.record_receipt(branch_id, node_id, command, rc, receipt_tree, text)
+        if index == boundary:
+            contract.min_receipt_id = receipt_id
     folded |= await context.post_step_fold(store, branch_id, node_id, batch.tree_id, model,
-                                           default_system_prompt, dirty_hint, limits=_fold_limits())
+                                           default_system_prompt, batch.wrote_after_receipt, limits=_fold_limits())
     _emit(on_event, {"type": "step.committed", "branch_id": branch_id,
                      "node_id": node_id, "tree_id": batch.tree_id, "folded": folded})
     return StepResult(branch_id, node_id, batch.tree_id, "RUNNING", reply.text,
@@ -429,11 +490,11 @@ async def step(store: Store, branch_id: str, model, tools: Tools, runner: BatchR
 
 
 def _tree_checks(store: Store, branch_id: str, tree: str | None,
-                 commands: tuple[str, ...]) -> dict[str, int | None]:
+                 commands: tuple[str, ...], min_receipt_id: int = 0) -> dict[str, int | None]:
     checks = dict.fromkeys(commands)
     if tree is not None:
         for receipt in store.receipts(branch_id, limit=None):
-            if receipt["tree_id"] != tree:
+            if receipt["tree_id"] != tree or receipt["id"] <= min_receipt_id:
                 continue
             command = receipt["command"]
             if not commands:
@@ -472,8 +533,8 @@ class _ClosingLedger:
 
 def _closing_ledger(store: Store, branch_id: str, tools: Tools, wrote_workspace: bool,
                     contract: VerificationContract, tree: str | None) -> _ClosingLedger:
-    changed = tree != contract.baseline
-    checks = _tree_checks(store, branch_id, tree, contract.commands)
+    changed = tree != contract.baseline or contract.min_receipt_id is not None
+    checks = _tree_checks(store, branch_id, tree, contract.commands, contract.min_receipt_id or 0)
     status, code = _check_status(checks)
     verified = changed and status == "passed"
     if changed:
@@ -490,46 +551,40 @@ async def _live_ledger(store: Store, branch_id: str, tools: Tools, wrote_workspa
     return tree_id, _closing_ledger(store, branch_id, tools, wrote_workspace, contract, tree_id)
 
 
+def _commit_closing(store, branch_id, reply, tree_id, outcome, stop_reason, on_event):
+    node_id = (store.append_node(branch_id, [_assistant_message(reply, outcome.text)], tree_id=tree_id)
+               if outcome.text else None)
+    store.set_state(branch_id, outcome.state)
+    if node_id:
+        _emit(on_event, {"type": "step.committed", "branch_id": branch_id,
+                         "node_id": node_id, "tree_id": tree_id, "folded": False,
+                         "finalized": True, "stop_reason": stop_reason,
+                         "state": outcome.state, "declared_status": outcome.declared})
+
+
 async def _closing_turn(store: Store, branch_id: str, model, tools: Tools,
                         default_system_prompt: str | None,
                         on_event: Callable[[dict], None] | None, *,
                         stop_reason: str,
                         wrote_workspace: bool,
-                        contract: VerificationContract) -> _ClosingOutcome | None:
+                        contract: VerificationContract, spec: ClosingSpec) -> ClosingOutcome:
     """Give any stopped tool loop one tool-free closing turn.
 
     No user message is persisted; the closing instruction exists only in the
     projection copy passed to this one completion.
     """
     branch = store.branch(branch_id)
-    if branch.state != "RUNNING":
-        return None
     tree_id, ledger = await _live_ledger(
         store, branch_id, tools, wrote_workspace, contract, branch.tree_id)
 
-    messages = store.projection(branch_id, default_system_prompt=default_system_prompt)
-    messages.append({"role": "user", "content": context.closing_prompt(
-        stop_reason, ledger.has_changes, ledger.verified, last_bash_exit=ledger.last_bash_exit)})
+    messages = _step_messages(store, branch_id, default_system_prompt, tools, contract, None)
+    messages.append({"role": "user", "content": spec.prompt(stop_reason, ledger)})
     reply = await complete_with_recovery(model, messages, None, branch_id=branch_id)
     tree_id, ledger = await _live_ledger(
         store, branch_id, tools, wrote_workspace, contract, tree_id)
-    summary, declared = _split_closing_status(reply.text)
-    summary = summary.strip()
-
-    if not summary:
-        final_state = "INCOMPLETE"
-        store.set_state(branch_id, final_state)
-        return _ClosingOutcome("", final_state)
-
-    final_state = ("COMPLETE" if declared == "COMPLETE" and ledger.allows_complete
-                   else "INCOMPLETE")
-    node_id = store.append_node(branch_id, [_assistant_message(reply, summary)], tree_id=tree_id)
-    store.set_state(branch_id, final_state)
-    _emit(on_event, {"type": "step.committed", "branch_id": branch_id,
-                     "node_id": node_id, "tree_id": tree_id, "folded": False,
-                     "finalized": True, "stop_reason": stop_reason,
-                     "state": final_state, "declared_status": declared})
-    return _ClosingOutcome(summary, final_state)
+    outcome = spec.evaluate(reply.text, ledger)
+    _commit_closing(store, branch_id, reply, tree_id, outcome, stop_reason, on_event)
+    return outcome
 
 
 async def _lease_checkpoint(store: Store, branch_id: str, model, tools: Tools,
@@ -549,7 +604,7 @@ async def _lease_checkpoint(store: Store, branch_id: str, model, tools: Tools,
     tree_id, ledger = await _live_ledger(
         store, branch_id, tools, wrote_workspace, contract, branch.tree_id)
 
-    messages = store.projection(branch_id, default_system_prompt=default_system_prompt)
+    messages = _step_messages(store, branch_id, default_system_prompt, tools, contract, None)
     messages.append({"role": "user", "content": context.lease_checkpoint_prompt(
         steps, max_steps, wrote_workspace, ledger.has_changes, ledger.verified,
         last_bash_exit=ledger.last_bash_exit)})
@@ -559,36 +614,20 @@ async def _lease_checkpoint(store: Store, branch_id: str, model, tools: Tools,
     summary, declared = _split_lease_status(reply.text)
     summary = summary.strip()
 
-    def _persist_terminal(final_state: str, declared_status: str) -> None:
-        node_id = store.append_node(branch_id, [_assistant_message(reply, summary)], tree_id=tree_id)
-        store.set_state(branch_id, final_state)
-        _emit(on_event, {
-            "type": "step.committed",
-            "branch_id": branch_id,
-            "node_id": node_id,
-            "tree_id": tree_id,
-            "folded": False,
-            "finalized": True,
-            "stop_reason": "lease_checkpoint",
-            "state": final_state,
-            "declared_status": declared_status,
-        })
+    def stop(state):
+        _commit_closing(store, branch_id, reply, tree_id, ClosingOutcome(summary, state, declared),
+                        "lease_checkpoint", on_event)
+        return _LeaseOutcome(action="stop", text=summary, state=state)
 
     if declared == "COMPLETE" and ledger.allows_complete and summary:
-        _persist_terminal("COMPLETE", "COMPLETE")
-        return _LeaseOutcome(action="stop", text=summary, state="COMPLETE")
+        return stop("COMPLETE")
 
     if declared == "INCOMPLETE":
-        if summary:
-            _persist_terminal("INCOMPLETE", "INCOMPLETE")
-        else:
-            store.set_state(branch_id, "INCOMPLETE")
-        return _LeaseOutcome(action="stop", text=summary, state="INCOMPLETE")
+        return stop("INCOMPLETE")
 
     if declared == "COMPLETE" and not ledger.allows_complete:
         if contract.warned:
-            _persist_terminal("INCOMPLETE", declared)
-            return _LeaseOutcome(action="stop", text=summary, state="INCOMPLETE")
+            return stop("INCOMPLETE")
         _warn_verification(store, branch_id, contract)
         new_limit = min(max_steps, steps + UNVERIFIED_VERIFY_LEASE_STEPS)
         hint = context.unverified_lease_hint(steps, max_steps, new_limit, ledger.check_hint())
@@ -622,6 +661,7 @@ async def _lease_checkpoint(store: Store, branch_id: str, model, tools: Tools,
 async def run_branch(store: Store, branch_id: str, model, tools: Tools, runner: BatchRunner, *,
                      max_steps: int = 120,
                      baseline_tree: str | None = None,
+                     closing_spec: ClosingSpec = AUTHOR_CLOSING,
                      default_system_prompt: str | None = DEFAULT_SYSTEM_PROMPT,
                      on_event: Callable[[dict], None] | None = None) -> RunResult:
     """Run a branch until the model stops, a failure occurs, or the budget ends."""
@@ -643,87 +683,52 @@ async def run_branch(store: Store, branch_id: str, model, tools: Tools, runner: 
     lease_limit = min(max_steps, EXPLORE_LEASE_STEPS)
     lease_renewals = 0
     pending_lease_hint: str | None = None
-    while steps < max_steps:
-        branch = store.branch(branch_id)
-        if branch.state in HALT_STATES:
-            break
-        lease_hint = pending_lease_hint
-        pending_lease_hint = None
-        try:
+    try:
+        while steps < max_steps:
             result = await step(store, branch_id, model, tools, runner,
                                 default_system_prompt=default_system_prompt,
                                 step_index=steps + 1, max_steps=max_steps,
-                                _progress=progress, _lease_hint=lease_hint,
+                                _progress=progress, _lease_hint=pending_lease_hint, closing_spec=closing_spec,
                                 _contract=contract, _wrote_workspace=wrote_workspace,
                                 on_event=on_event)
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:  # noqa: BLE001 - a failed branch is data, not a crash
-            error = f"{type(exc).__name__}: {exc}"
-            try:
-                store.set_state(branch_id, "FAILED")
-            except Exception:  # noqa: BLE001
-                pass
-            break
-        steps += 1
-        if result.text:
-            text = result.text
-        folded += int(result.folded)
-        counts.update(result.tool_calls)
-        wrote_workspace = (
-            wrote_workspace
-            or (result.tree_id != turn_base_tree)
-            or any(name in _WRITE_TOOLS and name in tools.allowed
-                   for name in result.tool_calls)
-        )
-        if (wrote_workspace and lease_renewals == 0
-                and lease_limit < min(max_steps, EDIT_INITIAL_LEASE_STEPS)):
-            lease_limit = min(max_steps, EDIT_INITIAL_LEASE_STEPS)
-        if result.state != "RUNNING":
-            break
-        if progress.stop_requested:
-            stop_reason = "stall_detected"
-            break
-        if steps >= lease_limit and steps < max_steps:
-            try:
+            pending_lease_hint = None
+            steps += 1
+            text = result.text or text
+            folded += int(result.folded)
+            counts.update(result.tool_calls)
+            wrote_workspace |= (result.tree_id != turn_base_tree or
+                                any(name in _WRITE_TOOLS and name in tools.allowed for name in result.tool_calls))
+            if wrote_workspace and not lease_renewals:
+                lease_limit = min(max_steps, EDIT_INITIAL_LEASE_STEPS)
+            if result.state != "RUNNING":
+                break
+            if not result.tool_calls:
+                stop_reason = "missing_conclusion"
+                break
+            if progress.stop_requested:
+                stop_reason = "stall_detected"
+                break
+            if closing_spec.allow_lease_checkpoints and steps >= lease_limit and steps < max_steps:
                 outcome = await _lease_checkpoint(
                     store, branch_id, model, tools, default_system_prompt, on_event,
                     steps=steps, max_steps=max_steps, wrote_workspace=wrote_workspace,
                     contract=contract)
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:  # noqa: BLE001 - checkpoint is best-effort
-                error = f"{type(exc).__name__}: {exc}"
-                break
-            if outcome.action == "stop":
-                if outcome.text:
-                    text = outcome.text
-                break
-            lease_renewals += 1
-            if outcome.lease_limit is not None:
+                if outcome.action == "stop":
+                    text = outcome.text or text
+                    break
+                lease_renewals += 1
                 lease_limit = outcome.lease_limit
-            pending_lease_hint = outcome.hint
-
-    branch = store.branch(branch_id)
-    if branch.state == "RUNNING":
-        if stop_reason is None and steps == max_steps:
+                pending_lease_hint = outcome.hint
+        else:
             stop_reason = "step_limit_reached"
         if stop_reason is not None:
-            try:
-                outcome = await _closing_turn(
-                    store, branch_id, model, tools, default_system_prompt, on_event,
-                    stop_reason=stop_reason, wrote_workspace=wrote_workspace,
-                    contract=contract)
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:  # noqa: BLE001 - closing is best-effort
-                error = f"{type(exc).__name__}: {exc}"
-            else:
-                if outcome is not None and outcome.text:
-                    text = outcome.text
-            branch = store.branch(branch_id)
-    if branch.state == "RUNNING":
-        store.set_state(branch_id, "INCOMPLETE")
-        branch = store.branch(branch_id)
+            outcome = await _closing_turn(
+                store, branch_id, model, tools, default_system_prompt, on_event,
+                stop_reason=stop_reason, wrote_workspace=wrote_workspace, contract=contract, spec=closing_spec)
+            text = outcome.text
+    except Exception as exc:  # Cancellation is not a failed branch.
+        error = f"{type(exc).__name__}: {exc}"
+        store.set_state(branch_id, "FAILED")
+    branch = store.branch(branch_id)
     return RunResult(branch_id, branch.state, steps, text, branch.tree_id, error,
                      folded, dict(counts))

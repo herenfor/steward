@@ -125,7 +125,7 @@ def test_tools_plain_text_crlf_symlink_bash_and_barriers(tmp_path):
         assert "2: TWO" in edited
         assert (workspace / "crlf.txt").read_bytes() == b"one\r\nTWO\r\n"
 
-        assert "symlink" in _call(tools, "read", {"file_path": "link.txt"})
+        assert "1: secret" in _call(tools, "read", {"file_path": "link.txt"})
         assert "symlink" in _call(tools, "write", {"file_path": "link.txt", "content": "x"})
 
         command = "python3 -c \"print('H' * 40000); print('TAIL-MARKER')\""
@@ -1809,7 +1809,7 @@ def test_edit_whitespace_indent_fallback_and_preview(tmp_path):
         assert len(out.splitlines()) <= 21
 
 
-def test_dirty_after_last_receipt_reminds_once(tmp_path):
+def test_edit_result_has_no_verification_nag(tmp_path):
     workspace = tmp_path / "ws"
     workspace.mkdir()
     (workspace / "a.txt").write_text("one\n", encoding="utf-8")
@@ -1829,8 +1829,7 @@ def test_dirty_after_last_receipt_reminds_once(tmp_path):
         nodes = store.raw_chain(branch)
         tool_texts = [message["content"] for node in nodes
                       for message in node["messages"] if message["role"] == "tool"]
-        assert sum("dirty-after-last-receipt" in text for text in tool_texts) == 1
-        assert any("run the relevant tests/checks" in text for text in tool_texts)
+        assert tool_texts[0] == "Updated a.txt (lines 1-1):\n1: two"
 
 
 def test_system_prompt_allows_parallel_investigation():
@@ -1881,7 +1880,7 @@ def test_nonzero_bash_receipt_recorded_and_blocks_verification(tmp_path):
         assert "last_bash_exit=1" in model.closing_prompt
 
 
-def test_dirty_reminder_multi_cycle_and_failed_bash_does_not_clear(tmp_path):
+def test_multi_cycle_edits_are_clean_and_failed_receipts_are_recorded(tmp_path):
     workspace = tmp_path / "ws"
     workspace.mkdir()
     (workspace / "a.txt").write_text("v0\n", encoding="utf-8")
@@ -1891,23 +1890,16 @@ def test_dirty_reminder_multi_cycle_and_failed_bash_does_not_clear(tmp_path):
         store.append_user(branch, "multi-cycle edits and checks")
         tools = Tools(db=store.db, workspace=workspace, spill_dir=tmp_path / "spill")
         model = ScriptedModel([
-            # Cycle 1: edit -> dirty reminder #1
             ModelReply(tool_calls=[ToolCall("e1", "edit", {
                 "file_path": "a.txt", "old_string": "v0", "new_string": "v1"})]),
-            # Same unverified cycle: no duplicate reminder
             ModelReply(tool_calls=[ToolCall("e2", "edit", {
                 "file_path": "a.txt", "old_string": "v1", "new_string": "v2"})]),
-            # Failing bash: recorded as exit_code=1, does NOT reset cycle
             ModelReply(tool_calls=[ToolCall("b1", "bash", {"command": "exit 1"})]),
-            # Still same cycle: no duplicate reminder
             ModelReply(tool_calls=[ToolCall("e3", "edit", {
                 "file_path": "a.txt", "old_string": "v2", "new_string": "v3"})]),
-            # Passing bash: records exit_code=0 and closes cycle 1
             ModelReply(tool_calls=[ToolCall("b2", "bash", {"command": "true"})]),
-            # Cycle 2: new edit after verified tree -> dirty reminder #2
             ModelReply(tool_calls=[ToolCall("e4", "edit", {
                 "file_path": "a.txt", "old_string": "v3", "new_string": "v4"})]),
-            # Same cycle 2: no duplicate reminder
             ModelReply(tool_calls=[ToolCall("e5", "edit", {
                 "file_path": "a.txt", "old_string": "v4", "new_string": "v5"})]),
             ModelReply(text="finished"),
@@ -1925,7 +1917,7 @@ def test_dirty_reminder_multi_cycle_and_failed_bash_does_not_clear(tmp_path):
             idx + 1 for idx, texts in enumerate(tool_nodes)
             if any("dirty-after-last-receipt" in t for t in texts)
         ]
-        assert reminded_steps == [1, 6]
+        assert not reminded_steps
 
         receipts = store.receipts(branch)
         assert [(r["command"], r["exit_code"]) for r in receipts] == [
@@ -2812,10 +2804,8 @@ def test_read_pages_and_absolute_paths_share_workspace_coordinates(tmp_path):
         assert _call(tools, "glob", {"path": str(ws), "pattern": "*.txt"}) == "a.txt"
         assert _call(tools, "grep", {"path": str(path), "pattern": "done"}) == "a.txt:1: done"
         for outside in (str(tmp_path / "other"), "../other"):
-            for tool, args in [("read", {}), ("write", {"content": "x"}), ("edit", {"old_string": "a", "new_string": "b"}),
-                               ("glob", {}), ("grep", {"pattern": "x"})]:
-                key = "path" if tool in ("grep", "glob") else "file_path"
-                error = _call(tools, tool, {key: outside, **args})
+            for tool, args in [("write", {"content": "x"}), ("edit", {"old_string": "a", "new_string": "b"})]:
+                error = _call(tools, tool, {"file_path": outside, **args})
                 assert str(ws) in error and "--cwd" in error
         snapshot = Tools(db=store.db, tree_id=store.tree_id(branch), spill_dir=tools.spill_dir)
         assert "snapshot-relative" in _call(snapshot, "read", {"file_path": str(path)})
@@ -2964,7 +2954,7 @@ def test_internal_dir_symlink_and_edit_revert_check_parity(tmp_path):
         branch = store.create_root(ws)
         tools = Tools(db=store.db, workspace=ws, spill_dir=tmp_path / "spill",
                       verification_commands=("false",))
-        assert "symlink" in _call(tools, "read", {"file_path": "sym/a.txt"})
+        assert "1: base" in _call(tools, "read", {"file_path": "sym/a.txt"})
         assert "symlink" in _call(tools, "write", {"file_path": "sym/a.txt", "content": "x\n"})
         assert "not a file" in _call(tools, "read", {"file_path": "."})
         assert "not a file" in _call(tools, "read", {"file_path": str(ws)})

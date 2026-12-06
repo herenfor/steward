@@ -548,6 +548,14 @@ def test_review_and_undo(workspace, monkeypatch):
             note.write_text("user's edit\n", encoding="utf-8")
             await wire.call("session/set_mode", sessionId=sid, modeId="read-only")
             await wire.prompt(sid, "Inspect the current files")
+            rows = [json.loads(line) for line in config.session_usage_path(sid).read_text().splitlines()]
+            assert [r["is_turn_start"] for r in rows] == [True, False, False, True, True]
+            assert [r["is_main_branch"] for r in rows] == [True, True, True, False, True]
+            assert all(r["is_main_branch"] == (r["branch_id"] == original["branch_id"]) and
+                       r["schema"] == "steward.usage.v1" and r["session_id"] == sid and
+                       r["cwd"] == str(workspace) and r["context_window"] is None for r in rows)
+            assert config.read_live_state(sid).keys() == {
+                "owner_pid", "owner_ns", "owner_token", "updated_ms", "live_unrecorded"}
             await wire.call("session/set_mode", sessionId=sid, modeId="accept-edits")
             conflict = await wire.reply(wire.send("session/prompt", {"sessionId": sid, "prompt": blocks("!undo")}))
             assert "workspace conflict" in conflict["error"]["message"]
@@ -673,5 +681,33 @@ def test_invalid_rpc_and_workspace_change_on_load(workspace, tmp_path):
             with Store(config.session_db_path(sid)) as store:
                 assert store.branch(moved["branch_id"]).workspace == new_cwd
             assert config.lookup_session(new_cwd)["branch_id"] == moved["branch_id"]
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize(("permissions", "initial"), [("read-only", "read-only"),
+                                                      ("workspace-write", "accept-edits"),
+                                                      ("full-access", "bypass")])
+def test_acp_permissions_reach_kernel_and_workspace_alias(workspace, tmp_path, monkeypatch, permissions, initial):
+    external = tmp_path / "outside"
+    write = ModelReply(tool_calls=[ToolCall("w", "write", {"file_path": str(external), "content": "allowed"})])
+    requests = install_replies(monkeypatch, write, ModelReply(text="done"), write, ModelReply(text="done"))
+
+    async def exercise():
+        async with server("--permissions", permissions) as wire:
+            result = await wire.call("session/new", cwd=str(workspace))
+            assert result["modes"]["currentModeId"] == initial
+            sid = result["sessionId"]
+            await wire.prompt(sid, "write outside")
+            if initial == "bypass":
+                assert external.read_text() == "allowed"
+                external.unlink()
+            else:
+                assert not external.exists()
+                assert requests[-1][1]["messages"][-1]["content"].startswith("Error:")
+            await wire.call("session/set_mode", sessionId=sid, modeId="workspace-write")
+            await wire.prompt(sid, "try again")
+            assert "outside workspace" in requests[-1][1]["messages"][-1]["content"]
+            assert not external.exists()
 
     asyncio.run(exercise())

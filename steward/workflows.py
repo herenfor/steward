@@ -22,15 +22,16 @@ from typing import Callable
 
 from agent_runtime.batch import BatchRunner
 
-from . import loop, snapshots
+from . import context, loop, snapshots
 from .dag import Store
-from .llm import complete_with_recovery
+from .paths import DEFAULT_PERMISSIONS, normalise_permissions
 from .tools import DEFAULT_SYSTEM_PROMPT, Invocation, Tools
 
 PROBE_SYSTEM_PROMPT = """You are a read-only investigator. Explore the repository snapshot and answer the investigation goal concisely. Do not modify files. Use `read`, `glob`, and `grep` only."""
 
-REVIEW_SYSTEM_PROMPT = """You are an independent code reviewer. You have a read-only snapshot of the candidate repository. Inspect the code and the unified diff, then decide whether the change fully fixes the original task. Do not modify files. Finish with exactly one line: `VERDICT: APPROVED` or `VERDICT: NEEDS_FIX`, followed by a short technical reason."""
+REVIEW_SYSTEM_PROMPT = """You are an independent code reviewer. Inspect the unified diff and read-only candidate snapshot against the original task. Default to APPROVED. Reserve NEEDS_FIX for confirmed functional bugs, verified regressions or broken invariants, concrete data loss, crash, race or security risks, or missing tests for critical changed behavior. Do not block on nitpicks, style preferences or unverified speculation. Finish with `VERDICT: APPROVED` or `VERDICT: NEEDS_FIX` on its own line, followed by a short technical reason."""
 
+DEFAULT_REVIEW_MAX_STEPS = 16
 MAX_REVIEW_DIFF_BYTES = 120_000
 MAX_REVIEW_FILE_DIFF_BYTES = 20_000
 RECON_READ_PROMPT = "Read the key target files before concluding shared recon."
@@ -115,37 +116,29 @@ class InplaceResult:
 
 
 def _spill_dir(value: str | Path | None) -> Path:
-    path = Path(value).resolve() if value is not None else Path(
-        tempfile.mkdtemp(prefix="steward-spill-"))
-    path.mkdir(parents=True, exist_ok=True)
-    return path
-
-
-def _tools_for(store: Store, workspace: str | Path | None, tree_id: str | None, *,
-               allowed: tuple[str, ...] | None = None, env: dict[str, str] | None = None,
-               spill_dir: Path | None = None,
-               verification_commands: tuple[str, ...] = ()) -> Tools:
-    return Tools(
-        db=store.db,
-        workspace=workspace,
-        tree_id=tree_id,
-        spill_dir=spill_dir,
-        env=env,
-        protected=snapshots.database_files(store.db),
-        allowed=allowed,
-        verification_commands=verification_commands,
-    )
+    return Path(value) if value is not None else Path(tempfile.mkdtemp(prefix="steward-spill-"))
 
 
 def _parse_verdict(text: str) -> tuple[str, str]:
-    if not isinstance(text, str) or not text.strip():
-        return "NO_VERDICT", ""
-    match = re.search(r"VERDICT:\s*(APPROVED|NEEDS_FIX)", text)
-    if not match:
+    matches = list(re.finditer(r"^[ \t`*_]*VERDICT[`*_]*:[ \t`*_]*(APPROVED|NEEDS_FIX)[`*_]*(?!\w)", text, re.M))
+    if not matches:
         return "NO_VERDICT", text[-2000:]
+    match = matches[-1]
     verdict = match.group(1)
     reason = text[match.end():].strip() or text.strip()
     return verdict, reason[-2000:]
+
+
+def _review_outcome(text, ledger):
+    body, _ = loop._split_closing_status(text)
+    verdict, _ = _parse_verdict(body)
+    return loop.ClosingOutcome(body, "INCOMPLETE" if verdict == "NO_VERDICT" else "COMPLETE", verdict)
+
+
+REVIEW_CLOSING = loop.ClosingSpec(lambda reason, _: context.review_closing_prompt(reason), _review_outcome, False)
+PROBE_CLOSING = loop.ClosingSpec(
+    lambda reason, _: context.probe_closing_prompt(reason),
+    lambda text, _: loop.ClosingOutcome(text.strip(), "COMPLETE" if text.strip() else "INCOMPLETE"), False)
 
 
 def _stage_model(model, effort: str | None):
@@ -168,11 +161,9 @@ async def run_probe(store: Store, node_id: str, goal: str, model, runner: BatchR
                            carry_history=True, source_branch=source_branch)
     store.append_user(branch_id, f"Investigation goal: {goal.strip()}\n\n"
                                  "Return a concise conclusion, then stop.")
-    tools = _tools_for(store, None, store.tree_id(branch_id),
-                       allowed=("read", "glob", "grep"), env=env,
-                       spill_dir=_spill_dir(spill_dir))
+    tools = Tools(db=store.db, tree_id=store.tree_id(branch_id), permissions="read-only", env=env, spill_dir=spill_dir)
     result = await loop.run_branch(store, branch_id, model, tools, runner,
-                                   max_steps=max_steps,
+                                   max_steps=max_steps, closing_spec=PROBE_CLOSING,
                                    default_system_prompt=PROBE_SYSTEM_PROMPT)
     return ProbeResult(branch_id, result.state, result.steps, result.text,
                        result.error, result.tool_counts)
@@ -180,7 +171,7 @@ async def run_probe(store: Store, node_id: str, goal: str, model, runner: BatchR
 
 async def blind_review(store: Store, candidate_head: str, task: str, model,
                        runner: BatchRunner, *, baseline_tree: str | None = None,
-                       max_steps: int = 8, spill_dir: str | Path | None = None,
+                       max_steps: int = DEFAULT_REVIEW_MAX_STEPS, spill_dir: str | Path | None = None,
                        env: dict[str, str] | None = None,
                        reasoning_effort: str | None = None) -> ReviewResult:
     """Review a candidate from a zero-disk, zero-author-history fork."""
@@ -227,55 +218,27 @@ async def blind_review(store: Store, candidate_head: str, task: str, model,
                       f"Original task:\n{task}\n\nCandidate unified diff:\n{diff}\n\n"
                       "Inspect the snapshot with read/glob/grep, then output "
                       "VERDICT: APPROVED or VERDICT: NEEDS_FIX with a short reason.")
-    tools = _tools_for(store, None, candidate_tree,
-                       allowed=("read", "glob", "grep"), env=env,
-                       spill_dir=_spill_dir(spill_dir))
+    tools = Tools(db=store.db, tree_id=candidate_tree, permissions="read-only", env=env, spill_dir=spill_dir)
     result = await loop.run_branch(store, branch_id, model, tools, runner,
-                                   max_steps=max_steps,
+                                   max_steps=max_steps, closing_spec=REVIEW_CLOSING,
                                    default_system_prompt=REVIEW_SYSTEM_PROMPT)
+    if result.error is not None or result.state == "FAILED":
+        return ReviewResult(branch_id, "ERROR", result.error or "review failed", result.text,
+                            result.steps, "FAILED", result.error, False, result.tool_counts)
     verdict, reason = _parse_verdict(result.text)
-    state = result.state
-    text = result.text
-    if verdict == "NO_VERDICT":
-        if store.branch(branch_id).state == "INCOMPLETE":
-            store.set_state(branch_id, "RUNNING")
-            state = "RUNNING"
-        store.append_user(
-            branch_id,
-            "Step budget reached. Without calling any tools, output "
-            "VERDICT: APPROVED or VERDICT: NEEDS_FIX on one line followed by a "
-            "short technical reason.")
-        final_reply = None
-        try:
-            final_reply = await complete_with_recovery(
-                model, store.projection(branch_id, default_system_prompt=REVIEW_SYSTEM_PROMPT),
-                tools=None, branch_id=branch_id)
-        except Exception:  # noqa: BLE001 - the review result stays data-shaped
-            final_reply = None
-        if final_reply is not None:
-            store.append_node(branch_id, [loop._assistant_message(final_reply)],
-                              tree_id=store.tree_id(branch_id))
-            store.set_state(branch_id, "COMPLETE")
-            state = "COMPLETE"
-            text = final_reply.text
-            verdict, reason = _parse_verdict(text)
-        if verdict == "NO_VERDICT":
-            verdict = "NEEDS_FIX"
-            reason = ("reviewer did not emit a verdict after the forced final turn; "
-                      "conservative repair")
-    return ReviewResult(branch_id, verdict, reason, text, result.steps, state,
+    return ReviewResult(branch_id, verdict, reason, result.text, result.steps, result.state,
                         result.error, False, result.tool_counts)
 
 
 async def _reviewed_turn(store, branch_id, task, model, runner, *, baseline, spill, env,
-                         verification_commands, default_system_prompt, max_steps, review,
+                         permissions, verification_commands, default_system_prompt, max_steps, review,
                          review_max_steps, repair_max_steps, review_effort, repair_effort,
                          author_effort=None, repair_workspace=None, destroy_author_workspace=False,
                          on_event=None):
     async def run_stage(branch, effort, steps):
         bound = store.branch(branch)
-        tools = _tools_for(store, bound.workspace, bound.tree_id, env=env, spill_dir=spill,
-                           verification_commands=verification_commands)
+        tools = Tools(db=store.db, workspace=bound.workspace, tree_id=bound.tree_id, env=env, spill_dir=spill,
+                      permissions=permissions, verification_commands=verification_commands)
         return await loop.run_branch(store, branch, _stage_model(model, effort), tools, runner,
                                      baseline_tree=baseline, max_steps=steps,
                                      default_system_prompt=default_system_prompt, on_event=on_event)
@@ -284,7 +247,7 @@ async def _reviewed_turn(store, branch_id, task, model, runner, *, baseline, spi
     head = store.branch(branch_id)
     if destroy_author_workspace:
         shutil.rmtree(head.workspace, ignore_errors=True)
-    if not review:
+    if not review or author.state == "FAILED" or author.error is not None:
         return author, None, None
     verdict = await blind_review(store, head.head_id, task, model, runner, baseline_tree=baseline,
                                  max_steps=review_max_steps, spill_dir=spill, env=env,
@@ -304,7 +267,8 @@ async def _reviewed_turn(store, branch_id, task, model, runner, *, baseline, spi
 
 async def solve_with_review(store: Store, base_node: str, task: str, model,
                             runner: BatchRunner, *, workspace: str | Path,
-                            author_max_steps: int = 120, review_max_steps: int = 8,
+                            author_max_steps: int = 120, review_max_steps: int = DEFAULT_REVIEW_MAX_STEPS,
+                            permissions: str = DEFAULT_PERMISSIONS,
                             repair_max_steps: int = 25, probe_goal: str | None = None,
                             author_effort: str | None = None,
                             review_effort: str | None = None,
@@ -333,7 +297,7 @@ async def solve_with_review(store: Store, base_node: str, task: str, model,
         probe = await run_probe(store, store.branch(author_branch).head_id, probe_goal,
                                 model, runner, spill_dir=spill, env=env,
                                 reasoning_effort=probe_effort, source_branch=author_branch)
-        if probe.text.strip():
+        if probe.state == "COMPLETE" and probe.error is None and probe.text.strip():
             store.append_user(author_branch,
                               "Read-only investigation conclusion:\n" + probe.text.strip())
     author_workspace = store.branch(author_branch).workspace
@@ -341,7 +305,7 @@ async def solve_with_review(store: Store, base_node: str, task: str, model,
                    else author_workspace.with_name(author_workspace.name + "-repair"))
     author, review, repair = await _reviewed_turn(
         store, author_branch, task, model, runner, baseline=base_tree, spill=spill, env=env,
-        verification_commands=verification_commands, default_system_prompt=default_system_prompt,
+        permissions=permissions, verification_commands=verification_commands, default_system_prompt=default_system_prompt,
         max_steps=author_max_steps, review=True, review_max_steps=review_max_steps,
         repair_max_steps=repair_max_steps, author_effort=author_effort, review_effort=review_effort,
         repair_effort=repair_effort, repair_workspace=repair_path,
@@ -366,7 +330,8 @@ async def solve_with_review(store: Store, base_node: str, task: str, model,
         author_text=author.text,
         author_error=author.error,
         author_tools=author.tool_counts,
-        review=review,
+        review=review or ReviewResult(None, "SKIPPED", author.error or "author did not complete",
+                                      "", 0, "SKIPPED", None, True),
         repair_branch=repair.branch_id if repair else None,
         repair_head=store.branch(repair.branch_id).head_id if repair else None,
         repair_tree=repair.tree_id if repair else None,
@@ -397,7 +362,8 @@ async def run_turn_inplace(
     baseline_tree: str | None = None,
     review: bool = False,
     max_steps: int = 120,
-    review_max_steps: int = 8,
+    review_max_steps: int = DEFAULT_REVIEW_MAX_STEPS,
+    permissions: str = DEFAULT_PERMISSIONS,
     repair_max_steps: int = 25,
     env: dict[str, str] | None = None,
     spill_dir: str | Path | None = None,
@@ -439,7 +405,7 @@ async def run_turn_inplace(
         baseline = store.tree_id(branch_id) if prompt is not None else store.root_tree(branch_id)
     author, review_result, repair = await _reviewed_turn(
         store, branch_id, task, model, runner, baseline=baseline, spill=spill, env=env,
-        verification_commands=verification_commands,
+        permissions=permissions, verification_commands=verification_commands,
         default_system_prompt=default_system_prompt, max_steps=max_steps, review=review,
         review_max_steps=review_max_steps, repair_max_steps=repair_max_steps,
         review_effort=review_effort, repair_effort=repair_effort, on_event=on_event)
@@ -483,6 +449,7 @@ async def _run_shared_recon(store: Store, base_node: str, task: str, model,
                             runner: BatchRunner, *, base_tree: str | None,
                             source_branch: str | None = None,
                             max_steps: int, spill: Path,
+                            permissions: str = DEFAULT_PERMISSIONS,
                             env: dict[str, str] | None,
                             verification_commands: tuple[str, ...],
                             default_system_prompt: str,
@@ -498,7 +465,7 @@ async def _run_shared_recon(store: Store, base_node: str, task: str, model,
         tree_id=base_tree,
         spill_dir=spill,
         env=env,
-        protected=snapshots.database_files(store.db),
+        permissions=permissions,
         verification_commands=verification_commands,
     )
     loop._emit(on_event, {"type": "recon.started", "branch_id": recon_branch, "max_steps": max_steps})
@@ -561,6 +528,7 @@ async def speculative_race(store: Store, base_node: str, task: str, model,
                            runner: BatchRunner, *, workspaces: list[str | Path],
                            source_branch: str | None = None,
                            strategies: list[str] | None = None, max_steps: int = 120,
+                           permissions: str = DEFAULT_PERMISSIONS,
                            recon_steps: int = 0,
                            env: dict[str, str] | None = None,
                            spill_dir: str | Path | None = None,
@@ -571,6 +539,11 @@ async def speculative_race(store: Store, base_node: str, task: str, model,
                            verification_commands: tuple[str, ...] = (),
                            default_system_prompt: str = DEFAULT_SYSTEM_PROMPT) -> RaceResult:
     """Run isolated candidate workspaces concurrently; first verified non-empty diff wins."""
+    permissions = normalise_permissions(permissions)
+    if permissions == "full-access":
+        permissions = "workspace-write"
+    elif permissions == "read-only":
+        verification_commands = ()
     paths = [Path(workspace) for workspace in workspaces]
     if len(paths) < 2:
         raise ValueError("speculative_race needs at least two workspaces")
@@ -600,7 +573,7 @@ async def speculative_race(store: Store, base_node: str, task: str, model,
             store, base_node, task, model, runner,
             source_branch=source_branch,
             base_tree=resolved_base_tree, max_steps=recon_steps,
-            spill=spill, env=env, verification_commands=verification_commands,
+            spill=spill, env=env, permissions=permissions, verification_commands=verification_commands,
             default_system_prompt=default_system_prompt,
             on_event=on_event,
         )
@@ -639,9 +612,8 @@ async def speculative_race(store: Store, base_node: str, task: str, model,
             store.append_user(branch, text)
         if hasattr(model, "bind_cache_group"):
             model.bind_cache_group(branch, cache_group)
-        tools = _tools_for(store, store.branch(branch).workspace, store.tree_id(branch),
-                           env=env, spill_dir=spill,
-                           verification_commands=verification_commands)
+        tools = Tools(db=store.db, workspace=bound_ws, tree_id=resolved_base_tree, env=env, spill_dir=spill,
+                      permissions=permissions, verification_commands=verification_commands)
         candidate_on_event = None
         if on_event is not None:
             def _wrap_event(event: dict, _idx: int = index, _bid: str = branch) -> None:

@@ -24,6 +24,7 @@ import threading
 import time
 import uuid
 from dataclasses import dataclass, field
+from email.utils import parsedate_to_datetime
 from typing import Any, Callable
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlparse
@@ -95,9 +96,10 @@ class ModelTransportError(RuntimeError):
 
 
 class ModelHTTPError(ModelTransportError):
-    def __init__(self, message: str, *, status: int, retryable: bool) -> None:
+    def __init__(self, message: str, *, status: int, retryable: bool, retry_after: float | None = None) -> None:
         super().__init__(message, retryable=retryable)
         self.status = status
+        self.retry_after = retry_after
 
 
 class ModelResponseError(ValueError):
@@ -145,6 +147,7 @@ class Usage:
     completion_tokens: int = 0
     total_tokens: int = 0
     reasoning_tokens: int = 0
+    cache_write_tokens: int = 0
 
     @classmethod
     def from_payload(cls, payload: Any) -> "Usage":
@@ -159,13 +162,18 @@ class Usage:
             or _integer(payload.get("prompt_cache_hit_tokens"))
         )
         cached = min(cached, prompt)
+        cache_write = (_integer(payload.get("cache_creation_input_tokens"))
+                       or _integer(payload.get("cache_write_tokens")))
+        if not cache_write and isinstance(details, dict):
+            cache_write = (_integer(details.get("cache_creation_tokens"))
+                           or _integer(details.get("cache_write_tokens")))
         total = _integer(payload.get("total_tokens")) or prompt + completion
         comp_details = payload.get("completion_tokens_details") or payload.get("output_tokens_details")
         reasoning_tokens = (
             (_integer(comp_details.get("reasoning_tokens")) if isinstance(comp_details, dict) else 0)
             or _integer(payload.get("reasoning_output_tokens"))
         )
-        return cls(prompt, cached, max(0, prompt - cached), completion, total, reasoning_tokens)
+        return cls(prompt, cached, max(0, prompt - cached), completion, total, reasoning_tokens, cache_write)
 
 
 @dataclass
@@ -225,6 +233,11 @@ class RequestRecord:
     api: str = "chat"
     service_tier: str | None = None
     prompt_bytes: int = 0
+    request_id: str = ""
+    ts_ms: int = 0
+    model: str = ""
+    cache_write_tokens: int = 0
+    ttft_ms: float | None = None
 
 
 def _serialized_bytes(message: dict, reasoning_mode: str = "none") -> int:
@@ -252,7 +265,8 @@ def _summarize_in_flight(items: list[dict], now: float) -> dict[str, Any] | None
 class Telemetry:
     """In-memory request ledger; one entry per successful model request."""
 
-    def __init__(self, *, on_change: Callable[[], None] | None = None) -> None:
+    def __init__(self, *, on_change: Callable[[], None] | None = None,
+                 on_record: Callable[[RequestRecord], None] | None = None) -> None:
         self._lock = threading.Lock()
         self.records: list[RequestRecord] = []
         self.attempts: list[AttemptRecord] = []
@@ -260,6 +274,7 @@ class Telemetry:
         self._gauge: dict[str, tuple[int, int]] = {}
         self._in_flight: dict[str, dict[str, Any]] = {}
         self.on_change = on_change
+        self.on_record = on_record
 
     def begin_attempt(self, req_id: str, branch_id: str | None, attempt: int) -> None:
         now_ms = int(time.time() * 1000)
@@ -341,6 +356,11 @@ class Telemetry:
                 record.prefix_ratio = (common / len(previous)) if previous else 1.0
             self.records.append(record)
             self._last[key] = list(messages)
+        if self.on_record is not None:
+            try:
+                self.on_record(record)
+            except Exception:  # A failing observer must not fail the model request.
+                pass
 
     def summary(self) -> dict:
         now = time.monotonic()
@@ -406,6 +426,7 @@ def _image_url(image: dict[str, str]) -> str:
 
 def _clean_messages(messages: list[dict], *,
                     reasoning_mode: str = "active_turn",
+                    tool_free: bool = False,
                     _fill_missing_reasoning: bool = False) -> list[dict]:
     """Normalize outbound chat messages with adaptive ``reasoning_content`` rules.
 
@@ -422,7 +443,10 @@ def _clean_messages(messages: list[dict], *,
     if not isinstance(messages, list):
         raise ValueError("messages must be a list")
     last_user_idx = -1
-    for index, message in enumerate(messages):
+    # A tool-free closing instruction continues this turn. Don't evict earlier
+    # active-turn reasoning from the cached prefix as if it were a new task.
+    history = messages[:-1] if tool_free else messages
+    for index, message in enumerate(history):
         if isinstance(message, dict) and message.get("role") == "user":
             last_user_idx = index
     cleaned: list[dict] = []
@@ -583,7 +607,7 @@ def _build_chat_request(messages: list[dict], definitions: list[dict], *, model:
                         tool_choice: str, effort: str | None, max_tokens: int | None,
                         service_tier: str | None,
                         sent_reasoning: tuple[str, bool]) -> tuple[dict[str, Any], list[dict]]:
-    outbound = _clean_messages(messages, reasoning_mode=sent_reasoning[0],
+    outbound = _clean_messages(messages, reasoning_mode=sent_reasoning[0], tool_free=(tool_choice == "none"),
                                _fill_missing_reasoning=sent_reasoning[1])
     payload: dict[str, Any] = {
         "model": model,
@@ -659,13 +683,45 @@ def _iter_sse(response, *, started: float, timeout: float, idle_timeout: float,
         yield event_name, "\n".join(data_lines)
 
 
-def _sse_chunk(data: str) -> dict:
+def _retry_after(header: str | None) -> float | None:
+    if not header:
+        return None
+    if re.fullmatch(r"[0-9]+", header.strip()):
+        return float(header)
+    try:
+        return max(0.0, parsedate_to_datetime(header).timestamp() - time.time())
+    except (ValueError, OverflowError):
+        return None  # Malformed server hint: use the client's backoff schedule.
+
+
+def _provider_error(error, status=None, *, ttft_ms=None):
+    fields = error if isinstance(error, dict) else {"message": str(error)}
+    kind = " ".join(str(fields.get(key, "")) for key in ("code", "type", "status", "status_code"))
+    detail = str(fields.get("message") or kind.strip() or "request failed")
+    description = f"{status} {kind} {detail}".lower()
+    permanent = (r"\b(?:400|401|403|404|422)\b|invalid[_ -](?:request|api[_ -]key)|authenticat|unauthori"
+                 r"|permission.denied|schema|context[_ -]length")
+    transient = (r"\b(?:5\d\d|429)\b|server[_ -]error|service[_ -]unavailable|rate[_ -]limit|overload"
+                 r"|upstream.*(?:fail|reset|disconnect|timeout)|connection[_ -](?:reset|aborted)|econnreset|bad gateway|gateway timeout"
+                 r"|temporarily[_ -]unavailable|http/2|stream[_ -](?:fail|reset|broke|closed|error)|broken pipe|try again")
+    if not re.search(permanent, description) and re.search(transient, description):
+        return ModelTransportError(f"provider error: {detail}", ttft_ms=ttft_ms)
+    return ModelResponseError(f"provider error: {detail}")
+
+
+def _sse_chunk(data: str, event_name: str, ttft_ms: float | None) -> dict:
     try:
         chunk = json.loads(data, parse_constant=_reject_constant)
     except ValueError as exc:
         raise ModelResponseError(f"invalid SSE JSON: {exc}") from exc
     if not isinstance(chunk, dict):
         raise ModelResponseError("SSE payload must be a JSON object")
+    error_events = ("error", "response.failed")
+    if chunk.get("error") or event_name in error_events or chunk.get("type") in error_events:
+        response = chunk.get("response")
+        error = response.get("error") if isinstance(response, dict) else None
+        raise _provider_error(chunk.get("error") or error or chunk, chunk.get("status") or chunk.get("status_code"),
+                              ttft_ms=ttft_ms)
     return chunk
 
 
@@ -695,16 +751,12 @@ def _parse_chat_sse(response, *, model: str, timeout: float, idle_timeout: float
     def ttft_ms() -> float | None:
         return None if first_chunk_at is None else (first_chunk_at - started) * 1000.0
 
-    for _event_name, data in _iter_sse(response, started=started, timeout=timeout, idle_timeout=idle_timeout,
+    for event_name, data in _iter_sse(response, started=started, timeout=timeout, idle_timeout=idle_timeout,
                                        last_activity_fn=lambda: last_activity, ttft_fn=ttft_ms):
         if data.strip() == "[DONE]":
             saw_done = True
             break
-        chunk = _sse_chunk(data)
-        if chunk.get("error"):
-            error = chunk["error"]
-            message = error.get("message") if isinstance(error, dict) else str(error)
-            raise ModelResponseError(f"provider error: {message}")
+        chunk = _sse_chunk(data, event_name, ttft_ms())
         if first_chunk_at is None:
             first_chunk_at = time.monotonic()
         if isinstance(chunk.get("service_tier"), str) and chunk["service_tier"]:
@@ -959,12 +1011,8 @@ def _parse_responses_sse(response, *, model: str, timeout: float, idle_timeout: 
                                       last_activity_fn=lambda: last_activity, ttft_fn=ttft_ms):
         if data.strip() == "[DONE]":
             break
-        chunk = _sse_chunk(data)
+        chunk = _sse_chunk(data, event_name, ttft_ms())
         kind = chunk.get("type") if isinstance(chunk.get("type"), str) else event_name
-        if kind in {"error", "response.failed"}:
-            err = chunk.get("error") or (chunk.get("response") or {}).get("error")
-            msg = err.get("message") if isinstance(err, dict) else str(err or chunk.get("message") or "request failed")
-            raise ModelResponseError(f"provider error: {msg}")
         if first_chunk_at is None:
             first_chunk_at = time.monotonic()
         activity = False
@@ -1068,9 +1116,7 @@ def _parse_responses_sse(response, *, model: str, timeout: float, idle_timeout: 
 def _parse_responses_json(raw: bytes, *, model: str, on_delta: _OnDelta | None = None) -> ModelReply:
     resp = _response_object(raw)
     if resp.get("error"):
-        err = resp["error"]
-        msg = err.get("message") if isinstance(err, dict) else str(err)
-        raise ModelResponseError(f"provider error: {msg}")
+        raise _provider_error(resp["error"], resp.get("status_code"))
     content: list[str] = []
     reasoning_parts: list[str] = []
     slots: dict[int, dict] = {}
@@ -1136,7 +1182,8 @@ class OpenAIStreamClient:
     def __init__(self, base_url: str, model: str, *, api_key: str = "",
                  api: str | None = None, service_tier: str | None = None,
                  timeout: float = 900.0, idle_timeout: float = 180.0,
-                 max_retries: int = 2, max_tokens: int | None = None,
+                 max_retries: int = 5, retry_backoff: float = 1.0, retry_max_backoff: float = 16.0,
+                 max_tokens: int | None = None,
                  fold_tokens: int | None = None,
                  telemetry: Telemetry | None = None,
                  user_agent: str = "steward-v2/1.0",
@@ -1176,6 +1223,10 @@ class OpenAIStreamClient:
             raise ValueError("fold_tokens must be an integer >= 8000")
         self.fold_tokens = fold_tokens
         self.max_retries = max_retries
+        if retry_backoff < 0 or retry_max_backoff < 0:
+            raise ValueError("retry backoff must be non-negative")
+        self.retry_backoff = retry_backoff
+        self.retry_max_backoff = retry_max_backoff
         self.telemetry = telemetry if telemetry is not None else Telemetry()
         self.user_agent = user_agent
         self.reasoning_effort = _validate_effort(reasoning_effort)
@@ -1322,7 +1373,10 @@ class OpenAIStreamClient:
                             continue
                 if not retryable or attempts > self.max_retries:
                     raise
-                await asyncio.sleep(min(2.0, 0.5 * attempts))
+                hint = exc.retry_after if isinstance(exc, ModelHTTPError) else None
+                delay = min(self.retry_max_backoff, max(hint or 0.0, self.retry_backoff * 2**(attempts - 1)))
+                if delay:
+                    await asyncio.sleep(delay)
                 continue
             except BaseException:
                 self.telemetry.finish_attempt(req_id)
@@ -1350,6 +1404,11 @@ class OpenAIStreamClient:
                 reasoning_tokens=reply.usage.reasoning_tokens,
                 api=self.api,
                 service_tier=observed_tier,
+                request_id=req_id,
+                ts_ms=int(time.time() * 1000),
+                model=reply.model or self.model,
+                cache_write_tokens=reply.usage.cache_write_tokens,
+                ttft_ms=reply.ttft_ms,
             )
             self.telemetry.observe(branch_id, outbound, record, projection=messages,
                                    reasoning_mode=sent_reasoning[0])
@@ -1388,7 +1447,8 @@ class OpenAIStreamClient:
                 exc.close()
             retryable = exc.code in {408, 409, 425, 429} or exc.code >= 500
             raise ModelHTTPError(f"model HTTP {exc.code}: {message}",
-                                 status=exc.code, retryable=retryable) from None
+                                 status=exc.code, retryable=retryable,
+                                 retry_after=_retry_after(exc.headers.get("Retry-After") if exc.headers else None)) from None
         except (URLError, TimeoutError, OSError) as exc:
             raise ModelTransportError(f"model transport error: {exc}") from None
 

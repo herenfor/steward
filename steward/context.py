@@ -89,6 +89,15 @@ def lease_checkpoint_prompt(steps: int, max_steps: int, wrote_workspace: bool,
     )
 
 
+def review_closing_prompt(stop_reason: str) -> str:
+    return (f"Review closing turn ({stop_reason}); tools are disabled. Give your final "
+            "VERDICT: APPROVED or VERDICT: NEEDS_FIX on its own line, followed by a short technical reason.")
+
+
+def probe_closing_prompt(stop_reason: str) -> str:
+    return f"Investigation closing turn ({stop_reason}); tools are disabled. Give your concise final conclusion."
+
+
 def check_hint(checks: dict[str, int | None]) -> str:
     pending = [f"{cmd!r} (missing)" if rc is None else f"{cmd!r} (exit {rc})"
                for cmd, rc in checks.items() if rc != 0]
@@ -191,7 +200,6 @@ class ProgressTracker:
     stall_warned: bool = False
     stalls_after_warning: int = 0
     stop_requested: bool = False
-    reminded_receipt: int | None = None
 
     def observe(self, *, prev_tree: str | None, new_tree: str | None,
                 signatures: tuple[tuple[str, str], ...],
@@ -238,24 +246,10 @@ class ProgressTracker:
             self.stop_requested = True
 
 
-def annotate_step_observations(store, branch_id, tool_calls, tool_messages, bash_results, *,
-                               prev_tree, new_tree, wrote_after_receipt, step_index, max_steps,
-                               progress: ProgressTracker | None, commands) -> str:
+def annotate_step_observations(tool_calls, tool_messages, bash_results, *,
+                               prev_tree, new_tree, step_index, max_steps,
+                               progress: ProgressTracker | None, commands) -> None:
     """Annotate the transcript, without changing the raw command receipts."""
-    dirty_hint = ""
-    if wrote_after_receipt:
-        recent = store.receipts(branch_id, limit=50)
-        last_ok = next((r for r in reversed(recent) if r.get("exit_code") == 0), None)
-        last_ok_id = int(last_ok["id"]) if last_ok is not None else 0
-        last_ok_tree = last_ok["tree_id"] if last_ok is not None else None
-        if new_tree != last_ok_tree and (progress is None or progress.reminded_receipt != last_ok_id):
-            dirty_hint = ("[steward: dirty-after-last-receipt — workspace changed after "
-                          "the last successful bash receipt; run the relevant tests/checks "
-                          "now, then summarize.]")
-            append_tool_hint(tool_messages, dirty_hint)
-            if progress is not None:
-                progress.reminded_receipt = last_ok_id
-
     if (step_index is not None and max_steps is not None
             and max_steps >= 4 and max_steps - step_index == 1):
         append_tool_hint(tool_messages, ONE_STEP_HINT)
@@ -276,7 +270,6 @@ def annotate_step_observations(store, branch_id, tool_calls, tool_messages, bash
                             "\n[steward: wrapped command does not record a verification receipt; "
                             f"run '{check}' verbatim.]")
                         break
-    return dirty_hint
 
 
 _READ_TOTAL_RE = re.compile(r"(?:total (\d+) lines|Showing lines \d+-\d+ of (\d+)\.)")
@@ -307,23 +300,19 @@ def _parse_read_result(text: str) -> _ReadRange | None:
     return first, last, total, lines_map
 
 
-def touched_paths_in_call(name: str, args: dict, workspace: Path | None) -> list[str]:
-    out: list[str] = []
-    if name in {"write", "edit"} and isinstance(args.get("file_path"), str) and args["file_path"].strip():
-        try:
-            out.append(workspace_relative(args["file_path"], workspace))
-        except ValueError:
-            pass
+def touched_paths_in_call(name: str, args: dict, tools: Tools):
+    paths = [args["file_path"]] if isinstance(args.get("file_path"), str) else []
     if name == "edit" and isinstance(args.get("patch"), str):
         for raw_ln in args["patch"].splitlines():
             ln = raw_ln.strip()
             for prefix in ("*** Update File: ", "*** Add File: ", "*** Delete File: ", "*** Move to: "):
                 if ln.startswith(prefix):
-                    try:
-                        out.append(workspace_relative(ln[len(prefix):], workspace))
-                    except ValueError:
-                        pass
-    return out
+                    paths.append(ln[len(prefix):])
+    for path in paths:
+        try:
+            yield tools.write_cache_key(path)
+        except (ValueError, OSError, RuntimeError):
+            continue  # Invalid tool paths do not identify a cache entry.
 
 
 def _message_calls(message: dict):
@@ -346,12 +335,11 @@ def _message_calls(message: dict):
 
 def _context_read_path(args, tools) -> str | None:
     path = args.get("file_path")
-    if (args.get("outline") or not isinstance(path, str) or not path.strip()
-            or tools._spill_path(path) is not None):
+    if args.get("outline") or not isinstance(path, str) or not path.strip():
         return None
     try:
-        return workspace_relative(path, tools.workspace)
-    except ValueError:
+        return tools.read_cache_key(path)
+    except (ValueError, OSError, RuntimeError):
         return None
 
 
@@ -367,7 +355,7 @@ def collect_context_reads(store: Store, branch_id: str, tools: Tools) -> dict[st
                     if path is not None:
                         pending_reads[cid] = path
                 elif name in {"edit", "write"}:
-                    for touched in touched_paths_in_call(name, args, tools.workspace):
+                    for touched in touched_paths_in_call(name, args, tools):
                         prior.pop(touched, None)
         elif role == "tool":
             cid = str(msg.get("tool_call_id") or "")
@@ -596,7 +584,7 @@ async def _fold_handoff(store, branch_id, tree_id, model, messages) -> str:
 
 
 async def post_step_fold(store, branch_id, node_id, tree_id, model, system_prompt,
-                         dirty_hint="", *, limits=DEFAULT_FOLD_LIMITS) -> bool:
+                         defer_soft_fold: bool = False, *, limits=DEFAULT_FOLD_LIMITS) -> bool:
     soft = getattr(model, "soft_fold_tokens", None)
     if soft is None:
         return maybe_fold(store, branch_id, node_id, tree_id, system_prompt,
@@ -604,7 +592,7 @@ async def post_step_fold(store, branch_id, node_id, tree_id, model, system_promp
     messages = store.projection(branch_id, default_system_prompt=system_prompt)
     tokens = estimated_tokens(model, branch_id, messages)
     hard = model.hard_context_tokens
-    if tokens < soft or (dirty_hint and (hard is None or tokens < min(hard, soft + 32_000))):
+    if tokens < soft or (defer_soft_fold and (hard is None or tokens < min(hard, soft + 32_000))):
         return False
 
     prompt = {"role": "user", "content": HANDOFF_PROMPT}

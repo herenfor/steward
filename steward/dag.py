@@ -24,6 +24,7 @@ class VerificationContract:
     baseline: str | None
     commands: tuple[str, ...]
     warned: bool = False
+    min_receipt_id: int | None = None  # None until the first off-tree write.
 
 
 @dataclass(frozen=True)
@@ -55,7 +56,7 @@ def _event(message: dict, created_ms: int) -> dict:
     }
 
 
-def _message(event: dict) -> dict:
+def _message(event: dict, *, audit: bool = False) -> dict:
     kind = event.get("kind", "")
     payload = event.get("payload", "")
     if kind == "fold_receipt":
@@ -65,6 +66,8 @@ def _message(event: dict) -> dict:
     except (TypeError, json.JSONDecodeError):
         return {"role": kind, "content": payload}
     if isinstance(value, dict):
+        if not audit:
+            value.pop("external_write_after", None)
         return value
     return {"role": kind, "content": payload}
 
@@ -73,7 +76,7 @@ def _node(node: dict) -> dict:
     return {
         "id": node["id"],
         "parent": node.get("parent"),
-        "messages": [_message(event) for event in node.get("events", [])],
+        "messages": [_message(event, audit=True) for event in node.get("events", [])],
         "tree_id": node.get("workspace"),
         "supersedes": node.get("supersedes"),
         "created_ms": node.get("created_ms"),
@@ -182,6 +185,13 @@ class Store:
                     payload["workspace_dir"] = text
                 else:
                     payload["workspace_ref"] = text
+        if "workspace_dir" in payload and snapshots.sensitive_in_workspace(Path(workspace)):
+            # create_root(workspace_dir) cannot pass scanner exclusions. Bind a
+            # filtered immutable root rather than ever storing sensitive blobs.
+            tree = snapshots.capture(self.db, workspace)
+            root = self.create_root(tree, system_prompt)
+            return self.fork_in_place(self.branch(root).head_id, workspace, source_branch=root,
+                                      system_prompt=system_prompt)
         return self._kernel().request("create_root", **payload)["branch"]
 
     def fork(self, node_id: str | None, workspace: str | Path | None = None, *,

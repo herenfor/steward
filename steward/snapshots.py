@@ -11,6 +11,7 @@ from pathlib import Path, PurePosixPath
 from typing import Iterable, Sequence
 
 from .bridge import KernelBridge
+from .config import sensitive_paths
 
 def normalise_path(path: str) -> str:
     """Return a safe POSIX relative path, rejecting traversal and absolutes."""
@@ -56,6 +57,14 @@ def database_files(db: KernelBridge) -> set[Path]:
     return {Path(path) for path in db.request("database_files")["files"]}
 
 
+def sensitive_in_workspace(workspace: Path) -> set[Path]:
+    root = workspace.resolve()
+    sensitive = {path.resolve() for path in sensitive_paths()}
+    if root in sensitive or not sensitive.isdisjoint(root.parents):
+        raise ValueError(f"refusing to access a protected workspace: {root}")
+    return {path for path in sensitive if path.is_relative_to(root)}
+
+
 def workspace_files(workspace: str | os.PathLike[str], *,
                     protected: Iterable[str | os.PathLike[str]] = (),
                     db: KernelBridge | None = None) -> list[tuple[str, Path]]:
@@ -83,7 +92,7 @@ def capture(db: KernelBridge, workspace: str | os.PathLike[str], *,
         "capture",
         workspace_dir=str(Path(workspace)),
         base_tree_id=base_tree_id,
-        protected=[str(Path(path)) for path in protected],
+        protected=[str(path) for path in (*protected, *sensitive_in_workspace(Path(workspace)))],
     )
     return result["tree_id"]
 
