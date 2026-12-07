@@ -1,0 +1,130 @@
+# Steward ACP contract · Phase 9
+
+`steward acp` serves JSON-RPC 2.0 over stdio: one UTF-8 object per line, one flushed line per response or notification. The host owns presentation, permissions and its external services. Steward owns the turn, causal graph and workspace publication. The protocol does not expose a database or a shell transport.
+
+## Negotiation
+
+`initialize` returns `protocolVersion: 1`, `agentInfo: {name: "steward", version: VERSION}` and `agentCapabilities`:
+
+| Capability | Value |
+| --- | --- |
+| `loadSession` | `true` |
+| `sessionCapabilities` | `{"list":{},"resume":{},"fork":{},"close":{}}` |
+| `promptCapabilities` | `{"image":true}` |
+| `mcpCapabilities` | `{"http":true,"sse":false}` |
+| `_meta.steering` | `{"supported":true}` |
+| `_meta.steward.contractVersion` | `1` |
+| `_meta.steward.methods` | `['_steward/status', '_steward/contract', '_steward/undo', '_steward/review', '_steward/race']` (ordered) |
+| `_meta.steward.hostBridge` | `{"server":"dsbot","tools":["dsbot_list_tools","dsbot_call_tool"]}` |
+
+Invalid JSON: `-32700`. Invalid request: `-32600`. Unknown method: `-32601`. Invalid parameters, unknown sessions, mode violations and busy writes: `-32602`. Notifications have no reply. A client permission response carries the server's request ID, not the prompt ID.
+
+## Sessions and identity
+
+`?` marks an optional field. `configuration` contains `sessionId`, `modes`, `models` and `configOptions`. `load`, `resume` and `fork` accept a fresh `mcpServers` attachment just like `new`.
+
+| Method | Parameters | Result / effect |
+| --- | --- | --- |
+| `session/new` | `cwd, mcpServers?` | Open a fresh root; return configuration. |
+| `session/load` | `sessionId, cwd?, mcpServers?` | Open; replay raw user/assistant history, including user images; return configuration. |
+| `session/resume` | same as `load` | Same resolution and configuration; **no replay**. |
+| `session/fork` | `sessionId, cwd?, mcpServers?, _meta.steward?` | Open a new branch; return configuration plus fork metadata, without replay. |
+| `session/list` | `cwd?, cursor?` | `sessions: SessionInfo[]`, `nextCursor?`. No session opened. |
+| `session/prompt` | `sessionId, prompt: ContentBlock[]` | One turn; `stopReason` and, for model turns, `usage`. |
+| `session/cancel` | `sessionId` | Cancel the active operation; interrupted running branches become `INCOMPLETE`. |
+| `session/close` | `sessionId` | Cancel, await cleanup, release store and spill directory. The DAG remains on disk. |
+
+- Root: `config.new_session_id()` names `sessions/{db_sid}.db`. Fork: `{db_sid}.{branch_id}` names a branch in **that same database**. Forking a fork replaces the suffix; it never extends the ID.
+- Accept `[A-Za-z0-9_.-]{1,120}` with no empty dot-separated segment. Resolve an existing exact database name first. Otherwise split at the first dot; both root database and branch must exist. A missing session is not created by opening it.
+- Select the newest index entry matching the **whole** session ID, then the explicit branch, then the latest workspace branch. The index can point to a new active branch after undo or publication. An explicit fork ID remains addressable when its workspace index entry is displaced.
+- A fork source may be open or closed. `_meta.steward.nodeId` must be on its raw chain (default: head). `carryHistory` is a boolean (default: `true`); `false` starts fresh history on the selected snapshot. Both paths preserve the source system prompt.
+- Fork `cwd` defaults to the source branch's workspace. A missing or empty directory receives the selected node's tree. A non-empty directory is bound in place: no clearing or materialization. A symlink or non-directory target is invalid.
+- Fork response `_meta.steward` contains `branchId, parentSessionId, fromNodeId`. The parent field is the requested session ID, not necessarily the root ID.
+- Load/resume with a different existing `cwd` binds a branch in place. Without `cwd`, use the selected workspace. An open session ID cannot be reopened. Two IDs cannot own the same branch in the same database; reject the second open before recovering a `RUNNING` branch.
+
+### Discovery and configuration
+
+List the union of open IDs, workspace-index IDs and remaining database IDs, once each. An optional resolved `cwd` filters by branch workspace. Sort descending by `(updated_ms, session_id)` **before** slicing. `cursor` is a non-negative integer offset (decimal string on output), initially zero. Page size is 50; omit `nextCursor` at the end.
+
+| `SessionInfo` | Source |
+| --- | --- |
+| `sessionId, cwd` | Session identity and resolved branch workspace. |
+| `updatedAt` | UTC ISO-8601 timestamp. |
+| `title?` | First genuine user task on the raw chain; first line, whitespace collapsed, at most 80 characters. Omit if absent. |
+| `_meta.steward` | `{branchId, state}` of the selected branch. |
+
+The saved entry caches the title. A fold receipt, stale-claim reminder or host context message is not a task. Replaying history is independent of listing and of the fold projection.
+
+`session/set_config_option` takes `sessionId, configId, value` and returns `configOptions`. `session/set_mode(modeId)` and `session/set_model(modelId)` are dedicated setters on the same session. Configuration changes require an idle session.
+
+| Option | Invariant |
+| --- | --- |
+| `mode` | `read-only`, `accept-edits`, `bypass` map to kernel permissions. A regular workspace-write turn requests host approval before dispatching bash; leaving that mode clears the session approval. |
+| `model` | A profile switch changes endpoint, credentials, transport, model, fold window, reasoning effort and output limit together. Use CLI effort/output overrides only for fields absent from the target profile. A raw model ID changes only the model. |
+| `thought_level` | Reflects the active reasoning effort immediately; disabled is `none`. |
+
+## Turn notifications
+
+`session/update` carries `{sessionId, update: {sessionUpdate, ...}}`. Tool updates correlate by `toolCallId`. Text-only `/compact`, `!undo`, `!review` are local commands; the same text with an image is a model prompt.
+
+| `sessionUpdate` | Payload / order |
+| --- | --- |
+| `available_commands_update` | After opening, advertise `compact`. |
+| `session_info_update` | `title, updatedAt` after turn metadata changes; after resume/fork when titled. |
+| `user_message_chunk`, `agent_message_chunk` | Replayed user/assistant content; live assistant text is streamed without repeating the final answer. |
+| `agent_thought_chunk` | Live reasoning text. |
+| `tool_call`, `tool_call_update` | Call with `name, title, kind, rawInput, status: "in_progress"`; completion status `completed` or `failed`. |
+| `compaction_update` | Same opaque `compactionId` in both notifications; `in_progress` followed by `completed` for a committed fold. |
+| `usage_update` | **Both** `used` and `size`, in tokens. `size` is the configured fold window or the model's soft fold threshold. |
+
+- Ordinary gauge: last main-branch `prompt_tokens + completion_tokens`, not aggregate turn cost or a side-branch record. After folding, or without a gauge, estimate the current projected context. Do not display the discarded pre-fold level.
+- `/compact` folds locally with the branch system prompt, effective baseline and commands from `_steward/contract` (including a lock persisted across resume), active tool surface and reasoning mode. Keep a hot tail when possible; target the soft low-water mark (`4 × tokens` bytes), minimum reclaim one byte. Report usage after success. No cut: `Nothing to compact.` and no compaction lifecycle.
+- Turn `usage` is aggregate accounting: `inputTokens, outputTokens, cachedReadTokens, thoughtTokens, calls`. It is not the context gauge.
+
+## Steering
+
+`_session/steering` takes `sessionId, prompt, _meta?`. Each block must be non-blank text. Join blocks with a newline. `idleBehavior` lives under `_meta.steering`; boolean `supersedes` there takes precedence over `_meta.steward.supersedes` (default `false`).
+
+| Session | `idleBehavior` | Outcome |
+| --- | --- | --- |
+| Regular turn running | `promptRequired` or `enqueue` | Append to branch inbox; `{outcome:"injected", messageId:"inbox-…"}`. |
+| Idle | `promptRequired` (default) | `{outcome:"promptRequired"}`; no write. |
+| Idle | `enqueue` | Same inbox write and result as a running turn. |
+| Review, race or another non-steerable operation | either | `-32602`; no write. |
+
+Unknown idle behavior is invalid. Supersession consumes older *pending* entries in that branch only. Injection acknowledges storage, not model consumption. The loop absorbs the inbox at the next step boundary without cancellation, a second prompt runner or edits to previously sent messages.
+
+## External host boundary
+
+| Surface | Contract |
+| --- | --- |
+| Attachment | HTTP server named `dsbot`, loopback hostname only. No proxy, redirect or standalone SSE transport. HTTP replies may themselves be event streams. |
+| Discovery | `dsbot_list_tools(query?, name?)`: filter names/descriptions or inspect one schema. Discovery results are tool output. |
+| Invocation | `dsbot_call_tool(name, arguments?)`: call one remote action. Both bridge calls report `kind:"fetch", _meta:{mcpServer:"dsbot"}`. |
+| Model tool array | Kernel definitions for the mode plus exactly the two fixed bridge definitions when attached. Never expand a mutable remote catalog into model tools. |
+
+**Byte 0 is immutable.** Only a new root created with the attachment includes the bridge note in its initial system prompt. Load, resume and fork do not retrofit that prompt or rewrite prior messages.
+
+Before appending a regular user turn on an attached branch, check its system prompt and visible `context` messages for the note. If absent, append `[context(note), user(prompt)]` in **one node**; otherwise append just the user message. Preserve images. The last message is always the unanswered user turn for preflight folding. Internal context is not replayed as a user chunk or considered by task extraction. A subsequent turn restores the note if a fold removed it.
+
+A `:handoff` request pins the main step's tool definitions and disables tool choice. Its serialized tools are identical to the main request even with the bridge attached. Review and race branches run their kernel workflows, not host-augmented tool catalogs.
+
+## Causal kernel primitives · contractVersion 1
+
+All methods below require an open `sessionId`. IDs and tree references are opaque. Status and contract reads do not capture the live filesystem or advance the head.
+
+| Method | Additional parameters | Result fields |
+| --- | --- | --- |
+| `_steward/status` | `includeDiff?: bool` | `sessionId, branchId, headId, treeId, baseNode, baseTree, state, mode, blastRadius, filesChanged, verification, folds, receipts, diff?` |
+| `_steward/contract` | `commands?: string[]` | `commands, locked, baseline` |
+| `_steward/undo` | `nodeId?` | `changed, undoneToNodeId, branchId, headId, treeId` |
+| `_steward/review` | `task?, baseTree?, maxSteps?` | `verdict, reason, branchId, steps, usage` |
+| `_steward/race` | `prompt: string, candidates?, strategies?, reconSteps?, maxSteps?, shareDeps?` | `state, winnerBranch, branchId, treeId, verification, materialized, filesChanged, candidates, text, error, usage` |
+
+- **Status:** compare the saved baseline to the committed head tree. Return sorted changed paths, blast-radius summary, ordered fold and command-receipt records; include unified diff only on request. `verification` contains `commands, status, exitCode, locked`; evaluate exact checks on the current tree after the last external-write boundary. Reads are valid mid-turn.
+- **Contract:** omission reads the effective commands and baseline, including any active branch lock. Setting requires idle; preserve each non-blank string exactly (1–3999 characters), deduplicate in first-seen order. `[]` clears the configured checks and the active lock.
+- **Undo:** idle and writable. Reverse the last writable turn's delta to its saved `base_node/base_tree`, or use the immutable tree of an explicit ancestor. Apply against the live workspace, preserve unrelated changes, reject conflicting changes. Publish a fork in place; never rewind the old branch. `changed:false` means the target is already the head. `!undo` uses the same operation.
+- **Review:** idle. Default to the last genuine user task and the entry's base tree. Blind review sees the task, candidate diff and read-only snapshot tools; no disk checkout or author history. A no-diff review can skip model execution. `!review` renders the same verdict and reason as text.
+- **Race:** idle and writable. Resolve at least two candidate strategies (default three); explicit count and strategy list must agree. `reconSteps` defaults to zero; positive values share read-only recon before candidates diverge. `shareDeps` defaults to true. Candidates run in isolated workspaces with the session's resolved checks. Only publication writes the winning delta back to the live workspace.
+- **Race permissions:** in `accept-edits`, authorize each candidate bash call under the parent session before dispatching its batch. Call IDs are branch-qualified. A denial fails that candidate without executing the batch; `allow_always` applies to the session. `bypass` needs no host approval.
+- **Publication:** a materialized winner moves the active branch, not the session ID. Record the pre-race head and live baseline for undo. Verification of a candidate tree is not proof for a different merged tree. With no publication the original branch and its undo baseline remain active.

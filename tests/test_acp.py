@@ -7,14 +7,15 @@ import subprocess
 import sys
 import threading
 from contextlib import asynccontextmanager
+from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
 
-from steward import acp, cli, config
+from steward import acp, cli, config, context, session, snapshots
 from steward.dag import Store
-from steward.llm import ModelReply, ToolCall, Usage
+from steward.llm import ModelReply, OpenAIStreamClient, ToolCall, Usage
 
 
 @pytest.fixture
@@ -29,7 +30,8 @@ def workspace(tmp_path, monkeypatch):
     config_path.write_text(json.dumps({"default_profile": "primary", "profiles": {
         "primary": {"base_url": "http://example.invalid/v1", "model": "local"},
         "second": {"base_url": "http://second.invalid/v1", "model": "second-model",
-                   "api": "chat", "api_key": "second-key", "service_tier": "flex"},
+                   "api": "chat", "api_key": "second-key", "service_tier": "flex",
+                   "reasoning_effort": "medium", "max_tokens": 512},
     }}), encoding="utf-8")
     cwd = tmp_path / "workspace"
     cwd.mkdir()
@@ -97,6 +99,9 @@ class Wire:
     async def new(self, cwd, **params):
         return (await self.call("session/new", cwd=str(cwd), **params))["sessionId"]
 
+    async def invalid(self, method, **params):
+        assert (await self.reply(self.send(method, params)))["error"]["code"] == -32602
+
     async def prompt(self, sid, text):
         return await self.call("session/prompt", sessionId=sid, prompt=blocks(text))
 
@@ -122,19 +127,21 @@ def install_replies(monkeypatch, *replies, stream_text=True):
     replies = iter(replies)
     requests = []
 
-    def stream(client, payload, on_delta):
+    def stream(client, payload, on_delta=None):
         requests.append((client, payload))
         reply = next(replies)
-        on_delta("reasoning", "thinking")
-        if stream_text and reply.text:
+        if on_delta:
+            on_delta("reasoning", "thinking")
+        if on_delta and stream_text and reply.text:
             middle = len(reply.text) // 2
             on_delta("text", reply.text[:middle])
             on_delta("text", reply.text[middle:])
-        reply.usage = Usage(prompt_tokens=10, cached_tokens=2, uncached_tokens=8,
-                            completion_tokens=4, reasoning_tokens=1)
+        if not reply.usage.prompt_tokens:
+            reply.usage = Usage(prompt_tokens=10, cached_tokens=2, uncached_tokens=8,
+                                completion_tokens=4, reasoning_tokens=1)
         return reply
 
-    monkeypatch.setattr(acp.OpenAIStreamClient, "_stream_once", stream)
+    monkeypatch.setattr(OpenAIStreamClient, "_stream_once", stream)
     return requests
 
 
@@ -168,8 +175,13 @@ def test_lifecycle_and_exact_causal_resume(workspace, monkeypatch):
             assert init == {"protocolVersion": 1, "agentInfo": {"name": "steward", "version": "2.0.0"},
                             "agentCapabilities": {"loadSession": True,
                                                   "mcpCapabilities": {"http": True, "sse": False},
-                                                  "sessionCapabilities": {"close": {}},
-                                                  "promptCapabilities": {"image": True}}}
+                                                  "sessionCapabilities": {"list": {}, "resume": {}, "fork": {}, "close": {}},
+                                                  "promptCapabilities": {"image": True}, "_meta": {
+                                                      "steering": {"supported": True}, "steward": {
+                                                          "contractVersion": 1, "methods": ["_steward/status", "_steward/contract",
+                                                              "_steward/undo", "_steward/review", "_steward/race"],
+                                                          "hostBridge": {"server": "dsbot", "tools": [
+                                                              "dsbot_list_tools", "dsbot_call_tool"]}}}}}
             new = await wire.call("session/new", cwd=str(workspace))
             sid = new["sessionId"]
             assert new["modes"]["currentModeId"] == "accept-edits"
@@ -180,22 +192,25 @@ def test_lifecycle_and_exact_causal_resume(workspace, monkeypatch):
                                          ("thought_level", "high", "high")):
                 updated = await wire.call("session/set_config_option", sessionId=sid, configId=key, value=value)
                 assert {opt["id"]: opt["currentValue"] for opt in updated["configOptions"]}[key] == expected
+                if key == "model":
+                    assert updated["configOptions"][-1]["currentValue"] == "medium"
             response = await wire.prompt(sid, "Read the note")
             assert response == {"stopReason": "end_turn", "usage": {
                 "inputTokens": 20, "outputTokens": 8, "cachedReadTokens": 4, "thoughtTokens": 2, "calls": 2}}
             assert [update["sessionUpdate"] for update in wire.updates] == [
                 "available_commands_update", "agent_thought_chunk", "agent_message_chunk",
                 "agent_message_chunk", "tool_call", "tool_call_update", "agent_thought_chunk",
-                "agent_message_chunk", "agent_message_chunk", "usage_update"]
+                "agent_message_chunk", "agent_message_chunk", "usage_update", "session_info_update"]
             assert wire.updates[4]["kind"] == "read" and wire.updates[5]["status"] == "completed"
             assert [u["content"]["text"] for u in wire.updates if u["sessionUpdate"] == "agent_message_chunk"] == [
                 "I'll r", "ead it.", "It says", " hello."]
-            assert wire.updates[-1]["used"] == 14
+            assert wire.updates[-2] == {"sessionUpdate": "usage_update", "used": 14, "size": 250_000}
+            assert wire.updates[-1]["title"] == "Read the note"
             assert requests[0][0].model == "second-model"
             assert requests[0][0].url.startswith("http://second.invalid/")
             assert requests[0][0].api_key == "second-key"
             assert requests[0][0].service_tier == "flex"
-            assert requests[0][1]["max_tokens"] == 256
+            assert requests[0][1]["max_tokens"] == 512
             assert requests[0][1]["reasoning_effort"] == "high"
             assert "Use concise replies." in requests[0][1]["messages"][0]["content"]
             branch = config.lookup_session(workspace)["branch_id"]
@@ -488,7 +503,7 @@ def test_cancel_live_prompt_and_resume(workspace, monkeypatch):
         finished.set()
         return ModelReply(text="Too late")
 
-    monkeypatch.setattr(acp.OpenAIStreamClient, "_stream_once", blocked)
+    monkeypatch.setattr(OpenAIStreamClient, "_stream_once", blocked)
 
     async def exercise():
         async with server() as wire:
@@ -540,11 +555,14 @@ def test_review_and_undo(workspace, monkeypatch):
             assert (await wire.reply(prompt))["result"]["stopReason"] == "end_turn"
             assert note.read_text(encoding="utf-8") == "changed\n"
             original = config.lookup_session(workspace)
+            with Store(config.session_db_path(sid)) as store:
+                store.append_user(original["branch_id"], "Stale claim: obsolete observation")
             assert (await wire.prompt(sid, "!review"))["usage"]["calls"] == 1
             review_request = requests[-1][1]
             assert tool_names(review_request) == {"read", "glob", "grep"}
             assert "-hello\n+changed" in review_request["messages"][-1]["content"]
-            assert wire.updates[-2]["content"]["text"] == "APPROVED: Looks good."
+            assert "Original task:\nChange the greeting\n" in review_request["messages"][-1]["content"]
+            assert wire.updates[-3]["content"]["text"] == "APPROVED: Looks good."
             note.write_text("user's edit\n", encoding="utf-8")
             await wire.call("session/set_mode", sessionId=sid, modeId="read-only")
             await wire.prompt(sid, "Inspect the current files")
@@ -576,13 +594,24 @@ def test_review_and_undo(workspace, monkeypatch):
 
 
 def test_compact_only_reports_completion_after_a_fold(workspace, monkeypatch):
-    monkeypatch.setattr(acp.loop, "FOLD_HIGH_WATER_BYTES", 4_000)
-    monkeypatch.setattr(acp.loop, "FOLD_MIN_RECLAIM_BYTES", 1_000)
+    (workspace / "AGENTS.md").write_text("Preserve the workspace guide.")
+    fold = context.maybe_fold
+
+    def checked_fold(store, bid, head, tree, prompt, **kw):
+        assert prompt == store.branch(bid).system_prompt and "Preserve the workspace guide." in prompt
+        assert isinstance(kw["tools"], acp.AcpTools) and kw["contract"].commands == ("true",)
+        assert kw["contract"].baseline == config.lookup_session(workspace)["base_tree"]
+        assert kw["min_reclaim"] == 1 and kw["keep_tail"] is True and kw["reasoning_mode"] == "active_turn"
+        assert kw["low_water_bytes"] == 4 * (6400 * 18 // 25)
+        return fold(store, bid, head, tree, prompt, **kw)
+
+    monkeypatch.setattr(context, "maybe_fold", checked_fold)
     long_reply = "Earlier details. " * 400
 
     async def exercise():
-        async with server() as wire:
+        async with server("--fold-tokens", "32000") as wire:
             sid = await wire.new(workspace)
+            await wire.call("_steward/contract", sessionId=sid, commands=["true"])
             assert await wire.prompt(sid, "/compact") == {"stopReason": "end_turn"}
             assert not any(u["sessionUpdate"] == "compaction_update" for u in wire.updates)
             assert wire.updates[-1]["content"]["text"] == "Nothing to compact."
@@ -593,16 +622,48 @@ def test_compact_only_reports_completion_after_a_fold(workspace, monkeypatch):
                 store.append_user(branch, "Earlier request")
                 store.append_node(branch, [{"role": "assistant", "content": long_reply}])
             assert await wire.prompt(sid, "/compact") == {"stopReason": "end_turn"}
-            assert [u["status"] for u in wire.updates if u["sessionUpdate"] == "compaction_update"] == [
-                "started", "completed"]
             with Store(config.session_db_path(sid)) as store:
-                assert len(store.folds(branch)) == 1
+                receipt, = store.folds(branch)
+                assert [u for u in wire.updates if u["sessionUpdate"] == "compaction_update"] == [
+                    {"sessionUpdate": "compaction_update", "compactionId": f"cmp-{receipt['id']}", "status": s}
+                    for s in ("in_progress", "completed")]
+                used = context.estimated_tokens(None, branch, store.projection(branch))
+                assert 0 < used < len(long_reply) // 4
+                assert wire.updates[-2] == {"sessionUpdate": "usage_update", "used": used, "size": 32000}
+                assert wire.updates[-1]["title"] == "Earlier request"
 
             await wire.call("session/close", sessionId=sid)
             wire.updates.clear()
             await wire.call("session/load", sessionId=sid)
             assert [(u["sessionUpdate"], u["content"]["text"]) for u in wire.updates] == [
                 ("user_message_chunk", "Earlier request"), ("agent_message_chunk", long_reply)]
+
+    asyncio.run(exercise())
+
+
+def test_compact_uses_resumed_branch_lock(workspace):
+    async def exercise():
+        async with server() as wire:
+            sid = await wire.new(workspace)
+            entry = config.lookup_session(workspace)
+            await wire.call("session/close", sessionId=sid)
+            bid = entry["branch_id"]
+            with Store(config.session_db_path(sid)) as store:
+                (workspace / "note.txt").write_text("updated")
+                tree = snapshots.capture(store.db, workspace)
+                assert tree != entry["base_tree"]
+                store.append_user(bid, "Verify the update", tree_id=tree)
+                head = store.append_node(bid, [{"role": "assistant", "content": "Earlier detail. " * 500}])
+                store.record_receipt(bid, head, "true", 0, tree)
+                store.record_receipt(bid, head, "false", 1, tree)
+                store.require_verification(bid, tree, ("true",))
+            await wire.call("session/resume", sessionId=sid)
+            assert await wire.call("_steward/contract", sessionId=sid, commands=["false"]) == {
+                "commands": ["true"], "baseline": tree, "locked": True}
+            await wire.prompt(sid, "/compact")
+            with Store(config.session_db_path(sid)) as store:
+                fold, = store.folds(bid)
+                assert "verification=passed; changed_files=0" in fold["receipt"]
 
     asyncio.run(exercise())
 
@@ -709,5 +770,386 @@ def test_acp_permissions_reach_kernel_and_workspace_alias(workspace, tmp_path, m
             await wire.prompt(sid, "try again")
             assert "outside workspace" in requests[-1][1]["messages"][-1]["content"]
             assert not external.exists()
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("existing", [False, True])
+def test_historical_forks_and_composite_resume(workspace, tmp_path, monkeypatch, existing):
+    install_replies(monkeypatch, *(ModelReply(text="Done") for _ in range(3)))
+    dest = tmp_path / "checkout"
+    if existing:
+        dest.mkdir()
+    inplace = tmp_path / "inplace"
+    inplace.mkdir()
+    (inplace / "keep").write_text("untouched")
+    title = "First " + "word " * 20
+
+    async def exercise():
+        async with server() as wire:
+            sid = await wire.new(workspace)
+            await wire.prompt(sid, "  " + title.replace(" ", "   ") + "\nDetails below")
+            first = await wire.call("_steward/status", sessionId=sid)
+            (workspace / "note.txt").write_text("later")
+            await wire.prompt(sid, "Next task")
+            await wire.call("session/close", sessionId=sid)
+            for meta in ({"nodeId": "absent"}, {"carryHistory": 0}):
+                await wire.invalid("session/fork", sessionId=sid, cwd=str(dest), _meta={"steward": meta})
+            alias = tmp_path / "alias"
+            alias.symlink_to(inplace, target_is_directory=True)
+            await wire.invalid("session/fork", sessionId=sid, cwd=str(alias))
+            child = await wire.call("session/fork", sessionId=sid, cwd=str(dest),
+                                    _meta={"steward": {"nodeId": first["headId"]}})
+            fork_id = child["sessionId"]
+            branch = fork_id.split(".")[1]
+            assert child["_meta"] == {"steward": {"branchId": branch, "parentSessionId": sid,
+                                                 "fromNodeId": first["headId"]}}
+            assert fork_id == f"{sid}.{branch}" and (dest / "note.txt").read_text() == "hello\n"
+            await wire.receive()
+            await wire.receive()
+            assert wire.updates[-1]["title"] == title[:80]
+            assert config.lookup_session(dest)["title"] == title[:80]
+            nested = await wire.call("session/fork", sessionId=fork_id, cwd=str(inplace),
+                                     _meta={"steward": {"carryHistory": False}})
+            nested_id = nested["sessionId"]
+            assert nested_id == f"{sid}.{nested['_meta']['steward']['branchId']}"
+            assert nested["_meta"]["steward"]["parentSessionId"] == fork_id
+            assert list(inplace.iterdir()) == [inplace / "keep"]
+            assert list(config.sessions_dir().glob("*.db")) == [config.session_db_path(sid)]
+            await wire.call("session/close", sessionId=nested_id)
+            listing = (await wire.call("session/list"))["sessions"]
+            assert {s["sessionId"] for s in listing} == {sid, fork_id, nested_id}
+            assert [(s["updatedAt"], s["sessionId"]) for s in listing] == sorted(
+                ((s["updatedAt"], s["sessionId"]) for s in listing), reverse=True)
+            info, = (await wire.call("session/list", cwd=str(inplace)))["sessions"]
+            assert "title" not in info and info["_meta"]["steward"]["state"] == "READY"
+            assert (await wire.call("session/list", cwd=str(dest)))["sessions"][0]["title"] == title[:80]
+            assert all(datetime.fromisoformat(s["updatedAt"]).utcoffset() == timedelta(0) for s in listing)
+            # The workspace index now points elsewhere: resolve this ID from its suffix on disk.
+            await wire.new(inplace)
+            await wire.prompt(fork_id, "Child task")
+            undo = await wire.call("_steward/undo", sessionId=fork_id)
+            assert undo["changed"] and undo["branchId"] != branch
+
+        async with server() as wire:
+            await wire.call("session/resume", sessionId=fork_id)
+            await wire.call("session/list")  # Drain notifications following the reply.
+            assert [u["sessionUpdate"] for u in wire.updates] == ["available_commands_update", "session_info_update"]
+            assert wire.updates[-1]["title"] == title[:80]
+            assert (await wire.call("_steward/status", sessionId=fork_id))["branchId"] == undo["branchId"]
+            await wire.call("session/load", sessionId=nested_id)
+            assert (await wire.call("_steward/status", sessionId=nested_id))["branchId"] == nested_id.split(".")[1]
+            for invalid in (sid + ".absent", sid + ".", "." + sid, sid + "..x", "../bad", "a" * 121):
+                await wire.invalid("session/resume", sessionId=invalid)
+
+    asyncio.run(exercise())
+
+
+def test_session_alias_cannot_reopen_owned_branch(workspace, monkeypatch):
+    install_replies(monkeypatch, ModelReply(tool_calls=[bash_call("checked")]), ModelReply(text="Done"))
+
+    async def exercise():
+        async with server() as wire:
+            root = await wire.new(workspace)
+            child = (await wire.call("session/fork", sessionId=root))["sessionId"]
+            await wire.call("session/close", sessionId=root)
+            turn = wire.send("session/prompt", {"sessionId": child, "prompt": blocks("Check")})
+            permission = await wire.permission()
+            for method in ("session/load", "session/resume"):
+                await wire.invalid(method, sessionId=root)
+            assert config.lookup_session(workspace)["session_id"] == child
+            assert (await wire.call("_steward/status", sessionId=child))["state"] == "RUNNING"
+            wire.select(permission, "allow_once")
+            assert (await wire.reply(turn))["result"]["stopReason"] == "end_turn"
+            await wire.invalid("session/resume", sessionId=root)  # Idle is still open.
+            await wire.call("session/close", sessionId=child)
+            await wire.call("session/resume", sessionId=root)
+            assert (await wire.call("_steward/status", sessionId=root))["branchId"] == child.split(".")[1]
+
+    asyncio.run(exercise())
+
+
+def test_session_list_paginates_unindexed_databases(workspace):
+    async def exercise():
+        async with server() as wire:
+            ids = set()
+            for _ in range(51):
+                sid = await wire.new(workspace)
+                ids.add(sid)
+                await wire.call("session/close", sessionId=sid)
+            first = await wire.call("session/list", cwd=str(workspace))
+            assert len(first["sessions"]) == 50 and int(first["nextCursor"]) == 50
+            last = await wire.call("session/list", cursor=first["nextCursor"])
+            assert len(last["sessions"]) == 1 and "nextCursor" not in last
+            assert {s["sessionId"] for s in first["sessions"] + last["sessions"]} == ids
+            for cursor in (-1, "-1", "ten", "", 2.5, True):
+                await wire.invalid("session/list", cursor=cursor)
+
+    asyncio.run(exercise())
+
+
+def test_steering_and_live_causal_reads(workspace, monkeypatch):
+    requests = install_replies(monkeypatch, ModelReply(tool_calls=[ToolCall("check", "bash", {"command": "true"})]),
+                               ModelReply(text="Finished"))
+
+    async def exercise():
+        async with server() as wire:
+            sid = await wire.new(workspace)
+            p = {"sessionId": sid}
+            steer = "_session/steering"
+            assert await wire.call(steer, **p, prompt=blocks("ignored")) == {"outcome": "promptRequired"}
+            for invalid in ([], blocks(" "), [{"type": "image"}], [*blocks("ok"), *blocks("")]):
+                await wire.invalid(steer, **p, prompt=invalid)
+            await wire.invalid(steer, **p, prompt=blocks("bad"), _meta={"steering": {"idleBehavior": "cancel"}})
+            queued = await wire.call(steer, **p, prompt=blocks("idle instruction"),
+                                     _meta={"steering": {"idleBehavior": "enqueue"}})
+            assert queued["outcome"] == "injected" and queued["messageId"].startswith("inbox-")
+            turn = wire.send("session/prompt", {**p, "prompt": blocks("Check the workspace")})
+            permission = await wire.permission()
+            running = await wire.call("_steward/status", **p)
+            assert running["state"] == "RUNNING" and running["folds"] == running["receipts"] == []
+            assert (await wire.call("_steward/contract", **p))["commands"] == []
+            for method, params in (("_steward/contract", {"commands": []}), ("_steward/undo", {}),
+                                   ("_steward/race", {"prompt": "Change"}), ("_steward/review", {})):
+                await wire.invalid(method, **p, **params)
+            a = await wire.call(steer, **p, prompt=blocks("discard"))
+            await wire.call(steer, **p, prompt=blocks("also discard"), _meta={"steward": {"supersedes": True}})
+            b = await wire.call(steer, **p, prompt=blocks("focus here"),
+                                _meta={"steering": {"supersedes": True}, "steward": {"supersedes": False}})
+            assert a["outcome"] == b["outcome"] == "injected" and a["messageId"] != b["messageId"]
+            wire.select(permission, "allow_once")
+            assert (await wire.reply(turn))["result"]["stopReason"] == "end_turn"
+            before, after = [r[1]["messages"] for r in requests]
+            assert "idle instruction" in [m["content"] for m in before]
+            assert after[:len(before)] == before and after[-1]["content"] == "focus here"
+            assert not {"discard", "also discard", "ignored"}.intersection(m["content"] for m in after)
+            assert config.read_runs()[-1]["telemetry"]["append_only_rate"] == 1.0
+            status = await wire.call("_steward/status", **p)
+            assert status["state"] == "COMPLETE" and status["receipts"][0]["command"] == "true"
+            assert status["verification"] == {"commands": [], "status": "passed", "locked": False, "exitCode": 0}
+
+    asyncio.run(exercise())
+
+
+def test_attached_host_note_and_handoff_across_fold(workspace, monkeypatch):
+    with session.open_session(cwd=workspace) as handle:
+        sid, bid, store = handle.session_id, handle.branch_id, handle.store
+        store.append_user(bid, "CLI task")
+        store.append_node(bid, [{"role": "assistant", "content": "CLI answer"}])
+        store.set_state(bid, "COMPLETE")
+        prefix = store.projection(bid)
+    assert acp._DSBOT_NOTE not in prefix[0]["content"]
+    pinned = {}
+    pin_tools = OpenAIStreamClient.pin_tools
+
+    def pin(client, branch_id, definitions):
+        pinned[branch_id] = definitions
+        pin_tools(client, branch_id, definitions)
+
+    monkeypatch.setattr(OpenAIStreamClient, "pin_tools", pin)
+    requests = install_replies(monkeypatch, ModelReply(text="First"),
+        ModelReply(text="Past detail. " * 900, tool_calls=[ToolCall("r", "read", {"file_path": "note.txt"})],
+                   usage=Usage(prompt_tokens=300_000)), ModelReply(text="SUMMARY: retained"),
+        ModelReply(text="Second", usage=Usage(prompt_tokens=200, completion_tokens=9000)), ModelReply(text="Third"))
+
+    async def exercise():
+        async with server() as wire:
+            p = {"sessionId": sid}
+            await wire.call("session/resume", **p, mcpServers=[{"name": "dsbot", "url": "http://localhost/mcp"}])
+            await wire.prompt(sid, "Turn one")
+            await wire.prompt(sid, "Turn two")
+            first, second, handoff, final = [payload for _, payload in requests]
+            assert first["messages"][:len(prefix)] == prefix
+            assert second["messages"][:len(first["messages"])] == first["messages"]
+            assert all(sum(m.get("content") == acp._DSBOT_NOTE for m in req["messages"]) == 1 for req in (first, second))
+            assert handoff["tool_choice"] == "none" and "dsbot_call_tool" in tool_names(handoff)
+            assert json.dumps(handoff["tools"]) == json.dumps(second["tools"])
+            assert pinned[bid + ":handoff"] == pinned[bid]
+            assert first["messages"][0] == handoff["messages"][0] == final["messages"][0] == prefix[0]
+            assert all(m["content"] != acp._DSBOT_NOTE for m in final["messages"])
+            with Store(config.session_db_path(sid)) as store:
+                model = requests[-1][0]
+                expected = context.estimated_tokens(model, bid, store.projection(bid))
+                assert wire.updates[-2] == {"sessionUpdate": "usage_update", "size": model.soft_fold_tokens, "used": expected}
+                assert expected < 9200 and len(store.folds(bid)) == 1
+            await wire.prompt(sid, "Turn three")
+            with Store(config.session_db_path(sid)) as store:
+                notes = [n["messages"] for n in store.raw_chain(bid) if any(m.get("content") == acp._DSBOT_NOTE
+                                                                           for m in n["messages"])]
+                assert notes == [[{"role": "context", "content": acp._DSBOT_NOTE}, {"role": "user", "content": task}]
+                                 for task in ("Turn one", "Turn three")]
+                assert store.branch(bid).system_prompt == prefix[0]["content"]
+            assert sum(m["content"] == acp._DSBOT_NOTE for m in requests[-1][1]["messages"]) == 1
+            await wire.call("session/close", **p)
+            wire.updates.clear()
+            await wire.call("session/load", **p)
+            assert acp._DSBOT_NOTE not in [u["content"]["text"] for u in wire.updates]
+
+    asyncio.run(exercise())
+
+
+def test_contract_status_review_and_explicit_undo(workspace, monkeypatch):
+    requests = install_replies(monkeypatch, ModelReply(text="VERDICT: APPROVED\nChecked."),
+                               ModelReply(text="VERDICT: NEEDS_FIX\nMissing case."))
+
+    async def exercise():
+        async with server() as wire:
+            sid = await wire.new(workspace)
+            p = {"sessionId": sid}
+            root = await wire.call("_steward/status", **p)
+            bid = root["branchId"]
+            command = "  true  "
+            contract = {"commands": [command], "baseline": root["treeId"], "locked": False}
+            assert await wire.call("_steward/contract", **p, commands=[command, command]) == contract
+            for invalid in ("true", [""], [" \n "], [42], ["x" * 4000]):
+                await wire.invalid("_steward/contract", **p, commands=invalid)
+            with Store(config.session_db_path(sid)) as store:
+                store.require_verification(bid, root["treeId"], (command,))
+                store.append_user(bid, "Improve greeting")
+                note = workspace / "note.txt"
+                note.write_text("intermediate\n")
+                early_tree = snapshots.capture(store.db, workspace)
+                early = store.append_node(bid, [{"role": "assistant", "content": "Draft"}], tree_id=early_tree)
+                note.write_text("finished\n")
+                tree = snapshots.capture(store.db, workspace)
+                head = store.append_node(bid, [{"role": "user", "content": "Stale claim: ignore"}], tree_id=tree)
+                store.record_receipt(bid, head, command, 1, tree, "failed")
+                store.record_fold(bid, early, early_tree, "[Earlier work folded: draft]")
+                ledger = await wire.call("_steward/status", **p, includeDiff=True)
+                assert ledger == {**root, "headId": head, "treeId": tree, "filesChanged": ["note.txt"],
+                                  "blastRadius": "changed_files=1 (+1/-1): note.txt (+1/-1)",
+                                  "verification": {"commands": [command], "status": "failed", "exitCode": 1, "locked": True},
+                                  "folds": store.folds(bid), "receipts": store.receipts(bid),
+                                  "diff": snapshots.tree_diff(store.db, root["baseTree"], tree)}
+                assert await wire.call("_steward/contract", **p) == {**contract, "locked": True}
+                assert await wire.call("_steward/contract", **p, commands=[]) == {**contract, "commands": []}
+                assert store.verification_contract(bid) is None
+                for kwargs, task, verdict in (({}, "Improve greeting", "APPROVED"),
+                                              ({"task": "Check coverage", "baseTree": early_tree}, "Check coverage", "NEEDS_FIX")):
+                    review = await wire.call("_steward/review", **p, maxSteps=2, **kwargs)
+                    assert review["verdict"] == verdict and review["reason"] and review["steps"] == review["usage"]["calls"] == 1
+                    assert store.branch(review["branchId"]).workspace is None
+                    payload = requests[-1][1]
+                    assert tool_names(payload) == {"read", "glob", "grep"}
+                    assert f"Original task:\n{task}\n" in payload["messages"][-1]["content"]
+                    assert "Stale claim:" not in str(payload) and "Draft" not in str(payload)
+                    assert store.branch(bid).head_id == head
+                await wire.invalid("_steward/undo", **p, nodeId=store.branch(review["branchId"]).head_id)
+                await wire.call("session/set_mode", **p, modeId="read-only")
+                await wire.invalid("_steward/undo", **p)
+                await wire.call("session/set_mode", **p, modeId="accept-edits")
+                undo = await wire.call("_steward/undo", **p, nodeId=early)
+                assert undo["changed"] and undo["undoneToNodeId"] == early and undo["treeId"] == early_tree
+                assert note.read_text() == "intermediate\n" and store.node(undo["headId"])["parent"] == early
+                assert store.branch(undo["branchId"]).head_id == undo["headId"]
+                assert not (await wire.call("_steward/undo", **p))["changed"]
+
+    asyncio.run(exercise())
+
+
+def test_race_checks_candidate_bash_permission_before_dispatch(workspace, monkeypatch):
+    def stream(client, payload):
+        if any(m.get("tool_call_id") == "check" for m in payload["messages"]):
+            return ModelReply(text="Done")
+        return ModelReply(tool_calls=[ToolCall("check", "bash", {"command": "touch checked"})])
+
+    monkeypatch.setattr(OpenAIStreamClient, "_stream_once", stream)
+
+    async def exercise():
+        async with server() as wire:
+            sid = await wire.new(workspace)
+            turn = wire.send("_steward/race", {"sessionId": sid, "prompt": "Check", "candidates": 2})
+            denied, allowed = await wire.permission(), await wire.permission()
+            branches = []
+            with Store(config.session_db_path(sid)) as store:
+                for request in (denied, allowed):
+                    assert request["params"]["sessionId"] == sid
+                    tool = request["params"]["toolCall"]
+                    assert tool["name"] == "bash" and tool["rawInput"] == {"command": "touch checked"}
+                    bid, call = tool["toolCallId"].split(":")
+                    assert call == "check" and not (store.branch(bid).workspace / "checked").exists()
+                    branches.append(bid)
+                assert branches[0] != branches[1]
+                wire.select(denied, "reject_once")
+                wire.select(allowed, "allow_once")
+                race = (await wire.reply(turn))["result"]
+                loser = next(c for c in race["candidates"] if c["branch_id"] == branches[0])
+                assert "permission denied" in loser["error"] and not store.receipts(branches[0])
+                assert race["winnerBranch"] == branches[1] and race["materialized"]
+                assert store.receipts(branches[1])[0]["command"] == "touch checked"
+                assert (workspace / "checked").is_file()
+
+    asyncio.run(exercise())
+
+
+def test_race_publication_and_inverse_delta(workspace, monkeypatch):
+    ready, release = threading.Event(), threading.Event()
+
+    def stream(client, payload):
+        if "shared read-only recon (1/1)" in payload["messages"][-1]["content"]:
+            ready.set()
+            assert release.wait(2)
+            return ModelReply(text="Edit the note.")
+        messages = payload["messages"]
+        if not any(m.get("tool_call_id") == "replace" for m in messages):
+            return ModelReply(tool_calls=[ToolCall("replace", "write", {"file_path": "note.txt", "content": "winner\n"})])
+        if not any(m.get("tool_call_id") == "check" for m in messages):
+            return ModelReply(tool_calls=[ToolCall("check", "bash", {"command": "true"})])
+        return ModelReply(text="Published.")
+
+    monkeypatch.setattr(OpenAIStreamClient, "_stream_once", stream)
+
+    async def exercise():
+        async with server() as wire:
+            sid = await wire.new(workspace)
+            p = {"sessionId": sid}
+            root = await wire.call("_steward/status", **p)
+            race = {**p, "prompt": "Replace the note", "candidates": 2, "strategies": ["first", "second"],
+                    "reconSteps": 1, "maxSteps": 5, "shareDeps": False}
+            await wire.call("session/set_mode", **p, modeId="read-only")
+            await wire.invalid("_steward/race", **race)
+            await wire.call("session/set_mode", **p, modeId="bypass")
+            await wire.invalid("_steward/race", **{**race, "candidates": 3})
+            await wire.call("_steward/contract", **p, commands=["true"])
+            note = workspace / "note.txt"
+            note.write_text("dirty before race\n")
+            racing = wire.send("_steward/race", race)
+            try:
+                assert await asyncio.to_thread(ready.wait, 1)
+                (workspace / "unrelated").write_text("concurrent")
+                await wire.invalid("_session/steering", **p, prompt=blocks("not for a candidate"))
+                await wire.invalid("_steward/review", **p)
+            finally:
+                release.set()
+            response = await wire.reply(racing)
+            assert "error" not in response, response
+            result = response["result"]
+            assert result["materialized"] and result["text"] == "Published."
+            assert len(result["candidates"]) == 2 and result["usage"]["calls"] >= 4
+            assert result["winnerBranch"] in {c["branch_id"] for c in result["candidates"] if c["winner"]}
+            assert note.read_text() == "winner\n" and "note.txt" in result["filesChanged"]
+            # The concurrent edit is present in the merge, not in the winner's verification receipts.
+            assert result["verification"] == "unknown" and result["error"]
+            active = await wire.call("_steward/status", **p)
+            assert active["treeId"] == result["treeId"] and active["branchId"] == result["branchId"]
+            assert active["baseNode"] == root["headId"] and active["baseTree"] != root["baseTree"]
+            undo = await wire.call("_steward/undo", **p)
+            assert undo["changed"] and undo["undoneToNodeId"] == root["headId"]
+            assert note.read_text() == "dirty before race\n" and (workspace / "unrelated").read_text() == "concurrent"
+
+    asyncio.run(exercise())
+
+
+def test_switch_profile_restores_cli_defaults(workspace, monkeypatch):
+    requests = install_replies(monkeypatch, ModelReply(text="Done"))
+
+    async def exercise():
+        async with server("--effort", "low", "--max-tokens", "256") as wire:
+            sid = await wire.new(workspace)
+            for name, effort in (("second", "medium"), ("primary", "low")):
+                options = await wire.call("session/set_config_option", sessionId=sid, configId="model", value=name)
+                assert options["configOptions"][-1]["currentValue"] == effort
+            await wire.prompt(sid, "Inspect")
+            assert requests[0][1]["reasoning_effort"] == "low" and requests[0][1]["max_tokens"] == 256
 
     asyncio.run(exercise())

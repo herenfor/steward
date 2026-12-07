@@ -11,7 +11,9 @@ import tempfile
 import threading
 import time
 from collections.abc import Awaitable, Callable
+from contextlib import ExitStack
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -19,11 +21,10 @@ from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_ope
 
 from agent_runtime.batch import BatchReport, BatchRunner, CommandSpec, TaskSpec
 
-from . import config, loop, snapshots, workflows
-from .dag import Store
+from . import config, context, loop, session as lifecycle, snapshots, workflows
+from .dag import Store, VerificationContract
 from .llm import OpenAIStreamClient, Telemetry, VALID_REASONING_EFFORTS, _to_daemon_thread
 from .race_apply import apply_tree_delta
-from .session import make_usage_sink
 from .tools import DEFAULT_SYSTEM_PROMPT, Invocation, Tools, _definition, _opt_str, _req_str
 
 VERSION = "2.0.0"
@@ -37,6 +38,7 @@ _EFFORTS = {value: value.title() for value in (
 _EFFORTS["xhigh"] = "Extra high"
 _DSBOT_LIST = "dsbot_list_tools"
 _DSBOT_CALL = "dsbot_call_tool"
+_METHODS = [f"_steward/{name}" for name in ("status", "contract", "undo", "review", "race")]
 _DSBOT_NOTE = (
     "Use dsbot_list_tools to discover DS Bot team actions and inspect their schemas.\n"
     "Use dsbot_call_tool with a discovered tool name and its arguments to perform a team action."
@@ -244,6 +246,65 @@ def _options(values: dict) -> list[dict]:
     return [{"id": key, "value": key, "name": label} for key, label in values.items()]
 
 
+def _object(params: dict, key: str) -> dict:
+    value = params.get(key, {})
+    if not isinstance(value, dict):
+        raise ValueError(f"{key} must be an object")
+    return value
+
+
+def _flag(params, key, default):
+    value = params.get(key, default)
+    if type(value) is not bool:
+        raise ValueError(f"{key} must be a boolean")
+    return value
+
+
+def _integer(params, key, default, minimum):
+    value = params.get(key, default)
+    if type(value) is not int or value < minimum:
+        raise ValueError(f"{key} must be an integer >= {minimum}")
+    return value
+
+
+def _session_path(sid: str) -> tuple[Path, str | None]:
+    path = config.session_db_path(sid)
+    if not all(sid.split(".")):
+        raise ValueError("invalid session id")
+    if path.is_file():
+        return path, None
+    root, _, branch = sid.partition(".")
+    if branch and (path := config.session_db_path(root)).is_file():
+        return path, branch
+    raise FileNotFoundError(f"session database is missing: {sid}")
+
+
+def _ancestor(store, branch_id, params):
+    target = _required_str(params, "nodeId")
+    for node in store.raw_chain(branch_id):
+        if node["id"] == target:
+            return node
+    raise ValueError("nodeId is not in the source branch")
+
+
+def _title(store, branch_id):
+    for node in store.raw_chain(branch_id):
+        for msg in node["messages"]:
+            if msg["role"] == "user" and context.is_genuine_user_task(msg.get("content")):
+                return " ".join(msg["content"].strip().splitlines()[0].split())[:80]
+    return None
+
+
+def _iso(ms):
+    return datetime.fromtimestamp(ms / 1000, UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def _usage(summary):
+    return {"inputTokens": summary["prompt_tokens"], "outputTokens": summary["completion_tokens"],
+            "cachedReadTokens": summary["cached_tokens"], "thoughtTokens": summary["reasoning_tokens"],
+            "calls": summary["requests"]}
+
+
 @dataclass
 class _Session:
     store: Store
@@ -255,6 +316,7 @@ class _Session:
     dsbot: _Dsbot | None
     bash_approved: bool = False
     turn: asyncio.Task | None = None
+    steerable: bool = False
     turn_request: dict | None = None
     heartbeat: asyncio.TimerHandle | None = None
 
@@ -273,8 +335,23 @@ class _Session:
     def save(self, **updates) -> None:
         entry = {**self.entry, **updates, "workspace": str(self.cwd),
                  "updated_ms": int(time.time() * 1000)}
+        if not entry.get("title") or "branch_id" in updates:
+            entry["title"] = _title(self.store, entry["branch_id"])
         config.update_session_index(self.cwd, entry)
         self.entry = entry
+
+    def idle(self) -> None:
+        if self.turn is not None:
+            raise ValueError("an operation is already in progress")
+
+    def writable(self) -> None:
+        if self.mode == "read-only":
+            raise ValueError("operation requires a writable mode")
+
+    def model(self, *, main: bool) -> OpenAIStreamClient:
+        telemetry = Telemetry(on_record=lifecycle.make_usage_sink(
+            self.sid, self.cwd, self.resolved, main_branch_id=self.branch_id if main else None))
+        return lifecycle.make_model(self.resolved, telemetry)
 
     def flush_live(self, active: bool) -> None:
         try:
@@ -361,7 +438,7 @@ class _Server:
     def fail(self, request: dict, exc: Exception) -> None:
         if isinstance(exc, _RpcError):
             code = exc.code
-        elif isinstance(exc, (ValueError, FileNotFoundError)):
+        elif isinstance(exc, (ValueError, KeyError, FileNotFoundError)):
             code = -32602
         else:
             logging.getLogger(__name__).exception("ACP request failed", exc_info=exc)
@@ -369,14 +446,14 @@ class _Server:
             return
         self.reply(request, error={"code": code, "message": str(exc)})
 
-    def open_session(self, params: dict, *, load: bool) -> _Session:
+    def open_session(self, params: dict, method: str) -> tuple[_Session, dict]:
         dsbot = _Dsbot.attached(params.get("mcpServers", []))
-        sid = _required_str(params, "sessionId") if load else config.new_session_id()
-        path = config.session_db_path(sid)
-        if sid in self.sessions:
+        new, fork = method == "session/new", method == "session/fork"
+        sid = config.new_session_id() if new else _required_str(params, "sessionId")
+        path, explicit = (config.session_db_path(sid), None) if new else _session_path(sid)
+        source = self.sessions.get(sid)
+        if source and not fork:
             raise ValueError("session is already open")
-        if load and not path.is_file():
-            raise FileNotFoundError(f"session database is missing: {sid}")
         cfg = config.load_config()
         resolved = config.resolve_profile(cfg, self.args.profile, {
             key: vars(self.args)[key] for key in (
@@ -385,47 +462,65 @@ class _Server:
         model_key = (resolved["profile"] if resolved["profile"] in cfg.get("profiles", {})
                      and resolved["model"] == cfg["profiles"][resolved["profile"]].get("model")
                      else resolved["model"] or resolved["profile"])
-        cwd = _workspace(_required_str(params, "cwd")) if not load or "cwd" in params else None
-        store = Store(path)
-        store.__enter__()
-        try:
-            if load:
-                entry = self.resume_entry(store, sid)
+        extra = {}
+        if new:
+            cwd = _workspace(_required_str(params, "cwd"))
+        with ExitStack() as stack:
+            store = stack.enter_context(Store(path))
+            if not new:
+                entry = source.entry if source else self.resume_entry(store, sid, explicit)
                 branch = store.branch(entry["branch_id"])
-                cwd = cwd or _workspace(entry.get("workspace") or str(branch.workspace))
-                if cwd != branch.workspace:
-                    fork = store.fork_in_place(branch.head_id, cwd, source_branch=branch.branch_id)
-                    entry = {**entry, "branch_id": fork}
-                elif branch.state == "RUNNING":
-                    store.set_state(branch.branch_id, "INCOMPLETE")
+                cwd = Path(_required_str(params, "cwd")).expanduser().absolute() if "cwd" in params else branch.workspace
+                if fork:
+                    meta = _object(_object(params, "_meta"), "steward")
+                    target = _ancestor(store, branch.branch_id, meta)["id"] if "nodeId" in meta else branch.head_id
+                    if cwd.is_symlink() or (cwd.exists() and not cwd.is_dir()):
+                        raise ValueError("fork cwd must be a non-symlink directory")
+                    create = store.fork_in_place if cwd.exists() and any(cwd.iterdir()) else store.fork
+                    fork_id = create(target, cwd, source_branch=branch.branch_id, system_prompt=branch.system_prompt,
+                                     carry_history=_flag(meta, "carryHistory", True))
+                    extra = {"_meta": {"steward": {"branchId": fork_id, "parentSessionId": sid, "fromNodeId": target}}}
+                    sid = f"{sid.partition('.')[0]}.{fork_id}"
+                    branch = store.branch(fork_id)
+                    cwd = branch.workspace
+                else:
+                    cwd = _workspace(str(cwd))
+                    if cwd != branch.workspace:
+                        branch_id = store.fork_in_place(branch.head_id, cwd, source_branch=branch.branch_id)
+                        entry = {**entry, "branch_id": branch_id}
+                    elif any((s.branch_id == branch.branch_id or branch.branch_id in s.store.running_here)
+                             and path.samefile(s.store.path) for s in self.sessions.values()):
+                        raise ValueError("session branch is already open")
+                    elif branch.state == "RUNNING":
+                        store.set_state(branch.branch_id, "INCOMPLETE")
             else:
                 guide = config.load_workspace_guide(cwd, enabled=not self.args.no_guide)
                 prompt = "\n\n".join(part for part in (
                     DEFAULT_SYSTEM_PROMPT, guide, _DSBOT_NOTE if dsbot else "") if part)
                 branch = store.branch(store.create_root(cwd, prompt))
+            if new or fork:
                 entry = {"session_id": sid, "branch_id": branch.branch_id,
                          "base_node": branch.head_id, "base_tree": branch.tree_id}
-            with_spill = tempfile.TemporaryDirectory(prefix="steward-acp-")
-            try:
-                session = _Session(store, cwd, entry, with_spill, resolved, model_key, dsbot)
-                session.save()
-            except BaseException:
-                with_spill.cleanup()
-                raise
-        except BaseException:
-            store.close()
-            raise
+            spill = tempfile.TemporaryDirectory(prefix="steward-acp-")
+            stack.callback(spill.cleanup)
+            session = _Session(store, cwd, entry, spill, resolved, model_key, dsbot)
+            session.save()
+            stack.pop_all()
         self.sessions[sid] = session
-        return session
+        return session, extra
 
     @staticmethod
-    def resume_entry(store: Store, sid: str) -> dict:
-        matches = [entry for entry in config.load_index().values()
+    def resume_entry(store: Store, sid: str, explicit_branch: str | None, index=None) -> dict:
+        try:
+            explicit = store.branch(explicit_branch) if explicit_branch else None
+        except KeyError:
+            raise FileNotFoundError(f"session branch is missing: {sid}") from None
+        matches = [entry for entry in (config.load_index() if index is None else index).values()
                    if isinstance(entry, dict) and entry.get("session_id") == sid]
         if matches:
             return max(reversed(matches), key=lambda entry: entry["updated_ms"])
         # The CLI index keeps only the latest session for each workspace.
-        for branch in reversed(store.branches()):
+        for branch in (explicit,) if explicit else reversed(store.branches()):
             if branch.workspace is not None:
                 chain = store.raw_chain(branch.branch_id)
                 for parent, node in reversed(list(zip(chain, chain[1:]))):
@@ -434,8 +529,49 @@ class _Server:
                 else:
                     parent = node = chain[0]
                 return {"session_id": sid, "branch_id": branch.branch_id,
-                        "base_node": parent["id"], "base_tree": node["tree_id"]}
+                        "base_node": parent["id"], "base_tree": node["tree_id"],
+                        "updated_ms": max(branch.created_ms, chain[-1]["created_ms"])}
         raise ValueError("session has no workspace branch")
+
+    def list_sessions(self, params: dict) -> dict:
+        cwd = Path(_required_str(params, "cwd")).expanduser().resolve() if "cwd" in params else None
+        cursor = params.get("cursor", 0)
+        if not ((type(cursor) is int and cursor >= 0) or
+                (isinstance(cursor, str) and cursor.isascii() and cursor.isdecimal())):
+            raise ValueError("cursor must be a non-negative offset")
+        offset = int(cursor)
+        index = config.load_index()
+        ids = set(self.sessions) | {e["session_id"] for e in index.values() if isinstance(e, dict) and "session_id" in e}
+        ids.update(path.stem for path in config.sessions_dir().glob("*.db"))
+        rows = []
+        for sid in ids:
+            with ExitStack() as stack:
+                if session := self.sessions.get(sid):
+                    store, entry = session.store, session.entry
+                else:
+                    try:
+                        path, explicit = _session_path(sid)
+                        store = stack.enter_context(Store(path))
+                        entry = self.resume_entry(store, sid, explicit, index)
+                    except FileNotFoundError:
+                        continue
+                branch = store.branch(entry["branch_id"])
+                if cwd is not None and branch.workspace != cwd:
+                    continue
+                title = entry["title"] if "title" in entry else _title(store, branch.branch_id)
+                ms = entry["updated_ms"]
+                rows.append((ms, sid, {"sessionId": sid, "cwd": str(branch.workspace), "updatedAt": _iso(ms),
+                                       **({"title": title} if title else {}),
+                                       "_meta": {"steward": {"branchId": branch.branch_id, "state": branch.state}}}))
+        rows.sort(reverse=True)
+        end = offset + 50
+        return {"sessions": [info for _, _, info in rows[offset:end]],
+                **({"nextCursor": str(end)} if end < len(rows) else {})}
+
+    def info_update(self, session):
+        title = session.entry.get("title")
+        self.update(session.sid, "session_info_update", updatedAt=_iso(session.entry["updated_ms"]),
+                    **({"title": title} if title else {}))
 
     def session(self, params: dict) -> _Session:
         sid = _required_str(params, "sessionId")
@@ -462,8 +598,7 @@ class _Server:
         }
 
     def configure(self, session: _Session, key: str, value: str) -> dict:
-        if session.turn is not None:
-            raise ValueError("a prompt is already in progress")
+        session.idle()
         if key == "mode":
             mode = _MODE_ALIASES.get(value, value)
             if mode not in _MODES:
@@ -474,9 +609,12 @@ class _Server:
         elif key == "model":
             cfg = config.load_config()
             if value in cfg.get("profiles", {}):
-                resolved = config.resolve_profile(cfg, value)
+                profile = cfg["profiles"][value]
+                resolved = config.resolve_profile(cfg, value, {
+                    "effort": self.args.effort if "reasoning_effort" not in profile else None,
+                    "max_tokens": self.args.max_tokens if "max_tokens" not in profile else None})
                 for field in ("profile", "base_url", "api", "service_tier",
-                              "api_key", "model", "fold_tokens"):
+                              "api_key", "model", "fold_tokens", "reasoning_effort", "max_tokens"):
                     session.resolved[field] = resolved[field]
             else:
                 session.resolved["model"] = value
@@ -504,31 +642,42 @@ class _Server:
                         self.update(session.sid, "user_message_chunk", content={
                             "type": "image", "mimeType": image["mime_type"], "data": image["data"]})
 
-    def compaction(self, sid: str) -> None:
-        self.update(sid, "compaction_update", status="started")
-        self.update(sid, "compaction_update", status="completed")
+    def compaction(self, session: _Session) -> None:
+        fold = session.store.folds(session.branch_id)[-1]
+        for status in ("in_progress", "completed"):
+            self.update(session.sid, "compaction_update", compactionId=f"cmp-{fold['id']}", status=status)
 
-    def event(self, sid: str, event: dict) -> None:
+    def usage_update(self, session, model, system_prompt, folded):
+        branch = session.branch_id
+        if folded or model.telemetry.token_gauge(branch) is None:
+            messages = session.store.projection(branch, default_system_prompt=system_prompt)
+            used = context.estimated_tokens(model, branch, messages)
+        else:
+            last = model.telemetry.last_record(branch)
+            used = last.prompt_tokens + last.completion_tokens
+        self.update(session.sid, "usage_update", used=used, size=model.fold_tokens or model.soft_fold_tokens)
+
+    def event(self, session: _Session, event: dict) -> None:
         if event["type"] == "tool.started":
             name = event["name"]
-            meta = {"_meta": {"mcpServer": "dsbot"}} if name.startswith("dsbot_") else {}
-            self.update(sid, "tool_call", toolCallId=event["call_id"], name=name, title=name,
+            meta = {"_meta": {"mcpServer": "dsbot"}} if name in (_DSBOT_LIST, _DSBOT_CALL) else {}
+            self.update(session.sid, "tool_call", toolCallId=event["call_id"], name=name, title=name,
                         kind=_TOOL_KINDS.get(name, "other"), status="in_progress",
                         rawInput=event["arguments"], **meta)
         elif event["type"] == "tool.finished":
             status = "failed" if event["preview"].startswith(_FAILURE_PREFIXES) else "completed"
-            self.update(sid, "tool_call_update", toolCallId=event["call_id"], status=status)
+            self.update(session.sid, "tool_call_update", toolCallId=event["call_id"], status=status)
         elif event["type"] == "step.committed" and event["folded"]:
-            self.compaction(sid)
+            self.compaction(session)
 
-    def undo(self, session: _Session) -> str:
-        if session.mode == "read-only":
-            raise ValueError("!undo requires a writable mode")
+    def undo(self, session: _Session, params: dict) -> dict:
+        session.writable()
         store, branch_id = session.store, session.branch_id
         target, target_tree = session.entry["base_node"], session.entry["base_tree"]
+        if "nodeId" in params:
+            node = _ancestor(store, branch_id, params)
+            target, target_tree = node["id"], node["tree_id"]
         branch = store.branch(branch_id)
-        if target == branch.head_id:
-            return "No turn to undo."
 
         def publish(merged: str) -> None:
             new_id = store.fork_in_place(target, session.cwd, source_branch=branch_id,
@@ -536,29 +685,146 @@ class _Server:
             session.save(branch_id=new_id, base_node=store.branch(new_id).head_id,
                          base_tree=merged, undo_tree=None)
 
-        current_tree = session.entry.get("undo_tree") or branch.tree_id
-        apply_tree_delta(store.db, session.cwd, current_tree, target_tree, publish)
-        return f"Undid to {target}; active branch {session.branch_id}."
+        changed = target != branch.head_id
+        if changed:
+            current_tree = session.entry.get("undo_tree") or branch.tree_id
+            apply_tree_delta(store.db, session.cwd, current_tree, target_tree, publish)
+            branch = store.branch(session.branch_id)
+        return {"changed": changed, "undoneToNodeId": target, "branchId": branch.branch_id,
+                "headId": branch.head_id, "treeId": branch.tree_id}
+
+    def contract(self, session, params):
+        if "commands" in params:
+            session.idle()
+            commands = params["commands"]
+            if not isinstance(commands, list) or any(not isinstance(c, str) or not c.strip()
+                                                     or len(c) >= 4000 for c in commands):
+                raise ValueError("commands must list exact shell commands of 1–3999 characters")
+            session.resolved["verification_commands"] = tuple(dict.fromkeys(commands))
+            if not commands:
+                session.store.clear_verification(session.branch_id)
+        lock = session.store.verification_contract(session.branch_id)
+        return {"commands": lock.commands if lock and lock.commands else session.resolved["verification_commands"],
+                "locked": lock is not None, "baseline": lock.baseline if lock else session.entry["base_tree"]}
+
+    def status(self, session, params):
+        store, branch_id = session.store, session.branch_id
+        branch = store.branch(branch_id)
+        base, tree = session.entry["base_tree"], branch.tree_id
+        contract = self.contract(session, {})
+        receipts = store.receipts(branch_id)
+        floor = context.receipt_floor(store.raw_chain(branch_id), receipts)
+        status, code = context.check_status(context.tree_checks(receipts, tree, contract["commands"], floor or 0))
+        return {"sessionId": session.sid, "branchId": branch_id, "headId": branch.head_id, "treeId": tree,
+                "baseNode": session.entry["base_node"], "baseTree": base, "state": branch.state, "mode": session.mode,
+                "blastRadius": context.tree_blast_radius(store, base, tree),
+                "filesChanged": snapshots.changed_files(store.db, base, tree),
+                "verification": {"commands": contract["commands"], "status": status, "exitCode": code,
+                                 "locked": contract["locked"]}, "folds": store.folds(branch_id), "receipts": receipts,
+                **({"diff": snapshots.tree_diff(store.db, base, tree)} if _flag(params, "includeDiff", False) else {})}
+
+    def gate_race_bash(self, session, client):
+        # run_race owns its runners. Gate model-issued commands before handing a reply to a candidate.
+        complete = client.complete
+
+        async def gated(messages, tools=None, *, branch_id, **kwargs):
+            reply = await complete(messages, tools=tools, branch_id=branch_id, **kwargs)
+            for call in reply.tool_calls:
+                if tools and call.name == "bash" and session.store.branch(branch_id).workspace is not None:
+                    if not await self.approve_bash(session, f"{branch_id}:{call.call_id}", call.arguments):
+                        raise ValueError("permission denied by user for candidate bash command")
+            return reply
+
+        client.complete = gated
+        return lambda: delattr(client, "complete")
+
+    async def race(self, session, params):
+        session.writable()
+        task = _required_str(params, "prompt")
+        count = _integer(params, "candidates", None, 2) if "candidates" in params else None
+        strategies = params.get("strategies")
+        if strategies is not None and (not isinstance(strategies, list) or
+                                       not all(isinstance(s, str) and s.strip() for s in strategies)):
+            raise ValueError("strategies must list non-empty strings")
+        strategies = lifecycle.resolve_race_strategies(count, strategies)
+        store = session.store
+        base = store.branch(session.branch_id)
+        live = snapshots.capture(store.db, session.cwd, base_tree_id=base.tree_id,
+                                 protected=snapshots.database_files(store.db))
+        entry = {**session.entry, "base_tree": live, "base_node": base.head_id, "undo_tree": None}
+        handle = lifecycle.SessionHandle(store, base.branch_id, entry, session.cwd)
+        try:
+            result = await lifecycle.run_race(handle, task, session.resolved, strategies=strategies,
+                                              attach_client=partial(self.gate_race_bash, session)
+                                              if session.mode == "accept-edits" else None,
+                                              recon_steps=_integer(params, "reconSteps", 0, 0),
+                                              max_steps=_integer(params, "maxSteps", self.args.max_steps, 1),
+                                              share_deps=_flag(params, "shareDeps", True))
+        finally:
+            if handle.branch_id != base.branch_id:
+                # Reverse only the winner's delta, not unrelated edits captured at publication.
+                published = store.node(store.branch(handle.branch_id).head_id)
+                entry["undo_tree"] = store.node(published["parent"])["tree_id"]
+                session.save(**entry)
+        return {"state": result.state, "winnerBranch": result.winner_branch, "branchId": result.branch_id,
+                "treeId": result.tree_id, "verification": result.verification, "materialized": result.materialized,
+                "filesChanged": result.files_changed, "candidates": result.candidates, "text": result.text,
+                "error": result.error, "usage": _usage(result.telemetry.summary())}
+
+    def tools(self, session, tree):
+        approve = partial(self.approve_bash, session) if session.mode == "accept-edits" else None
+        return AcpTools(db=session.store.db, workspace=None if session.mode == "read-only" else session.cwd,
+                        tree_id=tree, spill_dir=session.spill.name, permissions=session.resolved["permissions"],
+                        verification_commands=session.resolved["verification_commands"], dsbot=session.dsbot,
+                        approve_bash=approve)
+
+    async def review(self, session, params, model):
+        branch = session.store.branch(session.branch_id)
+        task = (_required_str(params, "task") if "task" in params else
+                lifecycle.last_user_task(session.store, branch.branch_id))
+        baseline = _required_str(params, "baseTree") if "baseTree" in params else session.entry["base_tree"]
+        steps = _integer(params, "maxSteps", min(self.args.max_steps, workflows.DEFAULT_REVIEW_MAX_STEPS), 1)
+        return await workflows.blind_review(session.store, branch.head_id, task, model, _AcpBatchRunner(4),
+                                            baseline_tree=baseline, spill_dir=session.spill.name, max_steps=steps)
+
+    async def review_result(self, session, params):
+        model = session.model(main=False)
+        result = await self.review(session, params, model)
+        return {"verdict": result.verdict, "reason": result.reason, "branchId": result.branch_id,
+                "steps": result.steps, "usage": _usage(model.telemetry.summary())}
 
     async def prompt(self, session: _Session, text: str, images: list[dict[str, str]]) -> dict:
         sid, store, branch_id = session.sid, session.store, session.branch_id
         branch = store.branch(branch_id)
         response = {"stopReason": "end_turn"}
         command = text.strip() if not images else ""
-        if command == "/compact":
-            if loop._maybe_fold(store, branch_id, branch.head_id, branch.tree_id, DEFAULT_SYSTEM_PROMPT):
-                self.compaction(sid)
-            else:
-                self.chunk(sid, "agent_message_chunk", "Nothing to compact.")
-            return response
+        system_prompt = branch.system_prompt or DEFAULT_SYSTEM_PROMPT
         if command == "!undo":
-            self.chunk(sid, "agent_message_chunk", self.undo(session))
+            undo = self.undo(session, {})
+            self.chunk(sid, "agent_message_chunk", f"Undid to {undo['undoneToNodeId']}; active branch {session.branch_id}."
+                       if undo["changed"] else "No turn to undo.")
+            if undo["changed"]:
+                self.info_update(session)
             return response
 
         started = time.monotonic()
         resolved = session.resolved
-        telemetry = Telemetry(on_record=make_usage_sink(
-            sid, session.cwd, resolved, main_branch_id=None if command == "!review" else branch_id))
+        model = session.model(main=command != "!review")
+        telemetry = model.telemetry
+        if command == "/compact":
+            effective = self.contract(session, {})
+            contract = VerificationContract(effective["baseline"], effective["commands"])
+            if context.maybe_fold(store, branch_id, branch.head_id, branch.tree_id, system_prompt,
+                                  tools=self.tools(session, branch.tree_id), contract=contract, min_reclaim=1,
+                                  reasoning_mode=model.reasoning_mode, low_water_bytes=model.soft_fold_low_tokens * 4,
+                                  keep_tail=True):
+                self.compaction(session)
+                self.usage_update(session, model, system_prompt, True)
+                session.save()
+                self.info_update(session)
+            else:
+                self.chunk(sid, "agent_message_chunk", "Nothing to compact.")
+            return response
         active = threading.Event()
         active.set()
         event_loop = asyncio.get_running_loop()
@@ -578,23 +844,13 @@ class _Server:
             if active.is_set():
                 event_loop.call_soon_threadsafe(emit_delta, kind, piece, len(telemetry.attempts))
 
-        model = OpenAIStreamClient(
-            resolved["base_url"], resolved["model"], api=resolved["api"],
-            service_tier=resolved["service_tier"], api_key=resolved["api_key"],
-            reasoning_effort=resolved["reasoning_effort"], max_tokens=resolved["max_tokens"],
-            fold_tokens=resolved["fold_tokens"], telemetry=telemetry, on_delta=on_delta)
-        runner = _AcpBatchRunner(4)
+        model.on_delta = on_delta
         try:
             if command == "!review":
-                task = next((message["content"] for node in reversed(store.raw_chain(branch_id))
-                             for message in node["messages"] if message["role"] == "user"),
-                            "") or "Review the current workspace changes."
-                result = await workflows.blind_review(
-                    store, branch.head_id, task, model, runner, baseline_tree=session.entry["base_tree"],
-                    spill_dir=session.spill.name, max_steps=min(self.args.max_steps, workflows.DEFAULT_REVIEW_MAX_STEPS))
+                result = await self.review(session, {}, model)
                 message = f"{result.verdict}: {result.reason}"
             else:
-                result = await self.run_turn(session, text, images, branch, model, runner)
+                result = await self.run_turn(session, text, images, branch, model, _AcpBatchRunner(4))
                 message = result.text
                 for index, parts in streamed.items():
                     streamed_text = "".join(parts).strip()
@@ -607,21 +863,15 @@ class _Server:
         finally:
             active.clear()
         self.chunk(sid, "agent_message_chunk", message)
-        if telemetry.records:
-            last = telemetry.records[-1]
-            if used := last.prompt_tokens + last.completion_tokens:
-                self.update(sid, "usage_update", used=used)
+        self.usage_update(session, model, system_prompt, command != "!review" and result.folded)
         summary = telemetry.summary()
         session.save()
+        self.info_update(session)
         config.append_run({"session_id": sid, "branch_id": branch_id, "cwd": str(session.cwd),
                            "model": resolved["model"], "reasoning_effort": resolved["reasoning_effort"],
                            "state": result.state, "steps": result.steps, "error": result.error,
                            "elapsed_ms": (time.monotonic() - started) * 1000, "telemetry": summary})
-        return {**response, "usage": {
-            "inputTokens": summary["prompt_tokens"], "outputTokens": summary["completion_tokens"],
-            "cachedReadTokens": summary["cached_tokens"], "thoughtTokens": summary["reasoning_tokens"],
-            "calls": summary["requests"],
-        }}
+        return {**response, "usage": _usage(summary)}
 
     async def run_turn(self, session: _Session, text: str, images: list[dict[str, str]], branch, model, runner):
         store, branch_id = session.store, session.branch_id
@@ -635,18 +885,22 @@ class _Server:
         else:
             session.save(base_node=branch.head_id, base_tree=tree, undo_tree=None)
             store.clear_verification(branch_id)
-        store.append_user(branch_id, text, tree_id=tree, images=images)
-        approve_bash = partial(self.approve_bash, session) if session.mode == "accept-edits" else None
-        tools = AcpTools(db=store.db, workspace=None if read_only else session.cwd, tree_id=tree, spill_dir=session.spill.name,
-                         permissions=session.resolved["permissions"], verification_commands=session.resolved["verification_commands"],
-                         dsbot=session.dsbot, approve_bash=approve_bash)
+        system_prompt = branch.system_prompt or DEFAULT_SYSTEM_PROMPT
+        messages = []
+        if session.dsbot and _DSBOT_NOTE not in system_prompt and not any(
+                m["role"] == "context" and _DSBOT_NOTE in m["content"]
+                for m in store.projection(branch_id, default_system_prompt=system_prompt)):
+            messages.append({"role": "context", "content": _DSBOT_NOTE})
+        if branch.state in ("COMPLETE", "FAILED"):
+            store.set_state(branch_id, "READY")
+        messages.append({"role": "user", "content": text, **({"images": images} if images else {})})
+        store.append_node(branch_id, messages, tree_id=tree)
+        tools = self.tools(session, tree)
         return await loop.run_branch(store, branch_id, model, tools, runner, baseline_tree=tree,
-                                     max_steps=self.args.max_steps,
-                                     on_event=lambda event: self.event(session.sid, event))
+                                     max_steps=self.args.max_steps, default_system_prompt=system_prompt,
+                                     on_event=partial(self.event, session))
 
     def start_prompt(self, session: _Session, request: dict, blocks: list) -> None:
-        if session.turn is not None:
-            raise ValueError("a prompt is already in progress")
         if not isinstance(blocks, list):
             raise ValueError("prompt must be a list of content blocks")
         text_parts = []
@@ -661,10 +915,35 @@ class _Server:
         text = "\n".join(text_parts)
         if not text.strip():
             text = "" if images else "[Unsupported non-text prompt content]" if blocks else "[Empty prompt]"
+        steerable = bool(images) or text.strip() not in ("!review", "!undo", "/compact")
+        self.start(session, request, self.prompt(session, text, images), steerable=steerable)
+
+    def start(self, session, request, operation, *, steerable=False):
         session.turn_request = request
-        session.flush_live(True)
-        session.turn = asyncio.create_task(self.prompt(session, text, images))
+        session.steerable = steerable
+        if request["method"] != "_steward/race":  # run_race owns its lease.
+            session.flush_live(True)
+        session.turn = asyncio.create_task(operation)
         session.turn.add_done_callback(lambda task: self.finish_prompt(session, task))
+
+    def steer(self, session, params):
+        blocks = params.get("prompt")
+        if not isinstance(blocks, list) or not blocks or not all(
+                isinstance(b, dict) and b.get("type") == "text" for b in blocks):
+            raise ValueError("steering requires text blocks")
+        text = "\n".join(_required_str(b, "text") for b in blocks)
+        meta = _object(params, "_meta")
+        steering = _object(meta, "steering")
+        behavior = steering.get("idleBehavior", "promptRequired")
+        if behavior not in ("enqueue", "promptRequired"):
+            raise ValueError("unknown idleBehavior")
+        supersedes = _flag(steering if "supersedes" in steering else _object(meta, "steward"), "supersedes", False)
+        if session.turn is None and behavior == "promptRequired":
+            return {"outcome": "promptRequired"}
+        if session.turn is not None and (not session.steerable or session.turn.done() or session.turn.cancelling()):
+            raise ValueError("operation is not steerable")
+        inbox_id = session.store.enqueue_inbox(session.branch_id, text, supersedes=supersedes)
+        return {"outcome": "injected", "messageId": f"inbox-{inbox_id}"}
 
     def finish_prompt(self, session: _Session, task: asyncio.Task) -> None:
         request = session.turn_request
@@ -672,7 +951,8 @@ class _Server:
         if task.cancelled():
             session.interrupt()
         session.store.running_here.clear()
-        session.flush_live(False)
+        if session.heartbeat is not None:
+            session.flush_live(False)
         try:
             result = task.result() if not task.cancelled() else {"stopReason": "cancelled"}
         except Exception as exc:
@@ -728,18 +1008,41 @@ class _Server:
                 result = {"protocolVersion": 1, "agentInfo": {"name": "steward", "version": VERSION},
                           "agentCapabilities": {"loadSession": True,
                                                 "mcpCapabilities": {"http": True, "sse": False},
-                                                "sessionCapabilities": {"close": {}},
-                                                "promptCapabilities": {"image": True}}}
-            elif method in ("session/new", "session/load"):
-                opened = self.open_session(params, load=method == "session/load")
-                result = self.configuration(opened)
+                                                "sessionCapabilities": {k: {} for k in ("list", "resume", "fork", "close")},
+                                                "promptCapabilities": {"image": True},
+                                                "_meta": {"steering": {"supported": True}, "steward": {
+                                                    "contractVersion": 1, "methods": _METHODS, "hostBridge": {
+                                                        "server": "dsbot", "tools": [_DSBOT_LIST, _DSBOT_CALL]}}}}}
+            elif method == "session/list":
+                result = self.list_sessions(params)
+            elif method in ("session/new", "session/load", "session/resume", "session/fork"):
+                opened, extra = self.open_session(params, method)
+                result = {**self.configuration(opened), **extra}
                 if method == "session/load":
                     self.replay_history(opened)
+            elif method == "_session/steering":
+                result = self.steer(self.session(params), params)
+            elif method in _METHODS:
+                session = self.session(params)
+                if method == "_steward/status":
+                    result = self.status(session, params)
+                elif method == "_steward/contract":
+                    result = self.contract(session, params)
+                else:
+                    session.idle()
+                    if method == "_steward/undo":
+                        result = self.undo(session, params)
+                    else:
+                        operation = (self.race(session, params) if method == "_steward/race" else
+                                     self.review_result(session, params))
+                        self.start(session, request, operation)
+                        return
             elif method in ("session/prompt", "session/cancel", "session/close",
                             "session/set_config_option", "session/set_mode", "session/set_model"):
                 session = self.session(params)
                 result = {}
                 if method == "session/prompt":
+                    session.idle()
                     self.start_prompt(session, request, params.get("prompt"))
                     return
                 if method == "session/cancel":
@@ -762,6 +1065,8 @@ class _Server:
         if opened is not None:
             self.update(opened.sid, "available_commands_update", availableCommands=[
                 {"name": "compact", "description": "Fold older context"}])
+            if method in ("session/fork", "session/resume") and opened.entry["title"]:
+                self.info_update(opened)
 
 
 async def run_acp_stdio(args, *, read_line=None, stdout=None) -> int:
