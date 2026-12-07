@@ -15,7 +15,7 @@ from unittest.mock import Mock
 import pytest
 
 from agent_runtime.batch import BatchRunner
-from steward import snapshots
+from steward import context, snapshots
 from steward.dag import Store
 from steward.llm import (
     _ACTIVE_BRANCH, ModelReply, OpenAIStreamClient, RequestRecord, Telemetry, ToolCall, Usage,
@@ -156,18 +156,15 @@ def test_soft_fold_handoff_and_anchored_claim(repo):
     main, handoff = model.requests
     assert (main[0], main[2]) == (branch, tools.definitions())
     assert (handoff[0], handoff[2]) == (f"{branch}:handoff", None)
-    assert handoff[1][-1] == user(
-        "Hand off the work so it can resume after a context fold. Use this format:\n"
-        "SUMMARY: <concise confirmed root causes, key invariants, ruled-out dead ends, and immediate next step>\n"
-        "CLAIM: <workspace-relative file path> | <concise technical invariant>\n"
-        "Give one SUMMARY line and zero to five CLAIM lines, only for verified facts.")
+    assert handoff[1][-1] == user(context.HANDOFF_PROMPT)
     model.bind_cache_group.assert_called_once_with(f"{branch}:handoff", branch)
     model.telemetry.clear_gauge.assert_called_once_with(branch)
     assert model.telemetry.token_gauge(branch) is None
     fold, = store.folds(branch)
-    assert "\n" not in fold["receipt"]
-    assert fold["receipt"] == ("[Earlier work folded: 3 messages; handoff: Inspected big.; files changed: none; "
-                               "last note: Read it. No change.; read unchanged: big]")
+    assert fold['receipt'] == ('[Earlier work folded: 3 messages | epoch #1]\n## Mission & Ledger\n'
+                               'verification=missing; changed_files=0 (+0/-0)\n## Cognitive Handoff\n'
+                               'SUMMARY: Inspected big.\n## Command Receipts\n'
+                               '## Recon Evidence Index (checkpoint snapshot)\nbig | inspected: 1-2 | claim')
 
     assert store.stale_claims(branch) == []
     (tools.workspace / "big").write_text("new\n")
@@ -192,7 +189,9 @@ def test_preflight_at_hard_limit_rebuilds_transient_hints(repo):
     assert result.folded and result.state == "COMPLETE"
     model.telemetry.clear_gauge.assert_called_once_with(branch)
     assert model.telemetry.token_gauge(branch) is None
-    receipt = "[Earlier work folded: 2 messages; files changed: none; last note: " + old["content"][:240] + "]"
+    receipt = ('[Earlier work folded: 2 messages | epoch #1]\n## Mission & Ledger\n'
+               'verification=missing; changed_files=0 (+0/-0)\n## Cognitive Handoff\nSUMMARY: '
+               + old['content'][:240] + '\n## Command Receipts\n## Recon Evidence Index (checkpoint snapshot)')
     rebuilt = [system, user("Original task."), user(receipt), user("Continue."),
                {**CONTEXT, "content": CONTEXT["content"] + "\n\n" + hint}]
     assert model.requests == [(branch, rebuilt, tools.definitions())]

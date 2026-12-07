@@ -153,7 +153,8 @@ def _author_outcome(text, ledger):
 
 AUTHOR_CLOSING = ClosingSpec(
     lambda reason, ledger: context.closing_prompt(reason, ledger.has_changes, ledger.verified,
-                                                 last_bash_exit=ledger.last_bash_exit), _author_outcome)
+                                                 last_bash_exit=ledger.last_bash_exit,
+                                                 blast_radius=ledger.blast_radius), _author_outcome)
 
 
 @dataclass(frozen=True)
@@ -266,29 +267,11 @@ def _turn_contract(store: Store, branch_id: str, tools: Tools,
     if contract is None:
         contract = VerificationContract(baseline, ())
     else:
-        contract.min_receipt_id = _resume_receipt_floor(store, branch_id)
+        contract.min_receipt_id = context.receipt_floor(store.raw_chain(branch_id), store.receipts(branch_id))
     if not contract.commands and tools.verification_commands:
         contract.commands = tools.verification_commands
         store.require_verification(branch_id, contract.baseline, contract.commands, warned=contract.warned)
     return contract
-
-
-def _external_write_after(messages):
-    return next((m["external_write_after"] for m in reversed(messages) if "external_write_after" in m), None)
-
-
-def _resume_receipt_floor(store, branch_id):
-    """Recover the last off-tree write boundary, including a partially recorded batch."""
-    later = set()
-    for node in reversed(store.raw_chain(branch_id)):
-        later.add(node["id"])
-        boundary = _external_write_after(node["messages"])
-        if boundary is not None:
-            receipts = store.receipts(branch_id)
-            batch = [r for r in receipts if r["node_id"] == node["id"]]
-            stale = [r for r in receipts if r["node_id"] not in later]
-            return max((r["id"] for r in stale + batch[:boundary]), default=0)
-    return None
 
 
 def _warn_verification(store: Store, branch_id: str, contract: VerificationContract) -> None:
@@ -326,7 +309,6 @@ class _ExecutedTools:
     messages: list[dict]
     bash_results: list[tuple[ToolCall, str, int, str | None]]
     edited_paths: set[str]
-    wrote_after_receipt: bool
 
 
 async def _execute_segments(store: Store, branch_id: str, base_tree: str | None, tools: Tools,
@@ -337,7 +319,6 @@ async def _execute_segments(store: Store, branch_id: str, base_tree: str | None,
     prior_reads = context.collect_context_reads(store, branch_id, tools) if needs_reads else {}
     tree = base_tree
     needs_capture = True
-    wrote_after_receipt = False
     tool_messages = []
     bash_results = []
     edited_paths = set()
@@ -371,7 +352,7 @@ async def _execute_segments(store: Store, branch_id: str, base_tree: str | None,
                              "call_id": call.call_id, "name": call.name,
                              "preview": text[:500]})
             if call.name in _WRITE_TOOLS:
-                needs_capture = wrote_after_receipt = True
+                needs_capture = True
                 if isinstance(call.arguments, dict):
                     failed = context.tool_result_failed(text)
                     is_patch = call.name == "edit" and isinstance(call.arguments.get("patch"), str)
@@ -386,8 +367,6 @@ async def _execute_segments(store: Store, branch_id: str, base_tree: str | None,
                 rc = context.exit_code(text)
                 if rc is not None:
                     segment_bash.append((call, text, rc))
-                    if rc == 0:
-                        wrote_after_receipt = False
         if segment_bash:
             tree = await _capture_workspace(store, tools, tree)
             needs_capture = False
@@ -395,8 +374,7 @@ async def _execute_segments(store: Store, branch_id: str, base_tree: str | None,
 
     if needs_capture:
         tree = await _capture_workspace(store, tools, tree)
-    return _ExecutedTools(tree, tool_messages, bash_results, edited_paths,
-                          tools.workspace is not None and wrote_after_receipt)
+    return _ExecutedTools(tree, tool_messages, bash_results, edited_paths)
 
 
 async def step(store: Store, branch_id: str, model, tools: Tools, runner: BatchRunner, *,
@@ -427,7 +405,8 @@ async def step(store: Store, branch_id: str, model, tools: Tools, runner: BatchR
         messages, pending_note = context.prepare_step_messages(
             store, branch_id, default_system_prompt, tools, contract, _lease_hint)
         messages.extend(correction)
-        if context.preflight_fold(store, branch, model, default_system_prompt, messages, limits=_fold_limits()):
+        if context.preflight_fold(store, branch, model, default_system_prompt, messages,
+                                  tools=tools, contract=contract, limits=_fold_limits()):
             folded = True
             continue  # Rebuild the request including transient hints and corrections.
         stop_hb = _start_heartbeat(model, branch_id, step_index, on_event)
@@ -475,7 +454,7 @@ async def step(store: Store, branch_id: str, model, tools: Tools, runner: BatchR
     if batch.edited_paths and batch.tree_id != branch.tree_id:
         for reminder in _stale_reminders(store, branch_id, batch.edited_paths):
             store.enqueue_inbox(branch_id, reminder)
-    boundary = _external_write_after(batch.messages)
+    boundary = context.external_write_after(batch.messages)
     if boundary == 0:
         contract.min_receipt_id = max((r["id"] for r in store.receipts(branch_id, limit=1)), default=0)
     for index, (call, text, rc, receipt_tree) in enumerate(batch.bash_results, 1):
@@ -483,8 +462,9 @@ async def step(store: Store, branch_id: str, model, tools: Tools, runner: BatchR
         receipt_id = store.record_receipt(branch_id, node_id, command, rc, receipt_tree, text)
         if index == boundary:
             contract.min_receipt_id = receipt_id
+    remaining = max_steps - step_index if max_steps is not None and step_index is not None else None
     folded |= await context.post_step_fold(store, branch_id, node_id, batch.tree_id, model,
-                                           default_system_prompt, batch.wrote_after_receipt,
+                                           default_system_prompt, contract=contract, remaining_steps=remaining,
                                            sent_messages=sent_messages, result_count=1 + len(batch.messages),
                                            tool_definitions=definitions, limits=_fold_limits())
     _emit(on_event, {"type": "step.committed", "branch_id": branch_id,
@@ -495,32 +475,14 @@ async def step(store: Store, branch_id: str, model, tools: Tools, runner: BatchR
 
 def _tree_checks(store: Store, branch_id: str, tree: str | None,
                  commands: tuple[str, ...], min_receipt_id: int = 0) -> dict[str, int | None]:
-    checks = dict.fromkeys(commands)
-    if tree is not None:
-        for receipt in store.receipts(branch_id, limit=None):
-            if receipt["tree_id"] != tree or receipt["id"] <= min_receipt_id:
-                continue
-            command = receipt["command"]
-            if not commands:
-                command = " ".join(command.split())
-            elif command not in checks:
-                continue
-            checks[command] = receipt["exit_code"]
-    return checks
-
-
-def _check_status(checks: dict[str, int | None]) -> tuple[str, int | None]:
-    for code in checks.values():
-        if code:
-            return "failed", code
-    return ("passed", 0) if checks and None not in checks.values() else ("unknown", None)
+    return context.tree_checks(store.receipts(branch_id), tree, commands, min_receipt_id)
 
 
 def _tree_verification_state(store: Store, branch_id: str, tree_id: str | None,
                              commands: tuple[str, ...] = ()) -> tuple[str, int | None]:
     if not commands:
         return "unknown", None
-    return _check_status(_tree_checks(store, branch_id, tree_id, commands))
+    return context.check_status(_tree_checks(store, branch_id, tree_id, commands))
 
 
 @dataclass
@@ -530,6 +492,7 @@ class _ClosingLedger:
     allows_complete: bool
     last_bash_exit: int | None
     checks: dict[str, int | None]
+    blast_radius: str
 
     def check_hint(self) -> str:
         return context.check_hint(self.checks)
@@ -539,13 +502,14 @@ def _closing_ledger(store: Store, branch_id: str, tools: Tools, wrote_workspace:
                     contract: VerificationContract, tree: str | None) -> _ClosingLedger:
     changed = tree != contract.baseline or contract.min_receipt_id is not None
     checks = _tree_checks(store, branch_id, tree, contract.commands, contract.min_receipt_id or 0)
-    status, code = _check_status(checks)
+    status, code = context.check_status(checks)
     verified = changed and status == "passed"
     if changed:
         allows = verified if contract.commands else (verified or "bash" not in tools.allowed)
     else:
         allows = not wrote_workspace or (bool(contract.commands) and status == "passed")
-    return _ClosingLedger(changed, verified, allows, code if status == "failed" else None, checks)
+    return _ClosingLedger(changed, verified, allows, code if status == "failed" else None, checks,
+                          context.tree_blast_radius(store, contract.baseline, tree))
 
 
 async def _live_ledger(store: Store, branch_id: str, tools: Tools, wrote_workspace: bool,
@@ -613,7 +577,7 @@ async def _lease_checkpoint(store: Store, branch_id: str, model, tools: Tools,
     messages = _step_messages(store, branch_id, default_system_prompt, tools, contract, None)
     messages.append({"role": "user", "content": context.lease_checkpoint_prompt(
         steps, max_steps, wrote_workspace, ledger.has_changes, ledger.verified,
-        last_bash_exit=ledger.last_bash_exit)})
+        last_bash_exit=ledger.last_bash_exit, blast_radius=ledger.blast_radius)})
     if hasattr(model, "pin_tools"):
         model.pin_tools(branch_id, tools.definitions())
     reply = await complete_with_recovery(model, messages, None, branch_id=branch_id)

@@ -54,7 +54,7 @@ where
             .iter()
             .map(|e| e.payload.as_str())
             .collect::<Vec<_>>(),
-        ["task", "first", "second", "tail"]
+        ["task", "second", "tail"]
     );
     assert_eq!(
         s.young_events(&b).unwrap(),
@@ -62,6 +62,14 @@ where
     );
     assert_eq!(s.raw_chain(&b).unwrap().len(), 4);
     let child = s.fork(&n, ForkOptions::default()).unwrap();
+    assert_eq!(
+        s.projection(&child)
+            .unwrap()
+            .iter()
+            .map(|e| e.payload.as_str())
+            .collect::<Vec<_>>(),
+        ["task", "first"]
+    );
     assert_eq!(s.branch_at(&n).unwrap().id, child);
     assert_eq!(
         s.branch(&child).unwrap().system_prompt.as_deref(),

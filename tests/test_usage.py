@@ -149,11 +149,11 @@ def test_sink_waits_for_first_main_record_and_ignores_io_failure(monkeypatch):
 
 def test_run_review_repair_fold_and_standalone_review(workspace, monkeypatch, capsys):
     # Two high-occupancy author calls: the verified write triggers a fold handoff.
-    usage = Usage(360_810, 10, 360_800, 20, 360_830, 3, 9)
+    usage = Usage(300_010, 10, 300_000, 20, 300_030, 3, 9)
     replies = iter([
         ModelReply(text="Work log " * 500, usage=usage, tool_calls=[ToolCall(
             "write", "write", {"file_path": "app.txt", "content": "one"})]),
-        ModelReply(usage=usage, tool_calls=[ToolCall("check", "bash", {"command": "test -s app.txt"})]),
+        ModelReply(usage=Usage(prompt_tokens=360_810), tool_calls=[ToolCall("check", "bash", {"command": "test -s app.txt"})]),
         ModelReply(text="SUMMARY: app.txt was written and checked"),
         ModelReply(text="Authored."), ModelReply(text="VERDICT: NEEDS_FIX\nUse two."),
         ModelReply(text="Repaired."),
@@ -172,7 +172,7 @@ def test_run_review_repair_fold_and_standalone_review(workspace, monkeypatch, ca
     assert [rows[0][k] for k in ("model", "reasoning_effort", "api", "service_tier", "prompt_tokens",
                                  "uncached_tokens", "cached_tokens", "cache_write_tokens",
                                  "completion_tokens", "reasoning_tokens")] == [
-        "author", "high", "chat", "flex", 360_810, 360_800, 10, 9, 20, 3]
+        "author", "high", "chat", "flex", 300_010, 300_000, 10, 9, 20, 3]
     live = config.read_live_state(sid)
     assert live.keys() == {"owner_pid", "owner_ns", "owner_token", "live_unrecorded", "live_steps",
                            "live_telemetry", "updated_ms"}

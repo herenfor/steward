@@ -413,7 +413,7 @@ def test_high_water_folds_pin_prefix(tmp_path):
         folds = store.folds(branch)
         assert len(folds) == 1
         pinned = folds[0]["receipt"]
-        assert "\n" not in pinned
+        assert 'epoch #1]' in pinned
 
         second = _run(step(store, branch, model, tools, runner))
         assert second.folded is True
@@ -428,8 +428,8 @@ def test_high_water_folds_pin_prefix(tmp_path):
         assert projection[1]["content"] == "read everything"
         receipts = [message for message in projection
                     if str(message.get("content", "")).startswith("[Earlier work folded:")]
-        assert len(receipts) == 2
-        assert receipts[0]["content"] == pinned
+        assert receipts == [{'role': 'user', 'content': folds[-1]['receipt']}]
+        assert 'epoch #2]' in receipts[0]['content']
 
 
 def test_large_image_data_does_not_drive_folding(tmp_path):
@@ -465,18 +465,14 @@ def test_fold_receipt_density_and_reasoning_fallback(tmp_path):
         base_tree = store.tree_id(branch)
         (workspace / "a.txt").write_text("two\n", encoding="utf-8")
         tree = snapshots.capture(store.db, workspace, base_tree_id=base_tree)
-        head = store.branch(branch).head_id
+        message = {'role': 'assistant', 'content': None, 'reasoning_content': 'R' * 300}
+        head = store.append_node(branch, [message], tree_id=tree)
         for index in range(7):
             store.record_receipt(branch, head, f"cmd-{index}", 0, tree, "ok")
 
-        reasoning = "R" * 300
-        receipt = _fold_receipt(
-            store, branch, tree,
-            [(head, {"role": "assistant", "content": None,
-                     "reasoning_content": reasoning})],
-            None)
+        receipt = _fold_receipt(store, branch, head, [(head, message)], None)
 
-        assert "\n" not in receipt
+        assert 'verification=passed' in receipt
         assert len(receipt) <= 2000
         assert "cmd-0" not in receipt
         assert "cmd-6" in receipt
@@ -504,7 +500,7 @@ def test_soft_fold_waits_for_check_and_anchors_verified_claims(tmp_path):
     (ws / "input.txt").write_text("fixed\n")
     usage = Usage(prompt_tokens=360_810)
     model = _FoldClient([
-        ModelReply(text="Work log " * 500, usage=usage, tool_calls=[ToolCall(
+        ModelReply(text="Work log " * 500, usage=Usage(prompt_tokens=300_000), tool_calls=[ToolCall(
             "write", "write", {"file_path": "app.py", "content": "one\ntwo\n"})]),
         ModelReply(usage=usage, tool_calls=[ToolCall("check", "bash", {"command": "test -s app.py"})]),
         ModelReply(usage=usage, text=("SUMMARY: Check passed; review the input next.\n"
@@ -531,10 +527,11 @@ def test_soft_fold_waits_for_check_and_anchors_verified_claims(tmp_path):
         assert model.requests[2]["tool_choice"] == "none"
         assert "CLAIM:" in model.requests[2]["messages"][-1]["content"]
         receipt = store.folds(branch)[0]["receipt"]
-        assert "files changed: app.py (+2/-1)" in receipt
-        assert "handoff: Check passed; review the input next." in receipt
-        assert "\n" not in receipt
+        assert 'changed_files=1 (+2/-1): app.py (+2/-1)' in receipt
+        assert 'SUMMARY: Check passed; review the input next.' in receipt
+        assert 'verification=missing' in receipt
         assert "CLAIM:" not in str(store.raw_chain(branch))
+        assert 'test -s app.py' not in receipt
         assert store.young_messages(branch)[-1][1]["tool_call_id"] == "check"
 
         store.record_claim(branch, "app and input agree", ["app.py", "input.txt"])
@@ -566,10 +563,10 @@ def test_hard_guard_uses_branch_usage_and_reasoning_growth_before_request(tmp_pa
         tools = Tools(db=store.db, workspace=None, spill_dir=tmp_path / "spill")
         result = _run(step(store, branch, view, tools, BatchRunner(1), default_system_prompt=None))
         assert result.folded and len(model.requests) == 2  # No side-channel request.
-        original, receipt, tail = model.requests[-1]["messages"]
+        original, receipt = model.requests[-1]["messages"]
         assert original["content"] == "original task"
         assert receipt["content"].startswith("[Earlier work folded:")
-        assert "handoff:" not in receipt["content"] and tail["content"] == "latest"
+        assert 'SUMMARY: latest' in receipt['content']
 
 
 def test_hard_guard_counts_full_prompt_when_stream_omits_usage(tmp_path):
@@ -611,8 +608,9 @@ def test_new_turn_folds_before_prompt_and_preserves_active_task(tmp_path):
         result = _run(run_turn_inplace(store, branch, prompt, model, BatchRunner(1), new_turn=True))
         assert result.folded == 1 and len(model.requests) == 2
         receipt = store.folds(branch)[0]["receipt"]
-        assert f"active task: {previous[:900]};" in receipt
-        assert "last note: Verified prior work." in receipt
+        assert f'\nActive task:\n{previous}\n' in receipt
+        assert 'SUMMARY: Verified prior work.' in receipt
+        assert '## Live Workspace Diff' not in receipt
         assert model.requests[-1]["messages"][-2]["content"] == prompt
         assert [m["content"] for _, m in store.young_messages(branch)] == [prompt, NOGIT_NOTE, "done"]
 
@@ -1927,7 +1925,7 @@ def test_multi_cycle_edits_are_clean_and_failed_receipts_are_recorded(tmp_path):
         ]
 
 
-def test_adaptive_hot_tail_folding_and_read_unchanged_stubs(tmp_path):
+def test_adaptive_hot_tail_folding_and_live_diff(tmp_path):
     workspace = tmp_path / "ws"
     workspace.mkdir()
     (workspace / "modified.txt").write_text("before\n", encoding="utf-8")
@@ -1992,12 +1990,11 @@ def test_adaptive_hot_tail_folding_and_read_unchanged_stubs(tmp_path):
         # Hot-tail preservation: checkpoint must anchor strictly earlier than head_id!
         assert fold["checkpoint_node_id"] != head_at_fold
         receipt = fold["receipt"]
-        assert "\n" not in receipt
         assert len(receipt) <= 2000
         assert receipt.startswith("[Earlier work folded:")
-        assert "files changed: modified.txt" in receipt
-        assert "read unchanged: chunk_00.txt" in receipt
-        assert "modified.txt" not in receipt.split("read unchanged:", 1)[1].split(";", 1)[0]
+        assert 'changed_files=1 (+1/-1): modified.txt (+1/-1)' in receipt
+        assert '-before\n+after' in receipt
+        assert '## Recon Evidence Index' not in receipt
         assert str(spill_file) not in receipt
 
         # Projection keeps initial user task, fold receipt, AND recent hot-tail tool results unfurled!
@@ -2810,9 +2807,10 @@ def test_read_pages_and_absolute_paths_share_workspace_coordinates(tmp_path):
                 assert str(ws) in error and "--cwd" in error
         snapshot = Tools(db=store.db, tree_id=store.tree_id(branch), spill_dir=tools.spill_dir)
         assert "snapshot-relative" in _call(snapshot, "read", {"file_path": str(path)})
-        history = [("node", {"role": "assistant", "tool_calls": [
-            {"function": {"name": "read", "arguments": {"file_path": str(path)}}}]})]
-        assert "read unchanged: a.txt" in _fold_receipt(store, branch, store.tree_id(branch), history, None)
+        head = store.append_node(branch, [{'role': 'assistant', 'tool_calls': [
+            {'id': 'r', 'function': {'name': 'read', 'arguments': {'file_path': str(path)}}}]},
+            {'role': 'tool', 'tool_call_id': 'r', 'content': page}])
+        assert 'a.txt | inspected:' in _fold_receipt(store, branch, head, store.young_messages(branch), None)
 
 
 def test_bash_preview_offsets_match_the_raw_spill(tmp_path):

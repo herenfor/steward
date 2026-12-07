@@ -1281,6 +1281,10 @@ class OpenAIStreamClient:
         return SOFT_FOLD_TOKENS if hard is None else hard * 4 // 5
 
     @property
+    def soft_fold_low_tokens(self) -> int:
+        return self.soft_fold_tokens * 18 // 25
+
+    @property
     def fold_high_water_bytes(self) -> int:
         if self.fold_tokens is not None:
             return self.fold_tokens * 4
@@ -1526,6 +1530,10 @@ class _EffortView:
     @property
     def soft_fold_tokens(self) -> int:
         return self._client.soft_fold_tokens
+
+    @property
+    def soft_fold_low_tokens(self) -> int:
+        return self._client.soft_fold_low_tokens
 
     @property
     def fold_high_water_bytes(self) -> int:

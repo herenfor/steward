@@ -21,7 +21,7 @@ pub trait EventStore {
     }
     fn young_events(&self, branch: &BranchId) -> Result<Vec<(NodeId, Event)>, Self::Error> {
         let (chain, folds) = self.history_with_folds(branch)?;
-        let start = prefix_len(&chain, &folds);
+        let start = latest_fold(&chain, &folds).map_or(0, |(end, _)| end);
         Ok(chain
             .into_iter()
             .skip(start)
@@ -54,18 +54,20 @@ pub trait EventStore {
     fn root_workspace(&self, branch: &BranchId) -> Result<Option<WorkspaceRef>, Self::Error>;
 }
 
-fn prefix_len(chain: &[Node], folds: &[Fold]) -> usize {
-    folds
-        .iter()
-        .rev()
-        .find_map(|f| chain.iter().position(|n| n.id == f.checkpoint_node_id))
-        .map_or(0, |i| i + 1)
+fn latest_fold<'a>(chain: &[Node], folds: &'a [Fold]) -> Option<(usize, &'a Fold)> {
+    folds.iter().rev().find_map(|f| {
+        chain
+            .iter()
+            .position(|n| n.id == f.checkpoint_node_id)
+            .map(|i| (i + 1, f))
+    })
 }
 
 fn project(chain: &[Node], folds: &[Fold]) -> Vec<Event> {
-    let (prefix, tail) = chain.split_at(prefix_len(chain, folds));
+    let latest = latest_fold(chain, folds);
+    let (prefix, tail) = chain.split_at(latest.map_or(0, |(end, _)| end));
     let mut events = Vec::new();
-    if !prefix.is_empty() {
+    if let Some((_, fold)) = latest {
         events.extend(
             prefix
                 .iter()
@@ -73,11 +75,11 @@ fn project(chain: &[Node], folds: &[Fold]) -> Vec<Event> {
                 .find(|e| e.is_user_message())
                 .cloned(),
         );
-        events.extend(
-            folds
-                .iter()
-                .map(|f| Event::new(EventKind::FoldReceipt, f.receipt.clone(), f.created_ms)),
-        );
+        events.push(Event::new(
+            EventKind::FoldReceipt,
+            fold.receipt.clone(),
+            fold.created_ms,
+        ));
     }
     events.extend(tail.iter().flat_map(|n| n.events.iter().cloned()));
     events

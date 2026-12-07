@@ -6,26 +6,30 @@ branch (folds and claims); none is shared between runs here.
 from __future__ import annotations
 
 import json
+import posixpath
 import re
+from bisect import bisect_right
 from dataclasses import dataclass, field
+from itertools import groupby
 from pathlib import Path
 
 from . import snapshots
-from .dag import Store
+from .dag import Store, VerificationContract
 from .llm import ToolCall, _serialized_bytes, complete_with_recovery
-from .paths import workspace_relative
-from .tools import Tools
+from .tools import Tools, _format_outline
 
 
 @dataclass(frozen=True)
 class FoldLimits:
     high_water_bytes: int = 280_000
     min_reclaim_bytes: int = 32_000
-    hot_tail_nodes: int = 4
+    hot_tail_nodes: int = 3
     max_tail_bytes: int = 180_000
 
 
 DEFAULT_FOLD_LIMITS = FoldLimits()
+FOLD_TAIL_SPRINT_STEPS = 10
+RECON_READ_PROMPT = "Read the key target files before concluding shared recon."
 NOGIT_NOTE = ("Workspace note: this directory has no .git repository; "
               "use read/glob/grep instead of git commands.")
 CHECK_NOTE_PREFIX = ("To verify workspace changes, pass each configured command to "
@@ -41,23 +45,30 @@ STALL_HINT = (
     "new progress. If you already have enough evidence, answer now without tools; "
     "otherwise change strategy.]"
 )
-HANDOFF_PROMPT = """Hand off the work so it can resume after a context fold. Use this format:
-SUMMARY: <concise confirmed root causes, key invariants, ruled-out dead ends, and immediate next step>
-CLAIM: <workspace-relative file path> | <concise technical invariant>
-Give one SUMMARY line and zero to five CLAIM lines, only for verified facts."""
+HANDOFF_PROMPT = """The kernel preserves diffs, command receipts and logs. Hand off what they don't show:
+SUMMARY: <confirmed explanation or key invariant>
+RULED_OUT: <discarded hypotheses and why>
+NEXT: <next unresolved question or action>
+CLAIM: <workspace-relative path> | <verified invariant> (up to five)"""
 
 
-def _ledger_note(has_changes: bool, verified_on_current_tree: bool, last_bash_exit: int | None) -> str:
+def is_genuine_user_task(text) -> bool:
+    return (isinstance(text, str) and bool(text.strip()) and text.strip() != RECON_READ_PROMPT
+            and not text.lstrip().startswith(("[Earlier work folded:", "[Race candidate "))
+            and not all(line.startswith("Stale claim:") for line in text.splitlines() if line.strip()))
+
+
+def _ledger_note(has_changes, verified_on_current_tree, last_bash_exit, blast_radius) -> str:
     verified_label = str(verified_on_current_tree) if has_changes else "n/a"
     note = f"has_changes={has_changes}; verified_on_current_tree={verified_label}"
     if has_changes and not verified_on_current_tree and last_bash_exit not in (None, 0):
         note += f"; last_bash_exit={last_bash_exit}"
-    return note
+    return f"{note}; {blast_radius}"
 
 
 def closing_prompt(stop_reason: str, has_changes: bool,
-                   verified_on_current_tree: bool, *, last_bash_exit: int | None = None) -> str:
-    note = _ledger_note(has_changes, verified_on_current_tree, last_bash_exit)
+                   verified_on_current_tree: bool, *, blast_radius: str, last_bash_exit: int | None = None) -> str:
+    note = _ledger_note(has_changes, verified_on_current_tree, last_bash_exit, blast_radius)
     return (
         f"[steward: closing turn ({stop_reason}); tools are disabled.]\n"
         f"Kernel ledger: {note}\n"
@@ -71,9 +82,9 @@ def closing_prompt(stop_reason: str, has_changes: bool,
 
 def lease_checkpoint_prompt(steps: int, max_steps: int, wrote_workspace: bool,
                             has_changes: bool, verified_on_current_tree: bool, *,
-                            last_bash_exit: int | None = None) -> str:
+                            blast_radius: str, last_bash_exit: int | None = None) -> str:
     mode = "workspace_modified" if wrote_workspace else "read_only"
-    note = _ledger_note(has_changes, verified_on_current_tree, last_bash_exit)
+    note = _ledger_note(has_changes, verified_on_current_tree, last_bash_exit, blast_radius)
     return (
         "[steward: lease checkpoint — tool use is temporarily paused for a "
         f"stage review. Kernel ledger: steps_used={steps}/{max_steps}; "
@@ -402,164 +413,389 @@ def estimated_tokens(model, branch_id: str, messages: list[dict]) -> int:
     return max(0, prompt_tokens + (size - prompt_bytes) // 4)
 
 
-def _extract_read_paths(young: list[tuple[str, dict]], workspace: Path | None) -> list[str]:
-    paths: list[str] = []
-    seen: set[str] = set()
-    for _node_id, message in young:
-        if message.get("role") != "assistant":
+def tree_checks(receipts, tree, commands, min_receipt_id=0):
+    checks = dict.fromkeys(commands)
+    for r in receipts:
+        if tree is not None and r['tree_id'] == tree and r['id'] > min_receipt_id:
+            command = r['command']
+            if not commands or command in checks:
+                checks[command if commands else ' '.join(command.split())] = r['exit_code']
+    return checks
+
+
+def check_status(checks):
+    for code in checks.values():
+        if code:
+            return 'failed', code
+    return ('passed', 0) if checks and None not in checks.values() else ('unknown', None)
+
+
+def external_write_after(messages):
+    return next((m['external_write_after'] for m in reversed(messages) if 'external_write_after' in m), None)
+
+
+def receipt_floor(chain, receipts):
+    later = set()
+    for node in reversed(chain):
+        later.add(node['id'])
+        boundary = external_write_after(node['messages'])
+        if boundary is not None:
+            batch = [r for r in receipts if r['node_id'] == node['id']]
+            stale = [r for r in receipts if r['node_id'] not in later]
+            return max((r['id'] for r in stale + batch[:boundary]), default=0)
+    return None
+
+
+def _diffs(store, base_tree, tree_id):
+    return {path: snapshots.file_diff(store.db, base_tree, tree_id, path)
+            for path in snapshots.changed_files(store.db, base_tree, tree_id)} if tree_id != base_tree else {}
+
+
+def tree_blast_radius(store, base_tree, tree_id, *, diffs=None):
+    if diffs is None:
+        diffs = _diffs(store, base_tree, tree_id)
+    files = []
+    added = removed = 0
+    for path, diff in diffs.items():
+        if diff.startswith('Binary files '):
+            delta = '[binary]'
+        elif diff.startswith('External file '):
+            delta = '[external]'
+        elif '\n@@ mode @@\n' in diff:
+            delta = '[mode]'
+        else:
+            body = diff.partition('\n@@ -')[2]
+            a, r = body.count('\n+'), body.count('\n-')
+            added += a
+            removed += r
+            delta = f'(+{a}/-{r})'
+        if len(files) < 24:
+            files.append(f'{path} {delta}')
+    if len(diffs) > len(files):
+        files.append(f'... (+{len(diffs) - len(files)} more)')
+    return f'changed_files={len(diffs)} (+{added}/-{removed})' + (': ' + ', '.join(files) if files else '')
+
+
+def _text_bytes(text):
+    """Incremental cost inside a serialized message's JSON string."""
+    return len(json.dumps(text, ensure_ascii=False).encode()) - 2
+
+
+def _waterfill_quotas(sizes, budget):
+    quotas = [0] * len(sizes)
+    for left, i in enumerate(sorted(range(len(sizes)), key=sizes.__getitem__)):
+        quotas[i] = min(sizes[i], budget // (len(sizes) - left))
+        budget -= quotas[i]
+    return quotas
+
+
+def _diff_excerpt(path, diff, quota):
+    lines = diff.rstrip('\n').split('\n')
+    hunks = sum(line.startswith('@@ ') for line in lines)
+    used, cut, marker = 0, 0, ''
+    complete_hunk = None
+    for i, line in enumerate(lines):
+        suffix = f'... [excerpt: omitted {len(lines) - i} lines / {hunks} hunks of {path}; use read on {path}]'
+        if used + _text_bytes(suffix) > quota:
+            break
+        cut, marker = i, suffix
+        if i > 2 and line.startswith('@@ '):
+            complete_hunk = cut, marker
+        used += _text_bytes(line + '\n')
+        if line.startswith('@@ '):
+            hunks -= 1
+    if complete_hunk:
+        cut, marker = complete_hunk
+    return '\n'.join([*lines[:cut], marker]) if cut >= 4 else ''
+
+
+def _live_diff(diffs, budget):
+    # Each section entry owns its leading newline. Recycle line-boundary slack.
+    sizes = [_text_bytes('\n' + diff.rstrip('\n')) for diff in diffs.values()]
+    parts = []
+    slack = 0
+    for (path, diff), size, quota in zip(diffs.items(), sizes, _waterfill_quotas(sizes, budget)):
+        available = quota + slack
+        text = diff.rstrip('\n') if size <= available else _diff_excerpt(path, diff, available - 2)
+        if text:
+            parts.append('\n' + text)
+        slack = available - (_text_bytes('\n' + text) if text else 0)
+    return ''.join(parts)
+
+
+def _merged_ranges(ranges):
+    merged = []
+    for start, end in sorted(ranges):
+        if merged and start <= merged[-1][1] + 1:
+            merged[-1] = merged[-1][0], max(merged[-1][1], end)
+        else:
+            merged.append((start, end))
+    return merged
+
+
+def _nearby_symbols(text, path, ranges):
+    lines = text.splitlines()
+    markdown = Path(path).suffix.lower() in {'.md', '.mdx', '.markdown'}
+    symbols = {}
+    for start, end in [*ranges, (1, len(lines))]:
+        offset = max(1, start - 8)
+        if offset > len(lines):
             continue
-        for _cid, name, args in _message_calls(message):
-            if name != "read":
-                continue
-            raw_path = args.get("file_path")
-            if not isinstance(raw_path, str) or not raw_path.strip():
-                continue
-            try:
-                norm = workspace_relative(raw_path, workspace)
-            except ValueError:
-                continue
-            if norm not in seen:
-                seen.add(norm)
-                paths.append(norm)
-    return paths
+        outline = _format_outline(iter(lines[:end + 8]), offset=offset, limit=24, markdown=markdown)
+        for line in outline.splitlines():
+            number, _, _ = line.partition(': ')
+            if number.isdecimal():
+                n = int(number)
+                distance = min((max(a - n, n - b, 0) for a, b in ranges), default=0)
+                symbols[line] = (distance, n)
+    return sorted(symbols, key=symbols.get)[:8]
 
 
-def _file_delta(store, base_tree, tree_id, path):
-    diff = snapshots.file_diff(store.db, base_tree, tree_id, path)
-    _, hunk, lines = diff.partition("\n@@ -")
-    if not hunk:  # Binary, mode-only or external file: no text diff.
-        return path
-    added, removed = lines.count("\n+"), lines.count("\n-")
-    return f"{path} (+{added}/-{removed})"
+def _norm_recon_path(raw: str, workspace: Path | None) -> str | None:
+    text = raw.strip().replace('\\', '/')
+    if not text:
+        return None
+    path = posixpath.normpath(text)
+    if path.startswith('/') and workspace is not None:
+        prefix = posixpath.normpath(workspace.as_posix()).rstrip('/') + '/'
+        if not path.startswith(prefix):
+            return None
+        path = path[len(prefix):]
+    return None if path in ('', '.', '..') or path.startswith(('/', '../')) else path
 
 
-def fold_receipt(store: Store, branch_id: str, tree_id: str | None,
-                 young: list[tuple[str, dict]], kept_task: dict | None, handoff: str = "") -> str:
+def _recon_index(store, branch_id, tree, young, claim_paths, budget):
+    if not tree or not budget:
+        return ''
+    workspace = store.branch(branch_id).workspace
+    pending, ranges = {}, {}
+    last = dict.fromkeys(claim_paths, -1)
+    for ordinal, (_, msg) in enumerate(young):
+        if msg['role'] == 'assistant':
+            for cid, name, args in _message_calls(msg):
+                raw = args.get('file_path')
+                if name == 'read' and isinstance(raw, str) and (path := _norm_recon_path(raw, workspace)):
+                    pending[cid] = path
+        elif msg['role'] == 'tool' and (path := pending.pop(msg.get('tool_call_id'), None)):
+            text = msg.get('content', '')
+            parsed = _parse_read_result(text)
+            if parsed or '(Outline ' in text or text.startswith('(No structural symbols'):
+                last[path] = ordinal
+            if parsed:
+                ranges.setdefault(path, []).append(parsed[:2])
+    present = last.keys() & set(snapshots.list_files(store.db, tree))
+    ranked = sorted(present, key=lambda p: (p not in ranges, p not in claim_paths, -last[p], p))
+    parts = []
+    for path in ranked[:12]:
+        inspected = _merged_ranges(ranges.get(path, ()))
+        label = ', '.join(f'{a}-{b}' for a, b in inspected)
+        entry = '\n' + path + (' | inspected: ' + label if label else '') + (' | claim' if path in claim_paths else '')
+        if _text_bytes(entry) > budget:
+            continue
+        try:
+            text = snapshots.read_text(store.db, tree, path)
+        except ValueError:  # An anchored blob can be external or binary.
+            symbols = []
+        else:
+            symbols = _nearby_symbols(text, path, inspected)
+        for symbol in symbols:
+            if _text_bytes(entry + '\n' + symbol) > budget:
+                break
+            entry += '\n' + symbol
+        parts.append(entry)
+        budget -= _text_bytes(entry)
+    return ''.join(parts)
+
+
+def _cognitive_handoff(folds, young):
+    if folds:
+        match = re.search(r'\n## Cognitive Handoff\n((?:(?:SUMMARY|RULED_OUT|NEXT): [^\n]*\n)*)## Command Receipts',
+                          folds[-1]['receipt'])
+        return match[1].rstrip('\n').encode()[:1500].decode(errors='ignore') if match else ''
+    for _, m in reversed(young):
+        if m['role'] == 'assistant' and (note := m.get('content') or m.get('reasoning_content')):
+            return 'SUMMARY: ' + ' '.join(note.splitlines())[:240]
+    return ''
+
+
+_LIVE_DIFF_HEADER = '## Live Workspace Diff (baseline -> checkpoint)'
+_RECON_INDEX_HEADER = '## Recon Evidence Index (checkpoint snapshot)'
+
+
+def _prepare_receipt(store, branch_id, checkpoint_node_id, young, kept_task, *, contract=None,
+                     include_live_diff=True, available=None, tail_bytes=0, required_tail=False):
+    chain = store.raw_chain(branch_id)
+    end = next(i for i, node in enumerate(chain, 1) if node['id'] == checkpoint_node_id)
+    prefix = chain[:end]
+    tree_id = prefix[-1]['tree_id']
+    ids = {node['id'] for node in prefix}
+    receipts = [r for r in store.receipts(branch_id) if r['node_id'] in ids]
+    contract = contract or store.verification_contract(branch_id) or VerificationContract(store.root_tree(branch_id), ())
+    floor = contract.min_receipt_id
+    if floor is None or any(external_write_after(n['messages']) is not None for n in chain[end:]):
+        floor = receipt_floor(prefix, receipts)
+    status, code = check_status(tree_checks(receipts, tree_id, contract.commands, floor or 0))
+    verification = f'failed({code})' if status == 'failed' else 'missing' if status == 'unknown' else status
+    tasks = [m['content'] for n in prefix for m in n['messages'] if m['role'] == 'user']
+    active = next((t for t in reversed(tasks) if is_genuine_user_task(t)), '')
     folds = store.folds(branch_id)
-    base_tree = folds[-1]["tree_id"] if folds and folds[-1].get("tree_id") else store.root_tree(branch_id)
-    changed = (snapshots.changed_files(store.db, base_tree, tree_id)
-               if base_tree and tree_id else [])
-    read_paths = _extract_read_paths(young, store.branch(branch_id).workspace)
-    read_unchanged: list[str] = []
-    if read_paths and tree_id is not None:
-        present = set(snapshots.list_files(store.db, tree_id))
-        changed_set = set(changed)
-        read_unchanged = [p for p in read_paths if p in present and p not in changed_set]
+    diffs = _diffs(store, contract.baseline, tree_id)
+    aggregate, _, files = tree_blast_radius(store, contract.baseline, tree_id, diffs=diffs).partition(': ')
+    count = len(young) - int(any(m is kept_task for _, m in young))
+    mission = f'[Earlier work folded: {count} messages | epoch #{len(folds)+1}]\n## Mission & Ledger'
+    if active and active != tasks[0]:
+        mission += '\nActive task:\n' + active.encode()[:4000].decode(errors='ignore')
+    mission += f'\nverification={verification}; {aggregate}'
+    sections = [mission, '## Cognitive Handoff', '## Command Receipts']
+    if include_live_diff:
+        sections.append(_LIVE_DIFF_HEADER if diffs else _RECON_INDEX_HEADER)
+    skeleton = _serialized_bytes({'role': 'user', 'content': '\n'.join(sections)})
+    budget = 56_000
+    if available is not None:
+        allowance = max(0, available - skeleton)
+        if not required_tail and tail_bytes > min(24_000, allowance // 3):
+            return None
+        budget = min(budget, max(0, allowance - tail_bytes))
+    return sections, skeleton, budget, tree_id, receipts, diffs, files, folds
 
-    fold_node_ids = {nid for nid, _ in young if nid}
-    if fold_node_ids:
-        all_receipts = store.receipts(branch_id, limit=None)
-        receipts = [r for r in all_receipts if r.get("node_id") in fold_node_ids][-6:]
-    else:
-        receipts = store.receipts(branch_id, limit=6)
-    last_note = ""
-    last_reasoning = ""
-    active_task = ""
-    folded_count = len(young)
-    for _node_id, message in young:
-        if message.get("role") == "assistant":
-            content = message.get("content")
-            if isinstance(content, str) and content.strip():
-                last_note = content.strip()
-            reasoning = message.get("reasoning_content")
-            if isinstance(reasoning, str) and reasoning.strip():
-                last_reasoning = reasoning.strip()
-        if message == kept_task:
-            folded_count -= 1
-            kept_task = None
-        elif message.get("role") == "user" and message.get("content"):
-            active_task = " ".join(message["content"].splitlines()).strip()
-    if not last_note and last_reasoning:
-        last_note = last_reasoning[-240:]
-    parts = [f"[Earlier work folded: {folded_count} messages"]
-    if active_task:
-        parts.append(f"active task: {active_task[:900]}")
-    if handoff:
-        parts.append(f"handoff: {handoff[:1200]}")
-    files = [_file_delta(store, base_tree, tree_id, p) for p in changed[:8]]
-    if len(changed) > len(files):
-        files.append("...")
-    parts.append("files changed: " + (", ".join(files) or "none"))
-    if receipts:
-        parts.append("commands: " + "; ".join(f"{r['command'][:120]} -> {r['exit_code']}" for r in receipts))
-    if last_note:
-        parts.append(f"last note: {last_note[:240]}")
-    if read_unchanged:
-        parts.append("read unchanged: " + ", ".join(read_unchanged[:6]))
-    return " ".join("; ".join(parts).splitlines())[:3199] + "]"
+
+def _render_receipt(store, branch_id, young, prepared, handoff='', claim_paths=(), include_live_diff=True):
+    sections, _, budget, tree_id, receipts, diffs, files, folds = prepared
+    sections = list(sections)
+
+    def append(index, text):
+        nonlocal budget
+        size = _text_bytes(text)
+        if size <= budget:
+            sections[index] += text
+            budget -= size
+
+    if files:
+        append(0, ': ' + files)
+    cognitive = handoff or _cognitive_handoff(folds, young)
+    if cognitive:
+        append(1, '\n' + cognitive)
+    for r in receipts[-6:]:
+        append(2, f"\n{r['command'][:120]} -> {r['exit_code']}")
+    failure = next((r for r in reversed(receipts) if r['exit_code']), None)
+    if failure and failure['output']:
+        tail = failure['output'].encode()[-3000:].decode(errors='ignore')
+        length = bisect_right(range(1, len(tail) + 1), budget, key=lambda n: _text_bytes('\n' + tail[-n:]))
+        if length:
+            append(2, '\n' + tail[-length:])
+    if include_live_diff and budget:
+        sections[3] += (_live_diff(diffs, budget) if diffs else
+                        _recon_index(store, branch_id, tree_id, young, claim_paths, min(24_000, budget)))
+    return '\n'.join(sections)
+
+
+def fold_receipt(store, branch_id, checkpoint_node_id, young, kept_task, handoff='', *, contract=None,
+                 claim_paths=(), include_live_diff=True, available=None, tail_bytes=0, required_tail=False):
+    prepared = _prepare_receipt(store, branch_id, checkpoint_node_id, young, kept_task, contract=contract,
+                                include_live_diff=include_live_diff, available=available, tail_bytes=tail_bytes,
+                                required_tail=required_tail)
+    return None if prepared is None else _render_receipt(
+        store, branch_id, young, prepared, handoff, claim_paths, include_live_diff)
+
+
+def _iter_fold_cuts(store: Store, branch_id: str, default_system_prompt: str | None,
+                    high_water_bytes: int | None, *, min_reclaim: int | None, reasoning_mode: str,
+                    keep_tail: bool, preflight: bool, limits: FoldLimits, contract, low_water_bytes,
+                    include_live_diff: bool, tools, sent_messages: list[dict] | None = None,
+                    no_user_tail: bool = False):
+    if high_water_bytes is None:
+        high_water_bytes = limits.high_water_bytes
+    projection = store.projection(branch_id, default_system_prompt=default_system_prompt)
+    total = sum(_serialized_bytes(m, reasoning_mode) for m in projection)
+    if min_reclaim is None:  # Legacy byte trigger; token callers have already checked their gauge.
+        if total < high_water_bytes:
+            return
+        # Don't discard a hot node just to reclaim 32 KB if a smaller cut fits.
+        min_reclaim = min(limits.min_reclaim_bytes, total - high_water_bytes + 1)
+    young = store.young_messages(branch_id)
+    folds = store.folds(branch_id)
+    if not young and (include_live_diff or not folds):
+        return
+    prev_fold_bytes = _serialized_bytes({'role': 'user', 'content': folds[-1]['receipt']}) if folds else 0
+    prefix = projection[:len(projection) - len(young) - bool(folds)]
+    kept_task = None if any(m['role'] == 'user' for m in prefix) else next(
+        (m for _, m in young if m['role'] == 'user'), None)
+    node_groups = [list(group) for _, group in groupby(young, key=lambda pair: pair[0])]
+
+    max_tail_bytes = min(high_water_bytes, limits.max_tail_bytes)
+    min_tail = 0
+    if preflight:  # Unanswered user turns must reach the model verbatim or not at all.
+        for group in reversed(node_groups):
+            if group[-1][1]['role'] != 'user':
+                break
+            min_tail += 1
+    max_tail = min(max(limits.hot_tail_nodes, min_tail), len(node_groups) - 1) if keep_tail else 0
+    current_note = pending_context_note(projection, tools, contract) if tools else None
+    for tail_count in range(max_tail, min_tail - 1, -1):
+        split_at = len(node_groups) - tail_count
+        tail = [m for group in node_groups[split_at:] for _, m in group]
+        if no_user_tail and tail_count > 0:
+            cut_idx = len(projection) - len(tail)
+            if (any(m.get('role') == 'user' for m in tail)
+                    or (sent_messages is not None and any(m.get('role') == 'user' for m in sent_messages[cut_idx:]))):
+                continue
+        tail_bytes = sum(_serialized_bytes(m, reasoning_mode) for m in tail)
+        cap = 24_000 if low_water_bytes is not None else high_water_bytes if tail_count == 1 else max_tail_bytes
+        if tail_count > min_tail and tail_bytes > cap:
+            continue
+        fold_slice = [item for group in node_groups[:split_at] for item in group]
+        checkpoint_node_id = fold_slice[-1][0] if fold_slice else folds[-1]['checkpoint_node_id']
+        needed = min_reclaim
+        if tools and (note := pending_context_note(tail, tools, contract)):
+            needed += _serialized_bytes(note) - (_serialized_bytes(current_note) if current_note else 0)
+        dropped = prev_fold_bytes + sum(_serialized_bytes(m, reasoning_mode) for _, m in fold_slice if m is not kept_task)
+        if dropped <= needed:
+            continue
+        pinned = total - dropped - tail_bytes
+        available = min(low_water_bytes // 2, total - needed) - pinned if low_water_bytes is not None else None
+        prepared = _prepare_receipt(store, branch_id, checkpoint_node_id, fold_slice, kept_task,
+                                    contract=contract, include_live_diff=include_live_diff,
+                                    available=available, tail_bytes=tail_bytes, required_tail=tail_count == min_tail)
+        if prepared is None or dropped - prepared[1] < needed:
+            continue
+        yield checkpoint_node_id, fold_slice, tail, needed, dropped, prepared
 
 
 def maybe_fold(store: Store, branch_id: str, head_id: str, tree_id: str | None,
                default_system_prompt: str | None,
                high_water_bytes: int | None = None, *, min_reclaim: int | None = None,
                reasoning_mode: str = "none", handoff: str = "", keep_tail: bool = True,
-               preflight: bool = False, limits: FoldLimits = DEFAULT_FOLD_LIMITS) -> bool:
-    if high_water_bytes is None:
-        high_water_bytes = limits.high_water_bytes
-    if min_reclaim is None:  # Legacy byte trigger; token callers have already checked their gauge.
-        projection = store.projection(branch_id, default_system_prompt=default_system_prompt)
-        total = sum(_serialized_bytes(m) for m in projection)
-        if total < high_water_bytes:
-            return False
-        # Don't discard a hot node just to reclaim 32 KB if a smaller cut fits.
-        min_reclaim = min(limits.min_reclaim_bytes, total - high_water_bytes + 1)
-    young = store.young_messages(branch_id)
-    if not young:
-        return False
-    has_prior_folds = bool(store.folds(branch_id))
-    kept_task = None if has_prior_folds else next((m for _, m in young if m["role"] == "user"), None)
-
-    node_groups: list[tuple[str, list[dict]]] = []
-    for node_id, message in young:
-        if node_groups and node_groups[-1][0] == node_id:
-            node_groups[-1][1].append(message)
-        else:
-            node_groups.append((node_id, [message]))
-
-    max_tail_bytes = min(high_water_bytes, max(limits.max_tail_bytes, high_water_bytes // 4))
-    min_tail = 0
-    if preflight:  # Unanswered user turns must reach the model verbatim or not at all.
-        for _, msgs in reversed(node_groups):
-            if msgs[-1]["role"] != "user":
-                break
-            min_tail += 1
-    max_tail = min(max(limits.hot_tail_nodes, min_tail), len(node_groups) - 1) if keep_tail else 0
-    for tail_count in range(max_tail, min_tail - 1, -1):
-        split_at = len(node_groups) - tail_count
-        fold_groups = node_groups[:split_at]
-        tail_groups = node_groups[split_at:]
-        tail_bytes = sum(_serialized_bytes(m, reasoning_mode) for _nid, msgs in tail_groups for m in msgs)
-        if tail_count > min_tail and tail_bytes > (high_water_bytes if tail_count == 1 else max_tail_bytes):
-            continue
-        checkpoint_node_id = fold_groups[-1][0]
-        checkpoint_tree_id = (
-            tree_id if tail_count == 0 else store.node(checkpoint_node_id)["tree_id"]
-        )
-        fold_slice = [(nid, m) for nid, msgs in fold_groups for m in msgs]
-        receipt = fold_receipt(store, branch_id, checkpoint_tree_id, fold_slice, kept_task, handoff)
-        reclaimable = sum(_serialized_bytes(m, reasoning_mode) for _, m in fold_slice if m is not kept_task)
-        reclaimable -= _serialized_bytes({"role": "user", "content": receipt})
-        if reclaimable >= min_reclaim:
-            store.record_fold(branch_id, checkpoint_node_id, checkpoint_tree_id, receipt)
+               preflight: bool = False, limits: FoldLimits = DEFAULT_FOLD_LIMITS,
+               contract=None, low_water_bytes=None, claim_paths=(), include_live_diff=True,
+               tools=None) -> bool:
+    for checkpoint_node_id, fold_slice, _tail, needed, dropped, prepared in _iter_fold_cuts(
+            store, branch_id, default_system_prompt, high_water_bytes, min_reclaim=min_reclaim,
+            reasoning_mode=reasoning_mode, keep_tail=keep_tail, preflight=preflight, limits=limits,
+            contract=contract, low_water_bytes=low_water_bytes, include_live_diff=include_live_diff, tools=tools):
+        receipt = _render_receipt(store, branch_id, fold_slice, prepared, handoff, claim_paths, include_live_diff)
+        if dropped - _serialized_bytes({"role": "user", "content": receipt}) >= needed:
+            store.record_fold(branch_id, checkpoint_node_id, prepared[3], receipt)
             return True
     return False
 
 
-def preflight_fold(store, branch, model, system_prompt, messages, *, limits=DEFAULT_FOLD_LIMITS) -> bool:
+def preflight_fold(store, branch, model, system_prompt, messages, *, contract, tools, limits=DEFAULT_FOLD_LIMITS) -> bool:
     """If the actual request hits the hard guard, fold it and require a rebuild."""
     hard = getattr(model, "hard_context_tokens", None)
     if hard is None or (tokens := estimated_tokens(model, branch.branch_id, messages)) < hard:
         return False
     if not maybe_fold(store, branch.branch_id, branch.head_id, branch.tree_id, system_prompt,
                       hard * 4, min_reclaim=(tokens - hard + 1) * 4,
-                      reasoning_mode=getattr(model, "reasoning_mode", "none"), preflight=True, limits=limits):
+                      low_water_bytes=_soft_low(model, getattr(model, 'soft_fold_tokens', hard)) * 4,
+                      reasoning_mode=getattr(model, "reasoning_mode", "none"), preflight=True,
+                      tools=tools, contract=contract, limits=limits):
         raise ValueError("Pinned context exceeds the configured hard guard; start a fresh branch.")
     if getattr(model, "telemetry", None):
         model.telemetry.clear_gauge(branch.branch_id)
     return True
 
 
-async def _fold_handoff(store, branch_id, tree_id, model, messages, tool_definitions: list[dict] | None = None) -> str:
+async def _fold_handoff(store, branch_id, tree_id, model, messages, tool_definitions: list[dict] | None = None):
     handoff_id = f"{branch_id}:handoff"
     if hasattr(model, "bind_cache_group"):
         model.bind_cache_group(handoff_id, branch_id)
@@ -568,61 +804,108 @@ async def _fold_handoff(store, branch_id, tree_id, model, messages, tool_definit
             model.pin_tools(handoff_id, tool_definitions)
         reply = await complete_with_recovery(model, messages, tools=None, branch_id=handoff_id)
     except Exception:  # The optional handoff must not prevent the deterministic fold.
-        return ""
+        return '', []
     files = set(snapshots.list_files(store.db, tree_id)) if tree_id else set()
-    summary = ""
-    claims = 0
+    head_tree = store.tree_id(branch_id)
+    changed = (set(snapshots.changed_files(store.db, tree_id, head_tree))
+               if tree_id and head_tree and head_tree != tree_id else set())
+    fields = {}
+    claim_paths = []
     for line in reply.text.splitlines():
         label, _, value = line.partition(":")
-        if label == "SUMMARY":
-            summary = value.strip()
-        elif label == "CLAIM" and claims < 5:
+        if label in ('SUMMARY', 'RULED_OUT', 'NEXT') and value.strip():
+            fields[label] = value.strip()[:1000]
+        elif label == "CLAIM" and len(claim_paths) < 5:
             path, _, text = value.partition("|")
             path, text = path.strip(), text.strip()
             if path in files and 0 < len(text) <= 1000:
-                store.record_claim(branch_id, text, [path])
-                claims += 1
-    return summary
+                if head_tree and path not in changed:
+                    store.record_claim(branch_id, text, [path])
+                claim_paths.append(path)
+    return '\n'.join(f'{k}: {fields[k]}' for k in ('SUMMARY', 'RULED_OUT', 'NEXT') if k in fields), claim_paths
+
+
+def _soft_low(model, high):
+    return getattr(model, 'soft_fold_low_tokens', high * 18 // 25)
+
+
+def _phase_cut(store, branch_id, tree_id, contract):
+    if tree_id == contract.baseline and contract.min_receipt_id is None:
+        return True
+    receipts = store.receipts(branch_id)
+    floor = contract.min_receipt_id or 0
+    if check_status(tree_checks(receipts, tree_id, contract.commands, floor))[0] == 'passed':
+        return False
+    failures = {r['node_id'] for r in receipts if r['tree_id'] == tree_id and r['id'] > floor and r['exit_code']}
+    if failures:
+        for node in reversed(store.raw_chain(branch_id)):
+            if node['tree_id'] != tree_id:
+                break
+            if node['id'] in failures:
+                return True
+    return False
 
 
 async def post_step_fold(store, branch_id, node_id, tree_id, model, system_prompt,
-                         defer_soft_fold: bool = False, *, sent_messages: list[dict], result_count: int,
+                         *, contract, remaining_steps=None, sent_messages: list[dict], result_count: int,
                          tool_definitions: list[dict] | None = None,
                          limits=DEFAULT_FOLD_LIMITS) -> bool:
     soft = getattr(model, "soft_fold_tokens", None)
     if soft is None:
         return maybe_fold(store, branch_id, node_id, tree_id, system_prompt,
-                          getattr(model, "fold_high_water_bytes", None), limits=limits)
+                          getattr(model, "fold_high_water_bytes", None), contract=contract, limits=limits)
     messages = store.projection(branch_id, default_system_prompt=system_prompt)
     tokens = estimated_tokens(model, branch_id, messages)
     hard = model.hard_context_tokens
-    if tokens < soft or (defer_soft_fold and (hard is None or tokens < min(hard, soft + 32_000))):
+    low = _soft_low(model, soft)
+    if tokens < low:
         return False
+    if tokens < soft:
+        if remaining_steps is not None and remaining_steps <= FOLD_TAIL_SPRINT_STEPS:
+            return False
+        if not _phase_cut(store, branch_id, tree_id, contract):
+            return False
 
-    # Fold the stored history, but hand off the live request plus its committed assistant/tool results.
-    history = [*sent_messages, *messages[-result_count:]]
+    reasoning_mode = getattr(model, "reasoning_mode", "none")
+    min_reclaim = max(1, (tokens - hard + 1) * 4) if hard else 1
+    cut = next(_iter_fold_cuts(store, branch_id, system_prompt, (hard or soft) * 4,
+                               min_reclaim=min_reclaim, reasoning_mode=reasoning_mode,
+                               keep_tail=True, preflight=False, limits=limits, contract=contract,
+                               low_water_bytes=low * 4, include_live_diff=True, tools=None,
+                               sent_messages=sent_messages, no_user_tail=True), None)
+    if cut is None:
+        return False
+    checkpoint_node_id, fold_slice, tail, needed, dropped, prepared = cut
+    ck_tree = prepared[3]
+    # Handoff sees the exact cached prefix up to c_k; when tail is empty, include committed step results.
+    history = sent_messages[:len(messages) - len(tail)] if tail else [*sent_messages, *messages[-result_count:]]
     prompt = {"role": "user", "content": HANDOFF_PROMPT}
-    handoff = ""
+    handoff, claim_paths = '', []
     if hard is None or estimated_tokens(model, branch_id, history) + (_serialized_bytes(prompt) + 3) // 4 < hard:
-        handoff = await _fold_handoff(store, branch_id, tree_id, model, [*history, prompt], tool_definitions)
-    did_fold = maybe_fold(store, branch_id, node_id, tree_id, system_prompt, (hard or soft) * 4,
-                          min_reclaim=max(1, (tokens - hard + 1) * 4) if hard else 1,
-                          reasoning_mode=getattr(model, "reasoning_mode", "none"), handoff=handoff, limits=limits)
-    if did_fold and getattr(model, "telemetry", None):
+        handoff, claim_paths = await _fold_handoff(store, branch_id, ck_tree, model, [*history, prompt], tool_definitions)
+    receipt = _render_receipt(store, branch_id, fold_slice, prepared, handoff, claim_paths, True)
+    if dropped - _serialized_bytes({"role": "user", "content": receipt}) < needed:
+        return False
+    store.record_fold(branch_id, checkpoint_node_id, ck_tree, receipt)
+    if getattr(model, "telemetry", None):
         model.telemetry.clear_gauge(branch_id)
-    return did_fold
+    return True
 
 
 def fold_before_new_turn(store, branch, model, system_prompt, *, limits=DEFAULT_FOLD_LIMITS) -> bool:
     soft = getattr(model, "soft_fold_tokens", limits.high_water_bytes // 4)
-    if not store.young_messages(branch.branch_id):
-        return False
-    messages = store.projection(branch.branch_id, default_system_prompt=system_prompt)
-    if estimated_tokens(model, branch.branch_id, messages) <= soft // 2:
-        return False
+    folds = store.folds(branch.branch_id)
+    has_working_set = bool(folds) and any(
+        f'\n{header}\n' in folds[-1]['receipt'] for header in (_LIVE_DIFF_HEADER, _RECON_INDEX_HEADER))
+    if not has_working_set:
+        if not store.young_messages(branch.branch_id):
+            return False
+        messages = store.projection(branch.branch_id, default_system_prompt=system_prompt)
+        if estimated_tokens(model, branch.branch_id, messages) <= soft // 2:
+            return False
     did_fold = maybe_fold(store, branch.branch_id, branch.head_id, branch.tree_id, system_prompt,
                           soft * 4, min_reclaim=1, reasoning_mode=getattr(model, "reasoning_mode", "none"),
-                          keep_tail=False, limits=limits)
+                          low_water_bytes=_soft_low(model, soft) * 4, include_live_diff=False, keep_tail=False, limits=limits)
     if did_fold and getattr(model, "telemetry", None):
         model.telemetry.clear_gauge(branch.branch_id)
     return did_fold

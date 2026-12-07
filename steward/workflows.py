@@ -23,6 +23,7 @@ from typing import Callable
 from agent_runtime.batch import BatchRunner
 
 from . import context, loop, snapshots
+from .context import RECON_READ_PROMPT
 from .dag import Store
 from .paths import DEFAULT_PERMISSIONS, normalise_permissions
 from .tools import DEFAULT_SYSTEM_PROMPT, Invocation, Tools
@@ -34,7 +35,6 @@ REVIEW_SYSTEM_PROMPT = """You are an independent code reviewer. Inspect the unif
 DEFAULT_REVIEW_MAX_STEPS = 16
 MAX_REVIEW_DIFF_BYTES = 120_000
 MAX_REVIEW_FILE_DIFF_BYTES = 20_000
-RECON_READ_PROMPT = "Read the key target files before concluding shared recon."
 
 
 @dataclass

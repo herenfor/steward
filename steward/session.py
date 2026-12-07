@@ -16,13 +16,14 @@ from typing import Any
 from agent_runtime.batch import BatchRunner
 
 from . import config, loop, snapshots, trace
+from .context import is_genuine_user_task
 from .dag import Store
 from .llm import OpenAIStreamClient, RequestRecord, Telemetry
 from .paths import DEFAULT_PERMISSIONS
 from .race_apply import apply_tree_delta
 from .tools import DEFAULT_SYSTEM_PROMPT
 from .workflows import (
-    DEFAULT_REVIEW_MAX_STEPS, RECON_READ_PROMPT, InplaceResult, ReviewResult, blind_review, run_turn_inplace, speculative_race,
+    DEFAULT_REVIEW_MAX_STEPS, InplaceResult, ReviewResult, blind_review, run_turn_inplace, speculative_race,
 )
 
 
@@ -690,11 +691,10 @@ async def run_race(handle: SessionHandle, prompt: str, resolved: dict, *, strate
 
 
 def last_user_task(store: Store, branch_id: str) -> str:
-    for message in reversed(store.projection(branch_id)):
-        text = str(message.get("content", ""))
-        if (message.get("role") == "user" and text != RECON_READ_PROMPT
-                and not text.startswith("[Earlier work folded:") and not text.startswith("[Race candidate ")):
-            return text
+    for node in reversed(store.raw_chain(branch_id)):
+        for message in reversed(node["messages"]):
+            if message["role"] == "user" and is_genuine_user_task(message.get("content")):
+                return message["content"]
     return "Review the current workspace changes."
 
 
@@ -764,8 +764,7 @@ def undo_in_store(store: Store, branch_id: str, entry: dict, target: str | None,
     chain_ids = {node["id"] for node in chain}
     if target is None:
         user_nodes = [node for node in chain if any(
-            message.get("role") == "user" and str(message.get("content", "")) != RECON_READ_PROMPT
-            and not str(message.get("content", "")).startswith("[Race candidate ")
+            message.get("role") == "user" and is_genuine_user_task(message.get("content"))
             for message in node["messages"])]
         if not user_nodes:
             raise ValueError("no user turn to undo")
