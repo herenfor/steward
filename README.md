@@ -87,15 +87,14 @@ agent_runtime/            确定性进程执行底座
 # 编译 Rust 语义内核桥接二进制
 cargo build --release -p steward-kernel-bridge
 
-# 配置默认或命名 Profile（支持 OpenAI Chat Completions 与 Responses 协议）
-./bin/steward config --profile default \
+# 配置凭据池 Profile（支持 OpenAI Chat Completions 与 Responses 协议）
+./bin/steward config --profile work \
   --base-url https://api.openai.com/v1 \
-  --api responses \
   --api-key "$STEWARD_API_KEY" \
-  --model gpt-5 \
-  --effort high \
-  --fold-tokens 400k \
   --set-default
+
+# 按需拉取上游模型并在原生方向键 TUI 中勾选白名单（自动推断 responses 协议与每模型思考档位）
+./bin/steward config --profile work --discover
 
 # 查看脱敏配置或连通性校验
 ./bin/steward config --show
@@ -157,6 +156,10 @@ cargo test
 
 ## 文档导航
 
+- [交互式操作手册（单文件离线 HTML）](docs/manual.html)：零外部依赖工作台，含即时搜索、交互式命令拼装器、TUI 配置指引与 ACP 前端接入全景。
+- [Agent / LLM 机器契约（`llms.txt`）](llms.txt)：极高信噪比结构化规格，供外部 Agent 零幻觉调用与集成 Steward。
+- [ACP v1 协议与外部宿主隔离契约](docs/acp-contract.md)：标准 ACP 生命周期、`_meta.reasoningEfforts` 每模型滑块联动、2-Meta-Tool 外围桥与 5 个 `_steward/*` 因果原语。
+- [开发手记：All Context You Need; All Attention You Need](docs/engineering-notes.md)：双上限折叠、无盘盲审与前缀缓存工程复盘。
 - [实测与基准报告](docs/benchmarks.md)：同模型跨框架实战账单拆解、无盘微基准与历史对照摘要。
 - [Rust 语义内核契约](docs/rust-kernel-contract.md)：Rust/Python 边界职责与 JSONL 桥接协议。
 - [执行层语义](docs/runtime.md)：`state` / `cleanup` / `returncode` 三元组、进程组隔离与清理保证。

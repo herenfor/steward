@@ -23,7 +23,7 @@ from agent_runtime.batch import BatchReport, BatchRunner, CommandSpec, TaskSpec
 
 from . import config, context, loop, session as lifecycle, snapshots, workflows
 from .dag import Store, VerificationContract
-from .llm import OpenAIStreamClient, Telemetry, VALID_REASONING_EFFORTS, _to_daemon_thread
+from .llm import OpenAIStreamClient, Telemetry, _to_daemon_thread
 from .race_apply import apply_tree_delta
 from .tools import DEFAULT_SYSTEM_PROMPT, Invocation, Tools, _definition, _opt_str, _req_str
 
@@ -33,9 +33,6 @@ _PERMISSIONS = {"read-only": "read-only", "accept-edits": "workspace-write", "by
 _MODE_ALIASES = dict.fromkeys(("plan", "ask", "readonly"), "read-only") | dict.fromkeys(
     ("accept_edits", "acceptEdits"), "accept-edits") | dict.fromkeys(
     ("yolo", "bypassPermissions"), "bypass") | {value: mode for mode, value in _PERMISSIONS.items()}
-_EFFORTS = {value: value.title() for value in (
-    "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra")}
-_EFFORTS["xhigh"] = "Extra high"
 _DSBOT_LIST = "dsbot_list_tools"
 _DSBOT_CALL = "dsbot_call_tool"
 _METHODS = [f"_steward/{name}" for name in ("status", "contract", "undo", "review", "race")]
@@ -246,6 +243,15 @@ def _options(values: dict) -> list[dict]:
     return [{"id": key, "value": key, "name": label} for key, label in values.items()]
 
 
+def _model_key(profile: str, mid: str, pcfg: dict, fallback: str) -> str:
+    if models := config.profile_models(pcfg):
+        if mid in models:
+            return f"{profile}/{mid}"
+    elif mid == pcfg.get("model"):
+        return profile
+    return fallback
+
+
 def _object(params: dict, key: str) -> dict:
     value = params.get(key, {})
     if not isinstance(value, dict):
@@ -313,7 +319,9 @@ class _Session:
     spill: tempfile.TemporaryDirectory
     resolved: dict
     model_key: str
+    allowed_efforts: tuple[str, ...]
     dsbot: _Dsbot | None
+    cli_api: str | None = None
     bash_approved: bool = False
     turn: asyncio.Task | None = None
     steerable: bool = False
@@ -459,9 +467,11 @@ class _Server:
             key: vars(self.args)[key] for key in (
                 "base_url", "api", "service_tier", "api_key", "model",
                 "effort", "max_tokens", "fold_tokens", "permissions")})
-        model_key = (resolved["profile"] if resolved["profile"] in cfg.get("profiles", {})
-                     and resolved["model"] == cfg["profiles"][resolved["profile"]].get("model")
-                     else resolved["model"] or resolved["profile"])
+        profile, mid = resolved["profile"], resolved["model"]
+        pcfg = cfg["profiles"].get(profile, {})
+        model_key = _model_key(profile, mid, pcfg, mid or profile)
+        allowed = config.model_efforts(mid, pcfg, self.args.effort)
+        resolved["reasoning_effort"] = config.converge_effort(resolved["reasoning_effort"], allowed)
         extra = {}
         if new:
             cwd = _workspace(_required_str(params, "cwd"))
@@ -503,7 +513,8 @@ class _Server:
                          "base_node": branch.head_id, "base_tree": branch.tree_id}
             spill = tempfile.TemporaryDirectory(prefix="steward-acp-")
             stack.callback(spill.cleanup)
-            session = _Session(store, cwd, entry, spill, resolved, model_key, dsbot)
+            session = _Session(store, cwd, entry, spill, resolved, model_key, allowed, dsbot,
+                               cli_api=resolved["api"] if self.args.api else None)
             session.save()
             stack.pop_all()
         self.sessions[sid] = session
@@ -580,22 +591,60 @@ class _Server:
         return self.sessions[sid]
 
     def configuration(self, session: _Session) -> dict:
-        models = {name: name for name in config.load_config().get("profiles", {})}
-        models.setdefault(session.model_key, session.model_key)
+        catalog = {m["id"]: m for m in config.model_catalog(config.load_config())}
+        active = catalog.setdefault(session.model_key, {"id": session.model_key, "name": session.model_key})
+        active["efforts"] = session.allowed_efforts
+        models = {key: m["name"] for key, m in catalog.items()}
+        levels = {e: config.EFFORT_LABELS[e] for e in session.allowed_efforts}
         return {
             "sessionId": session.sid,
             "modes": {"currentModeId": session.mode, "availableModes": [
                 {"id": key, "name": label} for key, label in _MODES.items()]},
             "models": {"currentModelId": session.model_key, "availableModels": [
-                {"modelId": key, "name": label} for key, label in models.items()]},
+                {"modelId": m["id"], "name": m["name"], "_meta": {"reasoningEfforts": [
+                    {"id": e, "name": config.EFFORT_LABELS[e]} for e in m["efforts"]]}} for m in catalog.values()]},
             "configOptions": [
                 {"id": key, "category": key, "name": name, "type": "select",
                  "currentValue": current, "options": _options(values)}
                 for key, name, current, values in (
                     ("mode", "Mode", session.mode, _MODES),
                     ("model", "Model", session.model_key, models),
-                    ("thought_level", "Thinking", session.resolved["reasoning_effort"] or "none", _EFFORTS))],
+                    ("thought_level", "Thinking", session.resolved["reasoning_effort"] or "none", levels))],
         }
+
+    def _switch_model(self, session: _Session, value: str) -> None:
+        cfg = config.load_config()
+        pool, mid = config.parse_model_selector(cfg, value)
+        profile = pool or session.resolved["profile"]
+        pcfg = cfg["profiles"].get(profile, {})
+        resolved = config.resolve_profile(cfg, profile, {"model": mid})
+        mid = resolved["model"]
+        models = config.profile_models(pcfg)
+        entry = models.get(mid, {})
+        if "max_tokens" not in entry and "max_tokens" not in pcfg and self.args.max_tokens is not None:
+            resolved["max_tokens"] = self.args.max_tokens
+
+        cli_effort = (self.args.effort
+                      if (pool or mid in models) and "reasoning_effort" not in entry and "reasoning_effort" not in pcfg
+                      else None)
+        allowed = config.model_efforts(mid, pcfg, cli_effort)
+        desired = session.resolved["reasoning_effort"]
+        if pool or mid in models:
+            desired = entry.get("reasoning_effort", pcfg.get("reasoning_effort",
+                                self.args.effort if self.args.effort is not None else desired))
+        effort = config.converge_effort(desired, allowed)
+        if pool:
+            session.cli_api = None  # A profile selection replaces the startup connection.
+            fields = ("profile", "base_url", "api_key", "api", "service_tier", "fold_tokens", "max_tokens")
+        else:
+            # Raw IDs stay on the active connection. Replace only model-specific settings.
+            if session.cli_api and not entry.get("api"):
+                resolved["api"] = session.cli_api
+            previous = models.get(session.resolved["model"], {})
+            fields = [k for k in ("api", "service_tier", "fold_tokens", "max_tokens") if k in entry or k in previous]
+        session.resolved.update({k: resolved[k] for k in fields}, model=mid, reasoning_effort=effort)
+        session.model_key = _model_key(pool, mid, pcfg, value) if pool else value
+        session.allowed_efforts = allowed
 
     def configure(self, session: _Session, key: str, value: str) -> dict:
         session.idle()
@@ -607,23 +656,12 @@ class _Server:
             if mode != "accept-edits":
                 session.bash_approved = False
         elif key == "model":
-            cfg = config.load_config()
-            if value in cfg.get("profiles", {}):
-                profile = cfg["profiles"][value]
-                resolved = config.resolve_profile(cfg, value, {
-                    "effort": self.args.effort if "reasoning_effort" not in profile else None,
-                    "max_tokens": self.args.max_tokens if "max_tokens" not in profile else None})
-                for field in ("profile", "base_url", "api", "service_tier",
-                              "api_key", "model", "fold_tokens", "reasoning_effort", "max_tokens"):
-                    session.resolved[field] = resolved[field]
-            else:
-                session.resolved["model"] = value
-            session.model_key = value
+            self._switch_model(session, value)
         elif key == "thought_level":
-            effort = None if value in ("off", "none") else value
-            if effort is not None and effort not in VALID_REASONING_EFFORTS:
+            token = "none" if value == "off" else value
+            if token not in session.allowed_efforts:
                 raise ValueError(f"invalid reasoning effort: {value}")
-            session.resolved["reasoning_effort"] = effort
+            session.resolved["reasoning_effort"] = None if token == "none" else token
         else:
             raise ValueError(f"unknown config option: {key}")
         return {"configOptions": self.configuration(session)["configOptions"]}

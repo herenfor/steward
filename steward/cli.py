@@ -3,15 +3,26 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import builtins
+import codecs
 import getpass
 import json
 import os
+import select
+import shutil
 import signal
 import sys
 import threading
 import time
+import unicodedata
 from collections.abc import Callable
 from pathlib import Path
+
+try:
+    import termios
+    import tty
+except ImportError:  # Non-POSIX terminals use the line prompts.
+    termios = tty = None
 
 from agent_runtime.batch import BatchRunner
 
@@ -25,6 +36,7 @@ from .session import (
 )
 
 _TEXT_PREVIEW = 160
+_BUILTIN_INPUT = builtins.input
 
 
 class _SigtermInterrupt(KeyboardInterrupt):
@@ -435,44 +447,401 @@ def _print_config(cfg: dict) -> None:
         if profile.get("fold_tokens") is not None:
             print(f"  fold_tokens: {profile['fold_tokens']}")
         print(f"  reasoning_effort: {profile.get('reasoning_effort')}")
+        if "reasoning_efforts" in profile:
+            print(f"  reasoning_efforts: {', '.join(config.normalise_efforts(profile['reasoning_efforts'])) or '[]'}")
+        if profile.get("models"):
+            print("  models:")
+            for mid, entry in profile["models"].items():
+                print(f"    {_model_line(mid, profile, {})}")
+                for field in ("api", "service_tier", "max_tokens", "fold_tokens", "reasoning_effort"):
+                    if field in entry:
+                        print(f"      {field}: {entry[field]}")
         print(f"  api_key: {config.mask_api_key(profile.get('api_key'))}")
 
 
-def _interactive_config(cfg: dict, profile: str) -> int:
-    name = input(f"Profile 名（默认 {profile}）: ").strip() or profile
-    profile_cfg = cfg.setdefault("profiles", {}).setdefault(name, {})
-    base_url = input(f"Base URL [{profile_cfg.get('base_url', '')}]: ").strip()
-    if base_url:
-        profile_cfg["base_url"] = config.normalise_base_url(base_url)
-    key = getpass.getpass("API Key（不回显，留空保留）: ").strip()
-    if key:
-        profile_cfg["api_key"] = key
-    models: list[str] = []
-    if profile_cfg.get("base_url"):
+def _model_line(mid: str, profile: dict, remote: dict, pad=0, badge_width=0) -> str:
+    badge = " [responses]" if remote.get(mid) == "responses" else ""
+    efforts = ", ".join(config.model_efforts(mid, profile)) or "[]"
+    return f"{mid}{' ' * pad}{badge:<{badge_width}}  efforts: {efforts}"
+
+
+def _selected_models(profile: dict, ids, remote: dict) -> dict:
+    existing = config.profile_models(profile)
+    models = {}
+    for mid in ids:
+        entry = dict(existing.get(mid, {}))
+        if not profile.get("api") and remote.get(mid) == "responses":
+            entry.setdefault("api", "responses")
+        models[mid] = entry
+    return models
+
+
+def _model_choices(profile, remote):
+    selected = set(profile.get("models") or ([profile["model"]] if profile.get("model") else []))
+    return sorted(remote.keys() | selected), selected
+
+
+def _checklist(profile: dict, remote: dict) -> list[str] | None:
+    ids, selected = _model_choices(profile, remote)
+    query = ""
+    while ids:
+        visible = [mid for mid in ids if query in mid.lower()]
+        for i, mid in enumerate(visible, 1):
+            print(f"{i}. [{'x' if mid in selected else ' '}] {_model_line(mid, profile, remote)}")
+        if not visible:
+            print("(no matches)")
+        cmd = input("Toggle (1,3-5), all/none, /filter, done or q: ").strip().lower()
+        if cmd in ("", "done"):
+            break
+        if cmd == "q":
+            return None
+        if cmd.startswith("/"):
+            query = cmd[1:]
+        elif cmd in ("a", "all"):
+            selected.update(visible)
+        elif cmd in ("n", "none"):
+            selected.difference_update(visible)
+        else:
+            toggled = set()
+            try:
+                for span in cmd.split(","):
+                    first, _, last = span.partition("-")
+                    start, end = int(first), int(last or first)
+                    if not 1 <= start <= end <= len(visible):
+                        raise ValueError
+                    toggled.update(visible[start - 1:end])
+            except ValueError:
+                print("Enter numbers from the displayed list.")
+            else:
+                selected ^= toggled
+    return [mid for mid in ids if mid in selected]
+
+
+def _can_raw_tty() -> bool:
+    if (termios is None or tty is None or builtins.input is not _BUILTIN_INPUT
+            or not sys.stdin.isatty() or not sys.stdout.isatty()):
+        return False
+    try:
+        termios.tcgetattr(sys.stdin.fileno())
+    except (AttributeError, OSError, ValueError, termios.error):
+        return False
+    return True
+
+
+_KEYS = {b"\x1b[A": "UP", b"\x1bOA": "UP", b"\x1b[B": "DOWN", b"\x1bOB": "DOWN",
+         b"\x1b[5~": "PGUP", b"\x1b[6~": "PGDN", b"\x1b": "ESC", b"\r": "ENTER", b"\n": "ENTER",
+         b" ": "SPACE", b"\x7f": "BACKSPACE", b"\x08": "BACKSPACE", b"\x03": "CTRL_C", b"": "CTRL_C"}
+
+
+def _read_key(fd):
+    data = os.read(fd, 1)
+    if data == b"\x1b":
+        # A lone Escape has no terminator. Never read past a complete sequence.
+        while any(seq != data and seq.startswith(data) for seq in _KEYS):
+            if not select.select([fd], [], [], 0.03)[0] or not (byte := os.read(fd, 1)):
+                break
+            data += byte
+    if data in _KEYS:
+        return _KEYS[data]
+    decoder = codecs.getincrementaldecoder(sys.stdin.encoding or "utf-8")(errors="replace")
+    char = decoder.decode(data)
+    while not char:
+        byte = os.read(fd, 1)
+        char = decoder.decode(byte, final=not byte)
+        if not byte:
+            break
+    if char.isprintable():
+        return ("CHAR", char)
+
+
+def _cell_width(ch):
+    return 0 if unicodedata.combining(ch) else 1 + (unicodedata.east_asian_width(ch) in ("W", "F"))
+
+
+def _clip(text, width):
+    chars = []
+    for ch in text:
+        ch = ch if ch.isprintable() else "?"  # Model IDs are remote data, not terminal commands.
+        width -= _cell_width(ch)
+        if width < 0:
+            break
+        chars.append(ch)
+    return "".join(chars)
+
+
+class _Picker:
+    def __init__(self, title, items, *, multi=False, selected=(), default=None, labels=None):
+        self.title, self.items, self.multi = title, list(items), multi
+        self.labels = labels or {}
+        self.selected = set(selected)
+        self.cursor = self.items.index(default) if default in self.items else 0
+        self.scroll = 0
+        self.query, self.filtering = "", False
+        self.result = None
+
+    def matches(self):
+        query = self.query.casefold()
+        return [item for item in self.items if query in item.casefold()] if query else self.items
+
+    def window(self, height, count):
+        # Title, optional filter, two overflow indicators, key hints.
+        page = max(1, height - 4 - bool(self.query or self.filtering))
+        start = max(0, self.cursor - page + 1, min(self.scroll, self.cursor, count - page))
+        return start, page
+
+    def step(self, key, height):
+        """Apply a decoded key. True means finished (result is None on cancel)."""
+        items = self.matches()
+        self.scroll, page = self.window(height, len(items))
+        char = key[1] if isinstance(key, tuple) else ""
+        if key == "CTRL_C" or (not self.filtering and char == "q"):
+            return True
+        if key == "ESC":
+            if not self.filtering and not self.query:
+                return True
+            self.query, self.filtering = "", False
+        elif key in ("UP", "DOWN", "PGUP", "PGDN"):
+            self.cursor += {"UP": -1, "DOWN": 1, "PGUP": -page, "PGDN": page}[key]
+        elif self.filtering:
+            if key == "ENTER" or (key == "BACKSPACE" and not self.query):
+                self.filtering = False
+            elif key == "BACKSPACE":
+                self.query = self.query[:-1]
+            else:
+                self.query += " " if key == "SPACE" else char
+        elif char in ("j", "k"):
+            self.cursor += 1 if char == "j" else -1
+        elif char == "/":
+            self.filtering = True
+        elif self.multi and key == "SPACE" and items:
+            self.selected ^= {items[self.cursor]}
+        elif self.multi and char == "a":
+            if self.selected.issuperset(items):
+                self.selected.difference_update(items)
+            else:
+                self.selected.update(items)
+        elif key == "ENTER" and (self.multi or items):
+            self.result = [i for i in self.items if i in self.selected] if self.multi else items[self.cursor]
+            return True
+        count = len(self.matches())
+        self.cursor = max(0, min(self.cursor, count - 1))
+        self.scroll, _ = self.window(height, count)
+        return False
+
+    def render(self, size, color):
+        width, height = size
+        items = self.matches()
+        start, page = self.window(height, len(items))
+        lines = []
+
+        def line(text, style=None):
+            text = _clip(text, width)
+            lines.append(f"\x1b[{style}m{text}\x1b[0m" if color and style else text)
+
+        count = f"  {len(self.selected)}/{len(self.items)} selected" if self.multi else ""
+        if height > 1:
+            line(self.title + count, "1")
+        if height > 2 and (self.filtering or self.query):
+            line(f"Filter: /{self.query}", "36")
+        if height > 3:
+            line(f"  ▲ {start} more" if start else "", "2")
+        for i, item in enumerate(items[start:start + page], start):
+            cursor = ("❯" if color else ">") if i == self.cursor else " "
+            check = ("[x] " if item in self.selected else "[ ] ") if self.multi else ""
+            line(f"{cursor} {check}{self.labels.get(item, item)}", "1;36" if i == self.cursor else None)
+        if not items:
+            line("  (no matches)")
+        more = len(items) - start - page
+        line(f"  ▼ {more} more" if more > 0 else "", "2")
+        actions = "Space toggle · a all · " if self.multi else ""
+        line("↑↓ move · " + ("Enter keep filter · Esc clear" if self.filtering else
+             actions + "/ filter · Enter confirm · q cancel"), "2")
+        return "\r\n".join(lines[:height])
+
+
+_LINE_INPUT = object()  # Raw mode unavailable, distinct from cancelling with None.
+
+
+def _pick(picker):
+    out = sys.stdout
+    color = not bool(os.environ.get("NO_COLOR"))
+    entered = False
+    try:
+        fd = sys.stdin.fileno()
+        saved = termios.tcgetattr(fd)
         try:
-            models = config.list_remote_models(profile_cfg["base_url"], profile_cfg.get("api_key", ""))
-            if models:
-                print("可选模型: " + ", ".join(models))
-        except Exception as exc:
-            print(f"模型列表获取失败（可稍后 --check）: {exc}", file=sys.stderr)
-    model = input(f"Model [{profile_cfg.get('model', '')}]: ").strip()
-    if model:
-        profile_cfg["model"] = model
-    effort = input("Reasoning Effort [none/minimal/low/medium/high/xhigh/max，留空不变]: ").strip()
-    if effort:
-        profile_cfg["reasoning_effort"] = _parse_effort(effort)
-    cfg["default_profile"] = name
-    path = config.save_config(cfg)
-    print(f"saved {path}")
+            tty.setraw(fd, termios.TCSADRAIN)  # Preserve queued keys between pickers.
+            entered = True
+            out.write("\x1b[?1049h\x1b[?25l")
+            while True:
+                size = shutil.get_terminal_size((80, 24))
+                out.write("\x1b[H\x1b[2J" + picker.render(size, color))
+                out.flush()
+                if picker.step(_read_key(fd), size[1]):
+                    return picker.result
+        finally:
+            try:
+                termios.tcsetattr(fd, termios.TCSADRAIN, saved)
+            finally:
+                if entered:
+                    out.write("\x1b[?25h\x1b[?1049l")
+                    out.flush()
+    except (OSError, ValueError, termios.error):
+        if entered:
+            raise
+        return _LINE_INPUT
+
+
+def _profile_name(name: str) -> str:
+    if "/" in name:
+        raise ValueError("profile name cannot contain '/'")
+    return name
+
+
+def _discover(cfg, name, overrides=None) -> dict:
+    resolved = config.resolve_profile(cfg, name, overrides)
+    return {m["id"]: m["api"] for m in config.discover_remote_models(resolved["base_url"], resolved["api_key"])}
+
+
+def _interactive_config(cfg: dict, name: str, remote: dict | None = None) -> int:
+    setup = remote is None
+    if setup:
+        name = _profile_name(input(f"Profile [{name}]: ").strip() or name)
+    profile = cfg["profiles"].setdefault(name, {})
+    if setup:
+        url = input(f"Base URL [{profile.get('base_url', '')}]: ").strip()
+        if url:
+            profile["base_url"] = config.normalise_base_url(url)
+        key = getpass.getpass("API Key (leave blank to keep): ").strip()
+        if key:
+            profile["api_key"] = key
+        remote = {}
+        if profile.get("base_url"):
+            try:
+                remote = _discover(cfg, name)
+            except RuntimeError as exc:
+                print(exc, file=sys.stderr)
+        cfg["default_profile"] = name
+
+    raw = _can_raw_tty()
+    if raw:
+        choices, selected = _model_choices(profile, remote)
+        widths = {mid: sum(map(_cell_width, mid)) for mid in choices}
+        longest = max(widths.values(), default=0)
+        badge = len(" [responses]") if "responses" in remote.values() else 0
+        labels = {mid: _model_line(mid, profile, remote, longest - widths[mid], badge) for mid in choices}
+        ids = _pick(_Picker("Model whitelist", choices, multi=True, selected=selected, labels=labels)) if choices else []
+        raw = ids is not _LINE_INPUT
+    if not raw:
+        ids = _checklist(profile, remote)
+    if ids is None:
+        return 0
+    if ids:
+        profile["models"] = _selected_models(profile, ids, remote)
+    else:
+        profile.pop("models", None)
+    default = profile.get("model", "")
+    if ids and default not in ids:
+        default = ids[0]
+    if raw and ids:
+        mid = _pick(_Picker("Default model", ids, default=default, labels=labels))
+        if mid is None:
+            return 0
+        raw = mid is not _LINE_INPUT
+    if not raw or not ids:
+        if ids:
+            print(", ".join(f"{i}. {mid}" for i, mid in enumerate(ids, 1)))
+        while True:
+            mid = input(f"Default model [{default}]: ").strip() or default
+            if mid not in ids and mid.isdecimal() and 1 <= int(mid) <= len(ids):
+                mid = ids[int(mid) - 1]
+            if not ids or mid in ids:
+                break
+            print("Choose a selected model: " + ", ".join(ids))
+    levels = config.model_efforts(mid, profile)
+    entry = profile.get("models", {}).get(mid, {})
+    target = entry if "reasoning_effort" in entry else profile
+    effort = config.converge_effort(target.get("reasoning_effort"), levels)
+    if raw and levels:
+        choice = _pick(_Picker("Default effort", levels, default=effort or "none"))
+        if choice is None:
+            return 0
+        raw = choice is not _LINE_INPUT
+        if raw:
+            effort = config.normalise_effort(choice)
+    if not raw:
+        while levels:
+            choice = input(f"Default effort ({', '.join(levels)}) [{effort or 'none'}]: ").strip()
+            if not choice:
+                break
+            token = "none" if choice == "off" else choice
+            if token in levels:
+                effort = config.normalise_effort(token)
+                break
+            print("Choose one of the listed efforts.")
+    if effort is not None or "reasoning_effort" in target:
+        target["reasoning_effort"] = effort
+    if mid:
+        profile["model"] = mid
+    print(f"saved {config.save_config(cfg)}")
     return 0
 
 
-def _parse_effort(value: str | None) -> str | None:
-    if value is None or value == "none":
-        return None
-    if value not in config.VALID_EFFORTS:
-        raise ValueError(f"invalid reasoning_effort: {value!r}")
-    return value
+def _csv(spec: str) -> list[str]:
+    values = [token.strip() for token in spec.split(",")]
+    if "" in values:
+        raise ValueError("empty item in comma-separated list")
+    return values
+
+
+def _model_settings(target: dict, args) -> None:
+    for field, value, normalise in (
+        ("api", "" if args.api == "none" else args.api, config.normalise_api),
+        ("service_tier", args.service_tier, config.normalise_service_tier),
+        ("fold_tokens", args.fold_tokens, config.normalise_fold_tokens),
+    ):
+        if value is not None:
+            parsed = normalise(value)
+            if parsed is None:
+                target.pop(field, None)
+            else:
+                target[field] = parsed
+    if args.max_tokens is not None:
+        target["max_tokens"] = args.max_tokens
+    if args.effort is not None:
+        target["reasoning_effort"] = config.normalise_effort(args.effort)
+    if args.efforts == "auto":
+        target.pop("reasoning_efforts", None)
+    elif args.efforts is not None:
+        values = [] if args.efforts in ("", "empty") else _csv(args.efforts)
+        target["reasoning_efforts"] = list(config.normalise_efforts(values))
+
+
+def _edit_whitelist(profile: dict, args, remote: dict) -> None:
+    models = profile.get("models", {})
+    if args.models is not None:
+        if args.models == "all" and not args.discover:
+            raise ValueError("--models all requires --discover")
+        ids = (remote if args.models == "all" else [] if args.models in ("clear", "none")
+               else _csv(args.models))
+        models = _selected_models(profile, ids, remote)
+    added = [mid for spec in args.add_model for mid in _csv(spec)]
+    if args.for_model:
+        added.append(args.for_model)
+    models.update(_selected_models(profile, added, remote))
+    if args.for_model:
+        _model_settings(models[args.for_model], args)
+    removed = [mid for spec in args.remove_model for mid in _csv(spec)]
+    for mid in removed:
+        models.pop(mid, None)
+    if models:
+        profile["models"] = models
+        default = profile.get("model")
+        replaced = args.models is not None and not args.model and default not in models
+        if not default or replaced or default in removed:
+            profile["model"] = next(iter(models))
+    else:
+        profile.pop("models", None)
 
 
 def _cmd_config(args) -> int:
@@ -500,52 +869,40 @@ def _cmd_config(args) -> int:
         for value in (args.base_url, args.api, args.service_tier, args.api_key,
                       args.model, args.effort, args.max_tokens, args.fold_tokens, args.permissions)
     )
-    if not updates and not args.set_default:
-        if sys.stdin.isatty() and sys.stdout.isatty():
+    selection = args.models is not None or args.add_model or args.remove_model or args.for_model
+    tty = sys.stdin.isatty() and sys.stdout.isatty()
+    if not (updates or selection or args.discover or args.set_default or args.efforts is not None):
+        if tty:
             return _interactive_config(cfg, profile)
         print("no config changes requested; use --base-url/--model/--api-key or --show", file=sys.stderr)
         return 2
-    profile_cfg = cfg.setdefault("profiles", {}).setdefault(profile, {})
+    profile_cfg = cfg["profiles"].setdefault(_profile_name(profile), {})
+    remote = _discover(cfg, args.profile, {"base_url": args.base_url, "api_key": args.api_key}) if args.discover else {}
+    if args.discover and not selection and not tty:
+        for mid in remote:
+            print(_model_line(mid, profile_cfg, remote))
+        return 0
     if args.permissions == "none":
         profile_cfg.pop("permissions", None)
     elif args.permissions is not None:
         profile_cfg["permissions"] = args.permissions
     if args.base_url:
-        if args.base_url.strip().rstrip("/").endswith("/responses") and args.api is None:
+        if args.base_url.strip().rstrip("/").endswith("/responses") and (args.api is None or args.for_model):
             profile_cfg["api"] = "responses"
         profile_cfg["base_url"] = config.normalise_base_url(args.base_url)
-    if args.api is not None:
-        api = config.normalise_api(args.api)
-        if api is None:
-            profile_cfg.pop("api", None)
-        else:
-            profile_cfg["api"] = api
-    if args.service_tier is not None:
-        tier = config.normalise_service_tier(args.service_tier)
-        if tier is None:
-            profile_cfg.pop("service_tier", None)
-        else:
-            profile_cfg["service_tier"] = tier
     if args.api_key:
         profile_cfg["api_key"] = args.api_key
     if args.model:
         profile_cfg["model"] = args.model
-    if args.effort is not None:
-        profile_cfg["reasoning_effort"] = _parse_effort(args.effort)
-    if args.max_tokens is not None:
-        profile_cfg["max_tokens"] = args.max_tokens
-    if args.fold_tokens is not None:
-        ft = config.normalise_fold_tokens(args.fold_tokens)
-        if ft is None:
-            profile_cfg.pop("fold_tokens", None)
-        else:
-            profile_cfg["fold_tokens"] = ft
+    if not args.for_model:
+        _model_settings(profile_cfg, args)
     if args.set_default:
         cfg["default_profile"] = profile
-    path = config.save_config(cfg)
-    print(f"saved {path}")
-    if args.show:
-        _print_config(cfg)
+    if selection:
+        _edit_whitelist(profile_cfg, args, remote)
+    elif args.discover:
+        return _interactive_config(cfg, profile, remote)
+    print(f"saved {config.save_config(cfg)}")
     return 0
 
 
@@ -770,7 +1127,7 @@ def _cmd_repl(args) -> int:
                             print(note, file=sys.stderr)
                 elif command == "/effort":
                     try:
-                        resolved["reasoning_effort"] = _parse_effort(rest.strip() or "none")
+                        resolved["reasoning_effort"] = config.normalise_effort(rest.strip() or "none")
                         print(f"effort: {resolved['reasoning_effort']}")
                     except ValueError as exc:
                         print(str(exc), file=sys.stderr)
@@ -891,6 +1248,12 @@ def _parser() -> argparse.ArgumentParser:
     config_parser.add_argument("--service-tier", default=None)
     config_parser.add_argument("--api-key", default=None)
     config_parser.add_argument("--model", default=None)
+    config_parser.add_argument("--discover", action="store_true", help="Fetch this endpoint's model list.")
+    config_parser.add_argument("--models", help="Replace whitelist: CSV, all (with --discover), or clear.")
+    config_parser.add_argument("--add-model", action="append", default=[], help="Add model IDs (CSV).")
+    config_parser.add_argument("--remove-model", action="append", default=[], help="Remove model IDs (CSV).")
+    config_parser.add_argument("--for-model", help="Apply transport, token and effort settings to this model.")
+    config_parser.add_argument("--efforts", help="Allowed thinking levels: CSV, empty, or auto.")
     config_parser.add_argument("--effort", default=None)
     config_parser.add_argument("--max-tokens", type=_positive_tokens)
     config_parser.add_argument("--fold-tokens", default=None)
@@ -966,7 +1329,11 @@ def _main(argv: list[str] | None) -> int:
     if args.command == "acp":
         return _run_async(acp.run_acp_stdio(args))
     if args.command == "config":
-        return _cmd_config(args)
+        try:
+            return _cmd_config(args)
+        except (ValueError, RuntimeError) as exc:
+            print(f"config: {exc}", file=sys.stderr)
+            return 1
     if args.command == "run":
         return _cmd_run(args)
     if args.command == "race":

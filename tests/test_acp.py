@@ -1144,12 +1144,148 @@ def test_switch_profile_restores_cli_defaults(workspace, monkeypatch):
     requests = install_replies(monkeypatch, ModelReply(text="Done"))
 
     async def exercise():
-        async with server("--effort", "low", "--max-tokens", "256") as wire:
+        async with server("--effort", "ultra", "--max-tokens", "256") as wire:
             sid = await wire.new(workspace)
-            for name, effort in (("second", "medium"), ("primary", "low")):
+            for name, effort in (("second", "medium"), ("primary", "ultra")):
                 options = await wire.call("session/set_config_option", sessionId=sid, configId="model", value=name)
                 assert options["configOptions"][-1]["currentValue"] == effort
+                if name == "second":
+                    assert "ultra" not in {opt["id"] for opt in options["configOptions"][-1]["options"]}
             await wire.prompt(sid, "Inspect")
-            assert requests[0][1]["reasoning_effort"] == "low" and requests[0][1]["max_tokens"] == 256
+            assert requests[0][1]["reasoning_effort"] == "ultra" and requests[0][1]["max_tokens"] == 256
+
+    asyncio.run(exercise())
+
+
+def test_offline_catalog_and_dynamic_effort_selector(workspace, monkeypatch):
+    import socket
+
+    config.save_config({"default_profile": "pool_a", "profiles": {
+        "pool_a": {"model": "gpt-5.4", "models": {"gpt-5.4": {}, "quiet": {"reasoning_efforts": []}}},
+        "pool_b": {"model": "deepseek-reasoner", "models": {"deepseek-reasoner": {}}},
+        "legacy": {"model": "other", "reasoning_effort": "minimal"}}})
+    monkeypatch.setattr(socket.socket, "connect", lambda *_: pytest.fail("session configuration used the network"))
+    gpt, deep = "pool_a/gpt-5.4", "pool_b/deepseek-reasoner"
+    levels = {gpt: "none low medium high xhigh", deep: "none low high max", "pool_a/quiet": "",
+              "legacy": "none minimal low medium high"}
+
+    def check(options, mid, effort):
+        mode, model, thought = options
+        assert [mode["id"], model["id"], thought["id"]] == ["mode", "model", "thought_level"]
+        assert (model["currentValue"], thought["currentValue"]) == (mid, effort)
+        assert thought["options"] == [{"id": e, "value": e, "name": config.EFFORT_LABELS[e]}
+                                      for e in levels[mid].split()]
+
+    async def exercise():
+        async with server() as wire:
+            new = await wire.call("session/new", cwd=str(workspace))
+            sid = new["sessionId"]
+            check(new["configOptions"], gpt, "none")
+            available = new["models"]["availableModels"]
+            assert new["models"]["currentModelId"] == gpt
+            assert {m["modelId"]: m["name"] for m in available} == {
+                gpt: "gpt-5.4 (pool_a)", deep: "deepseek-reasoner (pool_b)",
+                "pool_a/quiet": "quiet (pool_a)", "legacy": "other (legacy)"}
+            assert new["configOptions"][1]["options"] == [
+                {"id": m["modelId"], "value": m["modelId"], "name": m["name"]} for m in available]
+            for m in available:
+                assert m["_meta"]["reasoningEfforts"] == [{"id": e, "name": config.EFFORT_LABELS[e]}
+                                                        for e in levels[m["modelId"]].split()]
+
+            async def set_option(key, value):
+                result = await wire.call("session/set_config_option", sessionId=sid, configId=key, value=value)
+                return result["configOptions"]
+
+            async def reject(*tokens):
+                for value in tokens:
+                    await wire.invalid("session/set_config_option", sessionId=sid, configId="thought_level", value=value)
+
+            check(await set_option("thought_level", "xhigh"), gpt, "xhigh")
+            check(await set_option("model", "pool_b"), deep, "high")
+            await reject("ultra", "xhigh")
+            check(await set_option("thought_level", "off"), deep, "none")
+            check(await set_option("thought_level", "max"), deep, "max")
+            check(await set_option("model", gpt), gpt, "xhigh")
+            check(await set_option("model", "pool_a/quiet"), "pool_a/quiet", "none")
+            await reject("off", "none", "low", "ultra")
+            check(await set_option("model", "legacy"), "legacy", "minimal")
+            levels["raw"] = "none low medium high"
+            check(await set_option("model", "raw"), "raw", "low")
+
+            fork = await wire.call("session/fork", sessionId=sid)
+            check(fork["configOptions"], gpt, "none")
+            await wire.call("session/close", sessionId=fork["sessionId"])
+            for method in ("session/load", "session/resume"):
+                await wire.call("session/close", sessionId=sid)
+                result = await wire.call(method, sessionId=sid)
+                check(result["configOptions"], gpt, "none")
+
+    asyncio.run(exercise())
+
+
+def test_raw_model_keeps_cli_transport_unless_target_overrides_it(workspace):
+    base_url = "https://example.org/v1"
+    config.save_config({"profiles": {"default": {"base_url": base_url, "model": "first",
+                                                 "models": {"first": {"api": "chat"}, "another": {}}}}})
+    args = cli._parser().parse_args(["acp", "--api", "responses"])
+    srv = acp._Server(args, lambda _: None)
+    state, _ = srv.open_session({"cwd": str(workspace)}, "session/new")
+    try:
+        assert state.model(main=True).url == f"{base_url}/responses"
+        for selector, suffix in (("raw", "/responses"), ("first", "/chat/completions"),
+                                 ("another", "/responses"), ("default/first", "/chat/completions"),
+                                 ("raw", "/chat/completions")):
+            srv.configure(state, "model", selector)
+            assert state.model(main=True).url == base_url + suffix
+    finally:
+        asyncio.run(srv.close(state))
+
+
+def test_initial_raw_cli_effort_and_whitelisted_model_settings(workspace):
+    config.save_config({"default_profile": "pool", "profiles": {
+        "pool": {"model": "gpt-5", "api_key": "pool-key", "base_url": "https://example.org/v1",
+                 "max_tokens": 512, "models": {"gpt-5": {}, "deepseek": {
+                     "max_tokens": 64, "api": "responses", "service_tier": "flex", "fold_tokens": "9k",
+                     "reasoning_efforts": ["high"], "reasoning_effort": None}}}}})
+    args = cli._parser().parse_args(["acp", "--model", "raw", "--effort", "ultra", "--max-tokens", "128"])
+    srv = acp._Server(args, lambda _: None)
+    state, _ = srv.open_session({"cwd": str(workspace)}, "session/new")
+    try:
+        info = srv.configuration(state)
+        raw = info["models"]["availableModels"][-1]
+        assert raw == {"modelId": "raw", "name": "raw", "_meta": {"reasoningEfforts": [
+            {"id": e, "name": config.EFFORT_LABELS[e]} for e in ("none", "low", "medium", "high", "ultra")]}}
+        assert info["configOptions"][-1]["currentValue"] == "ultra"
+        srv.configure(state, "thought_level", "low")
+        assert "ultra" in state.allowed_efforts
+        for selector in ("pool/deepseek", "deepseek"):
+            srv.configure(state, "model", selector)
+            assert state.model_key == selector and state.allowed_efforts == ("high",)
+            assert [state.resolved[k] for k in ("api_key", "base_url", "model", "max_tokens", "api", "fold_tokens",
+                                                 "service_tier", "reasoning_effort")] == [
+                "pool-key", "https://example.org/v1", "deepseek", 64, "responses", 9000, "flex", "high"]
+            srv.configure(state, "model", "gpt-5")
+            assert state.resolved["api"] is None and state.resolved["max_tokens"] == 512
+    finally:
+        asyncio.run(srv.close(state))
+
+
+@pytest.mark.parametrize(("restriction", "levels", "current"), [
+    ({}, "none minimal low medium high xhigh ultra", "minimal"),
+    ({"reasoning_efforts": ["low", "high"]}, "low high", "low"),
+    ({"reasoning_efforts": []}, "", "none"),
+])
+def test_initial_cli_effort_respects_catalog_authority(workspace, restriction, levels, current):
+    config.save_config({"profiles": {"default": {"model": "gpt-5", "models": {
+        "gpt-5": {"reasoning_effort": "ultra", **restriction}}}}})
+
+    async def exercise():
+        async with server("--effort", "minimal") as wire:
+            result = await wire.call("session/new", cwd=str(workspace))
+            model, = result["models"]["availableModels"]
+            thought = result["configOptions"][-1]
+            assert thought["currentValue"] == current
+            assert [e["id"] for e in model["_meta"]["reasoningEfforts"]] == levels.split()
+            assert [e["id"] for e in thought["options"]] == levels.split()
 
     asyncio.run(exercise())

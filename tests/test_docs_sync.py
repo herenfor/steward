@@ -1,0 +1,127 @@
+"""Drift-lock introspection tests for llms.txt, docs/manual.html, and README.md."""
+from __future__ import annotations
+
+import argparse
+import re
+from html.parser import HTMLParser
+from pathlib import Path
+
+import pytest
+
+from steward import acp, cli, config, paths, tools
+
+ROOT = Path(__file__).resolve().parent.parent
+LLMS_TXT = ROOT / "llms.txt"
+MANUAL_HTML = ROOT / "docs" / "manual.html"
+README_MD = ROOT / "README.md"
+
+_STANDARD_ACP_METHODS = (
+    "initialize",
+    "session/new",
+    "session/load",
+    "session/resume",
+    "session/fork",
+    "session/list",
+    "session/prompt",
+    "session/cancel",
+    "session/close",
+    "session/set_config_option",
+    "session/set_mode",
+    "session/set_model",
+    "_session/steering",
+)
+
+_REPL_COMMANDS = (
+    "/review",
+    "/diff",
+    "/status",
+    "/undo",
+    "/effort",
+    "/model",
+    "/permissions",
+    "/new",
+    "/help",
+    "/exit",
+)
+
+
+def _cli_surface() -> tuple[set[str], set[str]]:
+    parser = cli._parser()
+    subcommands: set[str] = set()
+    options: set[str] = set()
+
+    def collect(p: argparse.ArgumentParser) -> None:
+        for action in p._actions:
+            if isinstance(action, argparse._SubParsersAction):
+                for name, sub in action.choices.items():
+                    subcommands.add(name)
+                    collect(sub)
+            else:
+                options.update(action.option_strings)
+
+    collect(parser)
+    return subcommands, options
+
+
+def _has_token(doc: str, token: str) -> bool:
+    escaped = re.escape(token)
+    return re.search(rf"(?<![A-Za-z0-9_/-]){escaped}(?![A-Za-z0-9_/-])", doc) is not None
+
+
+@pytest.mark.parametrize("doc_path", [LLMS_TXT, MANUAL_HTML], ids=["llms.txt", "docs/manual.html"])
+def test_cli_surface_synced_with_docs(doc_path: Path):
+    text = doc_path.read_text(encoding="utf-8")
+    subcommands, options = _cli_surface()
+
+    missing_cmds = sorted(cmd for cmd in subcommands if not _has_token(text, cmd))
+    missing_opts = sorted(opt for opt in options if not _has_token(text, opt))
+    assert not missing_cmds, f"{doc_path.name} missing CLI subcommands: {missing_cmds}"
+    assert not missing_opts, f"{doc_path.name} missing CLI flags: {missing_opts}"
+
+
+@pytest.mark.parametrize("doc_path", [LLMS_TXT, MANUAL_HTML], ids=["llms.txt", "docs/manual.html"])
+def test_kernel_constants_and_acp_methods_synced_with_docs(doc_path: Path):
+    text = doc_path.read_text(encoding="utf-8")
+    required_tokens = (
+        *config.EFFORT_ORDER,
+        *paths.VALID_PERMISSIONS,
+        *tools.TOOL_NAMES,
+        *acp._METHODS,
+        *_STANDARD_ACP_METHODS,
+        acp._DSBOT_LIST,
+        acp._DSBOT_CALL,
+        *_REPL_COMMANDS,
+        "reasoningEfforts",
+    )
+    missing = [tok for tok in required_tokens if not _has_token(text, tok)]
+    assert not missing, f"{doc_path.name} missing contract tokens: {missing}"
+
+
+def test_manual_html_is_offline_and_well_formed():
+    html = MANUAL_HTML.read_text(encoding="utf-8")
+    assert html.lstrip().startswith("<!DOCTYPE html>")
+
+    external_refs: list[str] = []
+    tags_seen: set[str] = set()
+
+    class AuditParser(HTMLParser):
+        def handle_starttag(self, tag, attrs):
+            tags_seen.add(tag)
+            for key, value in attrs:
+                if key in ("src", "href", "poster", "data") and value and re.match(r"^(?:https?:)?//", value.strip(), re.I):
+                    external_refs.append(f"<{tag} {key}={value!r}>")
+
+    AuditParser().feed(html)
+    assert {"html", "head", "style", "body", "script", "svg"} <= tags_seen
+    assert not external_refs, f"docs/manual.html must be 100% offline, found: {external_refs}"
+    assert not re.search(r"@import\s|url\(\s*['\"]?https?:", html, re.I)
+
+
+def test_docs_privacy_and_readme_navigation():
+    for path in (LLMS_TXT, MANUAL_HTML):
+        text = path.read_text(encoding="utf-8")
+        assert not re.search(r"(?:/home/|/Users/|[A-Za-z]:\\)", text), f"local path leaked in {path.name}"
+
+    readme = README_MD.read_text(encoding="utf-8")
+    for link in ("docs/manual.html", "llms.txt", "docs/acp-contract.md", "docs/engineering-notes.md"):
+        assert link in readme, f"README.md missing link to {link}"

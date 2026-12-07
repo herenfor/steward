@@ -369,6 +369,88 @@ def test_cli_default_max_steps_is_120():
     assert cli._parser().parse_args(["run", "hello"]).max_steps == 120
 
 
+@pytest.fixture
+def discovery(monkeypatch):
+    url, key = "https://example.org/v1", "example-key-1234"
+    data = [{"id": "gpt-5", "supported_endpoint_types": ["openai", "openai-response"]},
+            {"id": "other"}, {"id": "gpt-5"}, {"id": "deepseek", "supported_endpoint_types": ["OPENAI"]}]
+
+    def respond(request, timeout):
+        assert (request.method, request.full_url) == ("GET", f"{url}/models")
+        assert request.get_header("Authorization") == f"Bearer {key}"
+        return io.BytesIO(json.dumps({"data": data}).encode())
+
+    monkeypatch.setattr(cli.config, "_open_url", respond)
+    assert cli.main(["config", "--base-url", url, "--api-key", key]) == 0
+    return url, key
+
+
+def test_discovery_and_whitelist_edits(discovery, capsys):
+    url, key = discovery
+    assert cli.config.discover_remote_models(url + "/responses", key) == [
+        {"id": "deepseek", "api": "chat", "endpoint_types": ("OPENAI",)},
+        {"id": "gpt-5", "api": "responses", "endpoint_types": ("openai", "openai-response")},
+        {"id": "other", "api": None, "endpoint_types": ()}]
+
+    def edit(*flags):
+        assert cli.main(["config", *flags]) == 0
+        return cli.config.load_config()["profiles"]["default"]
+
+    path = config_path()
+    before = path.read_bytes()
+    edit("--discover")
+    assert "gpt-5 [responses]" in capsys.readouterr().out and path.read_bytes() == before
+    models = edit("--discover", "--models", "all")["models"]
+    assert models == {"deepseek": {}, "gpt-5": {"api": "responses"}, "other": {}}
+    profile = edit("--discover", "--models", "gpt-5,manual", "--efforts", "high,off,high")
+    assert profile["model"] == "gpt-5" and profile["reasoning_efforts"] == ["none", "high"]
+    assert profile["models"] == {"gpt-5": {"api": "responses"}, "manual": {}}
+    profile = edit("--discover", "--for-model", "gpt-5", "--api", "chat", "--service-tier", "flex",
+                   "--effort", "none", "--efforts", "empty", "--max-tokens", "256", "--fold-tokens", "9k")
+    entry = profile["models"]["gpt-5"]
+    assert entry == {"api": "chat", "service_tier": "flex", "reasoning_effort": None,
+                     "reasoning_efforts": [], "max_tokens": 256, "fold_tokens": 9000}
+    assert "api" not in profile
+    assert edit("--discover", "--add-model", "gpt-5,other", "--add-model", "deepseek")["models"]["gpt-5"] == entry
+    edit("--show")
+    shown = capsys.readouterr().out
+    assert all(s in shown for s in ("models:", "gpt-5", "api: chat", "reasoning_effort: None", "efforts: []"))
+    assert key not in shown and cli.config.mask_api_key(key) in shown
+    entry = edit("--for-model", "gpt-5", "--api", "none", "--service-tier", "none",
+                 "--fold-tokens", "none", "--efforts", "auto")["models"]["gpt-5"]
+    assert entry == {"max_tokens": 256, "reasoning_effort": None}
+    assert edit("--discover", "--add-model", "other")["models"]["gpt-5"] == entry  # not selected
+    assert edit("--api", "chat", "--discover", "--models", "gpt-5,manual")["models"]["gpt-5"] == entry
+    profile = edit("--remove-model", "gpt-5,other")
+    assert profile["models"] == {"manual": {}} and profile["model"] == "manual"
+    assert "models" not in edit("--remove-model", "manual")
+    edit("--models", "manual", "--model", "outside", "--api", "none", "--efforts", "auto")
+    profile = edit("--discover", "--for-model", "gpt-5")
+    assert profile["models"]["gpt-5"] == {"api": "responses"} and profile["model"] == "outside"
+    assert "models" not in edit("--models", "clear")
+    before = path.read_bytes()
+    for flags in (["--profile", "bad/name", "--model", "a"], ["--efforts", "low,invalid"], ["--models", "all"]):
+        assert cli.main(["config", *flags]) != 0
+    assert path.read_bytes() == before
+
+
+def test_discovery_checklist(discovery, monkeypatch, capsys):
+    monkeypatch.setattr(cli.sys.stdin, "isatty", lambda: True)
+    monkeypatch.setattr(cli.sys.stdout, "isatty", lambda: True)
+    answers = iter(["all", "none", "1,2-3", "/other", "1", "/", "done", "gpt-5", "max", "xhigh"])
+    monkeypatch.setattr("builtins.input", lambda _: next(answers))
+    assert cli.main(["config", "--discover"]) == 0
+    profile = cli.config.load_config()["profiles"]["default"]
+    assert profile["models"] == {"deepseek": {}, "gpt-5": {"api": "responses"}}
+    assert (profile["model"], profile["reasoning_effort"]) == ("gpt-5", "xhigh")
+    output = capsys.readouterr().out
+    assert "[x] gpt-5 [responses]" in output and "[ ] deepseek" in output
+    before = config_path().read_bytes()
+    monkeypatch.setattr("builtins.input", lambda _: "q")
+    assert cli.main(["config", "--discover", "--effort", "high"]) == 0
+    assert config_path().read_bytes() == before
+
+
 def test_race_symlinks_materialization_cleanup_and_status(isolated_home, tmp_path,
                                                           monkeypatch, capsys):
     _configure()

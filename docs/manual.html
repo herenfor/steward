@@ -1,0 +1,1467 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Steward 操作工作台与使用手册</title>
+<style>
+:root {
+  --bg: #0b1117;
+  --bg-elev: #111923;
+  --bg-card: #15202d;
+  --bg-subtle: #0e1620;
+  --bg-hover: #1b2938;
+  --bg-active: #1e3147;
+  --border: #223041;
+  --border-strong: #32465e;
+  --ink: #e6edf3;
+  --ink-muted: #93a4ba;
+  --ink-dim: #677990;
+  --accent: #38bdf8;
+  --accent-bg: rgba(56, 189, 248, 0.13);
+  --emerald: #34d399;
+  --emerald-bg: rgba(52, 211, 153, 0.13);
+  --amber: #fbbf24;
+  --amber-bg: rgba(251, 191, 36, 0.13);
+  --rose: #fb7185;
+  --rose-bg: rgba(251, 113, 133, 0.13);
+  --violet: #a78bfa;
+  --violet-bg: rgba(167, 139, 250, 0.14);
+  --code-bg: #090e14;
+  --shadow: 0 8px 28px rgba(0, 0, 0, 0.32);
+  --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", Inter, Roboto, sans-serif;
+  --mono: "JetBrains Mono", "SFMono-Regular", Menlo, Consolas, "Liberation Mono", monospace;
+}
+[data-theme="light"] {
+  --bg: #f4f6f9;
+  --bg-elev: #ffffff;
+  --bg-card: #ffffff;
+  --bg-subtle: #f8fafc;
+  --bg-hover: #eef2f7;
+  --bg-active: #e0eefb;
+  --border: #d7dfe8;
+  --border-strong: #b6c3d3;
+  --ink: #17202a;
+  --ink-muted: #4b5c70;
+  --ink-dim: #74859a;
+  --accent: #0284c7;
+  --accent-bg: rgba(2, 132, 199, 0.10);
+  --emerald: #059669;
+  --emerald-bg: rgba(5, 150, 105, 0.11);
+  --amber: #b45309;
+  --amber-bg: rgba(217, 119, 6, 0.12);
+  --rose: #e11d48;
+  --rose-bg: rgba(225, 29, 72, 0.10);
+  --violet: #6d28d9;
+  --violet-bg: rgba(109, 40, 217, 0.10);
+  --code-bg: #f1f5f9;
+  --shadow: 0 6px 24px rgba(15, 23, 42, 0.08);
+}
+* { box-sizing: border-box; }
+html { scroll-behavior: smooth; }
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--ink);
+  font-family: var(--sans);
+  font-size: 15px;
+  line-height: 1.68;
+  -webkit-font-smoothing: antialiased;
+}
+a { color: var(--accent); text-decoration: none; }
+a:hover { text-decoration: underline; }
+code, pre, kbd { font-family: var(--mono); }
+code {
+  font-size: 0.87em;
+  background: var(--bg-hover);
+  border: 1px solid var(--border);
+  padding: 1px 5px;
+  border-radius: 5px;
+}
+kbd {
+  font-size: 12px;
+  padding: 2px 6px;
+  border-radius: 5px;
+  background: var(--bg-elev);
+  border: 1px solid var(--border-strong);
+  box-shadow: inset 0 -1px 0 var(--border-strong);
+  color: var(--ink);
+}
+.layout {
+  display: grid;
+  grid-template-columns: 260px minmax(0, 1fr);
+  min-height: 100vh;
+}
+.sidebar {
+  position: sticky;
+  top: 0;
+  height: 100vh;
+  overflow-y: auto;
+  background: var(--bg-elev);
+  border-right: 1px solid var(--border);
+  padding: 20px 16px 28px;
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 4px 6px;
+}
+.brand-mark {
+  width: 32px;
+  height: 32px;
+  border-radius: 9px;
+  background: linear-gradient(135deg, var(--accent), var(--emerald));
+  display: grid;
+  place-items: center;
+  color: #07111a;
+  font-weight: 800;
+  font-family: var(--mono);
+  font-size: 16px;
+  flex-shrink: 0;
+}
+.brand h1 { margin: 0; font-size: 17px; letter-spacing: -0.02em; line-height: 1.2; }
+.brand span { font-size: 12px; color: var(--ink-muted); font-family: var(--mono); }
+.nav-group-label {
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: var(--ink-dim);
+  padding: 0 10px 4px;
+}
+.nav { display: flex; flex-direction: column; gap: 2px; }
+.nav a {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 7px 10px;
+  border-radius: 8px;
+  color: var(--ink-muted);
+  font-size: 13.5px;
+  font-weight: 500;
+  transition: background 0.14s, color 0.14s;
+}
+.nav a:hover { background: var(--bg-hover); color: var(--ink); text-decoration: none; }
+.nav a.active { background: var(--accent-bg); color: var(--accent); font-weight: 600; }
+.side-foot {
+  margin-top: auto;
+  padding-top: 14px;
+  border-top: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 12.5px;
+  color: var(--ink-muted);
+}
+.side-foot a {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 8px;
+  border-radius: 6px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border);
+  color: var(--ink-muted);
+}
+.side-foot a:hover { color: var(--accent); border-color: var(--accent); text-decoration: none; }
+
+.main-wrap { display: flex; flex-direction: column; min-width: 0; }
+.topbar {
+  position: sticky;
+  top: 0;
+  z-index: 20;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 12px 28px;
+  background: color-mix(in srgb, var(--bg) 88%, transparent);
+  backdrop-filter: blur(10px);
+  border-bottom: 1px solid var(--border);
+}
+.menu-btn {
+  display: none;
+  background: var(--bg-elev);
+  color: var(--ink);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 6px 10px;
+  cursor: pointer;
+  font-size: 14px;
+}
+.search-box {
+  position: relative;
+  flex: 1;
+  max-width: 520px;
+}
+.search-box input {
+  width: 100%;
+  padding: 8px 82px 8px 34px;
+  border-radius: 9px;
+  border: 1px solid var(--border);
+  background: var(--bg-elev);
+  color: var(--ink);
+  font-size: 13.5px;
+  outline: none;
+  transition: border-color 0.15s;
+}
+.search-box input:focus { border-color: var(--accent); }
+.search-icon {
+  position: absolute;
+  left: 11px;
+  top: 50%;
+  transform: translateY(-50%);
+  color: var(--ink-dim);
+  font-size: 14px;
+  pointer-events: none;
+}
+.search-hint {
+  position: absolute;
+  right: 10px;
+  top: 50%;
+  transform: translateY(-50%);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  color: var(--ink-dim);
+}
+.btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--bg-elev);
+  color: var(--ink);
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: border-color 0.14s, background 0.14s;
+}
+.btn:hover { background: var(--bg-hover); border-color: var(--border-strong); }
+.btn-accent { background: var(--accent-bg); border-color: color-mix(in srgb, var(--accent) 45%, var(--border)); color: var(--accent); }
+.btn-accent:hover { background: color-mix(in srgb, var(--accent) 22%, transparent); }
+
+.content {
+  width: 100%;
+  max-width: 980px;
+  margin: 0 auto;
+  padding: 28px 28px 88px;
+}
+.hero {
+  position: relative;
+  overflow: hidden;
+  padding: 30px 32px;
+  border-radius: 16px;
+  border: 1px solid var(--border);
+  background:
+    radial-gradient(640px 260px at 92% -10%, var(--accent-bg), transparent 70%),
+    radial-gradient(480px 220px at 10% 110%, var(--emerald-bg), transparent 70%),
+    var(--bg-card);
+  box-shadow: var(--shadow);
+  margin-bottom: 34px;
+}
+.hero-eyebrow {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-family: var(--mono);
+  font-size: 12px;
+  color: var(--accent);
+  background: var(--accent-bg);
+  padding: 3px 10px;
+  border-radius: 999px;
+  margin-bottom: 12px;
+}
+.hero h2 { margin: 0 0 10px; font-size: 28px; line-height: 1.25; letter-spacing: -0.025em; }
+.hero p { margin: 0 0 18px; color: var(--ink-muted); max-width: 720px; }
+.pill-row { display: flex; flex-wrap: wrap; gap: 8px; }
+.pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  font-size: 12.5px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border);
+  color: var(--ink-muted);
+}
+.pill b { color: var(--ink); font-weight: 600; }
+
+section.chapter {
+  margin-bottom: 44px;
+  scroll-margin-top: 74px;
+}
+section.chapter.search-hidden { display: none; }
+.chapter-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  padding-bottom: 10px;
+  margin-bottom: 18px;
+  border-bottom: 1px solid var(--border);
+}
+.chapter-head h2 { margin: 0; font-size: 21px; letter-spacing: -0.02em; }
+.chapter-tag { font-family: var(--mono); font-size: 12px; color: var(--ink-dim); }
+h3 { margin: 22px 0 10px; font-size: 16px; letter-spacing: -0.01em; }
+p { margin: 0 0 12px; }
+
+.grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; margin: 14px 0; }
+.grid-3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; margin: 14px 0; }
+.card {
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 16px 18px;
+}
+.card h4 { margin: 0 0 6px; font-size: 14.5px; display: flex; align-items: center; gap: 8px; }
+.card p { margin: 0; font-size: 13.5px; color: var(--ink-muted); }
+
+.badge {
+  display: inline-block;
+  font-family: var(--mono);
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1px solid transparent;
+}
+.b-sky { color: var(--accent); background: var(--accent-bg); }
+.b-emerald { color: var(--emerald); background: var(--emerald-bg); }
+.b-amber { color: var(--amber); background: var(--amber-bg); }
+.b-violet { color: var(--violet); background: var(--violet-bg); }
+.b-rose { color: var(--rose); background: var(--rose-bg); }
+
+.callout {
+  padding: 13px 16px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--accent);
+  background: var(--bg-subtle);
+  margin: 14px 0;
+  font-size: 13.8px;
+  color: var(--ink-muted);
+}
+.callout.warn { border-left-color: var(--amber); }
+.callout strong { color: var(--ink); }
+
+.code-block {
+  position: relative;
+  margin: 12px 0 16px;
+  border-radius: 11px;
+  border: 1px solid var(--border);
+  background: var(--code-bg);
+  overflow: hidden;
+}
+.code-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 6px 12px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-subtle);
+  font-family: var(--mono);
+  font-size: 11.5px;
+  color: var(--ink-dim);
+}
+.copy-btn {
+  font-family: var(--mono);
+  font-size: 11.5px;
+  padding: 3px 9px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--bg-elev);
+  color: var(--ink-muted);
+  cursor: pointer;
+}
+.copy-btn:hover { color: var(--ink); border-color: var(--accent); }
+.copy-btn.copied { color: var(--emerald); border-color: var(--emerald); }
+.code-block pre {
+  margin: 0;
+  padding: 13px 15px;
+  overflow-x: auto;
+  font-size: 13px;
+  line-height: 1.55;
+  color: var(--ink);
+}
+
+.tui-frame {
+  border-radius: 12px;
+  border: 1px solid var(--border-strong);
+  background: #0a0f16;
+  color: #dbe6f2;
+  font-family: var(--mono);
+  font-size: 12.8px;
+  overflow: hidden;
+  box-shadow: var(--shadow);
+  margin: 14px 0 18px;
+}
+.tui-titlebar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 8px 14px;
+  background: #131c28;
+  border-bottom: 1px solid #223041;
+  font-size: 12px;
+  color: #8ea1b8;
+}
+.tui-dots { display: flex; gap: 6px; }
+.tui-dots i { width: 10px; height: 10px; border-radius: 50%; display: block; }
+.tui-body { padding: 14px 16px; line-height: 1.65; overflow-x: auto; }
+.tui-row { display: flex; align-items: center; gap: 10px; padding: 2px 8px; border-radius: 5px; white-space: pre; }
+.tui-row.cur { background: rgba(56, 189, 248, 0.16); color: #ffffff; }
+.tui-dim { color: #647891; }
+.tui-acc { color: #38bdf8; }
+.tui-ok { color: #34d399; }
+.tui-foot { margin-top: 10px; padding-top: 8px; border-top: 1px solid #1f2d3e; color: #7b90a8; font-size: 11.8px; }
+
+.builder {
+  background: var(--bg-card);
+  border: 1px solid var(--border-strong);
+  border-radius: 14px;
+  padding: 20px 22px;
+  box-shadow: var(--shadow);
+}
+.tabs { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 16px; }
+.tab {
+  padding: 6px 13px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--bg-subtle);
+  color: var(--ink-muted);
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.tab.active { background: var(--accent-bg); border-color: var(--accent); color: var(--accent); }
+.form-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px 16px;
+}
+.field { display: flex; flex-direction: column; gap: 5px; }
+.field.full { grid-column: 1 / -1; }
+.field label { font-size: 12.5px; font-weight: 600; color: var(--ink-muted); }
+.field input[type="text"], .field input[type="number"], .field select {
+  padding: 7px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--bg-subtle);
+  color: var(--ink);
+  font-family: var(--mono);
+  font-size: 13px;
+  outline: none;
+}
+.field input:focus, .field select:focus { border-color: var(--accent); }
+.effort-bar { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.effort-pill {
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--bg-subtle);
+  color: var(--ink-muted);
+  font-family: var(--mono);
+  font-size: 12px;
+  cursor: pointer;
+}
+.effort-pill.active { background: var(--accent); border-color: var(--accent); color: #06131f; font-weight: 700; }
+.effort-note { font-size: 12px; color: var(--amber); margin-top: 2px; min-height: 18px; }
+.toggle-row { display: flex; flex-wrap: wrap; gap: 10px 18px; padding-top: 4px; }
+.toggle { display: inline-flex; align-items: center; gap: 7px; font-size: 13px; color: var(--ink); cursor: pointer; }
+.toggle input { accent-color: var(--accent); width: 15px; height: 15px; }
+.hidden { display: none !important; }
+
+.table-wrap { overflow-x: auto; margin: 12px 0 18px; border: 1px solid var(--border); border-radius: 10px; }
+table { width: 100%; border-collapse: collapse; font-size: 13.5px; background: var(--bg-card); }
+th, td { padding: 9px 12px; text-align: left; border-bottom: 1px solid var(--border); vertical-align: top; }
+th { background: var(--bg-subtle); font-size: 12px; text-transform: uppercase; letter-spacing: 0.04em; color: var(--ink-dim); font-weight: 700; }
+tr:last-child td { border-bottom: none; }
+tr.search-hidden { display: none; }
+
+.diagram-box {
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 16px;
+  margin: 14px 0 18px;
+  overflow-x: auto;
+}
+.diagram-box svg { display: block; width: 100%; height: auto; }
+.empty-search {
+  text-align: center;
+  padding: 40px 20px;
+  color: var(--ink-muted);
+  border: 1px dashed var(--border-strong);
+  border-radius: 12px;
+  margin-bottom: 24px;
+}
+
+@media (max-width: 900px) {
+  .layout { grid-template-columns: 1fr; }
+  .sidebar {
+    position: fixed;
+    left: 0; top: 0; bottom: 0;
+    width: 260px;
+    z-index: 40;
+    transform: translateX(-100%);
+    transition: transform 0.2s ease;
+    box-shadow: var(--shadow);
+  }
+  .sidebar.open { transform: translateX(0); }
+  .menu-btn { display: inline-flex; }
+  .topbar { padding: 10px 16px; }
+  .content { padding: 20px 16px 72px; }
+  .grid-2, .grid-3, .form-grid { grid-template-columns: 1fr; }
+}
+</style>
+</head>
+<body>
+<div class="layout">
+  <aside class="sidebar" id="sidebar">
+    <div class="brand">
+      <div class="brand-mark">S</div>
+      <div>
+        <h1>Steward</h1>
+        <span>v2.0.0 · 因果微内核手册</span>
+      </div>
+    </div>
+    <div>
+      <div class="nav-group-label">快速上手</div>
+      <nav class="nav" id="nav">
+        <a href="#quickstart" class="active">1. 安装与多池 TUI 配置</a>
+        <a href="#builder">2. 交互式命令拼装器</a>
+        <a href="#workflows">3. 核心工作流与权限锁</a>
+        <a href="#internals">4. 因果折叠与 Bonsai 回滚</a>
+        <a href="#acp">5. 接入 ds-bot / ACP 前端</a>
+        <a href="#reference">6. 全量 CLI / REPL / ACP 速查</a>
+      </nav>
+    </div>
+    <div class="side-foot">
+      <div class="nav-group-label" style="padding-left:0">同源文档</div>
+      <a href="../llms.txt">llms.txt · Agent 机器契约</a>
+      <a href="./acp-contract.md">acp-contract.md · ACP 协议</a>
+      <a href="./engineering-notes.md">engineering-notes.md · 开发手记</a>
+      <a href="./rust-kernel-contract.md">rust-kernel-contract.md · 内核契约</a>
+    </div>
+  </aside>
+
+  <div class="main-wrap">
+    <header class="topbar">
+      <button class="menu-btn" id="menuBtn" type="button" aria-label="展开导航">☰ 目录</button>
+      <div class="search-box">
+        <span class="search-icon">⌕</span>
+        <input id="searchInput" type="search" placeholder="搜索命令、参数、ACP 方法、工作原理…" autocomplete="off">
+        <span class="search-hint">
+          <span id="searchCount"></span>
+          <kbd>/</kbd>
+        </span>
+      </div>
+      <button class="btn" id="themeBtn" type="button" title="切换深浅色">◐ 主题</button>
+    </header>
+
+    <main class="content">
+      <section class="hero">
+        <div class="hero-eyebrow">ALL CONTEXT YOU NEED · ALL ATTENTION YOU NEED</div>
+        <h2>Steward 操作工作台</h2>
+        <p>
+          面向长程软件工程的<strong>因果快照编码微内核</strong>。模型侧只保留 6 个极简纯文本工具
+          （<code>read</code>、<code>edit</code>、<code>write</code>、<code>glob</code>、<code>grep</code>、<code>bash</code>），
+          把 Bonsai 内容寻址快照、SQLite 因果 DAG、双水位工作集折叠、验证收据锁与零先验盲审全部沉进确定性微内核。
+        </p>
+        <div class="pill-row">
+          <span class="pill"><b>运行时</b> Python ≥ 3.12 零第三方依赖 + Rust 内核</span>
+          <span class="pill"><b>配置期</b> 按需发现 TUI · ACP 启动零网络延迟</span>
+          <span class="pill"><b>离线手册</b> 单文件内联 · 无任何外部资源</span>
+        </div>
+      </section>
+
+      <div id="emptySearch" class="empty-search hidden">
+        未找到匹配条目，按 <kbd>Esc</kbd> 清空搜索词。
+      </div>
+
+      <!-- Chapter 1 -->
+      <section class="chapter" id="quickstart" data-searchable>
+        <div class="chapter-head">
+          <h2>1. 安装、多 Key 池与 TUI 模型白名单</h2>
+          <span class="chapter-tag">steward config</span>
+        </div>
+        <p>
+          Steward 把每个 <strong>Profile</strong> 视作一个独立的 API 凭据池（一份 <code>base_url</code> + <code>api_key</code>）。
+          同一网关下挂着几十个模型时，无需全量塞进下拉框：在终端跑一次 <code>steward config --discover</code>
+          勾选常用模型落盘到 <code>config.json</code>，之后 CLI 与 <code>steward acp</code> 纯读本地配置，<strong>启动零网络阻塞</strong>。
+          未做过发现的既有扁平配置保持 100% 零迁移兼容。
+        </p>
+
+        <div class="code-block">
+          <div class="code-bar"><span>编译内核并初始化 Profile</span><button class="copy-btn" type="button">Copy</button></div>
+          <pre>cargo build --release -p steward-kernel-bridge
+
+# 1. 创建凭据池 Profile（支持 Chat Completions 与 Responses 协议）
+steward config --profile work \
+  --base-url https://api.openai.com/v1 \
+  --api-key "$STEWARD_API_KEY" \
+  --set-default
+
+# 2. 启动原生方向键 TUI：拉取上游 /models 并勾选该池要暴露的白名单模型
+steward config --profile work --discover</pre>
+        </div>
+
+        <h3>原生方向键 TUI 选择器手感一览</h3>
+        <div class="tui-frame" aria-label="TUI 界面示意">
+          <div class="tui-titlebar">
+            <div class="tui-dots"><i style="background:#fb7185"></i><i style="background:#fbbf24"></i><i style="background:#34d399"></i></div>
+            <span>steward config --profile work --discover</span>
+            <span>2 / 14 selected</span>
+          </div>
+          <div class="tui-body">
+            <div class="tui-row tui-dim">Filter: /gpt   (Esc 清空过滤 · 回车退出搜索保持筛选)</div>
+            <div class="tui-row cur"><span class="tui-acc">❯</span> <span class="tui-ok">[x]</span> gpt-5.4              <span class="tui-acc">[responses]</span>  <span class="tui-dim">efforts: none, low, medium, high, xhigh</span></div>
+            <div class="tui-row">  <span class="tui-ok">[x]</span> deepseek-reasoner                 <span class="tui-dim">efforts: none, low, high, max</span></div>
+            <div class="tui-row">  <span class="tui-dim">[ ]</span> claude-sonnet-4                   <span class="tui-dim">efforts: none, low, medium, high, max</span></div>
+            <div class="tui-row">  <span class="tui-dim">[ ]</span> o3                                <span class="tui-dim">efforts: none, low, medium, high</span></div>
+            <div class="tui-row tui-dim">  ▼ 10 more</div>
+            <div class="tui-foot">↑/↓/j/k 移动 · PgUp/PgDn 翻页 · Space 勾选 · a 全选/全清当前页 · / 实时过滤 · Enter 确认进入默认模型/思考档位单选 · q/Ctrl-C 取消</div>
+          </div>
+        </div>
+
+        <div class="grid-3">
+          <div class="card">
+            <h4><span class="badge b-sky">自动协议嗅探</span></h4>
+            <p>上游 <code>/models</code> 若返回 <code>supported_endpoint_types</code> 含 <code>openai-response</code>，且 Profile 未显式锁定 <code>api</code>，自动为该模型记入 <code>api: responses</code>。</p>
+          </div>
+          <div class="card">
+            <h4><span class="badge b-emerald">安全恢复与回退</span></h4>
+            <p>纯标准库 <code>termios</code> + <code>tty</code>；无论确认、取消还是异常，<code>finally</code> 必恢复终端属性与光标；非 TTY 自动平滑回退行输入，并尊重 <code>NO_COLOR</code>。</p>
+          </div>
+          <div class="card">
+            <h4><span class="badge b-violet">三层思考强度合成</span></h4>
+            <p>按 <strong>单模型 <code>reasoning_efforts</code> &gt; Profile <code>reasoning_efforts</code> &gt; 内置公开家族表</strong> 合成；常规家族不含 <code>ultra</code>，<code>[]</code> 表示隐藏思考滑块。</p>
+          </div>
+        </div>
+
+        <h3>非交互脚本配置与单模型覆盖</h3>
+        <div class="code-block">
+          <div class="code-bar"><span>CI / 脚本等价配置（完全无需 TTY）</span><button class="copy-btn" type="button">Copy</button></div>
+          <pre># 仅探测上游模型与推断的协议/思考档位（不改写 config.json）
+steward config --profile work --discover
+
+# 拉取元数据并写入指定白名单（或用 --models all 全选 / --models clear 恢复单模型模式）
+steward config --profile work --discover --models gpt-5.4,deepseek-reasoner
+
+# 增删单个白名单模型
+steward config --profile work --add-model claude-sonnet-4 --remove-model o3
+
+# 使用 --for-model 为单个模型独立设置协议、思考档位、上下文折叠窗口与输出上限
+steward config --profile work --for-model gpt-5.4 \
+  --api responses --effort xhigh --efforts none,low,medium,high,xhigh --fold-tokens 400k
+
+# 将非推理模型的思考档位设为空列表（ACP 前端自动隐藏滑块）；--efforts auto 恢复家族默认
+steward config --profile work --for-model fast-embed --efforts empty
+steward config --show   # 安全查看配置（自动脱敏 api_key）</pre>
+        </div>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr><th>内置模型家族前缀</th><th>默认合法思考档位（弱 → 强）</th><th>跨模型切换收敛规则</th></tr>
+            </thead>
+            <tbody>
+              <tr><td><code>deepseek*</code></td><td><code>none</code> · <code>low</code> · <code>high</code> · <code>max</code></td><td rowspan="5">切换至目标模型时，优先取目标显式默认档位，否则继承当前档位并沿全序 <code>none → minimal → low → medium → high → xhigh → max → ultra</code> 收敛到<strong>最近有效档位</strong>（等距优先非 <code>none</code>，再取更低档位）。例如 <code>max → gpt-5.4</code> 收敛为 <code>xhigh</code>，<code>xhigh → deepseek</code> 收敛为 <code>high</code>。</td></tr>
+              <tr><td><code>gpt-5*</code> / <code>gpt-6*</code> / <code>codex*</code></td><td><code>none</code> · <code>low</code> · <code>medium</code> · <code>high</code> · <code>xhigh</code></td></tr>
+              <tr><td><code>claude*</code></td><td><code>none</code> · <code>low</code> · <code>medium</code> · <code>high</code> · <code>max</code></td></tr>
+              <tr><td><code>gemini*</code></td><td><code>none</code> · <code>minimal</code> · <code>low</code> · <code>medium</code> · <code>high</code></td></tr>
+              <tr><td><code>o1*</code> / <code>o3*</code> / <code>o4*</code> / 未知家族</td><td><code>none</code> · <code>low</code> · <code>medium</code> · <code>high</code></td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- Chapter 2 -->
+      <section class="chapter" id="builder" data-searchable>
+        <div class="chapter-head">
+          <h2>2. 交互式命令拼装器</h2>
+          <span class="chapter-tag">Command Builder</span>
+        </div>
+        <p>
+          点选模式、模型与选项，实时生成精确可执行的 Steward CLI 命令。切换模型预设时，思考档位条会自动按
+          Phase 10 家族规则联动并演示跨模型收敛。
+        </p>
+
+        <div class="builder" id="cmdBuilder">
+          <div class="tabs" role="tablist">
+            <button type="button" class="tab active" data-mode="run">run · 单任务执行</button>
+            <button type="button" class="tab" data-mode="race">race · 共享探路与竞速</button>
+            <button type="button" class="tab" data-mode="config">config · 发现与白名单</button>
+            <button type="button" class="tab" data-mode="acp">acp · 编辑器服务</button>
+          </div>
+
+          <div class="form-grid">
+            <div class="field" data-for="run race acp">
+              <label for="bModelPreset">模型选择器（支持 <code>&lt;profile&gt;/&lt;model&gt;</code>）</label>
+              <select id="bModelPreset">
+                <option value="work/gpt-5.4">work/gpt-5.4 (gpt-5 家族)</option>
+                <option value="work/deepseek-reasoner">work/deepseek-reasoner (deepseek 家族)</option>
+                <option value="fast/claude-sonnet-4">fast/claude-sonnet-4 (claude 家族)</option>
+                <option value="work/gemini-2.5-pro">work/gemini-2.5-pro (gemini 家族)</option>
+                <option value="work/o3">work/o3 (o-series 家族)</option>
+                <option value="custom">自定义 &lt;profile&gt;/&lt;model&gt;…</option>
+              </select>
+            </div>
+
+            <div class="field hidden" id="bCustomModelWrap" data-for="run race acp">
+              <label for="bCustomModel">自定义模型或选择器</label>
+              <input id="bCustomModel" type="text" value="openrouter/anthropic/claude-sonnet-4" placeholder="pool/model-id">
+            </div>
+
+            <div class="field" data-for="run race acp">
+              <label for="bPerms">权限边界（<code>--permissions</code>）</label>
+              <select id="bPerms">
+                <option value="workspace-write">workspace-write（默认：写锁在工作区）</option>
+                <option value="read-only">read-only（只读：read / glob / grep）</option>
+                <option value="full-access">full-access（允许显式写外部普通文件）</option>
+              </select>
+            </div>
+
+            <div class="field full" data-for="run race acp">
+              <label>思考强度（<code>--effort</code>，按所选模型家族动态渲染）</label>
+              <div class="effort-bar" id="bEffortBar"></div>
+              <div class="effort-note" id="bEffortNote"></div>
+            </div>
+
+            <div class="field" data-for="run race">
+              <label for="bCwd">目标工作区（<code>--cwd</code>）</label>
+              <input id="bCwd" type="text" value="/path/to/repo" placeholder="/path/to/repo">
+            </div>
+
+            <div class="field" data-for="run race">
+              <label for="bCheck">验证门禁命令（<code>--check</code>，可留空）</label>
+              <input id="bCheck" type="text" value="pytest -q" placeholder="pytest -q 或 cargo test --workspace">
+            </div>
+
+            <div class="field" data-for="race">
+              <label for="bCandidates">并行候选数（<code>-n</code>，≥ 2）</label>
+              <input id="bCandidates" type="number" min="2" max="8" value="3">
+            </div>
+
+            <div class="field" data-for="race">
+              <label for="bReconSteps">共享无盘探路步数（<code>--recon</code> / <code>--recon-steps</code>）</label>
+              <select id="bReconSteps">
+                <option value="recon">--recon（默认 6 步共享只读探路）</option>
+                <option value="0">0（直接分叉候选）</option>
+                <option value="10">--recon-steps 10（大仓深度探路）</option>
+              </select>
+            </div>
+
+            <div class="field full" data-for="race">
+              <label for="bStrategy">候选策略提示（<code>--strategy</code>，逗号分隔，可选）</label>
+              <input id="bStrategy" type="text" value="" placeholder="留空自动分配，例如：最小改动修复, 重构状态机">
+            </div>
+
+            <div class="field" data-for="run race acp">
+              <label for="bFold">上下文折叠高水位（<code>--fold-tokens</code>）</label>
+              <select id="bFold">
+                <option value="">默认（软上限 250K / 低水位 180K）</option>
+                <option value="400k">400k（低水位 288K）</option>
+                <option value="200k">200k（低水位 144K）</option>
+                <option value="none">none（仅硬护栏）</option>
+              </select>
+            </div>
+
+            <div class="field" data-for="run race">
+              <label for="bOutput">输出格式（<code>--output</code>）</label>
+              <select id="bOutput">
+                <option value="text">text（人类终端，含心跳进度）</option>
+                <option value="json">json（结构化结果，供 Agent 调用）</option>
+                <option value="jsonl">jsonl（流式事件帧）</option>
+              </select>
+            </div>
+
+            <div class="field full" data-for="run race">
+              <label for="bPrompt">任务提示词（<code>-p</code>）</label>
+              <input id="bPrompt" type="text" value="修复分页边界越界问题并补充回归测试">
+            </div>
+
+            <!-- Config-only fields -->
+            <div class="field" data-for="config">
+              <label for="bCfgProfile">Profile 名称（<code>--profile</code>）</label>
+              <input id="bCfgProfile" type="text" value="work">
+            </div>
+            <div class="field" data-for="config">
+              <label for="bCfgUrl">Base URL（<code>--base-url</code>，已配置可留空）</label>
+              <input id="bCfgUrl" type="text" value="https://api.openai.com/v1">
+            </div>
+            <div class="field" data-for="config">
+              <label for="bCfgModels">白名单列表（<code>--models</code>，留空配合 <code>--discover</code> 进 TUI）</label>
+              <input id="bCfgModels" type="text" value="" placeholder="例如 gpt-5.4,deepseek-reasoner 或 all / clear">
+            </div>
+            <div class="field" data-for="config">
+              <label for="bCfgForModel">单模型覆盖目标（<code>--for-model</code>，可选）</label>
+              <input id="bCfgForModel" type="text" value="" placeholder="例如 gpt-5.4">
+            </div>
+
+            <div class="field full">
+              <div class="toggle-row">
+                <label class="toggle" data-for="run"><input id="bReview" type="checkbox" checked> 开启无盘盲审与自动返修（<code>--review</code>）</label>
+                <label class="toggle" data-for="run race"><input id="bContinue" type="checkbox"> 续跑当前工作区会话（<code>-c</code>）</label>
+                <label class="toggle" data-for="run"><input id="bNewTurn" type="checkbox"> 独立新任务边界折叠（<code>--new-turn</code>）</label>
+                <label class="toggle" data-for="race"><input id="bNoShareDeps" type="checkbox"> 禁用依赖软链（<code>--no-share-deps</code>）</label>
+                <label class="toggle" data-for="run race acp"><input id="bNoGuide" type="checkbox"> 跳过 <code>AGENTS.md</code>（<code>--no-guide</code>）</label>
+                <label class="toggle" data-for="config"><input id="bCfgDiscover" type="checkbox" checked> 拉取上游模型（<code>--discover</code>）</label>
+                <label class="toggle" data-for="config"><input id="bCfgDefault" type="checkbox"> 设为默认 Profile（<code>--set-default</code>）</label>
+              </div>
+            </div>
+          </div>
+
+          <div class="code-block" style="margin-top:16px;margin-bottom:4px">
+            <div class="code-bar">
+              <span>实时生成的命令</span>
+              <div style="display:flex;gap:6px">
+                <button class="copy-btn" id="bResetBtn" type="button">Reset</button>
+                <button class="copy-btn" id="bCopyBtn" type="button">Copy</button>
+              </div>
+            </div>
+            <pre id="bOut"></pre>
+          </div>
+        </div>
+      </section>
+
+      <!-- Chapter 3 -->
+      <section class="chapter" id="workflows" data-searchable>
+        <div class="chapter-head">
+          <h2>3. 核心工作流、权限边界与验证收据锁</h2>
+          <span class="chapter-tag">run · race · review · undo · trace</span>
+        </div>
+
+        <div class="grid-2">
+          <div class="card">
+            <h4><span class="badge b-sky">单任务 + 门禁 + 盲审</span></h4>
+            <p>
+              传入 <code>--check</code> 与 <code>--review</code> 后，内核把每条 <code>bash</code> 执行的
+              <code>(tree_id, command, exit_code)</code> 记入 SQLite。所有验证未在<strong>最终快照树</strong>全部通过前，
+              微内核拒绝 <code>COMPLETE</code>；收敛后自动派生<strong>无历史、无物理目录</strong>的只读盲审分支，检出缺陷则分叉修复。
+            </p>
+          </div>
+          <div class="card">
+            <h4><span class="badge b-emerald">共享探路 + 多路投机竞速</span></h4>
+            <p>
+              面对棘手 Bug 或多路径优化，使用 <code>steward race --recon -n 3 --check "..."</code>：
+              先在共享只读主干读码预热 KV Cache（跨候选绑定 <code>prompt_cache_key</code>），再分叉多路隔离工作树并行实现，
+              默认只读软链宿主 <code>node_modules</code> / <code>.venv</code>（装包任务加 <code>--no-share-deps</code>），仅把首个过检胜出者的增量写回宿主目录。
+            </p>
+          </div>
+          <div class="card">
+            <h4><span class="badge b-amber">续跑 vs 独立新任务</span></h4>
+            <p>
+              <code>-c</code>（<code>--continue</code>）原样续跑被中断（退出码 <code>130/143</code>）或未完结的分支并保留验证锁；
+              <code>-c --new-turn</code> 在轮次边界确定性折叠旧历史、重置任务基线并清空旧验证锁，避免上下文污染下一项任务。
+            </p>
+          </div>
+          <div class="card">
+            <h4><span class="badge b-violet">交互式 REPL 与飞行记录仪</span></h4>
+            <p>
+              终端直接运行 <code>steward</code> 进入 REPL，内置 <code>/review</code>、<code>/diff</code>、<code>/status</code>、<code>/undo</code>、<code>/effort</code>、<code>/model</code>、<code>/permissions</code>、<code>/new</code>、<code>/help</code>、<code>/exit</code>（<code>/quit</code>）；
+              运行 <code>steward trace --html report.html</code> 导出单文件离线因果图与缓存遥测报告。
+            </p>
+          </div>
+        </div>
+
+        <h3>权限矩阵（<code>--permissions</code>）</h3>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr><th>模式</th><th>开放工具</th><th>文件边界与行为说明</th></tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><code>read-only</code></td>
+                <td><code>read</code> · <code>glob</code> · <code>grep</code></td>
+                <td>严格锁定在工作区非符号链接文件与会话 spill 目录内，适合审计与只读探查。</td>
+              </tr>
+              <tr>
+                <td><code>workspace-write</code> <span class="badge b-sky">默认</span></td>
+                <td>全部 6 工具（含 <code>edit</code> / <code>write</code> / <code>bash</code>）</td>
+                <td>显式读工具可读取宿主文件（如 <code>~/</code> 或依赖符号链接）；<code>edit</code> / <code>write</code> 写操作锁死工作区内且拒绝符号链接。</td>
+              </tr>
+              <tr>
+                <td><code>full-access</code></td>
+                <td>全部 6 工具</td>
+                <td>额外允许显式写工作区外的普通文件（仍不替换符号链接）；<code>race</code> 候选工作树会自动降级收敛为 <code>workspace-write</code>。</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <div class="callout warn">
+          <strong>安全边界提醒：</strong>无盘审查（<code>review</code>）与共享探路（<code>--recon</code>）永远只读快照树与 spill 目录；
+          可写模式下的 <code>bash</code> 直接以当前宿主进程权限运行，文件工具的路径检查不是 OS 沙箱。如需限制 Shell 命令的文件或网络访问，请在外层套用容器或 OS 沙箱。
+        </div>
+      </section>
+
+      <!-- Chapter 4 -->
+      <section class="chapter" id="internals" data-searchable>
+        <div class="chapter-head">
+          <h2>4. 4 段因果工作集折叠与 Bonsai 回滚原理</h2>
+          <span class="chapter-tag">Phase 8 · Rust Bonsai DAG</span>
+        </div>
+        <p>
+          长程任务最大的敌人不是上下文窗口不够大，而是<strong>满屏过期工具日志稀释注意力</strong>以及<strong>改写前缀打爆 KV Cache</strong>。
+          Steward 采用<strong>双水位相位迟滞（<code>180K / 250K</code>）+ Markov 四段因果回执 + Byte-0 不可变前缀</strong>把两者同时解掉。
+        </p>
+
+        <div class="diagram-box" aria-label="4 段因果工作集折叠原理图">
+          <svg viewBox="0 0 880 230" xmlns="http://www.w3.org/2000/svg" role="img">
+            <defs>
+              <marker id="arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 0 1 L 10 5 L 0 9 z" fill="#38bdf8"/>
+              </marker>
+            </defs>
+            <!-- Top watermark bar -->
+            <rect x="16" y="14" width="230" height="40" rx="8" fill="rgba(52,211,153,0.13)" stroke="#34d399"/>
+            <text x="131" y="31" text-anchor="middle" fill="#34d399" font-size="12" font-weight="700" font-family="monospace">&lt; 180K tokens (L_low)</text>
+            <text x="131" y="47" text-anchor="middle" fill="#93a4ba" font-size="11">纯追加前缀 · 绝不折叠</text>
+
+            <rect x="266" y="14" width="310" height="40" rx="8" fill="rgba(56,189,248,0.13)" stroke="#38bdf8"/>
+            <text x="421" y="31" text-anchor="middle" fill="#38bdf8" font-size="12" font-weight="700" font-family="monospace">[180K, 250K) 黄金迟滞带</text>
+            <text x="421" y="47" text-anchor="middle" fill="#93a4ba" font-size="11">仅在自然边界折叠（干净探路 / 验证通过 / bash 非零试错）</text>
+
+            <rect x="596" y="14" width="268" height="40" rx="8" fill="rgba(251,191,36,0.13)" stroke="#fbbf24"/>
+            <text x="730" y="31" text-anchor="middle" fill="#fbbf24" font-size="12" font-weight="700" font-family="monospace">≥ 250K (L_high) + 硬护栏</text>
+            <text x="730" y="47" text-anchor="middle" fill="#93a4ba" font-size="11">确定性折叠 + 起飞前兜底 · 显式 --fold-tokens 按 18/25 缩放</text>
+
+            <!-- Projection row -->
+            <rect x="16" y="84" width="132" height="126" rx="10" fill="rgba(167,139,250,0.14)" stroke="#a78bfa"/>
+            <text x="82" y="114" text-anchor="middle" fill="#a78bfa" font-size="12.5" font-weight="700">Byte-0 冻结前缀</text>
+            <text x="82" y="138" text-anchor="middle" fill="#93a4ba" font-size="11">System Prompt</text>
+            <text x="82" y="156" text-anchor="middle" fill="#93a4ba" font-size="11">+ 固定 6 工具定义</text>
+            <text x="82" y="182" text-anchor="middle" fill="#34d399" font-size="10.5" font-family="monospace">永不改写</text>
+
+            <line x1="148" y1="147" x2="174" y2="147" stroke="#38bdf8" stroke-width="1.6" marker-end="url(#arr)"/>
+
+            <!-- 4-section receipt -->
+            <rect x="178" y="84" width="490" height="126" rx="10" fill="rgba(56,189,248,0.08)" stroke="#38bdf8"/>
+            <text x="423" y="105" text-anchor="middle" fill="#38bdf8" font-size="12.5" font-weight="700">单条 Markov 因果折叠回执（精确覆盖 ≤ c_k 切点，零重叠零遗漏）</text>
+
+            <rect x="192" y="118" width="110" height="78" rx="7" fill="rgba(15,23,34,0.85)" stroke="#32465e"/>
+            <text x="247" y="138" text-anchor="middle" fill="#e6edf3" font-size="11.5" font-weight="600">1. 语义交接</text>
+            <text x="247" y="156" text-anchor="middle" fill="#93a4ba" font-size="10.5">旁路 :handoff</text>
+            <text x="247" y="172" text-anchor="middle" fill="#93a4ba" font-size="10.5">复用缓存前缀</text>
+            <text x="247" y="187" text-anchor="middle" fill="#38bdf8" font-size="10">SUMMARY / NEXT</text>
+
+            <rect x="310" y="118" width="114" height="78" rx="7" fill="rgba(15,23,34,0.85)" stroke="#32465e"/>
+            <text x="367" y="138" text-anchor="middle" fill="#e6edf3" font-size="11.5" font-weight="600">2. Bonsai 实况</text>
+            <text x="367" y="156" text-anchor="middle" fill="#93a4ba" font-size="10.5">baseline→tree(c_k)</text>
+            <text x="367" y="172" text-anchor="middle" fill="#93a4ba" font-size="10.5">对称注水 Diff 或</text>
+            <text x="367" y="187" text-anchor="middle" fill="#38bdf8" font-size="10">干净树探路索引</text>
+
+            <rect x="432" y="118" width="110" height="78" rx="7" fill="rgba(15,23,34,0.85)" stroke="#32465e"/>
+            <text x="487" y="138" text-anchor="middle" fill="#e6edf3" font-size="11.5" font-weight="600">3. 验证收据</text>
+            <text x="487" y="156" text-anchor="middle" fill="#93a4ba" font-size="10.5">去重命令账本</text>
+            <text x="487" y="172" text-anchor="middle" fill="#93a4ba" font-size="10.5">退出码与状态</text>
+            <text x="487" y="187" text-anchor="middle" fill="#fbbf24" font-size="10">末步报错留 3KB</text>
+
+            <rect x="550" y="118" width="106" height="78" rx="7" fill="rgba(15,23,34,0.85)" stroke="#32465e"/>
+            <text x="603" y="138" text-anchor="middle" fill="#e6edf3" font-size="11.5" font-weight="600">4. SHA 锚定</text>
+            <text x="603" y="156" text-anchor="middle" fill="#93a4ba" font-size="10.5">Blob SHA-256</text>
+            <text x="603" y="172" text-anchor="middle" fill="#93a4ba" font-size="10.5">文件不变量 Claims</text>
+            <text x="603" y="187" text-anchor="middle" fill="#34d399" font-size="10">改写自动报废</text>
+
+            <line x1="668" y1="147" x2="694" y2="147" stroke="#38bdf8" stroke-width="1.6" marker-end="url(#arr)"/>
+
+            <rect x="698" y="84" width="166" height="126" rx="10" fill="rgba(52,211,153,0.10)" stroke="#34d399"/>
+            <text x="781" y="114" text-anchor="middle" fill="#34d399" font-size="12.5" font-weight="700">热尾重放 (c_k .. head]</text>
+            <text x="781" y="138" text-anchor="middle" fill="#93a4ba" font-size="11">保留最近 ≤ 3 个节点</text>
+            <text x="781" y="156" text-anchor="middle" fill="#93a4ba" font-size="11">原始报错与未决推理</text>
+            <text x="781" y="182" text-anchor="middle" fill="#e6edf3" font-size="10.5" font-family="monospace">继续纯追加演化 →</text>
+          </svg>
+        </div>
+
+        <h3>Bonsai 快照树与「永不重写历史」的三路因果回滚</h3>
+        <div class="diagram-box" aria-label="Bonsai 因果回滚示意图">
+          <svg viewBox="0 0 880 120" xmlns="http://www.w3.org/2000/svg" role="img">
+            <line x1="80" y1="42" x2="540" y2="42" stroke="#32465e" stroke-width="2.5"/>
+            <path d="M 320 42 C 365 42, 370 86, 420 86 L 620 86" fill="none" stroke="#34d399" stroke-width="2.5"/>
+            <circle cx="80" cy="42" r="9" fill="#15202d" stroke="#38bdf8" stroke-width="2.5"/>
+            <text x="80" y="22" text-anchor="middle" fill="#93a4ba" font-size="11" font-family="monospace">n0 root</text>
+            <circle cx="200" cy="42" r="9" fill="#15202d" stroke="#38bdf8" stroke-width="2.5"/>
+            <text x="200" y="22" text-anchor="middle" fill="#93a4ba" font-size="11" font-family="monospace">n1 baseline</text>
+            <circle cx="320" cy="42" r="10" fill="#38bdf8"/>
+            <text x="320" y="22" text-anchor="middle" fill="#38bdf8" font-size="11.5" font-weight="700" font-family="monospace">n2 target</text>
+            <circle cx="440" cy="42" r="9" fill="#15202d" stroke="#fb7185" stroke-width="2.5"/>
+            <text x="440" y="22" text-anchor="middle" fill="#fb7185" font-size="11" font-family="monospace">n3 bad turn</text>
+            <circle cx="540" cy="42" r="9" fill="#15202d" stroke="#fb7185" stroke-width="2.5"/>
+            <text x="540" y="22" text-anchor="middle" fill="#fb7185" font-size="11" font-family="monospace">old head (保留取证)</text>
+
+            <circle cx="470" cy="86" r="10" fill="#34d399"/>
+            <text x="470" y="110" text-anchor="middle" fill="#34d399" font-size="11.5" font-weight="700">steward undo [--to n2] → fork_in_place 新活跃分支</text>
+            <text x="745" y="76" text-anchor="middle" fill="#e6edf3" font-size="11.5" font-weight="600">三路增量合并保障</text>
+            <text x="745" y="96" text-anchor="middle" fill="#93a4ba" font-size="11">仅撤销回合增量 · 保留宿主无关修改 · 冲突即拒绝</text>
+          </svg>
+        </div>
+      </section>
+
+      <!-- Chapter 5 -->
+      <section class="chapter" id="acp" data-searchable>
+        <div class="chapter-head">
+          <h2>5. 接入 ds-bot / Zed 等 ACP 前端壳子</h2>
+          <span class="chapter-tag">steward acp · protocolVersion 1</span>
+        </div>
+        <p>
+          <code>steward acp</code> 通过 stdio 提供 <strong>JSON-RPC 2.0 ACP v1</strong> 服务（完整协议规范见 <a href="./acp-contract.md">docs/acp-contract.md</a>）。
+          前端壳子无需改动一行代码，即可直接获得多凭据池模型搜索下拉框、每模型独立思考强度滑块、会话内中途中继转向与 5 个因果微内核原语。
+        </p>
+
+        <div class="code-block">
+          <div class="code-bar"><span>典型 ACP 客户端配置（如 ds-bot / Zed）</span><button class="copy-btn" type="button">Copy</button></div>
+          <pre>{
+  "name": "Steward",
+  "command": "steward",
+  "args": ["acp"]
+}</pre>
+        </div>
+
+        <div class="grid-2">
+          <div class="card">
+            <h4><span class="badge b-sky">每模型独立思考滑块联动</span></h4>
+            <p>
+              <code>models.availableModels</code> 展开所有 Profile 的白名单为 <code>&lt;profile&gt;/&lt;model&gt;</code>
+              （旧单模型 Profile 保留 <code>&lt;profile&gt;</code>），并附带权威 <code>_meta.reasoningEfforts</code>。
+              <code>ds-bot</code> 据此为每个模型独立渲染蓝色圆点滑块，切模型时 <code>configOptions[thought_level]</code> 即刻同步刷新，
+              非法档位严格返回 <code>-32602</code>。
+            </p>
+          </div>
+          <div class="card">
+            <h4><span class="badge b-emerald">2-Meta-Tool 外围工具隔离</span></h4>
+            <p>
+              当宿主挂载环回 HTTP MCP 服务 <code>dsbot</code> 时，Steward <strong>绝不</strong>把几十个可变远端工具塞进模型工具数组破坏前缀缓存，
+              而是仅固定追加 <code>dsbot_list_tools</code> 与 <code>dsbot_call_tool</code> 两个元工具；恢复/分叉会话时保持 Byte-0 系统提示词不可变。
+            </p>
+          </div>
+          <div class="card">
+            <h4><span class="badge b-amber">中途中继转向 &amp; 本地快捷命令</span></h4>
+            <p>
+              回合执行期间，前端发送 <code>_session/steering</code> 即可写入分支 <code>inbox</code>，于下一个工具步边界无损吸收，无需取消当前生成。
+              纯文本消息输入 <code>/compact</code>、<code>!undo</code>、<code>!review</code> 直接在本地内核执行并回传 <code>compaction_update</code> / <code>usage_update</code>。
+            </p>
+          </div>
+          <div class="card">
+            <h4><span class="badge b-violet">5 个因果微内核扩展原语</span></h4>
+            <p>
+              <code>_steward/status</code>（支持回合中查询）、<code>_steward/contract</code>（读写验证契约锁）、
+              <code>_steward/undo</code>（三路回滚）、<code>_steward/review</code>（无盘盲审）与
+              <code>_steward/race</code>（多路竞速，<code>accept-edits</code> 下自动受宿主审批门控）。
+            </p>
+          </div>
+        </div>
+
+        <div class="callout">
+          <strong>推荐接入流：</strong>先在终端为每个 API Key 池跑一次 <code>steward config --profile &lt;pool&gt; --discover</code> 勾选白名单 →
+          重启或新建 ACP 会话 → 前端顶栏即刻出现 <code>gpt-5.4 (work)</code>、<code>deepseek-reasoner (fast)</code> 等多池模型，且各自滑块点数互不串味。
+        </div>
+      </section>
+
+      <!-- Chapter 6 -->
+      <section class="chapter" id="reference" data-searchable>
+        <div class="chapter-head">
+          <h2>6. 全量 CLI / REPL / ACP 速查参考</h2>
+          <span class="chapter-tag">单测自省锁死 · 永不漂移</span>
+        </div>
+
+        <h3>CLI 子命令与参数总表</h3>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr><th>子命令</th><th>完整参数与标志</th><th>用途说明</th></tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><code>steward</code>（顶层）</td>
+                <td><code>-V</code> / <code>--version</code> · <code>-h</code> / <code>--help</code> · <code>-p</code> / <code>--prompt</code> + 全部 <code>run</code> 参数</td>
+                <td>无提示词在 TTY 下进入交互式 REPL；传 <code>-p</code> 或管道 stdin 时直接单次执行。</td>
+              </tr>
+              <tr>
+                <td><code>steward config</code></td>
+                <td><code>--profile</code> · <code>--permissions</code> · <code>--base-url</code> · <code>--api</code> · <code>--service-tier</code> · <code>--api-key</code> · <code>--model</code> · <code>--discover</code> · <code>--models</code> · <code>--add-model</code> · <code>--remove-model</code> · <code>--for-model</code> · <code>--efforts</code> · <code>--effort</code> · <code>--max-tokens</code> · <code>--fold-tokens</code> · <code>--set-default</code> · <code>--show</code> · <code>--check</code></td>
+                <td>管理多凭据池 Profile、按需拉取上游模型、TUI/脚本白名单勾选与单模型覆盖。</td>
+              </tr>
+              <tr>
+                <td><code>steward run</code></td>
+                <td><code>-p</code> / <code>--prompt</code> · <code>--cwd</code> · <code>-c</code> / <code>--continue</code> · <code>--session</code> · <code>--review</code> · <code>--new-turn</code> · <code>--check</code> · <code>--output</code> + 共享模型参数</td>
+                <td>在隔离上下文中执行单轮任务，支持验证收据锁与无盘盲审返修闭环。</td>
+              </tr>
+              <tr>
+                <td><code>steward race</code></td>
+                <td><code>-n</code> / <code>--candidates</code> · <code>--strategy</code> · <code>--recon</code> · <code>--recon-steps</code> · <code>--no-share-deps</code> + <code>run</code> 参数（不含 <code>--review</code> / <code>--new-turn</code>）</td>
+                <td>可选共享无盘探路预热缓存，分叉多路隔离工作树并行实现，仅发布胜出增量。</td>
+              </tr>
+              <tr>
+                <td><code>steward review</code></td>
+                <td><code>--cwd</code> · <code>--session</code> · <code>--output</code></td>
+                <td>独立无历史无盘盲审（输出 <code>APPROVED</code> / <code>NEEDS_FIX</code> / <code>NO_DIFF</code> / <code>NO_VERDICT</code> / <code>ERROR</code>）。</td>
+              </tr>
+              <tr>
+                <td><code>steward diff</code></td>
+                <td><code>--cwd</code> · <code>--session</code></td>
+                <td>查看当前分支相对本轮基线的统一快照 Diff。</td>
+              </tr>
+              <tr>
+                <td><code>steward status</code></td>
+                <td><code>--cwd</code> · <code>--session</code> · <code>--output</code></td>
+                <td>检查会话、活跃分支、验证锁状态、实时缓存遥测、改动文件与命令收据。</td>
+              </tr>
+              <tr>
+                <td><code>steward undo</code></td>
+                <td><code>--cwd</code> · <code>--session</code> · <code>--to</code></td>
+                <td>三路因果回滚到上一轮基线或指定祖先节点 <code>--to &lt;node_id&gt;</code>（原地分叉）。</td>
+              </tr>
+              <tr>
+                <td><code>steward trace</code></td>
+                <td><code>--cwd</code> · <code>--session</code> · <code>--html</code> · <code>--output</code></td>
+                <td>检查因果 DAG 或导出单文件离线 HTML 飞行记录仪。</td>
+              </tr>
+              <tr>
+                <td><code>steward sessions</code></td>
+                <td><code>--output</code></td>
+                <td>列出工作区会话索引表。</td>
+              </tr>
+              <tr>
+                <td><code>steward stats</code></td>
+                <td><code>--output</code></td>
+                <td>汇总历史飞行记录仪账单（完成率、缓存命中率、追加率、折叠与盲审统计）。</td>
+              </tr>
+              <tr>
+                <td><code>steward acp</code></td>
+                <td>全部共享模型与运行时参数</td>
+                <td>启动 stdio JSON-RPC 2.0 ACP v1 服务（零网络启动）。</td>
+              </tr>
+              <tr>
+                <td>共享模型与运行时参数</td>
+                <td><code>--permissions</code> · <code>--base-url</code> · <code>--api</code> · <code>--service-tier</code> · <code>--api-key</code> · <code>--model</code> · <code>--profile</code> · <code>--effort</code> · <code>--max-tokens</code> · <code>--fold-tokens</code> · <code>--max-steps</code> · <code>--no-guide</code></td>
+                <td>同时适用于 <code>run</code>、<code>race</code>、<code>acp</code> 与顶层 <code>steward</code> 调用。</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <h3>REPL 斜杠命令与 ACP 协议方法总表</h3>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr><th>分类</th><th>接口 / 命令</th><th>说明</th></tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td>REPL 命令</td>
+                <td><code>/review</code> · <code>/diff</code> · <code>/status</code> · <code>/undo</code> · <code>/effort</code> · <code>/model</code> · <code>/permissions</code> · <code>/new</code> · <code>/help</code> · <code>/exit</code> / <code>/quit</code></td>
+                <td>交互式终端会话内即时切换模型、思考档位、权限、审阅、回滚或折叠开新任务。</td>
+              </tr>
+              <tr>
+                <td>ACP 握手与会话</td>
+                <td><code>initialize</code> · <code>session/new</code> · <code>session/load</code> · <code>session/resume</code> · <code>session/fork</code> · <code>session/list</code> · <code>session/prompt</code> · <code>session/cancel</code> · <code>session/close</code></td>
+                <td>完整 ACP v1 生命周期；分叉使用复合 ID <code>{db_sid}.{branch_id}</code> 共享同一 SQLite DAG。</td>
+              </tr>
+              <tr>
+                <td>ACP 配置与转向</td>
+                <td><code>session/set_config_option</code> · <code>session/set_mode</code> · <code>session/set_model</code> · <code>_session/steering</code></td>
+                <td>空闲态切换模式/模型/思考档位（<code>_meta.reasoningEfforts</code>）；回合中无损注入转向消息。</td>
+              </tr>
+              <tr>
+                <td>Steward 因果原语</td>
+                <td><code>_steward/status</code> · <code>_steward/contract</code> · <code>_steward/undo</code> · <code>_steward/review</code> · <code>_steward/race</code></td>
+                <td><code>contractVersion: 1</code>；将微内核状态、验证锁、三路回滚、无盘盲审与多路竞速正交暴露给宿主。</td>
+              </tr>
+              <tr>
+                <td>退出码与 JSON Schema</td>
+                <td><code>0</code> 成功 · <code>1</code> 未完结/失败/需修复 · <code>2</code> 参数错误 · <code>130/143</code> 中断保留<br><code>steward.result.v1</code> · <code>steward.race.v1</code> · <code>steward.review.v1</code> · <code>steward.event.v1</code></td>
+                <td>所有结构化输出均为纯 UTF-8 JSON，可直接被外层 Agent 或 CI 流水线消费。</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+    </main>
+  </div>
+</div>
+<script>
+(() => {
+  const $ = (s, r = document) => r.querySelector(s);
+  const $$ = (s, r = document) => Array.from(r.querySelectorAll(s));
+
+  // 1. Theme toggle (respects saved choice or OS preference)
+  const root = document.documentElement;
+  const savedTheme = (() => { try { return localStorage.getItem("steward-manual-theme"); } catch { return null; } })();
+  if (savedTheme === "light" || savedTheme === "dark") {
+    root.dataset.theme = savedTheme;
+  } else if (window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches) {
+    root.dataset.theme = "light";
+  }
+  $("#themeBtn").addEventListener("click", () => {
+    const next = root.dataset.theme === "light" ? "dark" : "light";
+    root.dataset.theme = next;
+    try { localStorage.setItem("steward-manual-theme", next); } catch {}
+  });
+
+  // 2. Mobile drawer & active nav scroll-spy
+  const sidebar = $("#sidebar");
+  $("#menuBtn").addEventListener("click", () => sidebar.classList.toggle("open"));
+  const navLinks = $$("#nav a");
+  navLinks.forEach((a) => a.addEventListener("click", () => sidebar.classList.remove("open")));
+  const chapters = $$("section.chapter");
+  const updateSpy = () => {
+    let cur = chapters[0]?.id;
+    for (const sec of chapters) {
+      if (sec.classList.contains("search-hidden")) continue;
+      if (sec.getBoundingClientRect().top <= 120) cur = sec.id;
+    }
+    navLinks.forEach((a) => a.classList.toggle("active", a.getAttribute("href") === "#" + cur));
+  };
+  window.addEventListener("scroll", updateSpy, { passive: true });
+
+  // 3. Instant search with '/' focus & Esc clear
+  const searchInput = $("#searchInput");
+  const searchCount = $("#searchCount");
+  const emptySearch = $("#emptySearch");
+  const runSearch = () => {
+    const q = searchInput.value.trim().toLowerCase();
+    let visibleChapters = 0;
+    chapters.forEach((sec) => {
+      if (!q) {
+        sec.classList.remove("search-hidden");
+        $$("tbody tr", sec).forEach((tr) => tr.classList.remove("search-hidden"));
+        visibleChapters += 1;
+        return;
+      }
+      const match = sec.textContent.toLowerCase().includes(q);
+      sec.classList.toggle("search-hidden", !match);
+      if (match) {
+        visibleChapters += 1;
+        $$("tbody tr", sec).forEach((tr) => {
+          if (tr.querySelector("td[rowspan]")) { tr.classList.remove("search-hidden"); return; }
+          const rows = $$("tbody tr", tr.parentElement);
+          const anyRowMatches = rows.some((r) => r.textContent.toLowerCase().includes(q));
+          tr.classList.toggle("search-hidden", anyRowMatches && !tr.textContent.toLowerCase().includes(q));
+        });
+      }
+    });
+    searchCount.textContent = q ? `${visibleChapters}/${chapters.length}` : "";
+    emptySearch.classList.toggle("hidden", visibleChapters > 0);
+    updateSpy();
+  };
+  searchInput.addEventListener("input", runSearch);
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "/" && document.activeElement !== searchInput &&
+        !["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement?.tagName)) {
+      e.preventDefault();
+      searchInput.focus();
+      searchInput.select();
+    } else if (e.key === "Escape" && document.activeElement === searchInput) {
+      searchInput.value = "";
+      runSearch();
+      searchInput.blur();
+    }
+  });
+
+  // 4. Copy helper for all code blocks
+  const copyText = async (text, btn) => {
+    try {
+      await navigator.clipboard.writeText(text);
+    } catch {
+      const ta = document.createElement("textarea");
+      ta.value = text;
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand("copy");
+      ta.remove();
+    }
+    const prev = btn.textContent;
+    btn.textContent = "Copied!";
+    btn.classList.add("copied");
+    setTimeout(() => { btn.textContent = prev; btn.classList.remove("copied"); }, 1400);
+  };
+  $$(".code-block").forEach((block) => {
+    const btn = $(".copy-btn", block);
+    const pre = $("pre", block);
+    if (btn && pre && !btn.id) {
+      btn.addEventListener("click", () => copyText(pre.textContent, btn));
+    }
+  });
+
+  // 5. Interactive Command Builder with live Phase 10 family effort convergence
+  const EFFORT_ORDER = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"];
+  const familyEfforts = (selector) => {
+    const stem = (selector || "").split("/").pop().toLowerCase();
+    if (stem.startsWith("deepseek")) return ["none", "low", "high", "max"];
+    if (stem.startsWith("gpt-5") || stem.startsWith("gpt-6") || stem.startsWith("codex")) return ["none", "low", "medium", "high", "xhigh"];
+    if (stem.startsWith("claude")) return ["none", "low", "medium", "high", "max"];
+    if (stem.startsWith("gemini")) return ["none", "minimal", "low", "medium", "high"];
+    return ["none", "low", "medium", "high"];
+  };
+  const convergeEffort = (desired, allowed) => {
+    if (!allowed.length) return "none";
+    if (allowed.includes(desired)) return desired;
+    const t = EFFORT_ORDER.indexOf(desired);
+    return allowed.slice().sort((a, b) => {
+      const da = Math.abs(EFFORT_ORDER.indexOf(a) - t);
+      const db = Math.abs(EFFORT_ORDER.indexOf(b) - t);
+      if (da !== db) return da - db;
+      if ((a === "none") !== (b === "none")) return a === "none" ? 1 : -1;
+      return EFFORT_ORDER.indexOf(a) - EFFORT_ORDER.indexOf(b);
+    })[0];
+  };
+  const shQuote = (s) => (/^[A-Za-z0-9_./:@+=,-]+$/.test(s) ? s : `"${s.replace(/(["\\$`])/g, "\\$1")}"`);
+
+  let mode = "run";
+  let effort = "xhigh";
+  const effortBar = $("#bEffortBar");
+  const effortNote = $("#bEffortNote");
+  const outEl = $("#bOut");
+
+  const activeModel = () => {
+    const preset = $("#bModelPreset").value;
+    return preset === "custom" ? ($("#bCustomModel").value.trim() || "work/gpt-5.4") : preset;
+  };
+
+  const syncVisibility = () => {
+    $$("#cmdBuilder [data-for]").forEach((el) => {
+      const allowed = el.dataset.for.split(" ");
+      let show = allowed.includes(mode);
+      if (el.id === "bCustomModelWrap") show = show && $("#bModelPreset").value === "custom";
+      el.classList.toggle("hidden", !show);
+    });
+  };
+
+  const renderEfforts = (showConvergence) => {
+    const allowed = familyEfforts(activeModel());
+    const prev = effort;
+    effort = convergeEffort(effort, allowed);
+    effortNote.textContent = (showConvergence && prev !== effort)
+      ? `跨模型自动收敛：${prev} → ${effort}（目标模型支持：${allowed.join(" / ")}）`
+      : "";
+    effortBar.textContent = "";
+    allowed.forEach((lvl) => {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.className = "effort-pill" + (lvl === effort ? " active" : "");
+      b.textContent = lvl;
+      b.addEventListener("click", () => {
+        effort = lvl;
+        effortNote.textContent = "";
+        renderEfforts(false);
+        renderCommand();
+      });
+      effortBar.appendChild(b);
+    });
+  };
+
+  const renderCommand = () => {
+    const parts = ["steward", mode];
+    if (mode === "config") {
+      const prof = $("#bCfgProfile").value.trim();
+      const url = $("#bCfgUrl").value.trim();
+      const models = $("#bCfgModels").value.trim();
+      const forModel = $("#bCfgForModel").value.trim();
+      if (prof) parts.push("--profile", shQuote(prof));
+      if (url) parts.push("--base-url", shQuote(url));
+      if ($("#bCfgDiscover").checked) parts.push("--discover");
+      if (models) parts.push("--models", shQuote(models));
+      if (forModel) parts.push("--for-model", shQuote(forModel));
+      if ($("#bCfgDefault").checked) parts.push("--set-default");
+      outEl.textContent = parts.join(" ");
+      return;
+    }
+    const model = activeModel();
+    const perms = $("#bPerms").value;
+    const fold = $("#bFold").value;
+    if (mode === "run" || mode === "race") {
+      const cwd = $("#bCwd").value.trim();
+      if (cwd) parts.push("--cwd", shQuote(cwd));
+      if ($("#bContinue").checked) parts.push("-c");
+      if (mode === "run" && $("#bNewTurn").checked) parts.push("--new-turn");
+    }
+    if (model) parts.push("--model", shQuote(model));
+    if (effort && effort !== "none") parts.push("--effort", effort);
+    if (perms !== "workspace-write") parts.push("--permissions", perms);
+    if (fold) parts.push("--fold-tokens", fold);
+    if ($("#bNoGuide").checked) parts.push("--no-guide");
+    if (mode === "race") {
+      const recon = $("#bReconSteps").value;
+      if (recon === "recon") parts.push("--recon");
+      else if (recon !== "0") parts.push("--recon-steps", recon);
+      const n = Math.max(2, parseInt($("#bCandidates").value || "3", 10) || 3);
+      const strategies = $("#bStrategy").value.split(",").map((s) => s.trim()).filter(Boolean);
+      if (strategies.length) {
+        strategies.forEach((s) => parts.push("--strategy", shQuote(s)));
+      } else {
+        parts.push("-n", String(n));
+      }
+      if ($("#bNoShareDeps").checked) parts.push("--no-share-deps");
+    }
+    if (mode === "run" || mode === "race") {
+      const check = $("#bCheck").value.trim();
+      if (check) parts.push("--check", shQuote(check));
+      if (mode === "run" && $("#bReview").checked) parts.push("--review");
+      const out = $("#bOutput").value;
+      if (out !== "text") parts.push("--output", out);
+      const prompt = $("#bPrompt").value.trim();
+      if (prompt) parts.push("-p", shQuote(prompt));
+    }
+    outEl.textContent = parts.join(" ");
+  };
+
+  $$("#cmdBuilder .tab").forEach((tab) => {
+    tab.addEventListener("click", () => {
+      mode = tab.dataset.mode;
+      $$("#cmdBuilder .tab").forEach((t) => t.classList.toggle("active", t === tab));
+      syncVisibility();
+      renderEfforts(false);
+      renderCommand();
+    });
+  });
+  $("#bModelPreset").addEventListener("change", () => { syncVisibility(); renderEfforts(true); renderCommand(); });
+  $("#bCustomModel").addEventListener("input", () => { renderEfforts(true); renderCommand(); });
+  $$("#cmdBuilder input, #cmdBuilder select").forEach((el) => {
+    if (el.id !== "bModelPreset" && el.id !== "bCustomModel") {
+      el.addEventListener("input", renderCommand);
+      el.addEventListener("change", renderCommand);
+    }
+  });
+  $("#bCopyBtn").addEventListener("click", () => copyText(outEl.textContent, $("#bCopyBtn")));
+  $("#bResetBtn").addEventListener("click", () => {
+    mode = "run";
+    effort = "xhigh";
+    $("#bModelPreset").value = "work/gpt-5.4";
+    $("#bPerms").value = "workspace-write";
+    $("#bCwd").value = "/path/to/repo";
+    $("#bCheck").value = "pytest -q";
+    $("#bCandidates").value = "3";
+    $("#bReconSteps").value = "recon";
+    $("#bStrategy").value = "";
+    $("#bFold").value = "";
+    $("#bOutput").value = "text";
+    $("#bPrompt").value = "修复分页边界越界问题并补充回归测试";
+    $("#bReview").checked = true;
+    $("#bContinue").checked = false;
+    $("#bNewTurn").checked = false;
+    $("#bNoShareDeps").checked = false;
+    $("#bNoGuide").checked = false;
+    $$("#cmdBuilder .tab").forEach((t) => t.classList.toggle("active", t.dataset.mode === "run"));
+    syncVisibility();
+    renderEfforts(false);
+    renderCommand();
+  });
+
+  syncVisibility();
+  renderEfforts(false);
+  renderCommand();
+})();
+</script>
+</body>
+</html>

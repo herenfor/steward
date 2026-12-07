@@ -1,0 +1,179 @@
+# Steward — LLM & Agent Reference Contract
+
+> Causal snapshot coding microkernel: 6 fixed text tools (`read`, `edit`, `write`, `glob`, `grep`, `bash`), Rust Bonsai content-addressed snapshot tree + SQLite causal DAG, zero third-party Python runtime dependencies (`Python >= 3.12` stdlib only).
+
+## 1. Core Invariants
+
+- **Fixed tool surface (`TOOL_NAMES`)**: `read`, `edit`, `write`, `glob`, `grep`, `bash` (never mutate; ACP adds only 2 fixed host-bridge meta-tools when `dsbot` is attached).
+- **Immutable prefix (Byte-0)**: System prompt and serialized tool definitions stay frozen across steps, folds, `:handoff`, and review closing turns (`tool_choice: "none"`), maintaining `append_only_rate = 1.0`.
+- **Single source of truth**: Workspace snapshots, Bonsai diffs, command receipts, folds, inbox steering, and SHA-256 claims live in `~/.local/state/steward/sessions/<session_id>.db` (or `$STEWARD_HOME/state/sessions/`).
+- **Zero-network ACP startup**: `steward acp` reads only local `config.json` on session open/list/configure; upstream model discovery runs exclusively on demand via `steward config --discover`.
+- **Exit codes**: `0` COMPLETE / APPROVED; `1` INCOMPLETE / FAILED / NEEDS_FIX / NO_VERDICT / ERROR; `2` CLI usage error; `130` SIGINT; `143` SIGTERM (active branches saved as `INCOMPLETE`, resumable with `-c`).
+- **Structured JSON schemas**: `steward.result.v1` (`run --output json`), `steward.race.v1` (`race --output json`), `steward.review.v1` (`review --output json`), `steward.event.v1` (`--output jsonl`).
+
+## 2. CLI Surface (`steward`)
+
+### Top-Level Invocation
+- `steward [-V|--version] [-h|--help]`
+- `steward` (interactive TTY, no prompt) -> enters REPL.
+- `steward -p "<prompt>"` or stdin pipe -> executes one-shot `run` (accepts all `run` flags).
+
+### Shared Model & Runtime Flags (`run`, `race`, `acp`, top-level)
+- `--profile <name>` — named profile from `config.json` (also accepts `<profile>/<model>` when `--model` is omitted).
+- `--model <id>` — model ID or `<profile>/<model>` selector (splits on first `/` when `--profile` is unset and prefix matches a configured profile; preserves provider-slashed IDs like `openrouter/anthropic/claude-sonnet-4`).
+- `--effort <level>` — reasoning effort: `none | minimal | low | medium | high | xhigh | max | ultra` (`off` accepted as `none`).
+- `--permissions <mode>` — `read-only | workspace-write | full-access`.
+- `--base-url <url>` — OpenAI-compatible base URL (trailing `/responses` auto-selects `responses` API).
+- `--api <proto>` — `chat` (`chat-completions`, `openai-completions`) or `responses` (`openai-responses`).
+- `--service-tier <tier>` — provider service tier (e.g. `fast`, `priority`, `flex`, or `none` to clear).
+- `--api-key <key>` — override API key.
+- `--max-tokens <int>` — positive integer output token cap.
+- `--fold-tokens <spec>` — causal fold high-water mark (`>= 8000`, e.g. `400k`, `475000`, or `none`).
+- `--max-steps <int>` — max tool steps per turn (default `120`).
+- `--no-guide` — skip loading workspace `AGENTS.md` / `CLAUDE.md`.
+
+### Subcommands
+- **`steward config`** — manage profiles, on-demand discovery, model whitelists, and per-model overrides:
+  - Flags: `--profile`, `--permissions <mode|none>`, `--base-url`, `--api <proto|none>`, `--service-tier <tier|none>`, `--api-key`, `--model` (profile default model), `--effort`, `--efforts <csv|empty|auto>`, `--max-tokens`, `--fold-tokens`, `--discover`, `--models <csv|all|clear|none>`, `--add-model <csv>` (repeatable), `--remove-model <csv>` (repeatable), `--for-model <model_id>`, `--set-default`, `--show` (masks `api_key`), `--check` (live `/models` probe).
+  - Interactive TTY: `steward config` or `steward config --profile <name> --discover` opens a zero-dependency arrow-key TUI (`↑/↓/j/k`, `PgUp/PgDn`, `Space` toggle, `a` toggle visible, `/` live filter, `Esc` clear/cancel, `Enter` confirm, `q`/`Ctrl-C` abort) followed by single-select default model & default effort; falls back cleanly to numbered line input off-TTY and respects `NO_COLOR`.
+  - Non-TTY `--discover` without selection flags prints discovered models, `[responses]` API clues, and default efforts without mutating `config.json`.
+- **`steward run [prompt]`** — execute one agent turn:
+  - Flags: `-p|--prompt`, `--cwd`, `-c|--continue`, `--session`, `--review`, `--new-turn`, `--check <cmd>` (repeatable), `--output text|json|jsonl`, plus all shared model flags.
+- **`steward race [prompt]`** — speculative parallel implementation with delta-only winner publication:
+  - Flags: `-p|--prompt`, `--cwd`, `-c|--continue`, `--session`, `--check <cmd>` (repeatable), `-n|--candidates <int>=2`, `--strategy <hint>` (repeatable; must match `-n` if both set), `--recon` (shared 6-step diskless read-only recon), `--recon-steps <int>=0`, `--no-share-deps` (disable read-only `node_modules`/`.venv` symlinks), `--output text|json|jsonl`, plus all shared model flags.
+- **`steward review`** — zero-history diskless blind review of baseline->head diff:
+  - Flags: `--cwd`, `--session`, `--output text|json`.
+- **`steward diff`** — unified snapshot diff against active turn baseline:
+  - Flags: `--cwd`, `--session`.
+- **`steward status`** — inspect session, branch, head/tree, verification lock, telemetry, changed files, and receipts:
+  - Flags: `--cwd`, `--session`, `--output text|json`.
+- **`steward sessions`** — list workspace session index:
+  - Flags: `--output text|json`.
+- **`steward undo`** — causal 3-way delta rollback (forks in place; preserves unrelated edits; rejects conflicts):
+  - Flags: `--cwd`, `--session`, `--to <node_id>`.
+- **`steward stats`** — aggregate flight-recorder telemetry (`runs.jsonl`):
+  - Flags: `--output text|json`.
+- **`steward trace`** — inspect causal DAG or export offline single-file HTML flight recorder:
+  - Flags: `--cwd`, `--session`, `--html <path>`, `--output text|json`.
+- **`steward acp`** — JSON-RPC 2.0 ACP v1 stdio server (zero network on open):
+  - Flags: all shared model flags.
+
+### REPL Slash Commands (`steward`)
+`/review`, `/diff`, `/status`, `/undo [node_id]`, `/effort <level|none>`, `/model <id>`, `/permissions [mode]`, `/new <prompt>`, `/help`, `/exit` (`/quit`).
+
+### Environment Variables
+- Paths: `STEWARD_HOME` (overrides both config & state roots), `XDG_CONFIG_HOME`, `XDG_STATE_HOME`, `STEWARD_KERNEL_BIN`.
+- Runtime overrides: `STEWARD_PERMISSIONS`, `STEWARD_BASE_URL`, `STEWARD_API`, `STEWARD_SERVICE_TIER`, `STEWARD_API_KEY`, `STEWARD_MODEL`, `STEWARD_EFFORT`, `STEWARD_MAX_TOKENS`, `STEWARD_FOLD_TOKENS`, `STEWARD_NO_PROGRESS`, `NO_COLOR`.
+- Fallback env (only when unconfigured): `OPENAI_BASE_URL`, `OPENAI_API_KEY`, `OPENAI_MODEL`.
+- Precedence: CLI flags > (`STEWARD_*` if implicit profile) > per-model config > profile config > (`STEWARD_*` if explicit `--profile`) > `OPENAI_*` > defaults.
+
+## 3. Multi-Pool Catalog & 3-Layer Effort Synthesis
+
+- **Profile whitelist (`config.json`)**:
+  - Flat profiles (no `models` key) remain 100% compatible and appear in ACP as `<profile>`.
+  - Whitelisted profiles define `"models": {"<model_id>": {overrides...}}` (hand-edited JSON arrays normalize on read) and expand in ACP as `<profile>/<model_id>` with display name `<model_id> (<profile>)` when multiple profiles exist.
+  - Discovery clue absorption: when `GET /models` returns `supported_endpoint_types` containing `openai-response` / `openai-responses` / `responses`, newly selected models receive `"api": "responses"` unless the profile or model explicitly locks `api`.
+  - Per-model override keys: `api`, `service_tier`, `reasoning_effort`, `reasoning_efforts`, `max_tokens`, `fold_tokens`.
+- **Allowed efforts (`EFFORT_ORDER`: `none, minimal, low, medium, high, xhigh, max, ultra`)**:
+  1. Explicit `model["reasoning_efforts"]` (strict authority; `[]` hides the thinking slider).
+  2. Explicit `profile["reasoning_efforts"]` (strict authority).
+  3. Built-in public family table (match lowercased stem after last `/`; `ultra` is NEVER included unless explicitly configured):
+     - `deepseek*`: `none, low, high, max`
+     - `gpt-5*`, `gpt-6*`, `codex*`: `none, low, medium, high, xhigh`
+     - `claude*`: `none, low, medium, high, max`
+     - `gemini*`: `none, minimal, low, medium, high`
+     - `o1*`, `o3*`, `o4*`, unknown: `none, low, medium, high`
+- **Deterministic convergence (`converge_effort`)**:
+  - Switching models applies target model/profile default (or carries current effort when unset) and snaps to the nearest valid level in `EFFORT_ORDER` (ties prefer non-`none`, then lower effort). `[]` converges to `None`.
+  - Inherited profile efforts from a different default model automatically converge to the target model's allowed set so unsupported efforts never hit upstream APIs.
+
+## 4. Permissions, Verification Lock, Causal Fold & Workflows
+
+### Permissions (`--permissions`)
+| Mode | Tools | File & Execution Boundary |
+| :--- | :--- | :--- |
+| `read-only` | `read`, `glob`, `grep` | Workspace non-symlink files & session spill only. |
+| `workspace-write` (default) | All 6 tools | Explicit `read`/`glob`/`grep` may read host paths (`~/`, symlinks); `edit`/`write` stay locked inside workspace (reject symlinks). |
+| `full-access` | All 6 tools | Also allows explicit non-symlink writes outside workspace (`race` candidates clamp to `workspace-write`). |
+
+- Diskless review and recon always read snapshots & spill only. `bash` executes with host user permissions; use an outer OS sandbox to isolate shell processes.
+
+### Verification Receipt Lock (`--check`)
+- Exact shell commands (1–3999 chars) stored per branch as a verification contract.
+- Every `bash` execution records `(tree_id, command, exit_code)` in SQLite.
+- Microkernel refuses `COMPLETE` (or `race` winner publication) until every configured `--check` passes with `exit_code == 0` on the **final** snapshot tree after the last external-write boundary.
+
+### Phase 8 Dual-Watermark Causal Working-Set Fold
+- **Phase-aware hysteresis**:
+  - Low-water mark `180K` / Soft ceiling `250K` tokens (scales proportionally `18/25` when `--fold-tokens` is explicitly configured; soft ceiling follows `80%` of hard window).
+  - Below `180K`: never folds (pure append-only prefix).
+  - `[180K, 250K)`: folds only on natural phase boundaries (clean-tree recon boundary, verified check boundary, or non-zero `bash` feedback boundary in the current dirty epoch).
+  - `>= 250K`: deterministic fold after step commit (plus pre-flight hard guardrail before every request so the active user prompt is never truncated).
+- **4-section Markov receipt** (replaces history `<= c_k` while preserving hot tail of up to 3 nodes `(c_k .. head]`):
+  1. **Semantic Handoff** (`:handoff` side call reusing cached prefix with identical tool definitions + `tool_choice: "none"` -> `SUMMARY`, `RULED_OUT`, `NEXT`).
+  2. **Bonsai Live Workspace Diff** (`baseline -> tree(c_k)`, proportional per-file hunk allocator) or **Recon Evidence Index** (clean-tree outline index).
+  3. **Command & Verification Receipts** (deduplicated ledger + 3 KB error tail if latest step failed).
+  4. **SHA-256 Anchored Claims** (file invariants bound to Bonsai blob SHA-256; external file mutation triggers `Stale claim:` inbox reminder).
+
+### Blind Review, Speculative Race & Causal Undo
+- **Blind review (`--review` / `steward review`)**: spawns a diskless, zero-history read-only branch seeing only the genuine user task + `baseline -> head` diff; returns `APPROVED | NEEDS_FIX | NO_DIFF | NO_VERDICT | ERROR` (`run --review` runs bounded auto-repair on `NEEDS_FIX`).
+- **Speculative race (`steward race`)**: optional shared diskless recon (`--recon` / `--recon-steps N`) warms KV cache (`prompt_cache_key`), then forks `N >= 2` isolated worktrees (optionally sharing read-only `node_modules`/`.venv` unless `--no-share-deps`) and applies ONLY the winning candidate's 3-way delta back to `--cwd`.
+- **Causal undo (`steward undo [--to <node_id>]`)**: computes 3-way delta back to prior turn baseline or explicit ancestor tree, preserves unrelated concurrent edits, rejects conflicts, and forks in place (never rewrites history).
+
+## 5. ACP v1 Server (`steward acp`)
+
+- **Transport**: JSON-RPC 2.0 over stdio (one UTF-8 JSON object per line; errors: `-32700` parse, `-32600` invalid request, `-32601` unknown method, `-32602` invalid params/mode/busy/unsupported effort).
+- **Handshake (`initialize`)**: `protocolVersion: 1`, `agentInfo: {name: "steward", version: "2.0.0"}`, `loadSession: true`, `sessionCapabilities: {list, resume, fork, close}`, `promptCapabilities: {image: true}`, `mcpCapabilities: {http: true, sse: false}`, `_meta.steering.supported: true`, `_meta.steward: {contractVersion: 1, methods: [...], hostBridge: {server: "dsbot", tools: ["dsbot_list_tools", "dsbot_call_tool"]}}`.
+- **Standard session methods**:
+  - `session/new(cwd, mcpServers?)` — open fresh root; returns `{sessionId, modes, models, configOptions}`.
+  - `session/load(sessionId, cwd?, mcpServers?)` — open & replay raw user/assistant history (including images).
+  - `session/resume(sessionId, cwd?, mcpServers?)` — open without replay.
+  - `session/fork(sessionId, cwd?, mcpServers?, _meta.steward.{nodeId?, carryHistory?})` — open composite branch `{db_sid}.{branch_id}` in same SQLite DB; returns `_meta.steward.{branchId, parentSessionId, fromNodeId}`.
+  - `session/list(cwd?, cursor?)` — paginated (page size 50) local session discovery (`sessions`, `nextCursor?`).
+  - `session/prompt(sessionId, prompt: ContentBlock[])` — run turn (text-only `/compact`, `!undo`, `!review` execute locally).
+  - `session/cancel(sessionId)` / `session/close(sessionId)` — cancel running turn (`INCOMPLETE`) / release resources.
+  - `session/set_config_option(sessionId, configId, value)` / `session/set_mode(sessionId, modeId)` / `session/set_model(sessionId, modelId)` — idle only.
+- **Model & per-model thinking sync**:
+  - `models.availableModels[]` carries `{modelId, name, _meta: {reasoningEfforts: [{id, name}, ...]}}` (`[]` hides host slider).
+  - `configOptions` exposes `mode` (`read-only | accept-edits | bypass`), `model` (matching `availableModels`), and dynamic `thought_level` (strictly aligned with active model's allowed efforts; unsupported levels return `-32602`; switching models converges effort deterministically).
+- **Mid-turn steering (`_session/steering`)**: accepts text-only `prompt` + `_meta.steering.{idleBehavior: "promptRequired"|"enqueue", supersedes?: bool}`; appends to branch inbox absorbed at next step boundary without cancelling or breaking prefix cache.
+- **Host bridge isolation (`dsbot`)**: loopback HTTP server `dsbot` exposed ONLY via 2 fixed meta-tools `dsbot_list_tools(query?, name?)` and `dsbot_call_tool(name, arguments?)` (`kind: "fetch"`, `_meta.mcpServer: "dsbot"`). Byte-0 immutability preserved on load/resume/fork via one-node `[context, user]` injection.
+- **5 Causal Kernel Primitives (`_steward/*`)**:
+  - `_steward/status(sessionId, includeDiff?)` — mid-turn safe status, blast radius, verification, folds, receipts.
+  - `_steward/contract(sessionId, commands?)` — read or replace exact verification commands (`[]` clears lock).
+  - `_steward/undo(sessionId, nodeId?)` — idle writable causal 3-way rollback.
+  - `_steward/review(sessionId, task?, baseTree?, maxSteps?)` — idle diskless blind review.
+  - `_steward/race(sessionId, prompt, candidates?, strategies?, reconSteps?, maxSteps?, shareDeps?)` — idle writable parallel race (gates candidate `bash` under parent session in `accept-edits`).
+- **Notifications (`session/update`)**: `available_commands_update`, `session_info_update`, `user_message_chunk`, `agent_message_chunk`, `agent_thought_chunk`, `tool_call`, `tool_call_update`, `compaction_update` (`compactionId`, `in_progress` -> `completed`), `usage_update` (`{used, size}`).
+
+## 6. High-Frequency Recipes
+
+```bash
+# 1. Configure multi-key-pool profile & interactively pick model whitelist (TUI)
+steward config --profile work --base-url https://api.openai.com/v1 --api-key "$STEWARD_API_KEY" --set-default
+steward config --profile work --discover
+
+# 2. Non-interactive discovery + whitelist + per-model overrides
+steward config --profile work --discover --models gpt-5.4,deepseek-reasoner
+steward config --profile work --for-model gpt-5.4 --api responses --effort xhigh --fold-tokens 400k
+steward config --profile fast --base-url https://api.openai.com/v1 --api-key "$FAST_KEY" --models deepseek-reasoner --efforts none,low,high,max
+
+# 3. Context-isolated verified fix with blind review (JSON output for agents)
+steward run --cwd /path/to/repo --model work/gpt-5.4 --effort xhigh \
+  --check "pytest -q" --review --output json \
+  -p "Fix the pagination off-by-one bug and add a regression test."
+
+# 4. Shared recon + 3-candidate speculative race against verification checks
+steward race --cwd /path/to/repo --model work/gpt-5.4 --recon -n 3 \
+  --check "cargo test --workspace" --output json \
+  -p "Eliminate the deadlock when closing idle channels."
+
+# 5. Resume interrupted work vs start clean new turn in same workspace
+steward run --cwd /path/to/repo -c --output json -p "Finish the remaining failing test."
+steward run --cwd /path/to/repo -c --new-turn --output json -p "Update docs for the new flag."
+
+# 6. Independent review, rollback, and offline HTML flight recorder
+steward review --cwd /path/to/repo --output json
+steward undo --cwd /path/to/repo
+steward trace --cwd /path/to/repo --html /tmp/steward-trace.html
+```

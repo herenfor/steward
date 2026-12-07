@@ -20,6 +20,9 @@ from .llm import VALID_REASONING_EFFORTS as VALID_EFFORTS, normalise_api, normal
 from .paths import normalise_permissions
 
 _CONFIG_NAME = "config.json"
+EFFORT_ORDER = ("none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra")
+EFFORT_LABELS = {e: "Extra high" if e == "xhigh" else e.title() for e in EFFORT_ORDER}
+_MODEL_FIELDS = {"api", "service_tier", "reasoning_effort", "max_tokens", "fold_tokens"}
 _SESSION_ID = re.compile(r"[A-Za-z0-9_.-]{1,120}")
 _SECRET_KEYS = frozenset({
     "api_key", "apikey", "authorization", "password", "secret", "token",
@@ -208,6 +211,21 @@ def _atomic_write(path: Path, data: str, mode: int = 0o600) -> None:
         raise
 
 
+def profile_models(profile: dict) -> dict[str, dict]:
+    raw = profile.get("models")
+    if isinstance(raw, list):
+        return {m.strip(): {} for m in raw if isinstance(m, str) and m.strip()}
+    if isinstance(raw, dict):
+        return {k: (v if isinstance(v, dict) else {}) for k, v in raw.items() if isinstance(k, str) and k}
+    return {}
+
+
+def _normalise_model_lists(profiles: dict) -> None:
+    for profile in profiles.values():
+        if isinstance(profile, dict) and isinstance(profile.get("models"), list):
+            profile["models"] = profile_models(profile)
+
+
 def load_config() -> dict:
     path = config_path()
     if not path.exists():
@@ -224,6 +242,7 @@ def load_config() -> dict:
     if not isinstance(profiles, dict):
         raise ValueError("config profiles must be a JSON object")
     value["profiles"] = profiles
+    _normalise_model_lists(profiles)
     value.setdefault("default_profile", "default")
     return value
 
@@ -234,6 +253,7 @@ def save_config(config: dict) -> Path:
     profiles = config.get("profiles")
     if not isinstance(profiles, dict):
         raise ValueError("config profiles must be a JSON object")
+    _normalise_model_lists(profiles)
     path = config_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     _atomic_write(path, json.dumps(config, ensure_ascii=False, indent=2) + "\n", 0o600)
@@ -269,7 +289,7 @@ def _open_url(request: Request, timeout: float):
     return urlopen(request, timeout=timeout)
 
 
-def list_remote_models(base_url: str, api_key: str = "", timeout: float = 10.0) -> list[str]:
+def discover_remote_models(base_url: str, api_key: str = "", timeout: float = 10.0) -> list[dict[str, Any]]:
     url = normalise_base_url(base_url) + "/models"
     headers = {"Accept": "application/json", "User-Agent": "steward-v2/1.0"}
     if api_key:
@@ -289,11 +309,27 @@ def list_remote_models(base_url: str, api_key: str = "", timeout: float = 10.0) 
     items = payload.get("data") if isinstance(payload, dict) else None
     if not isinstance(items, list):
         raise RuntimeError("models response has no data list")
-    models = []
+    endpoints: dict[str, dict[str, None]] = {}
     for item in items:
         if isinstance(item, dict) and isinstance(item.get("id"), str):
-            models.append(item["id"])
-    return sorted(set(models))
+            types = endpoints.setdefault(item["id"], {})
+            tokens = item.get("supported_endpoint_types")
+            if isinstance(tokens, list) and all(isinstance(t, str) for t in tokens):
+                types.update(dict.fromkeys(tokens))
+    models = []
+    for mid, types in sorted(endpoints.items()):
+        tokens = {t.lower() for t in types}
+        api = None
+        if tokens & {"openai-response", "openai-responses", "responses"}:
+            api = "responses"
+        elif tokens & {"openai", "chat", "chat-completions", "openai-completions"}:
+            api = "chat"
+        models.append({"id": mid, "api": api, "endpoint_types": tuple(types)})
+    return models
+
+
+def list_remote_models(base_url: str, api_key: str = "", timeout: float = 10.0) -> list[str]:
+    return [m["id"] for m in discover_remote_models(base_url, api_key, timeout)]
 
 
 def _first_env(names: tuple[str, ...]) -> str | None:
@@ -304,12 +340,89 @@ def _first_env(names: tuple[str, ...]) -> str | None:
     return None
 
 
-def _resolve_effort(value: Any) -> str | None:
-    if value is None or value == "" or value == "none":
+def normalise_effort(value: Any) -> str | None:
+    if value in (None, "", "none", "off"):
         return None
     if value not in VALID_EFFORTS:
         raise ValueError(f"invalid reasoning_effort: {value!r}")
     return value
+
+
+def normalise_efforts(values) -> tuple[str, ...]:
+    if not isinstance(values, (list, tuple)):
+        raise ValueError("reasoning_efforts must be a list of efforts")
+    tokens = ["none" if e == "off" else e for e in values]
+    for token in tokens:
+        if token not in EFFORT_ORDER:
+            raise ValueError(f"invalid reasoning_efforts token: {token!r}")
+    return tuple(e for e in EFFORT_ORDER if e in tokens)
+
+
+def family_efforts(model_id: str) -> tuple[str, ...]:
+    stem = model_id.rsplit("/", 1)[-1].lower()
+    if stem.startswith("deepseek"):
+        return ("none", "low", "high", "max")
+    if stem.startswith(("gpt-5", "gpt-6", "codex")):
+        return ("none", "low", "medium", "high", "xhigh")
+    if stem.startswith("claude"):
+        return ("none", "low", "medium", "high", "max")
+    if stem.startswith("gemini"):
+        return ("none", "minimal", "low", "medium", "high")
+    return ("none", "low", "medium", "high")  # o1/o3/o4 and unknown models
+
+
+def allowed_efforts(model_id: str, *, profile_cfg=None, model_cfg=None, explicit_effort=None) -> tuple[str, ...]:
+    for cfg in (model_cfg, profile_cfg):
+        if cfg and "reasoning_efforts" in cfg:
+            return normalise_efforts(cfg["reasoning_efforts"])
+    family = family_efforts(model_id)
+    if explicit_effort in VALID_EFFORTS and explicit_effort not in family:
+        return normalise_efforts((*family, explicit_effort))
+    return family
+
+
+def model_efforts(mid: str, profile: dict, cli_effort: str | None = None) -> tuple[str, ...]:
+    """Only defaults belonging to this model can extend its family levels."""
+    entry = profile_models(profile).get(mid, {})
+    default = profile.get("reasoning_effort") if mid == (profile.get("model") or "") else None
+    levels = allowed_efforts(mid, profile_cfg=profile, model_cfg=entry,
+                             explicit_effort=entry.get("reasoning_effort", default))
+    if cli_effort in VALID_EFFORTS and "reasoning_efforts" not in entry and "reasoning_efforts" not in profile:
+        return normalise_efforts((*levels, cli_effort))
+    return levels
+
+
+def converge_effort(effort: str | None, allowed: tuple[str, ...]) -> str | None:
+    if not allowed:
+        return None
+    rank = EFFORT_ORDER.index
+    target = rank(normalise_effort(effort) or "none")
+    best = min(allowed, key=lambda e: (abs(rank(e) - target), e == "none", rank(e)))
+    return None if best == "none" else best
+
+
+def parse_model_selector(config: dict, selector: str) -> tuple[str | None, str | None]:
+    profiles = config.get("profiles", {})
+    if selector in profiles:
+        return selector, None
+    name, _, mid = selector.partition("/")
+    if name in profiles and mid:
+        return name, mid
+    return None, selector
+
+
+def model_catalog(cfg: dict) -> list[dict]:
+    profiles = {p: v for p, v in cfg.get("profiles", {}).items() if isinstance(v, dict)}
+    entries = []
+    for name, profile in profiles.items():
+        models = profile_models(profile)
+        for mid in models or (profile.get("model") or "",):
+            label = mid or name
+            if len(profiles) > 1 and (models or label != name):
+                label = f"{label} ({name})"
+            entries.append({"id": f"{name}/{mid}" if models else name, "name": label,
+                            "profile": name, "model": mid, "efforts": model_efforts(mid, profile)})
+    return entries
 
 
 def normalise_fold_tokens(value: Any) -> int | None:
@@ -337,55 +450,59 @@ def resolve_profile(config: dict | None = None, profile: str | None = None,
                     overrides: dict | None = None) -> dict:
     cfg = config if config is not None else load_config()
     overrides = overrides or {}
+    model_arg = overrides.get("model")
+    selector = profile or model_arg
+    if selector and "/" in selector and not (profile and model_arg):
+        pool, mid = parse_model_selector(cfg, selector)
+        if pool and mid:
+            profile = pool
+            overrides = {**overrides, "model": mid}
     explicit_profile = bool(profile)
     name = profile or cfg.get("default_profile") or "default"
     profiles = cfg.get("profiles") or {}
     selected = profiles.get(name)
     if not isinstance(selected, dict):
         selected = {}
+    model_cfg = {}
 
-    def pick(cli_key: str, steward_env: str, cfg_key: str,
-             fallback_env: tuple[str, ...] = (), default: Any = None) -> Any:
+    def pick(key: str, *, cli_key: str | None = None, openai: bool = False, default=None):
+        cli_key = cli_key or key
         value = overrides.get(cli_key)
         if value is not None and value != "":
             return value
-        cfg_value = selected.get(cfg_key)
-        has_cfg = cfg_value is not None and cfg_value != ""
-        env_value = _first_env((steward_env,))
-        if explicit_profile:
-            if has_cfg:
+        env_value = os.getenv(f"STEWARD_{cli_key.upper()}") or None
+        if not explicit_profile and env_value is not None:
+            return env_value
+        if key in _MODEL_FIELDS and key in model_cfg:
+            if key == "reasoning_effort" or model_cfg[key] not in (None, ""):
+                return model_cfg[key]
+        cfg_value = selected.get(key)
+        if cfg_value not in (None, "") or (key in selected and not env_value):
+            if key == "reasoning_effort" and (model != selected.get("model")
+                    or "reasoning_efforts" in selected or "reasoning_efforts" in model_cfg):
+                return converge_effort(cfg_value, model_efforts(model, selected))
+            if cfg_value not in (None, ""):
                 return cfg_value
-            if env_value is not None:
-                return env_value
-        else:
-            if env_value is not None:
-                return env_value
-            if has_cfg:
-                return cfg_value
-        fallback = _first_env(fallback_env)
-        if fallback is not None:
-            return fallback
-        return cfg_value if cfg_value is not None else default
+        return env_value or (os.getenv(f"OPENAI_{key.upper()}") if openai else None) or default
 
-    base_url = pick("base_url", "STEWARD_BASE_URL", "base_url", ("OPENAI_BASE_URL",), "")
+    model = pick("model", openai=True, default="")
+    model_cfg = profile_models(selected).get(model, {})
+    base_url = pick("base_url", openai=True, default="")
     url_api = (
         "responses"
         if isinstance(base_url, str) and base_url.strip().rstrip("/").endswith("/responses")
         else None
     )
-    api = normalise_api(pick("api", "STEWARD_API", "api", (), url_api))
-    service_tier = normalise_service_tier(
-        pick("service_tier", "STEWARD_SERVICE_TIER", "service_tier", (), None))
-    api_key = pick("api_key", "STEWARD_API_KEY", "api_key", ("OPENAI_API_KEY",), "")
-    model = pick("model", "STEWARD_MODEL", "model", ("OPENAI_MODEL",), "")
-    effort = pick("effort", "STEWARD_EFFORT", "reasoning_effort", (), None)
-    max_tokens = pick("max_tokens", "STEWARD_MAX_TOKENS", "max_tokens")
+    api = normalise_api(pick("api", default=url_api))
+    service_tier = normalise_service_tier(pick("service_tier"))
+    api_key = pick("api_key", openai=True, default="")
+    effort = pick("reasoning_effort", cli_key="effort")
+    max_tokens = pick("max_tokens")
     if isinstance(max_tokens, str) and max_tokens.isdecimal():
         max_tokens = int(max_tokens)
     if max_tokens is not None and (type(max_tokens) is not int or max_tokens < 1):
         raise ValueError("max_tokens must be a positive integer")
-    fold_tokens = normalise_fold_tokens(
-        pick("fold_tokens", "STEWARD_FOLD_TOKENS", "fold_tokens"))
+    fold_tokens = normalise_fold_tokens(pick("fold_tokens"))
     commands = overrides.get("verification_commands")
     if commands is None:
         commands = selected.get("verification_commands", [])
@@ -395,7 +512,7 @@ def resolve_profile(config: dict | None = None, profile: str | None = None,
         raise ValueError("verification_commands must list exact shell commands of 1–3999 characters")
     resolved = {
         "profile": name,
-        "permissions": normalise_permissions(pick("permissions", "STEWARD_PERMISSIONS", "permissions")),
+        "permissions": normalise_permissions(pick("permissions")),
         "base_url": normalise_base_url(base_url) if base_url else "",
         "api": api,
         "service_tier": service_tier,
@@ -403,7 +520,7 @@ def resolve_profile(config: dict | None = None, profile: str | None = None,
         "model": str(model or ""),
         "max_tokens": max_tokens,
         "fold_tokens": fold_tokens,
-        "reasoning_effort": _resolve_effort(effort),
+        "reasoning_effort": normalise_effort(effort),
         "verification_commands": tuple(dict.fromkeys(commands)),
     }
     return resolved

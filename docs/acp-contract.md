@@ -1,4 +1,4 @@
-# Steward ACP contract · Phase 9
+# Steward ACP contract · Phase 10
 
 `steward acp` serves JSON-RPC 2.0 over stdio: one UTF-8 object per line, one flushed line per response or notification. The host owns presentation, permissions and its external services. Steward owns the turn, causal graph and workspace publication. The protocol does not expose a database or a shell transport.
 
@@ -57,11 +57,13 @@ The saved entry caches the title. A fold receipt, stale-claim reminder or host c
 
 `session/set_config_option` takes `sessionId, configId, value` and returns `configOptions`. `session/set_mode(modeId)` and `session/set_model(modelId)` are dedicated setters on the same session. Configuration changes require an idle session.
 
+Opening, loading, resuming, forking and displaying configuration make no network calls. The model picker lists the local whitelist as `<profile>/<model>` (model IDs may themselves contain `/`); a legacy single-model profile keeps its `<profile>` ID. An active raw model also appears in the picker. Each `models.availableModels` entry advertises `_meta.reasoningEfforts`, an ordered array of `{id, name}` pairs. `[]` means the host can hide the thinking selector. To populate a whitelist from an endpoint, use `steward config --discover`.
+
 | Option | Invariant |
 | --- | --- |
 | `mode` | `read-only`, `accept-edits`, `bypass` map to kernel permissions. A regular workspace-write turn requests host approval before dispatching bash; leaving that mode clears the session approval. |
-| `model` | A profile switch changes endpoint, credentials, transport, model, fold window, reasoning effort and output limit together. Use CLI effort/output overrides only for fields absent from the target profile. A raw model ID changes only the model. |
-| `thought_level` | Reflects the active reasoning effort immediately; disabled is `none`. |
+| `model` | A profile switch changes endpoint, credentials and model settings together. Per-model settings override the profile; CLI effort/output defaults apply when neither sets the field. A raw ID stays on the current connection. Switching applies the target default or carries the current effort to the nearest supported level (ties prefer non-disabled, then lower effort). |
+| `thought_level` | Options refresh immediately on model switch: model `reasoning_efforts`, then profile `reasoning_efforts`, then the model family. Disabled is `none` (`off` accepted on input). Unsupported levels return `-32602`; an empty list rejects every level. Moving the slider never changes its options. |
 
 ## Turn notifications
 
