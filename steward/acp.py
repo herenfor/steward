@@ -12,7 +12,7 @@ import threading
 import time
 from collections.abc import Awaitable, Callable
 from contextlib import ExitStack
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
@@ -21,10 +21,9 @@ from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_ope
 
 from agent_runtime.batch import BatchReport, BatchRunner, CommandSpec, TaskSpec
 
-from . import config, context, loop, session as lifecycle, snapshots, workflows
+from . import config, context, loop, session as lifecycle, snapshots, workflows, worldline
 from .dag import Store, VerificationContract
-from .llm import OpenAIStreamClient, Telemetry, _to_daemon_thread
-from .race_apply import apply_tree_delta
+from .llm import OpenAIStreamClient, Telemetry, _ACTIVE_BRANCH, _to_daemon_thread
 from .tools import DEFAULT_SYSTEM_PROMPT, Invocation, Tools, _definition, _opt_str, _req_str
 
 VERSION = "2.0.0"
@@ -168,10 +167,11 @@ class _AcpBatchRunner(BatchRunner):
 
 
 class AcpTools(Tools):
-    def __init__(self, *, dsbot: _Dsbot | None = None,
+    def __init__(self, *, dsbot: _Dsbot | None = None, trunk_only_dsbot=False,
                  approve_bash: Callable[[str, dict], Awaitable[bool]] | None = None, **kwargs):
         super().__init__(**kwargs)
         self.dsbot = dsbot
+        self.trunk_only_dsbot = trunk_only_dsbot
         self.approve_bash = approve_bash
 
     def _bash_invocation(self, arguments: dict, task_id: str) -> Invocation:
@@ -180,7 +180,7 @@ class AcpTools(Tools):
         if self.approve_bash is None or not isinstance(spec, CommandSpec):
             return inner
 
-        call_id = task_id.split(":", 1)[-1]
+        call_id = task_id if self.trunk_only_dsbot else task_id.split(":", 1)[-1]
         gated = _PermissionCommand(task_id, spec.argv, spec.timeout, env=spec.env, grace=spec.grace,
                                    approve=partial(self.approve_bash, call_id, arguments))
 
@@ -195,6 +195,9 @@ class AcpTools(Tools):
     def invocation(self, name: str, arguments: dict, task_id: str) -> Invocation:
         if self.dsbot is None or name not in (_DSBOT_LIST, _DSBOT_CALL):
             return super().invocation(name, arguments, task_id)
+        if self.trunk_only_dsbot:
+            return self._error_invocation(task_id, 'Error: dsbot team tools are trunk-only; complete workspace '
+                                          'changes here and defer team actions to trunk.')
         if not isinstance(arguments, dict):
             raise ValueError("tool arguments must be an object")
         if name == _DSBOT_LIST:
@@ -323,6 +326,7 @@ class _Session:
     dsbot: _Dsbot | None
     cli_api: str | None = None
     bash_approved: bool = False
+    permission_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     turn: asyncio.Task | None = None
     steerable: bool = False
     turn_request: dict | None = None
@@ -410,6 +414,10 @@ class _Server:
             self.pending.pop(request_id, None)
 
     async def approve_bash(self, session: _Session, call_id: str, arguments: dict) -> bool:
+        async with session.permission_lock:
+            return await self._request_bash(session, call_id, arguments)
+
+    async def _request_bash(self, session, call_id, arguments):
         if session.bash_approved:
             return True
         try:
@@ -531,7 +539,13 @@ class _Server:
         if matches:
             return max(reversed(matches), key=lambda entry: entry["updated_ms"])
         # The CLI index keeps only the latest session for each workspace.
-        for branch in (explicit,) if explicit else reversed(store.branches()):
+        if explicit:
+            candidates = (explicit,)
+        else:
+            real = [b for b in store.branches() if b.workspace is not None
+                    and not any(p.startswith(("steward-split-", "steward-race-")) for p in b.workspace.parts)]
+            candidates = reversed([b for b in real if b.workspace == real[0].workspace]) if real else ()
+        for branch in candidates:
             if branch.workspace is not None:
                 chain = store.raw_chain(branch.branch_id)
                 for parent, node in reversed(list(zip(chain, chain[1:]))):
@@ -696,16 +710,21 @@ class _Server:
         self.update(session.sid, "usage_update", used=used, size=model.fold_tokens or model.soft_fold_tokens)
 
     def event(self, session: _Session, event: dict) -> None:
+        call_id = event.get('call_id')
+        if 'slice' in event and call_id is not None:
+            call_id = f"{event['branch_id']}:{event['step']}:{call_id}"
         if event["type"] == "tool.started":
             name = event["name"]
             meta = {"_meta": {"mcpServer": "dsbot"}} if name in (_DSBOT_LIST, _DSBOT_CALL) else {}
-            self.update(session.sid, "tool_call", toolCallId=event["call_id"], name=name, title=name,
+            title = f"[W{event['slice']}] {name}" if 'slice' in event else name
+            self.update(session.sid, "tool_call", toolCallId=call_id, name=name, title=title,
                         kind=_TOOL_KINDS.get(name, "other"), status="in_progress",
                         rawInput=event["arguments"], **meta)
         elif event["type"] == "tool.finished":
             status = "failed" if event["preview"].startswith(_FAILURE_PREFIXES) else "completed"
-            self.update(session.sid, "tool_call_update", toolCallId=event["call_id"], status=status)
-        elif event["type"] == "step.committed" and event["folded"]:
+            title = {'title': f"[W{event['slice']}] {event['name']}"} if 'slice' in event else {}
+            self.update(session.sid, "tool_call_update", toolCallId=call_id, status=status, **title)
+        elif event["type"] == "step.committed" and event["folded"] and 'slice' not in event:
             self.compaction(session)
 
     def undo(self, session: _Session, params: dict) -> dict:
@@ -717,16 +736,11 @@ class _Server:
             target, target_tree = node["id"], node["tree_id"]
         branch = store.branch(branch_id)
 
-        def publish(merged: str) -> None:
-            new_id = store.fork_in_place(target, session.cwd, source_branch=branch_id,
-                                         system_prompt=branch.system_prompt, tree_id=merged)
-            session.save(branch_id=new_id, base_node=store.branch(new_id).head_id,
-                         base_tree=merged, undo_tree=None)
-
         changed = target != branch.head_id
         if changed:
-            current_tree = session.entry.get("undo_tree") or branch.tree_id
-            apply_tree_delta(store.db, session.cwd, current_tree, target_tree, publish)
+            lifecycle.undo_in_store(store, branch_id, session.entry, target, session.cwd,
+                                    current_tree=session.entry.get('undo_tree'), target_tree=target_tree,
+                                    reset_base=True)
             branch = store.branch(session.branch_id)
         return {"changed": changed, "undoneToNodeId": target, "branchId": branch.branch_id,
                 "headId": branch.head_id, "treeId": branch.tree_id}
@@ -769,7 +783,7 @@ class _Server:
             reply = await complete(messages, tools=tools, branch_id=branch_id, **kwargs)
             for call in reply.tool_calls:
                 if tools and call.name == "bash" and session.store.branch(branch_id).workspace is not None:
-                    if not await self.approve_bash(session, f"{branch_id}:{call.call_id}", call.arguments):
+                    if not await self._request_bash(session, f"{branch_id}:{call.call_id}", call.arguments):
                         raise ValueError("permission denied by user for candidate bash command")
             return reply
 
@@ -879,6 +893,8 @@ class _Server:
 
         def on_delta(kind: str, piece: str) -> None:
             # The HTTP worker can outlive a cancelled turn.
+            if command != '!review' and _ACTIVE_BRANCH.get() not in (None, branch_id):
+                return
             if active.is_set():
                 event_loop.call_soon_threadsafe(emit_delta, kind, piece, len(telemetry.attempts))
 
@@ -934,8 +950,11 @@ class _Server:
         messages.append({"role": "user", "content": text, **({"images": images} if images else {})})
         store.append_node(branch_id, messages, tree_id=tree)
         tools = self.tools(session, tree)
+        turn = None if read_only else worldline.SplitTurn(
+            branch_id, explicit_split=self.args.split, max_worldlines=self.args.max_worldlines,
+            child_tools=partial(AcpTools, dsbot=session.dsbot, trunk_only_dsbot=True, approve_bash=tools.approve_bash))
         return await loop.run_branch(store, branch_id, model, tools, runner, baseline_tree=tree,
-                                     max_steps=self.args.max_steps, default_system_prompt=system_prompt,
+                                     max_steps=self.args.max_steps, default_system_prompt=system_prompt, turn=turn,
                                      on_event=partial(self.event, session))
 
     def start_prompt(self, session: _Session, request: dict, blocks: list) -> None:

@@ -8,7 +8,7 @@ mod model;
 mod path;
 mod store;
 
-pub use diff::unified_diff;
+pub use diff::{ByteSpan, TextConflict, TextMerge, diff_spans, merge_text_kway, unified_diff};
 pub use hash::{Sha256, sha256, sha256_hex};
 pub use ids::new_id;
 pub use ignore::{

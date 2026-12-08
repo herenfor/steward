@@ -82,7 +82,7 @@ def closing_prompt(stop_reason: str, has_changes: bool,
 
 def lease_checkpoint_prompt(steps: int, max_steps: int, wrote_workspace: bool,
                             has_changes: bool, verified_on_current_tree: bool, *,
-                            blast_radius: str, last_bash_exit: int | None = None) -> str:
+                            blast_radius: str, last_bash_exit: int | None = None, allow_split=False) -> str:
     mode = "workspace_modified" if wrote_workspace else "read_only"
     note = _ledger_note(has_changes, verified_on_current_tree, last_bash_exit, blast_radius)
     return (
@@ -98,7 +98,9 @@ def lease_checkpoint_prompt(steps: int, max_steps: int, wrote_workspace: bool,
         "the next lease window) above this line.\n"
         "- STEWARD_STATUS: INCOMPLETE — blocked by an external requirement or "
         "user decision needed; output a clear handoff summary above this line.\n"
-        "Do not call tools.]"
+        + ('- STEWARD_STATUS: SPLIT — for independent slices reply with exactly two lines:\n'
+           'STEWARD_SPLIT: ["first focused task", "second focused task"]\n'
+           'STEWARD_STATUS: SPLIT\n' if allow_split else '') + "Do not call tools.]"
     )
 
 
@@ -136,26 +138,29 @@ def renewed_lease_hint(steps: int, max_steps: int, new_limit: int, note: str) ->
     )
 
 
-def pending_context_note(messages, tools, contract) -> dict | None:
-    if "bash" not in tools.allowed:
+def pending_context_note(messages, tools, contract, extra_note=None) -> dict | None:
+    if "bash" not in tools.allowed and not extra_note:
         return None
     blocks = [block for msg in messages if msg.get("role") == "context"
               for block in msg["content"].split("\n\n")]
     notes = []
     nogit = getattr(tools, "snapshot_nogit", False) or (
         tools.workspace is not None and not (tools.workspace / ".git").exists())
-    if nogit and NOGIT_NOTE not in blocks:
+    if "bash" in tools.allowed and nogit and NOGIT_NOTE not in blocks:
         notes.append(NOGIT_NOTE)
-    if contract.commands:
+    if "bash" in tools.allowed and contract.commands:
         check = CHECK_NOTE_PREFIX + json.dumps(contract.commands, ensure_ascii=False)
         if check != next((b for b in reversed(blocks) if b.startswith(CHECK_NOTE_PREFIX)), None):
             notes.append(check)
+    if extra_note and extra_note not in blocks:
+        notes.append(extra_note)
     return {"role": "context", "content": "\n\n".join(notes)} if notes else None
 
 
-def prepare_step_messages(store, branch_id, default_system_prompt, tools, contract, lease_hint) -> tuple[list[dict], dict | None]:
+def prepare_step_messages(store, branch_id, default_system_prompt, tools, contract, lease_hint,
+                          extra_note=None) -> tuple[list[dict], dict | None]:
     messages = store.projection(branch_id, default_system_prompt=default_system_prompt)
-    note = pending_context_note(messages, tools, contract)
+    note = pending_context_note(messages, tools, contract, extra_note)
     if note:
         messages.append(note)
     if lease_hint and messages and messages[-1].get("role") in {"tool", "user", "context"}:
@@ -724,11 +729,13 @@ def _iter_fold_cuts(store: Store, branch_id: str, default_system_prompt: str | N
 
     max_tail_bytes = min(high_water_bytes, limits.max_tail_bytes)
     min_tail = 0
-    if preflight:  # Unanswered user turns must reach the model verbatim or not at all.
+    if preflight:  # Unanswered directives must reach the model verbatim or not at all.
         for group in reversed(node_groups):
-            if group[-1][1]['role'] != 'user':
+            if group[-1][1]['role'] not in {'user', 'context'}:
                 break
             min_tail += 1
+            if any(m['role'] == 'assistant' for _, m in group):
+                break
     max_tail = min(max(limits.hot_tail_nodes, min_tail), len(node_groups) - 1) if keep_tail else 0
     current_note = pending_context_note(projection, tools, contract) if tools else None
     for tail_count in range(max_tail, min_tail - 1, -1):
@@ -779,17 +786,22 @@ def maybe_fold(store: Store, branch_id: str, head_id: str, tree_id: str | None,
     return False
 
 
-def preflight_fold(store, branch, model, system_prompt, messages, *, contract, tools, limits=DEFAULT_FOLD_LIMITS) -> bool:
+def preflight_fold(store, branch, model, system_prompt, messages, *, contract, tools, limits=DEFAULT_FOLD_LIMITS,
+                   split_headroom=False) -> bool:
     """If the actual request hits the hard guard, fold it and require a rebuild."""
     hard = getattr(model, "hard_context_tokens", None)
-    if hard is None or (tokens := estimated_tokens(model, branch.branch_id, messages)) < hard:
+    soft = getattr(model, 'soft_fold_tokens', hard or limits.high_water_bytes // 4)
+    threshold = min(soft, hard or soft) * 9 // 10 if split_headroom else hard
+    if threshold is None or (tokens := estimated_tokens(model, branch.branch_id, messages)) < threshold:
         return False
     if not maybe_fold(store, branch.branch_id, branch.head_id, branch.tree_id, system_prompt,
-                      hard * 4, min_reclaim=(tokens - hard + 1) * 4,
-                      low_water_bytes=_soft_low(model, getattr(model, 'soft_fold_tokens', hard)) * 4,
+                      threshold * 4, min_reclaim=max(1, tokens - (hard or tokens) + 1) * 4,
+                      low_water_bytes=_soft_low(model, soft) * 4,
                       reasoning_mode=getattr(model, "reasoning_mode", "none"), preflight=True,
                       tools=tools, contract=contract, limits=limits):
-        raise ValueError("Pinned context exceeds the configured hard guard; start a fresh branch.")
+        if hard is not None and tokens >= hard:
+            raise ValueError("Pinned context exceeds the configured hard guard; start a fresh branch.")
+        return False
     if getattr(model, "telemetry", None):
         model.telemetry.clear_gauge(branch.branch_id)
     return True

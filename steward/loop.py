@@ -22,7 +22,8 @@ from typing import Callable
 from agent_runtime.batch import BatchRunner, TaskSpec
 from agent_runtime.task_state import TaskRecord
 
-from . import context, snapshots
+from . import context, snapshots, worldline
+from .race_apply import WorkspaceConflict
 from .context import (
     ProgressTracker as _ProgressTracker,
     build_step_messages as _step_messages,
@@ -115,6 +116,8 @@ class StepResult:
     text: str
     tool_calls: list[str] = field(default_factory=list)
     folded: bool = False
+    resume: bool = False
+    child_steps: int = 0
 
 
 @dataclass
@@ -164,6 +167,7 @@ class _LeaseOutcome:
     state: str | None = None
     lease_limit: int | None = None
     hint: str | None = None
+    child_steps: int = 0
 
 
 def _assistant_message(reply, content: str | None = None) -> dict:
@@ -386,6 +390,7 @@ async def step(store: Store, branch_id: str, model, tools: Tools, runner: BatchR
                _contract: VerificationContract | None = None,
                closing_spec: ClosingSpec = AUTHOR_CLOSING,
                _wrote_workspace: bool = False,
+               _turn=None, channel=None,
                on_event: Callable[[dict], None] | None = None) -> StepResult:
     """Advance exactly one model turn."""
     branch = store.branch(branch_id)
@@ -401,12 +406,18 @@ async def step(store: Store, branch_id: str, model, tools: Tools, runner: BatchR
     definitions = tools.definitions()
     correction = []
     folded = False
+    remaining = max_steps - step_index if max_steps is not None and step_index is not None else None
+    awaken = _turn and remaining is not None and _turn.awaken(step_index - 1, remaining)
     while True:
         messages, pending_note = context.prepare_step_messages(
-            store, branch_id, default_system_prompt, tools, contract, _lease_hint)
+            store, branch_id, default_system_prompt, tools, contract, _lease_hint,
+            worldline.SPLIT_CONTEXT_NOTE if awaken else None)
+        offered = _turn and any(m['role'] == 'context' and worldline.SPLIT_CONTEXT_NOTE in m['content']
+                                for m in messages) and _turn.offered
         messages.extend(correction)
         if context.preflight_fold(store, branch, model, default_system_prompt, messages,
-                                  tools=tools, contract=contract, limits=_fold_limits()):
+                                  tools=tools, contract=contract, limits=_fold_limits(),
+                                  split_headroom=bool(offered and remaining is not None and _turn.eligible(remaining))):
             folded = True
             continue  # Rebuild the request including transient hints and corrections.
         stop_hb = _start_heartbeat(model, branch_id, step_index, on_event)
@@ -418,6 +429,23 @@ async def step(store: Store, branch_id: str, model, tools: Tools, runner: BatchR
         prefix = [pending_note] if pending_note else []
         if reply.tool_calls:
             break
+
+        if offered or (_turn and (_turn.declined or _turn.splits_used)):
+            split = await _turn.respond(store, model, tools, runner, reply, prefix, remaining,
+                                        default_system_prompt, on_event, lease=False,
+                                        eligible=bool(offered and remaining is not None and _turn.eligible(remaining)),
+                                        sent=None if _lease_hint or correction else sent_messages)
+            if split:
+                split.folded = folded
+                return split
+        if channel:
+            bus, i = channel
+            notice, ack = bus.prepare(i, branch.tree_id, ())
+            if notice:
+                node = store.append_node(branch_id, [*prefix, assistant, {'role': 'context', 'content': notice}],
+                                         tree_id=branch.tree_id)
+                ack()
+                return StepResult(branch_id, node, branch.tree_id, 'RUNNING', '', folded=folded, resume=True)
 
         tree = branch.tree_id
         terminal = closing_spec.evaluate(reply.text, None)
@@ -443,14 +471,25 @@ async def step(store: Store, branch_id: str, model, tools: Tools, runner: BatchR
         _emit(on_event, event)
         return StepResult(branch_id, node_id, tree, state, terminal.text, folded=folded)
 
-    segments = _segment_invocations(branch_id, reply.tool_calls, tools)
+    task_prefix = f'{branch_id}:{step_index}' if channel else branch_id
+    segments = _segment_invocations(task_prefix, reply.tool_calls, tools)
     batch = await _execute_segments(store, branch_id, branch.tree_id, tools, runner, segments, on_event)
     context.annotate_step_observations(
         reply.tool_calls, batch.messages, batch.bash_results, prev_tree=branch.tree_id,
         new_tree=batch.tree_id, step_index=step_index,
         max_steps=max_steps, progress=_progress, commands=contract.commands)
 
+    if channel:
+        bus, i = channel
+        interest = {*worldline.read_paths(reply.tool_calls, tools), *worldline.batch_changes(store.db, branch.tree_id, batch)}
+        notice, ack = bus.prepare(i, batch.tree_id, interest)
+        if notice:
+            context.append_tool_hint(batch.messages, notice)
     node_id = store.append_node(branch_id, [*prefix, assistant, *batch.messages], tree_id=batch.tree_id)
+    if channel:
+        ack()
+    if _turn:
+        _turn.observe(store.db, branch.tree_id, batch, reply.tool_calls, tools)
     if batch.edited_paths and batch.tree_id != branch.tree_id:
         for reminder in _stale_reminders(store, branch_id, batch.edited_paths):
             store.enqueue_inbox(branch_id, reminder)
@@ -462,7 +501,6 @@ async def step(store: Store, branch_id: str, model, tools: Tools, runner: BatchR
         receipt_id = store.record_receipt(branch_id, node_id, command, rc, receipt_tree, text)
         if index == boundary:
             contract.min_receipt_id = receipt_id
-    remaining = max_steps - step_index if max_steps is not None and step_index is not None else None
     folded |= await context.post_step_fold(store, branch_id, node_id, batch.tree_id, model,
                                            default_system_prompt, contract=contract, remaining_steps=remaining,
                                            sent_messages=sent_messages, result_count=1 + len(batch.messages),
@@ -563,7 +601,7 @@ async def _lease_checkpoint(store: Store, branch_id: str, model, tools: Tools,
                             steps: int,
                             max_steps: int,
                             wrote_workspace: bool,
-                            contract: VerificationContract) -> _LeaseOutcome:
+                            contract: VerificationContract, turn=None, runner=None) -> _LeaseOutcome:
     """Mid-run stage review at a segmented lease boundary.
 
     Never persists a synthetic user message into ``store``.  Returns either a
@@ -574,13 +612,28 @@ async def _lease_checkpoint(store: Store, branch_id: str, model, tools: Tools,
     tree_id, ledger = await _live_ledger(
         store, branch_id, tools, wrote_workspace, contract, branch.tree_id)
 
-    messages = _step_messages(store, branch_id, default_system_prompt, tools, contract, None)
-    messages.append({"role": "user", "content": context.lease_checkpoint_prompt(
+    eligible = turn and turn.eligible(max_steps - steps)
+    question = {"role": "context", "content": context.lease_checkpoint_prompt(
         steps, max_steps, wrote_workspace, ledger.has_changes, ledger.verified,
-        last_bash_exit=ledger.last_bash_exit, blast_radius=ledger.blast_radius)})
+        last_bash_exit=ledger.last_bash_exit, blast_radius=ledger.blast_radius, allow_split=eligible)}
+    while True:
+        messages, note = context.prepare_step_messages(store, branch_id, default_system_prompt, tools, contract, None)
+        messages.append(question)
+        if not eligible or not context.preflight_fold(store, branch, model, default_system_prompt, messages,
+                contract=contract, tools=tools, split_headroom=True, limits=_fold_limits()):
+            break
     if hasattr(model, "pin_tools"):
         model.pin_tools(branch_id, tools.definitions())
-    reply = await complete_with_recovery(model, messages, None, branch_id=branch_id)
+    sent, reply = await request_with_recovery(model, messages, None, branch_id=branch_id)
+    if turn and (eligible or turn.offered) and not reply.tool_calls:
+        prefix = [note, question] if note else [question]
+        split = await turn.respond(store, model, tools, runner, reply, prefix, max_steps - steps,
+                                   default_system_prompt, on_event, lease=True, eligible=eligible, sent=sent)
+        if split:
+            if split.state != 'RUNNING':
+                return _LeaseOutcome('stop', state=split.state)
+            return _LeaseOutcome('renew', lease_limit=min(max_steps, steps + split.child_steps + LEASE_RENEWAL_STEPS),
+                                 child_steps=split.child_steps)
     tree_id, ledger = await _live_ledger(
         store, branch_id, tools, wrote_workspace, contract, tree_id)
     summary, declared = _split_lease_status(reply.text)
@@ -634,6 +687,7 @@ async def run_branch(store: Store, branch_id: str, model, tools: Tools, runner: 
                      max_steps: int = 120,
                      baseline_tree: str | None = None,
                      closing_spec: ClosingSpec = AUTHOR_CLOSING,
+                     turn: worldline.SplitTurn | None = None, channel=None,
                      default_system_prompt: str | None = DEFAULT_SYSTEM_PROMPT,
                      on_event: Callable[[dict], None] | None = None) -> RunResult:
     """Run a branch until the model stops, a failure occurs, or the budget ends."""
@@ -652,8 +706,12 @@ async def run_branch(store: Store, branch_id: str, model, tools: Tools, runner: 
     turn_base_tree = contract.baseline
     wrote_workspace = contract.warned or turn_base_tree != branch.tree_id
     stop_reason: str | None = None
-    lease_limit = min(max_steps, EXPLORE_LEASE_STEPS)
+    lease_limit = min(max_steps, EDIT_INITIAL_LEASE_STEPS if wrote_workspace else EXPLORE_LEASE_STEPS)
     lease_renewals = 0
+    turn = turn or worldline.current_turn(branch_id)
+    if (tools.workspace is None or tools.permissions == 'read-only' or not closing_spec.allow_lease_checkpoints
+            or channel or (turn and (turn.trunk != branch_id or turn.max_worldlines < 2))):
+        turn = None
     pending_lease_hint: str | None = None
     try:
         while steps < max_steps:
@@ -662,18 +720,23 @@ async def run_branch(store: Store, branch_id: str, model, tools: Tools, runner: 
                                 step_index=steps + 1, max_steps=max_steps,
                                 _progress=progress, _lease_hint=pending_lease_hint, closing_spec=closing_spec,
                                 _contract=contract, _wrote_workspace=wrote_workspace,
-                                on_event=on_event)
+                                on_event=on_event, _turn=turn, channel=channel)
             pending_lease_hint = None
-            steps += 1
+            steps += 1 + result.child_steps
             text = result.text or text
             folded += int(result.folded)
             counts.update(result.tool_calls)
+            was_wrote = wrote_workspace
             wrote_workspace |= (result.tree_id != turn_base_tree or
                                 any(name in _WRITE_TOOLS and name in tools.allowed for name in result.tool_calls))
-            if wrote_workspace and not lease_renewals:
-                lease_limit = min(max_steps, EDIT_INITIAL_LEASE_STEPS)
+            if wrote_workspace and not was_wrote and not lease_renewals:
+                lease_limit = min(max_steps, lease_limit + EDIT_INITIAL_LEASE_STEPS - EXPLORE_LEASE_STEPS)
+            if result.child_steps:
+                lease_limit = min(max_steps, lease_limit + result.child_steps)
             if result.state != "RUNNING":
                 break
+            if result.resume:
+                continue
             if not result.tool_calls:
                 stop_reason = "missing_conclusion"
                 break
@@ -684,11 +747,12 @@ async def run_branch(store: Store, branch_id: str, model, tools: Tools, runner: 
                 outcome = await _lease_checkpoint(
                     store, branch_id, model, tools, default_system_prompt, on_event,
                     steps=steps, max_steps=max_steps, wrote_workspace=wrote_workspace,
-                    contract=contract)
+                    contract=contract, turn=turn, runner=runner)
                 if outcome.action == "stop":
                     text = outcome.text or text
                     break
                 lease_renewals += 1
+                steps += outcome.child_steps
                 lease_limit = outcome.lease_limit
                 pending_lease_hint = outcome.hint
         else:
@@ -698,6 +762,9 @@ async def run_branch(store: Store, branch_id: str, model, tools: Tools, runner: 
                 store, branch_id, model, tools, default_system_prompt, on_event,
                 stop_reason=stop_reason, wrote_workspace=wrote_workspace, contract=contract, spec=closing_spec)
             text = outcome.text
+    except WorkspaceConflict as exc:
+        error = str(exc)
+        store.set_state(branch_id, 'INCOMPLETE')
     except Exception as exc:  # Cancellation is not a failed branch.
         error = f"{type(exc).__name__}: {exc}"
         store.set_state(branch_id, "FAILED")

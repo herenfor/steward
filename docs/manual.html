@@ -775,6 +775,16 @@ steward config --show   # 安全查看配置（自动脱敏 api_key）</pre>
               </select>
             </div>
 
+            <div class="field" data-for="run acp">
+              <label for="bMaxWorldlines">最大并发世界线（<code>--max-worldlines</code>，0 禁用）</label>
+              <select id="bMaxWorldlines">
+                <option value="4">4（默认：自适应 5 文件 / 8 步唤醒）</option>
+                <option value="2">2（双路轻量分裂）</option>
+                <option value="6">6（大仓多模块分裂）</option>
+                <option value="0">0（彻底禁用世界线分裂）</option>
+              </select>
+            </div>
+
             <div class="field" data-for="run race">
               <label for="bOutput">输出格式（<code>--output</code>）</label>
               <select id="bOutput">
@@ -810,6 +820,7 @@ steward config --show   # 安全查看配置（自动脱敏 api_key）</pre>
             <div class="field full">
               <div class="toggle-row">
                 <label class="toggle" data-for="run"><input id="bReview" type="checkbox" checked> 开启无盘盲审与自动返修（<code>--review</code>）</label>
+                <label class="toggle" data-for="run acp"><input id="bSplit" type="checkbox"> 首步开启主动世界线分裂（<code>--split</code>）</label>
                 <label class="toggle" data-for="run race"><input id="bContinue" type="checkbox"> 续跑当前工作区会话（<code>-c</code>）</label>
                 <label class="toggle" data-for="run"><input id="bNewTurn" type="checkbox"> 独立新任务边界折叠（<code>--new-turn</code>）</label>
                 <label class="toggle" data-for="race"><input id="bNoShareDeps" type="checkbox"> 禁用依赖软链（<code>--no-share-deps</code>）</label>
@@ -1004,6 +1015,45 @@ steward config --show   # 安全查看配置（自动脱敏 api_key）</pre>
             <text x="745" y="96" text-anchor="middle" fill="#93a4ba" font-size="11">仅撤销回合增量 · 保留宿主无关修改 · 冲突即拒绝</text>
           </svg>
         </div>
+
+        <h3>因果世界线分裂与坍缩（Phase 11 · Worldline Split-Fold）</h3>
+        <p>
+          不引入任何「第 7 工具（<code>spawn_agent</code> / <code>poll</code>）」或悲观路径锁：当可写主干（<code>depth == 0</code>）抵达跨模块奇点（默认触及 <strong>≥ 5 个工作区文件或 ≥ 8 步</strong>自适应唤醒，或传 <code>--split</code> 首步开启，<code>--max-worldlines 0</code> 禁用），主干输出 <code>STEWARD_SPLIT: [...]</code> 原地分裂为最多 <code>K</code> 条满血记忆平行世界线（<code>depth == 1</code>，严禁嵌套），经电平触发 WAR/RAW 总线无风暴同步共享文件分歧，最后由 Rust <code>merge_trees</code> 做 <code>K</code>-路 Myers 闭区间连通分量合流与前缀自由拓扑修复，以 <strong>1 个坍缩账本节点</strong>落盘回主干（零 <code>&lt;&lt;&lt;&lt;&lt;&lt;&lt;</code> 标记）并在真实树 <code>P</code> 上统一全局验真。
+        </p>
+        <div class="diagram-box" aria-label="因果世界线三树分裂坍缩图">
+          <svg viewBox="0 0 880 158" xmlns="http://www.w3.org/2000/svg" role="img">
+            <rect x="14" y="48" width="146" height="62" rx="10" fill="rgba(167,139,250,0.14)" stroke="#a78bfa"/>
+            <text x="87" y="73" text-anchor="middle" fill="#a78bfa" font-size="12" font-weight="700">Trunk n_split (B)</text>
+            <text x="87" y="93" text-anchor="middle" fill="#93a4ba" font-size="10.5">STEWARD_SPLIT:[…]</text>
+
+            <line x1="160" y1="68" x2="210" y2="34" stroke="#38bdf8" stroke-width="1.5" marker-end="url(#arr)"/>
+            <line x1="160" y1="79" x2="210" y2="79" stroke="#38bdf8" stroke-width="1.5" marker-end="url(#arr)"/>
+            <line x1="160" y1="90" x2="210" y2="124" stroke="#38bdf8" stroke-width="1.5" marker-end="url(#arr)"/>
+
+            <rect x="214" y="14" width="192" height="36" rx="8" fill="rgba(56,189,248,0.12)" stroke="#38bdf8"/>
+            <text x="310" y="36" text-anchor="middle" fill="#e6edf3" font-size="11.5" font-family="monospace">W1 (depth=1) · KV Clone</text>
+            <rect x="214" y="61" width="192" height="36" rx="8" fill="rgba(56,189,248,0.12)" stroke="#38bdf8"/>
+            <text x="310" y="83" text-anchor="middle" fill="#e6edf3" font-size="11.5" font-family="monospace">W2 (depth=1) · KV Clone</text>
+            <rect x="214" y="108" width="192" height="36" rx="8" fill="rgba(251,191,36,0.12)" stroke="#fbbf24"/>
+            <text x="310" y="130" text-anchor="middle" fill="#fbbf24" font-size="11" font-family="monospace">WK · WAR/RAW 电平总线</text>
+
+            <line x1="406" y1="34" x2="454" y2="68" stroke="#38bdf8" stroke-width="1.5" marker-end="url(#arr)"/>
+            <line x1="406" y1="79" x2="454" y2="79" stroke="#38bdf8" stroke-width="1.5" marker-end="url(#arr)"/>
+            <line x1="406" y1="124" x2="454" y2="90" stroke="#fbbf24" stroke-width="1.5" marker-end="url(#arr)"/>
+
+            <rect x="458" y="38" width="188" height="82" rx="10" fill="rgba(52,211,153,0.12)" stroke="#34d399"/>
+            <text x="552" y="62" text-anchor="middle" fill="#34d399" font-size="12" font-weight="700">Rust merge_trees → M</text>
+            <text x="552" y="82" text-anchor="middle" fill="#93a4ba" font-size="10.5">K-路 Myers 连通分量</text>
+            <text x="552" y="100" text-anchor="middle" fill="#93a4ba" font-size="10.5">前缀自由拓扑 · 零冲突标记</text>
+
+            <line x1="646" y1="79" x2="686" y2="79" stroke="#34d399" stroke-width="1.6" marker-end="url(#arr)"/>
+
+            <rect x="690" y="38" width="176" height="82" rx="10" fill="rgba(56,189,248,0.10)" stroke="#38bdf8"/>
+            <text x="778" y="62" text-anchor="middle" fill="#38bdf8" font-size="12" font-weight="700">发布落盘 P + 1 节点</text>
+            <text x="778" y="82" text-anchor="middle" fill="#93a4ba" font-size="10.5">保留用户并发编辑 u</text>
+            <text x="778" y="100" text-anchor="middle" fill="#34d399" font-size="10.5">全局 --check · 精确 M→B undo</text>
+          </svg>
+        </div>
       </section>
 
       <!-- Chapter 5 -->
@@ -1142,7 +1192,7 @@ steward config --show   # 安全查看配置（自动脱敏 api_key）</pre>
               </tr>
               <tr>
                 <td>共享模型与运行时参数</td>
-                <td><code>--permissions</code> · <code>--base-url</code> · <code>--api</code> · <code>--service-tier</code> · <code>--api-key</code> · <code>--model</code> · <code>--profile</code> · <code>--effort</code> · <code>--max-tokens</code> · <code>--fold-tokens</code> · <code>--max-steps</code> · <code>--no-guide</code></td>
+                <td><code>--split</code> · <code>--max-worldlines</code> · <code>--permissions</code> · <code>--base-url</code> · <code>--api</code> · <code>--service-tier</code> · <code>--api-key</code> · <code>--model</code> · <code>--profile</code> · <code>--effort</code> · <code>--max-tokens</code> · <code>--fold-tokens</code> · <code>--max-steps</code> · <code>--no-guide</code></td>
                 <td>同时适用于 <code>run</code>、<code>race</code>、<code>acp</code> 与顶层 <code>steward</code> 调用。</td>
               </tr>
             </tbody>
@@ -1390,6 +1440,11 @@ steward config --show   # 安全查看配置（自动脱敏 api_key）</pre>
     if (effort && effort !== "none") parts.push("--effort", effort);
     if (perms !== "workspace-write") parts.push("--permissions", perms);
     if (fold) parts.push("--fold-tokens", fold);
+    if ((mode === "run" || mode === "acp") && $("#bSplit").checked) parts.push("--split");
+    if (mode === "run" || mode === "acp") {
+      const mw = $("#bMaxWorldlines").value;
+      if (mw !== "4") parts.push("--max-worldlines", mw);
+    }
     if ($("#bNoGuide").checked) parts.push("--no-guide");
     if (mode === "race") {
       const recon = $("#bReconSteps").value;
@@ -1448,6 +1503,8 @@ steward config --show   # 安全查看配置（自动脱敏 api_key）</pre>
     $("#bOutput").value = "text";
     $("#bPrompt").value = "修复分页边界越界问题并补充回归测试";
     $("#bReview").checked = true;
+    $("#bSplit").checked = false;
+    $("#bMaxWorldlines").value = "4";
     $("#bContinue").checked = false;
     $("#bNewTurn").checked = false;
     $("#bNoShareDeps").checked = false;

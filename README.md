@@ -14,6 +14,8 @@
   工具固定为 `read` / `edit` / `write` / `glob` / `grep` / `bash`，不让模型拼哈希、写状态信封或管分支号。原生支持 `read(..., outline=True)` 符号骨架速览、同折叠周期重复读取自动去重（`[Unchanged in context]`）、单文件多处 `edits` 与跨文件 `*** Begin Patch` 原子修改，以及**单轮并发工具合批执行**——直接砍掉单线程 Shell Agent 的 $O(N^2)$ 串行重放。
 - **Rust Bonsai 快照树与毫秒级无盘分支**
   每轮工具批次自动落盘不可变快照（32 步关键帧 + 增量树、Racy-Git 纳秒级 `stat` 缓存、内容寻址去重 Zlib Blob）。`fork(carry_history=False, workspace=None)` 零磁盘拷贝即可派生隔离只读视图；Rust 侧按唯一 Blob 多核并行解压与必含字面量预筛（`grep_candidates`），在 **1,638 文件大仓上无盘 `grep` 仅需 3 次管道 RPC、耗时 `25.5 ms`**。
+- **因果世界线分裂与坍缩（Worldline Split-Fold，`depth <= 1`）**
+  拒绝「主/子 Agent 拟人派单 + 轮询 + 路径牢笼」：严守 6 工具不变量与 Byte-0 前缀同构，复杂跨模块任务到达正交奇点时原地分裂为 $K$ 条满血记忆平行世界线（默认自适应 5 文件 / 8 步唤醒，或 `--split` 首步开启，`--max-worldlines 0` 关闭），通过电平触发 WAR/RAW 因果总线无风暴同步共享文件分歧，收口时由 Rust `merge_trees` 执行 $K$-路 Myers 闭区间连通分量合流与前缀自由拓扑修复，零 `<<<<<<<` 标记落盘为 1 个主干坍缩节点，并在真实工作区完成全局验证与作者增量 `undo`。
 - **零先验无盘盲审（`--review`）与先探路后竞速（`race --recon`）**
   - **独立无盘盲审**：作者收敛后自动派生无历史、无物理目录的只读审查分支，仅凭任务目标与不可变 `tree_diff` 审计补丁；收口轮通过 `tool_choice: "none"` 钉死工具定义，保持 **100% 前缀缓存追加率（`append_only_rate = 1.0`）**，检出缺陷自动 fork 修复闭环。
   - **共享探路 + 多路竞速**：`steward race --recon -n 3 --check "..."` 先在无盘主干共享定位代码并预热 KV Cache（跨候选分支绑定 `prompt_cache_key`），再分叉多路共享只读依赖的隔离工作树并行实现，仅把首个通过全部验证门禁的胜出增量写回宿主目录。
@@ -67,7 +69,7 @@ crates/
 steward/                  Python 零第三方依赖微内核
   tools.py                6 个纯文本工具（含符号 outline、多处/跨文件 edit、无盘批量 grep）
   llm.py                  Responses / Chat 双协议 SSE 客户端、缓存组路由与工具前缀钉死、Token 计量表
-  loop.py                 工具分段并发屏障、双上限认知折叠、锚定 Claim 失效提醒、验证收据锁
+  loop.py / worldline.py  工具分段并发屏障、因果世界线分裂坍缩与 WAR/RAW 总线、双上限认知折叠、验证收据锁
   workflows.py            run_probe、blind_review、solve_with_review、speculative_race (--recon)
   cli.py / acp.py / trace.py  命令行入口、交互式 REPL、ACP 编辑器服务、离线 HTML 飞行记录仪
 

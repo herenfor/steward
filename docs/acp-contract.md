@@ -1,4 +1,4 @@
-# Steward ACP contract · Phase 10
+# Steward ACP contract · Phase 11
 
 `steward acp` serves JSON-RPC 2.0 over stdio: one UTF-8 object per line, one flushed line per response or notification. The host owns presentation, permissions and its external services. Steward owns the turn, causal graph and workspace publication. The protocol does not expose a database or a shell transport.
 
@@ -110,6 +110,8 @@ Unknown idle behavior is invalid. Supersession consumes older *pending* entries 
 Before appending a regular user turn on an attached branch, check its system prompt and visible `context` messages for the note. If absent, append `[context(note), user(prompt)]` in **one node**; otherwise append just the user message. Preserve images. The last message is always the unanswered user turn for preflight folding. Internal context is not replayed as a user chunk or considered by task extraction. A subsequent turn restores the note if a fold removed it.
 
 A `:handoff` request pins the main step's tool definitions and disables tool choice. Its serialized tools are identical to the main request even with the bridge attached. Review and race branches run their kernel workflows, not host-augmented tool catalogs.
+
+**Worldline split-fold (`depth <= 1`):** writable ACP turns support adaptive or `--split` worldline slicing (`--max-worldlines`, default `4`, `0` disables). When `dsbot` is attached, child worldlines keep the identical 8-tool wire schema and system prompt for Byte-0 prefix symmetry, while executing `dsbot_list_tools` or `dsbot_call_tool` at `depth == 1` returns a trunk-only error. In `accept-edits`, child `bash` requests serialize through a session-level permission lock with branch-and-step-qualified UI `toolCallId`s and `[W{i}]` titles (model call IDs stay unchanged); child text/thought deltas stay off the trunk message stream. Collapse publishes optimistically via `B -> M -> P` and records authored deltas so `!undo` / `_steward/undo` reverses `M -> B` without reverting unrelated live saves.
 
 ## Causal kernel primitives · contractVersion 1
 

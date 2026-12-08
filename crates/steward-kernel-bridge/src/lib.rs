@@ -4,8 +4,8 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 use steward_kernel::{BranchState, Event, EventKind, EventStore, WorkspaceRef};
 use steward_kernel_sqlite::{
-    SqliteStore, SqliteStoreError, TreeEntry, changed_files, entries, file_diff, list_files,
-    materialize, read_text, tree_diff, tree_stats,
+    ConflictKind, MergeConflict, SqliteStore, SqliteStoreError, TreeEntry, changed_files, entries,
+    file_diff, list_files, materialize, read_text, tree_diff, tree_stats,
 };
 
 #[derive(Debug, Deserialize)]
@@ -126,6 +126,10 @@ pub enum Request {
         #[serde(default)]
         protected: Vec<String>,
     },
+    MergeTrees {
+        base_tree: String,
+        slices: Vec<MergeSlice>,
+    },
     WorkspaceFiles {
         workspace_dir: PathBuf,
         #[serde(default)]
@@ -178,6 +182,12 @@ pub enum Request {
         paths: Vec<String>,
     },
     TreeStats,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct MergeSlice {
+    pub slice: usize,
+    pub tree_id: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -438,6 +448,19 @@ impl Bridge {
                     serde_json::json!({"tree_id": self.store.capture(&path, base_tree_id.as_deref(), &protected).map_err(display_error)?}),
                 )
             }
+            Request::MergeTrees { base_tree, slices } => {
+                let slices: Vec<_> = slices.into_iter().map(|s| (s.slice, s.tree_id)).collect();
+                let result = self
+                    .store
+                    .merge_trees(&base_tree, &slices)
+                    .map_err(display_error)?;
+                Ok(serde_json::json!({
+                    "tree_id": result.tree_id,
+                    "merged_files": result.merged_files,
+                    "conflicts": result.conflicts.iter().map(wire_conflict).collect::<Vec<_>>(),
+                    "approximate_files": result.approximate_files,
+                }))
+            }
             Request::WorkspaceFiles {
                 workspace_dir,
                 protected,
@@ -558,6 +581,62 @@ fn wire_inbox(message: &steward_kernel::InboxMessage) -> serde_json::Value {
 }
 fn wire_entry(entry: &TreeEntry) -> serde_json::Value {
     serde_json::json!({"path":entry.path,"sha256":entry.sha256,"size":entry.size,"mode":entry.mode,"external":entry.external})
+}
+
+fn wire_sides<T>(
+    sides: &[(usize, T)],
+    fields: impl Fn(&T) -> serde_json::Value,
+) -> Vec<serde_json::Value> {
+    sides
+        .iter()
+        .map(|(i, side)| {
+            let mut proposal = fields(side);
+            proposal["slice"] = serde_json::json!(i);
+            proposal
+        })
+        .collect()
+}
+
+fn wire_conflict(conflict: &MergeConflict) -> serde_json::Value {
+    use serde_json::json;
+    let mut value = match &conflict.kind {
+        ConflictKind::AddAdd(sides) => json!({
+            "kind": "add_add", "proposals": wire_sides(sides, wire_entry),
+        }),
+        ConflictKind::DeleteModify {
+            deleters,
+            modifiers,
+        } => json!({"kind": "delete_modify", "deleters": deleters, "modifiers": modifiers}),
+        ConflictKind::ModeConflict(sides) => json!({
+            "kind": "mode_conflict", "proposals": wire_sides(sides, |mode| json!({"mode": mode})),
+        }),
+        ConflictKind::BinaryConflict(sides) => json!({
+            "kind": "binary_conflict", "proposals": wire_sides(sides, wire_entry),
+        }),
+        ConflictKind::BlobTooLarge { size, proposals } => json!({
+            "kind": "blob_too_large", "size": size, "proposals": wire_sides(proposals, wire_entry),
+        }),
+        ConflictKind::TextConflict {
+            base_range,
+            merged_range,
+            base_excerpt,
+            proposals,
+            approximate_alignment,
+        } => json!({
+            "kind": "text_conflict", "base_range": base_range, "merged_range": merged_range,
+            "base_excerpt": base_excerpt.text, "base_byte_len": base_excerpt.byte_len,
+            "base_truncated": base_excerpt.truncated,
+            "proposals": wire_sides(proposals, |p| json!({
+                "excerpt": p.text, "byte_len": p.byte_len, "truncated": p.truncated,
+            })),
+            "approximate_alignment": approximate_alignment,
+        }),
+        ConflictKind::PathTopology(sides) => json!({
+            "kind": "path_topology", "proposals": wire_sides(sides, |paths| json!({"paths": paths})),
+        }),
+    };
+    value["path"] = json!(conflict.path);
+    value
 }
 
 #[cfg(test)]

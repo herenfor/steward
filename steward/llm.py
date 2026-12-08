@@ -202,6 +202,7 @@ class ModelReply:
     service_tier: str | None = None
     response_items: list[dict] = field(default_factory=list)
     model: str = ""
+    prefix_reproducible: bool = True  # Request-local; not part of the assistant message.
 
 
 @dataclass
@@ -581,6 +582,10 @@ def _responses_tools(definitions: list[dict]) -> list[dict]:
         "strict": bool((item.get("function") or {}).get("strict", False)),
         "parameters": (item.get("function") or {}).get("parameters", {"type": "object", "properties": {}}),
     } for item in definitions]
+
+
+def _wire_json(value) -> str:
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
 
 
 def _build_responses_request(messages: list[dict], definitions: list[dict], *, model: str,
@@ -1252,7 +1257,7 @@ class OpenAIStreamClient:
 
     def bind_cache_group(self, branch_id: str, group_id: str) -> None:
         if branch_id and group_id:
-            self._cache_roots[branch_id] = group_id
+            self._cache_roots[branch_id] = self._cache_roots.get(group_id, group_id)
 
     def _cache_key_for(self, branch_id: str | None) -> str | None:
         if not branch_id:
@@ -1430,6 +1435,11 @@ class OpenAIStreamClient:
             )
             self.telemetry.observe(branch_id, outbound, record, projection=messages,
                                    reasoning_mode=sent_reasoning[0])
+            if not replay_items:
+                # The next request resumes normal replay. Check what the successful
+                # fallback actually sent, including the key order of stored items.
+                _, normal_input = _responses_input(messages, self.model)
+                reply.prefix_reproducible = _wire_json(payload['input']) == _wire_json(normal_input)
             return reply
 
     def _headers(self) -> dict[str, str]:
@@ -1449,7 +1459,7 @@ class OpenAIStreamClient:
         return headers
 
     def _stream_once(self, payload: dict, on_delta: _OnDelta | None = None) -> ModelReply:
-        body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        body = _wire_json(payload).encode("utf-8")
         request = Request(self.url, body, self._headers(), method="POST")
         socket_timeout = min(self.timeout, self.idle_timeout)
         try:

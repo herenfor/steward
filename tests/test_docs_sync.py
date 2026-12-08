@@ -92,6 +92,8 @@ def test_kernel_constants_and_acp_methods_synced_with_docs(doc_path: Path):
         acp._DSBOT_CALL,
         *_REPL_COMMANDS,
         "reasoningEfforts",
+        "STEWARD_SPLIT:",
+        "merge_trees",
     )
     missing = [tok for tok in required_tokens if not _has_token(text, tok)]
     assert not missing, f"{doc_path.name} missing contract tokens: {missing}"

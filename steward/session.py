@@ -15,7 +15,7 @@ from typing import Any
 
 from agent_runtime.batch import BatchRunner
 
-from . import config, loop, snapshots, trace
+from . import config, loop, snapshots, trace, worldline
 from .context import is_genuine_user_task
 from .dag import Store
 from .llm import OpenAIStreamClient, RequestRecord, Telemetry
@@ -157,6 +157,7 @@ def reconcile_session_liveness(store: Store, entry: dict, cwd: Path | None, *,
         if branch.branch_id in store.running_here or branch.state != "RUNNING":
             continue
         if (branch.branch_id == entry.get("branch_id") or trace._is_race_workspace(branch.workspace)
+                or (branch.workspace and any(p.startswith('steward-split-') for p in branch.workspace.parts))
                 or (owner_pid is not None and branch.workspace is not None)):
             store.set_state(branch.branch_id, "INCOMPLETE")
             changed = True
@@ -470,7 +471,9 @@ def _attached_model(resolved, telemetry, model_factory, attach_client):
 async def execute_turn(handle: SessionHandle, prompt: str, resolved: dict, telemetry: Telemetry, *,
                        review: bool = False, max_steps: int = 120, new_turn: bool = False,
                        on_event=None, model_factory=make_model, attach_client=None) -> InplaceResult:
-    with _attached_model(resolved, telemetry, model_factory, attach_client) as client:
+    turn = worldline.SplitTurn(handle.branch_id, explicit_split=resolved.get('explicit_split', False),
+                               max_worldlines=resolved.get('max_worldlines', 4))
+    with worldline.trunk_scope(turn), _attached_model(resolved, telemetry, model_factory, attach_client) as client:
         return await run_turn_inplace(
             handle.store, handle.branch_id, prompt, client, BatchRunner(4),
             baseline_tree=handle.entry.get("base_tree"), review=review, max_steps=max_steps,
@@ -540,7 +543,7 @@ def resolve_race_strategies(candidates: int | None, strategies: list[str] | None
     return result
 
 
-def create_race_root(cwd: Path) -> Path:
+def create_race_root(cwd: Path, *, prefix='steward-race-') -> Path:
     try:
         target_dev = cwd.stat().st_dev
     except OSError:
@@ -548,11 +551,12 @@ def create_race_root(cwd: Path) -> Path:
     try:
         staging = config.state_dir() / "race"
         staging.mkdir(mode=0o700, parents=True, exist_ok=True)
-        if target_dev is None or staging.stat().st_dev == target_dev:
-            return Path(tempfile.mkdtemp(prefix="steward-race-", dir=staging)).resolve()
+        if not staging.is_relative_to(cwd) and (target_dev is None or staging.stat().st_dev == target_dev):
+            return Path(tempfile.mkdtemp(prefix=prefix, dir=staging)).resolve()
     except OSError:
         pass
-    return Path(tempfile.mkdtemp(prefix="steward-race-")).resolve()
+    staging = Path(tempfile.gettempdir()).resolve()
+    return Path(tempfile.mkdtemp(prefix=prefix, dir=cwd.parent if staging.is_relative_to(cwd) else staging)).resolve()
 
 
 async def run_race(handle: SessionHandle, prompt: str, resolved: dict, *, strategies: list[str],
@@ -758,10 +762,10 @@ def diff_text(store: Store, branch_id: str, entry: dict) -> str:
 
 
 def undo_in_store(store: Store, branch_id: str, entry: dict, target: str | None,
-                  cwd: Path) -> tuple[str, str]:
+                  cwd: Path, *, current_tree=None, target_tree=None, reset_base=False) -> tuple[str, str]:
     branch = store.branch(branch_id)
     chain = store.raw_chain(branch_id)
-    chain_ids = {node["id"] for node in chain}
+    by_id = {node["id"]: node for node in chain}
     if target is None:
         user_nodes = [node for node in chain if any(
             message.get("role") == "user" and is_genuine_user_task(message.get("content"))
@@ -769,23 +773,53 @@ def undo_in_store(store: Store, branch_id: str, entry: dict, target: str | None,
         if not user_nodes:
             raise ValueError("no user turn to undo")
         target = user_nodes[-1].get("parent")
+        target_tree = user_nodes[-1]['tree_id']  # The turn observed, did not author, this baseline.
         if target is None:
             raise ValueError("the first user turn has no parent node")
-    if target not in chain_ids:
+    if target not in by_id:
         raise ValueError(f"node is not an ancestor of the current branch: {target}")
-    target_tree = store.node(target)["tree_id"]
+    target_tree = target_tree or by_id[target]["tree_id"]
     if target_tree is None:
         raise ValueError("target node has no snapshot")
     if branch.tree_id is None:
         raise ValueError("current branch has no snapshot")
 
     def publish(merged: str) -> None:
-        new_branch = store.fork_in_place(target, cwd, source_branch=branch_id, tree_id=merged)
+        new_branch = store.fork_in_place(target, cwd, source_branch=branch_id, tree_id=merged,
+                                         system_prompt=branch.system_prompt)
         updated = {**entry, "branch_id": new_branch, "updated_ms": int(time.time() * 1000)}
+        if reset_base:
+            updated.update(base_node=store.branch(new_branch).head_id, base_tree=merged, undo_tree=None)
         config.update_session_index(cwd, updated)
         entry.update(updated)
 
-    apply_tree_delta(store.db, cwd, branch.tree_id, target_tree, publish)
+    # A collapse observes P but owns only B_child → M. Group ordinary serial
+    # work on either side. Nest publications so a conflict in an earlier
+    # segment also rolls back the later segments, without advancing the head.
+    deltas = []
+    current = current_tree or branch.tree_id
+    for node in reversed(chain):
+        if node['id'] == target:
+            break
+        msgs = node['messages']
+        if msgs and 'collapse_base' in msgs[0] and 'collapse_merged' in msgs[0]:
+            deltas.extend(((current, node['tree_id']),
+                           (msgs[0]['collapse_merged'], msgs[0]['collapse_base'])))
+            current = by_id[node['parent']]['tree_id']
+        elif any(m.get('worldline_split') for m in msgs):
+            deltas.append((current, node['tree_id']))
+            current = by_id[node['parent']]['tree_id']  # n_split only observed the live B.
+    deltas.append((current, target_tree))
+    actions = iter((a, b) for a, b in deltas if a != b)
+
+    def reverse(live):
+        pair = next(actions, None)
+        if pair:
+            apply_tree_delta(store.db, cwd, *pair, reverse)
+        else:
+            publish(live or snapshots.capture(store.db, cwd, base_tree_id=branch.tree_id))
+
+    reverse(None)
     return entry["branch_id"], target
 
 

@@ -67,7 +67,8 @@ def _message(event: dict, *, audit: bool = False) -> dict:
         return {"role": kind, "content": payload}
     if isinstance(value, dict):
         if not audit:
-            value.pop("external_write_after", None)
+            for key in ("external_write_after", "worldline_split", "collapse_base", "collapse_merged"):
+                value.pop(key, None)
         return value
     return {"role": kind, "content": payload}
 

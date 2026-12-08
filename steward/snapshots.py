@@ -97,6 +97,12 @@ def capture(db: KernelBridge, workspace: str | os.PathLike[str], *,
     return result["tree_id"]
 
 
+def merge_trees(db: KernelBridge, base_tree: str, slices: Sequence[tuple[int, str]]) -> dict:
+    """Merge immutable slice trees against their common base, without a workspace."""
+    return db.request("merge_trees", base_tree=base_tree,
+                      slices=[{"slice": i, "tree_id": tree} for i, tree in slices])
+
+
 def race_base(db: KernelBridge, tree_id: str) -> str:
     """Filter legacy virtual environments from an immutable race baseline."""
     return db.request("race_base", tree_id=tree_id)["tree_id"]

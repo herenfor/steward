@@ -10,8 +10,8 @@ use flate2::read::ZlibDecoder;
 use flate2::write::ZlibEncoder;
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use steward_kernel::{
-    IgnoreRule, Sha256, StoreError, directory_patterns, is_ignored, may_reinclude, normalise_path,
-    parse_rules, sha256_hex, unified_diff,
+    IgnoreRule, Sha256, StoreError, directory_patterns, is_ignored, may_reinclude, merge_text_kway,
+    normalise_path, parse_rules, sha256_hex, unified_diff,
 };
 
 pub const MAX_BLOB_BYTES: u64 = 2 * 1024 * 1024;
@@ -269,8 +269,11 @@ pub(crate) fn without_venv(connection: &Connection, tree_id: &str) -> Result<Str
     if entries.len() == count {
         return Ok(tree_id.to_owned());
     }
-    let filtered: Vec<_> = entries.into_values().collect();
-    let json = encode_keyframe(&filtered);
+    intern_keyframe(connection, entries.into_values().collect())
+}
+
+fn intern_keyframe(connection: &Connection, entries: Vec<TreeEntry>) -> Result<String, StoreError> {
+    let json = encode_keyframe(&entries);
     let id = sha256_hex(json.as_bytes());
     connection
         .execute(
@@ -279,6 +282,325 @@ pub(crate) fn without_venv(connection: &Connection, tree_id: &str) -> Result<Str
         )
         .map_err(sql_error)?;
     Ok(id)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct MergeResult {
+    pub tree_id: String,
+    pub merged_files: Vec<String>,
+    pub conflicts: Vec<MergeConflict>,
+    pub approximate_files: Vec<String>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct MergeConflict {
+    pub path: String,
+    pub kind: ConflictKind,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum ConflictKind {
+    AddAdd(Vec<(usize, TreeEntry)>),
+    DeleteModify {
+        deleters: Vec<usize>,
+        modifiers: Vec<usize>,
+    },
+    ModeConflict(Vec<(usize, u32)>),
+    BinaryConflict(Vec<(usize, TreeEntry)>),
+    BlobTooLarge {
+        size: usize,
+        proposals: Vec<(usize, TreeEntry)>,
+    },
+    TextConflict {
+        base_range: [usize; 2],
+        merged_range: [usize; 2],
+        base_excerpt: Excerpt,
+        proposals: Vec<(usize, Excerpt)>,
+        approximate_alignment: bool,
+    },
+    PathTopology(Vec<(usize, Vec<String>)>),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Excerpt {
+    pub text: String,
+    pub byte_len: usize,
+    pub truncated: bool,
+}
+
+impl Excerpt {
+    fn new(bytes: &[u8]) -> Self {
+        const LIMIT: usize = 4096;
+        let text = String::from_utf8_lossy(&bytes[..bytes.len().min(LIMIT)]);
+        // Invalid bytes can expand to three-byte replacement characters.
+        let mut end = text.len().min(LIMIT);
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        Self {
+            text: text[..end].to_owned(),
+            byte_len: bytes.len(),
+            truncated: bytes.len() > LIMIT || end < text.len(),
+        }
+    }
+}
+
+// Keep each path's decision together until the topology pass can commit or discard it.
+#[derive(Default)]
+struct PathMerge {
+    entry: Option<TreeEntry>,
+    blob: Option<Vec<u8>>,
+    conflicts: Vec<ConflictKind>,
+    approximate: bool,
+}
+
+impl PathMerge {
+    fn take(entry: Option<&TreeEntry>) -> Self {
+        Self {
+            entry: entry.cloned(),
+            ..Self::default()
+        }
+    }
+}
+
+fn metadata(writers: &[(usize, &TreeEntry)]) -> Vec<(usize, TreeEntry)> {
+    writers.iter().map(|&(i, e)| (i, e.clone())).collect()
+}
+
+fn merge_content(
+    connection: &Connection,
+    base: &TreeEntry,
+    writers: &[(usize, &TreeEntry)],
+) -> Result<PathMerge, StoreError> {
+    let Some(&(_, first)) = writers.first() else {
+        return Ok(PathMerge::take(Some(base)));
+    };
+    if writers.iter().all(|(_, e)| e.sha256 == first.sha256) {
+        return Ok(PathMerge::take(Some(first)));
+    }
+    let binary = || PathMerge {
+        conflicts: vec![ConflictKind::BinaryConflict(metadata(writers))],
+        ..PathMerge::take(Some(base))
+    };
+    if base.external || writers.iter().any(|(_, e)| e.external) {
+        return Ok(binary());
+    }
+    let old = load_blob(connection, &base.sha256)?;
+    if old.contains(&0) {
+        return Ok(binary());
+    }
+    let mut blobs = BTreeMap::new();
+    for (_, e) in writers {
+        if let std::collections::btree_map::Entry::Vacant(slot) = blobs.entry(&e.sha256) {
+            let bytes = load_blob(connection, &e.sha256)?;
+            if bytes.contains(&0) {
+                return Ok(binary());
+            }
+            slot.insert(bytes);
+        }
+    }
+    let proposals: Vec<_> = writers
+        .iter()
+        .map(|(i, e)| (*i, blobs[&e.sha256].as_slice()))
+        .collect();
+    let merged = merge_text_kway(&old, &proposals);
+    let mut plan = PathMerge {
+        approximate: merged.approximate,
+        ..PathMerge::take(Some(base))
+    };
+    if merged.bytes.len() as u64 > MAX_BLOB_BYTES {
+        plan.conflicts.push(ConflictKind::BlobTooLarge {
+            size: merged.bytes.len(),
+            proposals: metadata(writers),
+        });
+        return Ok(plan);
+    }
+    let entry = plan.entry.as_mut().unwrap();
+    entry.sha256 = sha256_hex(&merged.bytes);
+    entry.size = merged.bytes.len() as u64;
+    plan.blob = Some(merged.bytes);
+    for c in merged.conflicts {
+        plan.conflicts.push(ConflictKind::TextConflict {
+            base_range: [c.base_start, c.base_end],
+            merged_range: [c.merged_start, c.merged_end],
+            base_excerpt: Excerpt::new(&c.base_bytes),
+            proposals: c
+                .proposals
+                .into_iter()
+                .map(|(i, bytes)| (i, Excerpt::new(&bytes)))
+                .collect(),
+            approximate_alignment: merged.approximate,
+        });
+    }
+    Ok(plan)
+}
+
+fn merge_path(
+    connection: &Connection,
+    base: Option<&TreeEntry>,
+    writers: &[(usize, Option<&TreeEntry>)],
+) -> Result<PathMerge, StoreError> {
+    let Some(&(_, first)) = writers.first() else {
+        return Ok(PathMerge::take(base));
+    };
+    if writers.iter().all(|&(_, e)| e == first) {
+        return Ok(PathMerge::take(first));
+    }
+    let present: Vec<_> = writers
+        .iter()
+        .filter_map(|&(i, e)| e.map(|e| (i, e)))
+        .collect();
+    let Some(base) = base else {
+        return Ok(PathMerge {
+            conflicts: vec![ConflictKind::AddAdd(metadata(&present))],
+            ..PathMerge::default()
+        });
+    };
+    if present.len() < writers.len() {
+        return Ok(PathMerge {
+            conflicts: vec![ConflictKind::DeleteModify {
+                deleters: writers
+                    .iter()
+                    .filter_map(|(i, e)| e.is_none().then_some(*i))
+                    .collect(),
+                modifiers: present.iter().map(|(i, _)| *i).collect(),
+            }],
+            ..PathMerge::take(Some(base))
+        });
+    }
+
+    let content: Vec<_> = present
+        .iter()
+        .copied()
+        .filter(|(_, e)| e.sha256 != base.sha256)
+        .collect();
+    let mut plan = merge_content(connection, base, &content)?;
+    let base_mode = base.mode & 0o7777;
+    let modes: Vec<_> = present
+        .iter()
+        .map(|(i, e)| (*i, e.mode & 0o7777))
+        .filter(|(_, m)| *m != base_mode)
+        .collect();
+    plan.entry.as_mut().unwrap().mode = match modes.first() {
+        None => base_mode,
+        Some(&(_, mode)) if modes.iter().all(|&(_, m)| m == mode) => mode,
+        _ => {
+            plan.conflicts.insert(0, ConflictKind::ModeConflict(modes));
+            base_mode
+        }
+    };
+    Ok(plan)
+}
+
+fn prefixes(path: &str) -> impl Iterator<Item = &str> {
+    path.match_indices('/').map(|(i, _)| &path[..i])
+}
+
+type EntryMap = BTreeMap<String, TreeEntry>;
+
+fn restore_topology(
+    plans: &mut BTreeMap<String, PathMerge>,
+    base: &EntryMap,
+    slices: &[(usize, EntryMap)],
+) {
+    // The first file prefix of each retained file is already the outermost offender.
+    let roots: BTreeSet<String> = plans
+        .iter()
+        .filter(|(_, plan)| plan.entry.is_some())
+        .filter_map(|(q, _)| {
+            prefixes(q)
+                .find(|p| plans.get(*p).is_some_and(|plan| plan.entry.is_some()))
+                .map(str::to_owned)
+        })
+        .collect();
+    if roots.is_empty() {
+        return;
+    }
+    let mut competing = BTreeMap::<String, BTreeMap<usize, Vec<String>>>::new();
+    for (path, plan) in plans.iter_mut() {
+        let mut ancestors = prefixes(path).chain(std::iter::once(path.as_str()));
+        let Some(root) = ancestors.find(|p| roots.contains(*p)) else {
+            continue;
+        };
+        let original = base.get(path);
+        *plan = PathMerge::take(original);
+        let sides = competing.entry(root.to_owned()).or_default();
+        for (i, slice) in slices {
+            if slice.get(path) != original {
+                sides.entry(*i).or_default().push(path.clone());
+            }
+        }
+    }
+    for (root, sides) in competing {
+        let kind = ConflictKind::PathTopology(sides.into_iter().collect());
+        plans.get_mut(&root).unwrap().conflicts.push(kind);
+    }
+}
+
+pub fn merge_trees(
+    connection: &mut Connection,
+    base_tree: &str,
+    slices: &[(usize, String)],
+) -> Result<MergeResult, StoreError> {
+    let mut order: Vec<_> = slices.iter().collect();
+    order.sort_unstable_by_key(|(i, _)| *i);
+    if order.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+        return Err(StoreError::Backend("duplicate slice index".into()));
+    }
+    let tx = connection.transaction().map_err(sql_error)?;
+    let base = load_entries(&tx, base_tree)?;
+    let slices: Vec<_> = order
+        .into_iter()
+        .map(|(i, tree)| Ok((*i, load_entries(&tx, tree)?)))
+        .collect::<Result<_, StoreError>>()?;
+    let paths: BTreeSet<_> = base
+        .keys()
+        .chain(slices.iter().flat_map(|(_, m)| m.keys()))
+        .cloned()
+        .collect();
+    let mut plans = BTreeMap::new();
+    for path in paths {
+        let original = base.get(&path);
+        let writers: Vec<_> = slices
+            .iter()
+            .map(|(i, m)| (*i, m.get(&path)))
+            .filter(|(_, e)| *e != original)
+            .collect();
+        let plan = merge_path(&tx, original, &writers)?;
+        plans.insert(path, plan);
+    }
+    restore_topology(&mut plans, &base, &slices);
+
+    let mut entries = Vec::new();
+    let mut conflicts = Vec::new();
+    let mut merged_files = Vec::new();
+    let mut approximate_files = Vec::new();
+    for (path, plan) in plans {
+        if base.get(&path) != plan.entry.as_ref() {
+            merged_files.push(path.clone());
+        }
+        if plan.approximate {
+            approximate_files.push(path.clone());
+        }
+        for kind in plan.conflicts {
+            conflicts.push(MergeConflict {
+                path: path.clone(),
+                kind,
+            });
+        }
+        if let Some(entry) = plan.entry {
+            store_blob(&tx, &entry.sha256, plan.blob)?;
+            entries.push(entry);
+        }
+    }
+    let tree_id = intern_keyframe(&tx, entries)?;
+    tx.commit().map_err(sql_error)?;
+    Ok(MergeResult {
+        tree_id,
+        conflicts,
+        merged_files,
+        approximate_files,
+    })
 }
 
 pub fn entries(connection: &Connection, tree_id: &str) -> Result<Vec<TreeEntry>, StoreError> {

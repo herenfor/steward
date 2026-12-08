@@ -163,6 +163,127 @@ def test_cli_version_and_stdio_entrypoint():
     assert probe.stderr == b""
 
 
+@pytest.mark.parametrize('approval', ['allow_once', 'allow_always', 'cancel'])
+def test_worldline_dsbot_permission_scope_and_stream(workspace, monkeypatch, approval):
+    requests = []
+    for i in range(5):
+        (workspace / str(i)).write_text('hello')
+
+    def stream(client, payload, on_delta):
+        requests.append(payload)
+        msgs = payload['messages']
+        lens = next((m['content'] for m in msgs if (m['content'] or '').startswith('[W')), None)
+        if lens:
+            on_delta('text', 'private slice progress')
+            on_delta('reasoning', 'private slice reasoning')
+            if msgs[-1]['role'] != 'tool':
+                return ModelReply(tool_calls=[ToolCall('same', 'dsbot_call_tool', {'name': 'team_status'})])
+            if 'Error: dsbot team tools are trunk-only;' in msgs[-1]['content']:
+                return ModelReply(tool_calls=[ToolCall('same', 'bash', {'command': f'touch slice{lens[2]}'})])
+            return ModelReply(text='local complete')
+        if msgs[-1]['content'].startswith('Worldline collapse'):
+            return ModelReply(text='Trunk complete')
+        if 'STEWARD_SPLIT:' in msgs[-1]['content']:
+            return ModelReply(text='STEWARD_SPLIT: ["one", "two"]')
+        return ModelReply(tool_calls=[ToolCall('observe', 'glob', {'pattern': '*'})])
+
+    monkeypatch.setattr(OpenAIStreamClient, '_stream_once', stream)
+
+    async def exercise():
+        async with server() as wire:
+            sid = await wire.new(workspace, mcpServers=[{'name': 'dsbot', 'url': 'http://localhost/mcp'}])
+            prompt = wire.send('session/prompt', {'sessionId': sid, 'prompt': blocks('Implement')})
+            first = await wire.permission()
+            while len([u for u in wire.updates if u.get('name') == 'bash']) < 2:
+                assert (await wire.receive())['method'] == 'session/update'
+            assert wire.output.empty()  # Both started; only one client RPC in flight.
+            starts = [u for u in wire.updates if u.get('name') == 'bash']
+            assert {u['title'] for u in starts} == {'[W1] bash', '[W2] bash'}
+            ids = {u['toolCallId'] for u in starts}
+            assert len(ids) == 2 and all(i.endswith(':2:same') for i in ids)
+            assert first['params']['toolCall']['toolCallId'] in ids
+            assert all(len(p['tools']) == 8 and p['tools'] == requests[0]['tools'] for p in requests)
+            errors = [m for p in requests for m in p['messages'] if m.get('tool_call_id') == 'same']
+            assert errors and all(m['content'] == 'Error: dsbot team tools are trunk-only; complete workspace '
+                                  'changes here and defer team actions to trunk.' for m in errors)
+            if approval == 'cancel':
+                wire.send('session/cancel', {'sessionId': sid}, notify=True)
+                assert (await wire.reply(prompt))['result'] == {'stopReason': 'cancelled'}
+                wire.select(first, 'allow_always')  # Late reply cannot release the queued command.
+                await wire.call('session/close', sessionId=sid)
+            else:
+                (workspace / 'editor').write_text('save')
+                wire.select(first, approval)
+                if approval == 'allow_once':
+                    second = await wire.permission()
+                    assert second['params']['toolCall']['toolCallId'] in ids - {first['params']['toolCall']['toolCallId']}
+                    wire.select(second, approval)
+                assert (await wire.reply(prompt))['result']['stopReason'] == 'end_turn'
+                assert ids <= {u['toolCallId'] for u in wire.updates if u['sessionUpdate'] == 'tool_call_update'}
+                assert (workspace / 'slice1').is_file() and (workspace / 'slice2').is_file()
+                await wire.call('_steward/undo', sessionId=sid)
+                assert (workspace / 'editor').read_text() == 'save'
+            assert not list(workspace.glob('slice*'))
+            assert not any('private slice' in str(u) for u in wire.updates if u['sessionUpdate'].endswith('_chunk'))
+            with Store(config.session_db_path(sid)) as store:
+                for branch in store.branches():
+                    if branch.workspace != workspace:
+                        assert not branch.workspace.parent.exists()
+                        assert branch.state == ('INCOMPLETE' if approval == 'cancel' else 'COMPLETE')
+
+    asyncio.run(exercise())
+
+
+def test_worldline_undo_survives_acp_fork_and_multi_session_resume(workspace, monkeypatch):
+    def stream(client, payload, on_delta):
+        msgs = payload['messages']
+        lens = next((m['content'] for m in msgs if (m['content'] or '').startswith('[W')), None)
+        if lens:
+            if msgs[-1]['role'] != 'tool':
+                if lens.startswith('[W2/'):
+                    (workspace / 'editor').write_text('concurrent save')
+                return ModelReply(tool_calls=[ToolCall('w', 'write', {
+                    'file_path': f'slice{lens[2]}.txt', 'content': f'from {lens[2]}'})])
+            return ModelReply(text='slice done')
+        if msgs[-1]['content'].startswith('Worldline collapse'):
+            return ModelReply(text='merged')
+        return ModelReply(text='STEWARD_SPLIT: ["one", "two"]')
+
+    monkeypatch.setattr(OpenAIStreamClient, '_stream_once', stream)
+
+    async def exercise():
+        async with server('--split') as wire:
+            sid1 = await wire.new(workspace)
+            root = await wire.call('_steward/status', sessionId=sid1)
+            assert (await wire.prompt(sid1, 'Split work'))['stopReason'] == 'end_turn'
+            assert (workspace / 'slice1.txt').read_text() == 'from 1'
+            assert (workspace / 'slice2.txt').read_text() == 'from 2'
+            assert (workspace / 'editor').read_text() == 'concurrent save'
+
+            # Path 1: session/fork creates a new entry without index sidecars; undo across collapse must succeed.
+            fork_ws = workspace.parent / 'forked-ws'
+            fork = await wire.call('session/fork', sessionId=sid1, cwd=str(fork_ws))
+            fork_sid = fork['sessionId']
+            undo_fork = await wire.call('_steward/undo', sessionId=fork_sid, nodeId=root['headId'])
+            assert undo_fork['changed'] and undo_fork['undoneToNodeId'] == root['headId']
+            assert not (fork_ws / 'slice1.txt').exists() and not (fork_ws / 'slice2.txt').exists()
+            assert (fork_ws / 'editor').read_text() == 'concurrent save'
+            await wire.call('session/close', sessionId=fork_sid)
+
+            # Path 2: opening a second session overwrites single-slot index.json[cwd]; resuming sid1 must still undo.
+            await wire.call('session/close', sessionId=sid1)
+            sid2 = await wire.new(workspace)
+            assert config.lookup_session(workspace)['session_id'] == sid2
+            await wire.call('session/close', sessionId=sid2)
+            await wire.call('session/resume', sessionId=sid1)
+            undo_resumed = await wire.call('_steward/undo', sessionId=sid1)
+            assert undo_resumed['changed'] and undo_resumed['undoneToNodeId'] == root['headId']
+            assert not (workspace / 'slice1.txt').exists() and not (workspace / 'slice2.txt').exists()
+            assert (workspace / 'editor').read_text() == 'concurrent save'
+
+    asyncio.run(exercise())
+
+
 def test_lifecycle_and_exact_causal_resume(workspace, monkeypatch):
     requests = install_replies(monkeypatch,
         ModelReply(text="I'll read it.", tool_calls=[ToolCall("read-1", "read", {"file_path": "note.txt"})]),

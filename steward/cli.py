@@ -111,7 +111,7 @@ def _resolved_for_run(args) -> dict:
             "base_url", "api", "service_tier", "api_key", "model", "effort", "max_tokens",
             "fold_tokens", "verification_commands", "permissions",
         )},
-    )
+    ) | {'explicit_split': args.split, 'max_worldlines': args.max_worldlines}
 
 
 def _cwd(args) -> Path:
@@ -1215,6 +1215,8 @@ def _add_run_args(parser: argparse.ArgumentParser, *, top_level: bool,
 
 
 def _add_model_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument('--split', action='store_true', help='Offer independent workspace slices from step one.')
+    parser.add_argument('--max-worldlines', type=int, default=4, help='Maximum parallel slices (0 disables splitting).')
     parser.add_argument("--permissions", choices=VALID_PERMISSIONS, help="File access and tool permissions.")
     parser.add_argument("--base-url", default=None, help="Override OpenAI-compatible base URL.")
     parser.add_argument("--api", default=None, help="Wire API protocol (chat or responses).")
@@ -1317,6 +1319,8 @@ def main(argv: list[str] | None = None) -> int:
 def _main(argv: list[str] | None) -> int:
     parser = _parser()
     args = parser.parse_args(argv)
+    if getattr(args, 'max_worldlines', 0) < 0:
+        parser.error('--max-worldlines must be >= 0')
     if args.command is None:
         if args.prompt is None and not sys.stdin.isatty():
             args.prompt = sys.stdin.read().strip()

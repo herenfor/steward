@@ -34,6 +34,14 @@ Python 或 TS 宿主决定何时调用模型、运行工具、记录证据和折
 
 树 ID 是完整条目数组的 SHA-256。条目按路径排序，字段按键排序，使用紧凑 UTF-8 JSON，普通条目省略 `external`。无变化复用原树；首棵树和深度达到 32 时存完整数组，中间存含 `base`、`depth`、`upserts`、`deletes` 的 JSON 对象。读取时从最近 keyframe 依次应用 delta。`changed_files` 返回排序后的增删改路径。文本差异保留三行上下文，改动间超过六行公共行时拆分 hunk。文件新增或删除用 `/dev/null` 表示缺失的一侧，零字节空文件增删也会生成 hunk。Myers 回溯的编辑距离上限为 1024，超过后使用有序公共行生成可应用的差异。二进制、external 及仅权限变动分别返回说明。`materialize` 支持全量与路径前缀选择，逐文件在同目录写临时文件、设置权限、`fsync` 并原子替换。遇到 external 条目时报错；直接调用 `materialize` 时，先前已恢复的文件可能保留。
 
+### `merge_trees`：共同基树、提案树、结果树
+
+`base_tree` 和各 slice 的 `tree_id` 均须存在；`slice` 是唯一的非负整数，输入顺序无关。空提案集返回基树。合并只读不可变快照，在一个事务内写入合成 blob 和按完整 keyframe 散列的结果树，不读取工作区、不更新 stat cache。`merged_files` 是相对基树的实际增删改路径，`approximate_files` 是使用有界回退对齐的路径，均按路径排序。
+
+- 每条路径只考虑不同于基树的提案。没有提案则保留原条目；所有提案相同则直接采用（含删除）。不兼容的新增报 `add_add`，删除与修改并存报 `delete_modify`，均保留原状态。已有文件的 mode 与内容独立归约：同一维度只有一个非基值就采用；竞争权限报 `mode_conflict` 并保留基权限。竞争内容含 NUL 或 external 时报 `binary_conflict`；合成结果超过 2 MiB 时报 `blob_too_large`，两者仅回退内容。
+- 文本按字节切行（保留换行）；Myers 编辑段按基树位置排序，闭足迹相交或接触即归入同一连通分量。仅比较该分量各写入者补齐未改基行后的完整字节。相同则采用，否则保留分量的基字节，不插冲突标记。`text_conflict` 的 `base_range`、`merged_range` 均为从零开始的半开行区间（同隙插入可为空）。`base_excerpt` 和各 `proposals[].excerpt` 为最多 4 KiB 的有损 UTF-8 预览，附原始 `base_byte_len` / `byte_len` 和 `base_truncated` / `truncated`。`approximate_alignment` 标示此文件是否使用过 Myers 回退。
+- 结果中的文件不能同时是另一文件的目录。对每个最外层冲突文件前缀，整棵子树恢复为基树，替换该处的全部诊断为一个 `path_topology`；`proposals` 按 slice 列出该子树中变更的路径。合法的单方文件与目录转换不回退。
+
 ## JSONL 协议 v1
 
 生产与宿主接入直接运行 `target/release/steward-kernel-bridge <sqlite-path>`，将 `<sqlite-path>` 替换为状态库路径。发布时执行一次 `cargo build --release -p steward-kernel-bridge` 即可生成该单文件程序。SQLite 已编入二进制，Linux 产物使用系统基础运行库。进程从 stdin 读取 UTF-8 JSON，每行一个请求，立即向 stdout 输出一行结果。省略可选字段或传 `null` 表示无值；可省略的数组 `protected`、`paths` 在省略时取 `[]`。注意 `record_claim.paths` 必填。
@@ -69,6 +77,7 @@ Python 或 TS 宿主决定何时调用模型、运行工具、记录证据和折
 | `enqueue_inbox` | `branch, content, supersedes`（布尔值） | `inbox_id` |
 | `consume_inbox` | `branch` | `messages[]` |
 | `capture` | `workspace_dir, base_tree_id?, protected[]?` | `tree_id` |
+| `merge_trees` | `base_tree, slices[{slice,tree_id}]` | `tree_id, merged_files[], conflicts[], approximate_files[]`；冲突均含 `path, kind` |
 | `workspace_files` | `workspace_dir, protected[]?` | `files[]`，与首次捕获同规则的物理目录扫描，按相对 POSIX 路径排序，不创建快照 |
 | `database_files` | — | `files[]`，当前连接的磁盘库和预留的 `-wal`、`-shm`、`-journal` 绝对路径，内存库返回空数组 |
 | `list_files` | `tree_id` | `files[]` |

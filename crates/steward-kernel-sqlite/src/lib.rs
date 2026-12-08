@@ -13,9 +13,10 @@ use steward_kernel::{
 };
 
 pub use snapshot::{
-    CHECKPOINT_INTERVAL, COMPRESS_THRESHOLD, GrepCandidates, MAX_BLOB_BYTES, TreeEntry, TreeStats,
-    capture, changed_files, database_files, entries, file_diff, grep_candidates, ignore_patterns,
-    list_files, materialize, read_text, tree_diff, tree_stats, workspace_files,
+    CHECKPOINT_INTERVAL, COMPRESS_THRESHOLD, ConflictKind, Excerpt, GrepCandidates, MAX_BLOB_BYTES,
+    MergeConflict, MergeResult, TreeEntry, TreeStats, capture, changed_files, database_files,
+    entries, file_diff, grep_candidates, ignore_patterns, list_files, materialize, merge_trees,
+    read_text, tree_diff, tree_stats, workspace_files,
 };
 
 const SCHEMA: &str = r#"
@@ -482,6 +483,18 @@ impl SqliteStore {
             workspace,
             base_tree_id,
             protected,
+        )?)
+    }
+
+    pub fn merge_trees(
+        &mut self,
+        base_tree: &str,
+        slices: &[(usize, String)],
+    ) -> Result<MergeResult, SqliteStoreError> {
+        Ok(snapshot::merge_trees(
+            &mut self.connection,
+            base_tree,
+            slices,
         )?)
     }
 

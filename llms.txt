@@ -30,6 +30,8 @@
 - `--max-tokens <int>` — positive integer output token cap.
 - `--fold-tokens <spec>` — causal fold high-water mark (`>= 8000`, e.g. `400k`, `475000`, or `none`).
 - `--max-steps <int>` — max tool steps per turn (default `120`).
+- `--split` — advertise active `STEWARD_SPLIT:` worldline slicing from step 1.
+- `--max-worldlines <int>` — max parallel worldlines per split (default `4`; `0` disables splitting).
 - `--no-guide` — skip loading workspace `AGENTS.md` / `CLAUDE.md`.
 
 ### Subcommands
@@ -115,6 +117,16 @@
   3. **Command & Verification Receipts** (deduplicated ledger + 3 KB error tail if latest step failed).
   4. **SHA-256 Anchored Claims** (file invariants bound to Bonsai blob SHA-256; external file mutation triggers `Stale claim:` inbox reminder).
 
+### Phase 11 Causal Worldline Split-Fold (`depth <= 1`)
+- **Single consciousness, zero 7th tool**: keeps `TOOL_NAMES` (6 tools) and `DEFAULT_SYSTEM_PROMPT` byte-unchanged. Writable `depth == 0` Trunk splits into `2 <= K <= max_worldlines` isolated snapshot slices (`depth == 1`, cannot nest), sharing 100% Byte-0 prefix + `bind_cache_group`.
+- **Triggers & adaptive awakening**:
+  - Explicit `--split` injects a 2-line `role="context"` `STEWARD_SPLIT:` note on step 1; default adaptive mode injects it once after `>= 5` distinct workspace files observed/modified or `>= 8` steps (zero tokens on 1–3 file tasks, works automatically in ACP `ds-bot`). Lease checkpoints also offer `STEWARD_STATUS: SPLIT`.
+  - Strict whole-reply grammar: `STEWARD_SPLIT: ["slice 1", "slice 2"]` (or two-line `STEWARD_SPLIT: [...]` + `STEWARD_STATUS: SPLIT` at lease). Any declined split (malformed, non-reproducible prefix, missing `> 2 MiB` external materialization, quota) continues serially without early stop.
+- **Three-Tree model (`B`, `M`, `P`) & Rust `merge_trees`**:
+  - `B`: split base (`race_base`-aligned `B_child`); `M`: deterministic Rust K-way Myers closed-footprint merge + prefix-free topology repair (zero `<<<<<<<` markers on disk; byte-identical overlaps converge, distinct overlaps/same-gap insertions keep base bytes in `M` with exact `[S'_r, E'_r)` coordinates in collapse ledger); `P`: live published workspace via `race_apply.apply_tree_delta(B_child, M, publish)` preserving concurrent user saves.
+  - Admission: `COMPLETE` with changes -> admitted; `COMPLETE` with `T_i == B_child` -> `COMPLETE (no changes)`; `INCOMPLETE`/`FAILED`/timeout -> `WITHHELD` (branch preserved, never merged into `M`). Global `--check` verification stays on Trunk and runs on `P` (children run slice-local checks freely). Authored-delta `undo` reverses `M -> B_child` without reverting concurrent user edits.
+- **Level-triggered WAR/RAW causal bus**: tracks per-child committed tree deltas vs post-fork `read`/write interest set; coalesces repeated edits, suppresses pre-delivery reverts, emits clearing notices on post-delivery reverts, and rides onto unsent `role="tool"` output before commit (zero extra `user` turns).
+
 ### Blind Review, Speculative Race & Causal Undo
 - **Blind review (`--review` / `steward review`)**: spawns a diskless, zero-history read-only branch seeing only the genuine user task + `baseline -> head` diff; returns `APPROVED | NEEDS_FIX | NO_DIFF | NO_VERDICT | ERROR` (`run --review` runs bounded auto-repair on `NEEDS_FIX`).
 - **Speculative race (`steward race`)**: optional shared diskless recon (`--recon` / `--recon-steps N`) warms KV cache (`prompt_cache_key`), then forks `N >= 2` isolated worktrees (optionally sharing read-only `node_modules`/`.venv` unless `--no-share-deps`) and applies ONLY the winning candidate's 3-way delta back to `--cwd`.
@@ -137,7 +149,7 @@
   - `models.availableModels[]` carries `{modelId, name, _meta: {reasoningEfforts: [{id, name}, ...]}}` (`[]` hides host slider).
   - `configOptions` exposes `mode` (`read-only | accept-edits | bypass`), `model` (matching `availableModels`), and dynamic `thought_level` (strictly aligned with active model's allowed efforts; unsupported levels return `-32602`; switching models converges effort deterministically).
 - **Mid-turn steering (`_session/steering`)**: accepts text-only `prompt` + `_meta.steering.{idleBehavior: "promptRequired"|"enqueue", supersedes?: bool}`; appends to branch inbox absorbed at next step boundary without cancelling or breaking prefix cache.
-- **Host bridge isolation (`dsbot`)**: loopback HTTP server `dsbot` exposed ONLY via 2 fixed meta-tools `dsbot_list_tools(query?, name?)` and `dsbot_call_tool(name, arguments?)` (`kind: "fetch"`, `_meta.mcpServer: "dsbot"`). Byte-0 immutability preserved on load/resume/fork via one-node `[context, user]` injection.
+- **Host bridge isolation (`dsbot`)**: loopback HTTP server `dsbot` exposed ONLY via 2 fixed meta-tools `dsbot_list_tools(query?, name?)` and `dsbot_call_tool(name, arguments?)` (`kind: "fetch"`, `_meta.mcpServer: "dsbot"`). Byte-0 immutability preserved on load/resume/fork via one-node `[context, user]` injection. During worldline splits, child worldlines keep the exact same 8-tool wire schema (preserving Byte-0 KV cache) while execution rejects `dsbot_*` calls as trunk-only; concurrent child `bash` approvals serialize on a session lock with branch/step-qualified UI call IDs.
 - **5 Causal Kernel Primitives (`_steward/*`)**:
   - `_steward/status(sessionId, includeDiff?)` — mid-turn safe status, blast radius, verification, folds, receipts.
   - `_steward/contract(sessionId, commands?)` — read or replace exact verification commands (`[]` clears lock).
