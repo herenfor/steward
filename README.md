@@ -116,11 +116,17 @@ cargo build --release -p steward-kernel-bridge
 ### 2. 常用工作流
 
 ```bash
-# 单任务执行 + 硬验证门禁 + 零先验无盘盲审（自动修复闭环）
+# 单任务执行 + 硬验证门禁 + 零先验无盘盲审（跨模块大任务默认自适应唤醒世界线分裂）
 steward run --cwd /path/to/repo \
   --check "pytest -q" \
   --review \
   "修复分页边界越界问题并补充回归测试"
+
+# 跨多模块改造：首步即开放因果世界线分裂（先串行改公共接口，再并行合流各子模块）
+steward run --cwd /path/to/repo \
+  --split --max-worldlines 4 \
+  --check "pytest -q" \
+  "扩展协议核心数据结构，并同步更新 CLI、ACP 服务与测试套件"
 
 # 先无盘共享探路预热缓存，再分叉 3 路隔离工作树并行竞速
 steward race --cwd /path/to/repo \

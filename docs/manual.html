@@ -538,8 +538,8 @@ tr.search-hidden { display: none; }
       <nav class="nav" id="nav">
         <a href="#quickstart" class="active">1. 安装与多池 TUI 配置</a>
         <a href="#builder">2. 交互式命令拼装器</a>
-        <a href="#workflows">3. 核心工作流与权限锁</a>
-        <a href="#internals">4. 因果折叠与 Bonsai 回滚</a>
+        <a href="#workflows">3. 核心工作流与并发选型</a>
+        <a href="#internals">4. 因果折叠、回滚与世界线</a>
         <a href="#acp">5. 接入 ds-bot / ACP 前端</a>
         <a href="#reference">6. 全量 CLI / REPL / ACP 速查</a>
       </nav>
@@ -574,7 +574,7 @@ tr.search-hidden { display: none; }
         <p>
           面向长程软件工程的<strong>因果快照编码微内核</strong>。模型侧只保留 6 个极简纯文本工具
           （<code>read</code>、<code>edit</code>、<code>write</code>、<code>glob</code>、<code>grep</code>、<code>bash</code>），
-          把 Bonsai 内容寻址快照、SQLite 因果 DAG、双水位工作集折叠、验证收据锁与零先验盲审全部沉进确定性微内核。
+          把 Bonsai 内容寻址快照、SQLite 因果 DAG、双水位工作集折叠、因果世界线并行合流（<code>Split-Fold</code>）、验证收据锁与零先验盲审全部沉进确定性微内核。
         </p>
         <div class="pill-row">
           <span class="pill"><b>运行时</b> Python ≥ 3.12 零第三方依赖 + Rust 内核</span>
@@ -884,6 +884,32 @@ steward config --show   # 安全查看配置（自动脱敏 api_key）</pre>
           </div>
         </div>
 
+        <h3>并发范式选型：<code>steward race</code>（竞争择优）vs <code>Worldline Split-Fold</code>（协作分治）</h3>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr><th>维度</th><th>投机竞速 <code>steward race</code>（纵轴 · ANY-of-N）</th><th>因果世界线 <code>Worldline Split-Fold</code>（横轴 · ALL-of-K）</th></tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>适用任务形态</strong></td>
+                <td><strong>切口小、逻辑深、有紧致 <code>--check</code></strong>（棘手并发 Bug、核心算法、局部性能攻坚）。</td>
+                <td><strong>底座清、摊子大、跨多模块</strong>（协议全链路升级、多导出器/多子系统同步落地）。</td>
+              </tr>
+              <tr>
+                <td><strong>触发与操作方式</strong></td>
+                <td>显式运行 <code>steward race --recon -n 3 --check "..."</code> 或 ACP <code>_steward/race</code>。</td>
+                <td><strong>零配置自动唤醒</strong>（<code>run</code> / <code>acp</code> 观测或修改 ≥ 5 个工作区文件或跨过 8 步自动开放），或传 <code>--split</code> 首步开启、<code>--max-worldlines 0</code> 关闭。</td>
+              </tr>
+              <tr>
+                <td><strong>上下文与合并语义</strong></td>
+                <td>各候选物理绝缘解同一题；首个通过门禁者早停胜出（物理奥卡姆剃刀筛选最小改动），其余取消。</td>
+                <td>主干<strong>先串行改完公共底座落盘</strong>再分裂 <code>K</code> 条满血记忆世界线；局部试错随子分支蒸发，由 Rust <code>merge_trees</code> 做 <code>K</code>-路 Myers 行级合流并以 <strong>1 个坍缩节点</strong>回主干跑全局验证。</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
         <h3>权限矩阵（<code>--permissions</code>）</h3>
         <div class="table-wrap">
           <table>
@@ -918,8 +944,8 @@ steward config --show   # 安全查看配置（自动脱敏 api_key）</pre>
       <!-- Chapter 4 -->
       <section class="chapter" id="internals" data-searchable>
         <div class="chapter-head">
-          <h2>4. 4 段因果工作集折叠与 Bonsai 回滚原理</h2>
-          <span class="chapter-tag">Phase 8 · Rust Bonsai DAG</span>
+          <h2>4. 因果工作集折叠、Bonsai 回滚与世界线分裂</h2>
+          <span class="chapter-tag">Phase 8–11 · Rust Bonsai DAG</span>
         </div>
         <p>
           长程任务最大的敌人不是上下文窗口不够大，而是<strong>满屏过期工具日志稀释注意力</strong>以及<strong>改写前缀打爆 KV Cache</strong>。
@@ -1054,6 +1080,28 @@ steward config --show   # 安全查看配置（自动脱敏 api_key）</pre>
             <text x="778" y="100" text-anchor="middle" fill="#34d399" font-size="10.5">全局 --check · 精确 M→B undo</text>
           </svg>
         </div>
+
+        <div class="grid-3">
+          <div class="card">
+            <h4><span class="badge b-violet">三树分离公理（B · M · P）</span></h4>
+            <p>
+              <code>B</code> 为分裂基线树，<code>M</code> 为 Rust 合流入库的作者合成树，<code>P</code> 为增量发布到宿主目录后的实时快照树。
+              全局 <code>--check</code> 在真实磁盘 <code>P</code> 上验真；而执行 <code>steward undo</code> 仅逆转作者增量 <code>M → B</code>，<strong>绝不误删用户在编辑器里并发保存的无关文件</strong>。
+            </p>
+          </div>
+          <div class="card">
+            <h4><span class="badge b-emerald">同文件行级合流与三态准入</span></h4>
+            <p>
+              多个分片同时修改同一文件的不同行区段时，Rust <code>merge_trees</code> 自动零冲突合并；真撞上同一行则保留基线原文（零脏标记）并在账本给出精确行号交主干 1 次 <code>edit</code> 裁决。失败或超时分片标记为 <code>WITHHELD</code> 暂扣，绝不拖垮其余已完结分片。
+            </p>
+          </div>
+          <div class="card">
+            <h4><span class="badge b-amber">Byte-0 满血克隆与电平总线</span></h4>
+            <p>
+              尾块行首文法 <code>STEWARD_SPLIT: ["分片1", "分片2"]</code>（支持上方阶段小结与多行 JSON，单分片 ≤ 2400 字符）触发原地克隆，主干与全部分片保持 <code>append_only_rate = 1.0</code>；共享文件读写交集经双槽防抖 WAR/RAW 总线在工具步尾静默对齐。
+            </p>
+          </div>
+        </div>
       </section>
 
       <!-- Chapter 5 -->
@@ -1087,10 +1135,10 @@ steward config --show   # 安全查看配置（自动脱敏 api_key）</pre>
             </p>
           </div>
           <div class="card">
-            <h4><span class="badge b-emerald">2-Meta-Tool 外围工具隔离</span></h4>
+            <h4><span class="badge b-emerald">2-Meta-Tool 隔离与世界线兼容</span></h4>
             <p>
-              当宿主挂载环回 HTTP MCP 服务 <code>dsbot</code> 时，Steward <strong>绝不</strong>把几十个可变远端工具塞进模型工具数组破坏前缀缓存，
-              而是仅固定追加 <code>dsbot_list_tools</code> 与 <code>dsbot_call_tool</code> 两个元工具；恢复/分叉会话时保持 Byte-0 系统提示词不可变。
+              宿主挂载环回 HTTP MCP 服务 <code>dsbot</code> 时，仅固定追加 <code>dsbot_list_tools</code> 与 <code>dsbot_call_tool</code> 两个元工具。
+              触发世界线分裂时，子分片在线缆上原样保持 8 工具前缀同构（保满 KV Cache），执行层自动拦截外部团队调用；并发子分片 <code>bash</code> 审批通过会话级锁串行排队并以 <code>[W1]</code> / <code>[W2]</code> 标识。
             </p>
           </div>
           <div class="card">
