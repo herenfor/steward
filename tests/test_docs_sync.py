@@ -14,6 +14,7 @@ ROOT = Path(__file__).resolve().parent.parent
 LLMS_TXT = ROOT / "llms.txt"
 MANUAL_HTML = ROOT / "docs" / "manual.html"
 README_MD = ROOT / "README.md"
+README_ZH_MD = ROOT / "README_zh.md"
 
 _STANDARD_ACP_METHODS = (
     "initialize",
@@ -120,10 +121,14 @@ def test_manual_html_is_offline_and_well_formed():
 
 
 def test_docs_privacy_and_readme_navigation():
-    for path in (LLMS_TXT, MANUAL_HTML):
+    for path in (LLMS_TXT, MANUAL_HTML, README_MD, README_ZH_MD):
         text = path.read_text(encoding="utf-8")
         assert not re.search(r"(?:/home/|/Users/|[A-Za-z]:\\)", text), f"local path leaked in {path.name}"
 
-    readme = README_MD.read_text(encoding="utf-8")
-    for link in ("docs/manual.html", "llms.txt", "docs/acp-contract.md", "docs/engineering-notes.md"):
-        assert link in readme, f"README.md missing link to {link}"
+    readme_en = README_MD.read_text(encoding="utf-8")
+    readme_zh = README_ZH_MD.read_text(encoding="utf-8")
+    assert "README_zh.md" in readme_en, "README.md missing link to README_zh.md"
+    assert "README.md" in readme_zh, "README_zh.md missing link to README.md"
+    for name, text in (("README.md", readme_en), ("README_zh.md", readme_zh)):
+        for link in ("docs/manual.html", "llms.txt", "docs/acp-contract.md", "docs/engineering-notes.md"):
+            assert link in text, f"{name} missing link to {link}"

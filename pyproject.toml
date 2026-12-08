@@ -1,7 +1,7 @@
 [project]
 name = "steward"
-version = "0.1.0"
-description = "面向长程编码与自举演进的因果快照微内核：6 个纯文本工具 + Rust Bonsai 快照树 + 无盘盲审与投机竞速"
+version = "2.0.0"
+description = "Causal-snapshot coding microkernel: 6 plain-text tools, Rust Bonsai snapshots, SQLite causal DAG, worldline split-fold, blind review, speculative race, and ACP v1"
 license = { text = "Apache-2.0" }
 authors = [{ name = "herenfor" }]
 requires-python = ">=3.12"

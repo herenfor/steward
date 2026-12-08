@@ -1,0 +1,161 @@
+# Steward
+
+[English](README.md) | **简体中文**
+
+> **All Context You Need; All Attention You Need.**
+> 面向长程软件工程与自举演进的**因果快照编码微内核**（Causal Snapshot Coding Microkernel）
+> `v2.0.0` · `Apache-2.0` · `Python >= 3.12（零第三方运行时依赖）` · `Rust Bonsai + SQLite` · `ACP v1`
+
+大多数编码 Agent 把状态管理堆进提示词、聊天轮询与串行 Shell，任务越长上下文越脏、重放账单越呈平方级膨胀。**Steward** 选择做极致的减法：向模型**永远只暴露 6 个纯文本物理工具**（`read`、`edit`、`write`、`glob`、`grep`、`bash`），而在水面之下由 **Rust 语义内核 + 零 PyPI 依赖 Python 调度层** 确定性维护 **Bonsai 内容寻址快照树、SQLite 因果 DAG、因果世界线分裂与坍缩（`Split-Fold`）、双水位工作集折叠、零先验无盘盲审与投机竞速（`race`）**。
+
+模型只专注读码、改码与跑验证；快照隔离、Byte-0 前缀缓存钉死、三路行级合并、验证收据锁与因果回滚全部由微内核接管。
+
+---
+
+## 核心特性
+
+- **死守 6 工具不变量与高吞吐单轮合批**
+  工具表面永久固定为 `read` / `edit` / `write` / `glob` / `grep` / `bash`，不引入 `spawn_agent` / `poll` 等管理学伪工具。原生支持 `read(..., outline=True)` 符号骨架速览、同折叠周期重复读取自动去重（`[Unchanged in context]`）、单文件多处 `edits` 与跨文件 `*** Begin Patch` 原子修改，以及只读工具单轮并发合批执行——直接砍掉单线程 Shell Agent 的 $O(N^2)$ 串行重放。
+- **Rust Bonsai 快照树与毫秒级无盘分支**
+  每轮工具批次自动落盘不可变快照（32 步关键帧 + 增量树、Racy-Git 纳秒级 `stat` 缓存、内容寻址去重 Zlib Blob）。`fork(carry_history=False, workspace=None)` 零磁盘拷贝派生隔离只读视图；Rust 侧按唯一 Blob 多核并行解压与必含字面量预筛（`grep_candidates`），在 **1,638 文件大仓上无盘 `grep` 仅需 3 次管道 RPC、耗时 `25.5 ms`**。
+- **因果世界线分裂与坍缩（Worldline Split-Fold，`depth <= 1`）**
+  跳出「主/子 Agent 自然语言派单 + 轮询 + 悲观路径锁」陷阱：复杂跨模块任务在主干串行落盘公共底座后，通过行首尾块控制指令 `STEWARD_SPLIT: [...]` 原地分裂为 $K$ 条 Byte-0 100% 同构的满血记忆平行世界线（默认触及 ≥ 5 文件或 ≥ 8 步自适应唤醒，或 `--split` 首步开启）。并发期经双槽防抖 WAR/RAW 电平总线静默同步共享文件分歧；坍缩期由 Rust `merge_trees` 执行 **$K$-路 Myers 闭区间连通分量行级合流与前缀自由拓扑修复**，零 `<<<<<<<` 脏标记落盘为主干上的 **1 个坍缩账本节点**（`200K+` 局部试错噪音随临时分支蒸发，维持 `append_only_rate = 1.0`）。
+- **4 段因果工作集折叠（`180K / 250K` 迟滞带）与 SHA-256 锚定不变量**
+  在 `[180K, 250K)` 黄金迟滞带仅于自然相位边界折叠，生成零重叠的 **Markov 四段因果回执**（`:handoff` 语义交接 + Bonsai 实况增量/探路索引 + 去重命令收据 + Blob SHA-256 锚定 `CLAIM`），文件一旦被外部修改即刻触发失效提醒。
+- **零先验无盘盲审（`--review`）、投机竞速（`race --recon`）与三树因果回滚（`undo`）**
+  - **独立无盘盲审**：作者收敛后派生零历史、零物理目录的只读审查分支审计 `tree_diff`，`NEEDS_FIX` 自动分叉修复。
+  - **共享探路 + 多路竞速**：`steward race --recon -n 3 --check "..."` 先共享读码预热 `prompt_cache_key`，再并发跑多路隔离候选，通过物理奥卡姆剃刀仅发布首个过检胜出增量。
+  - **三树分离（`B, M, P`）与精确 `undo`**：区分分裂基线树 `B`、作者合成树 `M` 与宿主实时树 `P`；`steward undo` 仅逆转作者增量 `M -> B`，**绝不误删用户在编辑器中并发保存的无关文件**。
+- **原生 ACP v1 服务与多凭据池方向键 TUI**
+  `steward config --discover` 提供纯标准库备选屏方向键 TUI，按需嗅探 `/models` 协议与三层思考档位并写入本地白名单；`steward acp` 零网络阻塞启动，支持 `<profile>/<model>` 多池切换、`_meta.reasoningEfforts` 每模型独立思考滑块联动、`_session/steering` 中途转向及 `ds-bot` 2-Meta-Tool 隔离桥接。
+
+---
+
+## 实测开销与系统足迹
+
+深度工程复盘见 [Steward 开发手记：All Context You Need; All Attention You Need](docs/engineering-notes.md)，完整账单见 [实测与基准报告](docs/benchmarks.md) 与 [跨模型×跨底座受控评测](docs/benchmark-cross-harness-3051c4d.md)。
+
+### 1. 同模型同仓库实战账单：Steward 自举（含无盘盲审）vs 通用单流 Shell Agent
+
+受控对比均使用**同一前沿 Responses API 模型**；**等效计费单位**按主流缓存定价权重 `1× 未缓存输入 + 0.1× 缓存输入 + 4× 输出`（单位：Token）折算：
+
+| 运行方式与真实工程任务 | 推理档位 | 请求数 / 工具调用 | 总输入 | 缓存命中率 | 未缓存输入 | 总输出 | **等效计费单位** |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Codex CLI**：核心统一精炼实现（不含独立盲审） | `xhigh` | 76 / 74 | 9.41M | 95.3% | 444.9K | 51.3K | **1,547K** |
+| **Codex CLI**：提交区间独立代码审查 | `high` | 88 / 81 | 15.77M | 95.4% | 723.1K | 29.2K | **2,344K** |
+| **Codex CLI**：`SeLis`（1,638 文件）3 笔提交独立盲审 | `xhigh` | 61 / 60 | 11.86M | 93.0% | 831.8K | 27.2K | **2,044K** |
+| **Steward 自举 1**：5+1 项压测缺陷加固（**含盲审 + 自动修复**，9 文件） | `xhigh` | 37 / 117 | 2.31M | 79.3% | 478.9K | 24.1K | **759K** |
+| **Steward 自举 2**：双上限认知折叠与锚定认领（**含盲审 + 自动修复**，4 文件） | `xhigh` | 32 / 88 | 1.86M | 90.6% | 175.8K | 23.0K | **437K** |
+| **Steward 自举 3**：跨 Rust/Python 无盘批量 `grep`（**含盲审**，8 文件） | `xhigh` | **24 / 83** | **0.94M** | 88.2% | **111.0K** | **13.1K** | **246K** |
+| **Steward 三次自举总计**（3 次实现 + 3 次无盘盲审 + 2 次返修，21 文件） | `xhigh` | 93 / 288 | **5.12M** | 85.0% | 765.7K | 60.2K | **1,441K** |
+
+### 2. 微内核资源占用与延迟实测（Linux `smaps_rollup` / `SeLis` 1,638 文件大仓）
+
+| 维度 | 实测数据 |
+| :--- | :--- |
+| **体积与运行时依赖** | Rust `steward-kernel-bridge` strip 后 **`3.25 MB`**（仅依赖系统 `libc/libm`）+ Python 标准库层 **`~580 KB`**，**零 PyPI / NPM 依赖** |
+| **物理内存（PSS）** | 空载 `steward acp` **`20.5 MB`**；单活跃会话 **`24.8 MB`**；**10 并发会话总计仅 `35.3 MB`（摊薄 `3.53 MB/会话`）** |
+| **核心操作延迟** | ACP 冷启动握手 `80.6 ms`；`session/new` 快照建库 `16.9 ms`；1,638 文件无盘 `grep` **`25.5 ms`**；30 MB 会话库投影 `2.3 ms` |
+| **前缀不可变性** | 明文 CoT（DeepSeek Chat）与不透明推理项（Responses API）跨世界线分裂坍缩全程保持 **`append_only_rate = 1.0`** |
+
+---
+
+## 三层架构
+
+```text
+crates/
+  steward-kernel/         纯语义内核：因果事件模型、忽略规则、Myers K-路行级 Diff/Merge、SHA-256
+  steward-kernel-sqlite/  持久化引擎：Bonsai 关键帧/增量树、merge_trees 拓扑合流、Zlib Blob、SQLite 因果账本
+  steward-kernel-bridge/  常驻单连接 JSONL 管道桥接进程（零网络、零外部副作用）
+
+steward/                  Python >= 3.12 零第三方依赖微内核
+  tools.py                6 个纯文本工具（符号 outline、多处/跨文件 edit、无盘批量 grep）
+  llm.py                  Responses / Chat 双协议 SSE 客户端、缓存组路由与工具前缀钉死、Token 计量表
+  loop.py / worldline.py  分段并发屏障、因果世界线分裂坍缩与 WAR/RAW 总线、双水位折叠、验证收据锁
+  workflows.py            run_probe、blind_review、solve_with_review、speculative_race (--recon)
+  cli.py / acp.py / trace.py  CLI 入口、原生方向键 TUI 配置器、交互式 REPL、ACP v1 服务、离线 HTML 飞行记录仪
+
+agent_runtime/            确定性进程组执行底座
+  process.py / batch.py   进程组隔离、超时取消、SIGTERM -> SIGKILL 清理契约与 BatchRunner 并发屏障
+```
+
+---
+
+## 快速上手
+
+### 1. 编译与 TUI 模型池配置
+
+```bash
+# 编译 Rust 语义内核桥接二进制
+cargo build --release -p steward-kernel-bridge
+
+# 配置 API 凭据池 Profile（支持 OpenAI Chat Completions 与 Responses 协议）
+./bin/steward config --profile work \
+  --base-url https://api.openai.com/v1 \
+  --api-key "$STEWARD_API_KEY" \
+  --set-default
+
+# 打开纯标准库方向键 TUI：按需拉取 /models、嗅探 responses 协议与每模型思考档位并勾选白名单
+./bin/steward config --profile work --discover
+./bin/steward config --show
+```
+
+### 2. 常用工作流与 ACP 编辑器接入
+
+```bash
+# 单任务执行 + 硬验证门禁 + 零先验无盘盲审（跨模块大任务默认自适应唤醒世界线分裂）
+steward run --cwd /path/to/repo \
+  --check "pytest -q" \
+  --review \
+  "修复分页边界越界问题并补充回归测试"
+
+# 跨多模块大工程：首步开启因果世界线分裂（主干先串行落盘公共接口，再并行合流各子模块）
+steward run --cwd /path/to/repo \
+  --split --max-worldlines 4 \
+  --check "pytest -q" \
+  "扩展协议核心数据结构，并同步更新 CLI、ACP 服务与测试套件"
+
+# 单点硬骨头攻坚：先无盘共享探路预热缓存，再分叉 3 路隔离工作树并行竞速
+steward race --cwd /path/to/repo \
+  --recon -n 3 \
+  --check "cargo test --workspace" \
+  "消除通道关闭时的偶发死锁"
+
+# 审查 / 状态 / 快照 Diff / 保留宿主并发修改的因果回滚 / 离线 HTML 飞行记录仪
+steward review --cwd /path/to/repo
+steward status --cwd /path/to/repo
+steward diff   --cwd /path/to/repo
+steward undo   --cwd /path/to/repo
+steward trace  --cwd /path/to/repo --html /tmp/steward-trace.html
+```
+
+接入 **Zed / `ds-bot`** 等支持 Agent Client Protocol v1 的客户端，只需配置 stdio 启动命令 `steward acp`：
+
+```json
+{
+  "name": "Steward",
+  "command": "steward",
+  "args": ["acp"]
+}
+```
+
+### 3. 离线测试套件
+
+```bash
+cargo test
+.venv/bin/python -m pytest -W error -q
+```
+
+---
+
+## 文档导航
+
+- [交互式操作手册（`docs/manual.html`）](docs/manual.html)：100% 离线单文件 HTML 工作台，含即时搜索、交互式命令拼装器、并发范式选型表与架构图解。
+- [Agent / LLM 机器契约（`llms.txt`）](llms.txt)：由自省单测锁死零漂移的高密度技术规格，供外部 Agent 直接加载。
+- [ACP v1 协议契约（`docs/acp-contract.md`）](docs/acp-contract.md)：ACP 会话生命周期、每模型思考档位联动、2-Meta-Tool 隔离桥与 5 个 `_steward/*` 原语。
+- [开发手记：All Context You Need; All Attention You Need](docs/engineering-notes.md)：双水位折叠、无盘盲审与前缀缓存热力学复盘。
+- [实测与基准报告（`docs/benchmarks.md`）](docs/benchmarks.md) · [Rust 内核契约（`docs/rust-kernel-contract.md`）](docs/rust-kernel-contract.md) · [执行层语义（`docs/runtime.md`）](docs/runtime.md)。
+
+## 许可证
+
+Copyright 2026 herenfor. 本项目基于 [Apache License 2.0](LICENSE) 开源发布。
