@@ -738,7 +738,7 @@ def test_step_retries_truncated_replies_without_persisting_them(tmp_path, stream
         assert first[-2:] == [{"role": "user", "content": "Make a change"}, {"role": "context", "content": NOGIT_NOTE}]
         assert retry[:-2] == first
         assert retry[-2]["role"] == "assistant" and "write" in retry[-2]["content"]
-        assert retry[-1]["role"] == "user"
+        assert retry[-1]["role"] == "context"
         assert "smaller edits" in retry[-1]["content"]
         assert last[:-2] == retry
         assert "few lines" in last[-1]["content"]
@@ -1136,7 +1136,7 @@ def test_read_only_budget_closing_turn_completes_without_user_node(tmp_path):
         assert result.text == "Investigation report: a.txt contains hello."
         assert model.calls == 3
         assert model.last_tools is None
-        assert model.last_messages[-1]["role"] == "user"
+        assert model.last_messages[-1]["role"] == "context"
         assert "closing turn" in model.last_messages[-1]["content"]
         assert "step_limit_reached" in model.last_messages[-1]["content"]
 
@@ -2936,7 +2936,7 @@ def test_text_length_retry_preserves_tool_output_and_wire_roles(mode):
     assert result.text == "done"
     for attempt, request in enumerate(requests):
         assert request[2] == history[2]
-        assert ("reasoning_content" in request[1]) == (mode == "all" or (mode == "active_turn" and attempt == 0))
+        assert ("reasoning_content" in request[1]) == (mode != "none")
         assert [m["role"] for m in request[3:]] == ["assistant", "user"] * attempt
         assert all("tool_calls" not in m for m in request[3:])
     assert "reply" in requests[1][-2]["content"] and "two sentences" in requests[2][-1]["content"]
@@ -3709,7 +3709,7 @@ def test_shared_recon_retries_until_a_successful_read(tmp_path):
             default_system_prompt=DEFAULT_SYSTEM_PROMPT, on_event=None))
         assert steps == 5
         retry = model.calls[3][-1]
-        assert retry["role"] == "user" and "read the key target files" in retry["content"].lower()
+        assert retry["role"] == "context" and "read the key target files" in retry["content"].lower()
         assert store.node(store.branch(recon).head_id)["parent"] == fork_node
         assert "value = 1" in store.node(fork_node)["messages"][1]["content"]
 

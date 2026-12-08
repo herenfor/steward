@@ -241,10 +241,14 @@ def _stale_reminders(store: Store, branch_id: str, edited_paths=()) -> list[str]
 
 
 def _absorb_boundary(store: Store, branch_id: str) -> None:
-    parts = [item["content"] for item in store.consume_inbox(branch_id)]
-    parts.extend(_stale_reminders(store, branch_id))
-    if parts:
-        store.append_user(branch_id, "\n\n".join(parts))
+    inbox = [item["content"] for item in store.consume_inbox(branch_id)]
+    steering = [text for text in inbox if not text.startswith("Stale claim: ")]
+    reminders = [text for text in inbox if text.startswith("Stale claim: ")]
+    reminders.extend(_stale_reminders(store, branch_id))
+    if steering:
+        store.append_user(branch_id, "\n\n".join([*steering, *reminders]))
+    elif reminders:
+        store.append_node(branch_id, [{"role": "context", "content": "\n\n".join(reminders)}])
 
 
 async def _capture_workspace(store: Store, tools: Tools,
@@ -458,7 +462,7 @@ async def step(store: Store, branch_id: str, model, tools: Tools, runner: BatchR
             if not ledger.allows_complete:
                 if not contract.warned:
                     _warn_verification(store, branch_id, contract)
-                    correction = [assistant, {"role": "user", "content": ledger.check_hint()}]
+                    correction = [assistant, {"role": "context", "content": ledger.check_hint()}]
                     continue
                 state = "INCOMPLETE"
         node_id = store.append_node(branch_id, [*prefix, assistant], tree_id=tree)
@@ -582,7 +586,7 @@ async def _closing_turn(store: Store, branch_id: str, model, tools: Tools,
         store, branch_id, tools, wrote_workspace, contract, branch.tree_id)
 
     messages = _step_messages(store, branch_id, default_system_prompt, tools, contract, None)
-    messages.append({"role": "user", "content": spec.prompt(stop_reason, ledger)})
+    messages.append({"role": "context", "content": spec.prompt(stop_reason, ledger)})
     if hasattr(model, "pin_tools"):
         model.pin_tools(branch_id, tools.definitions())
     reply = await complete_with_recovery(model, messages, None, branch_id=branch_id)

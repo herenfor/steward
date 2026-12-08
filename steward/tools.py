@@ -273,6 +273,7 @@ class Tools:
     """Tool definitions and executions bound to one branch view."""
 
     def __init__(self, *, db, workspace: str | Path | None = None, tree_id: str | None = None,
+                 snapshot_root: str | Path | None = None,
                  spill_dir: str | Path | None = None, env: dict[str, str] | None = None,
                  protected: Iterable[str | Path] = (), allowed: Iterable[str] | None = None,
                  read_roots: Iterable[ReadMount | str | Path] = (), path_prepend: Iterable[str | Path] = (),
@@ -284,6 +285,10 @@ class Tools:
         self.permissions = normalise_permissions(permissions)
         self.tree_id = tree_id
         self.workspace: Path | None = None
+        self.snapshot_root: Path | None = (
+            Path(os.path.abspath(Path(snapshot_root).expanduser()))
+            if snapshot_root is not None else None
+        )
         if workspace is not None:
             root = Path(workspace)
             if root.is_symlink():
@@ -309,6 +314,11 @@ class Tools:
                 }
             # Snapshot names are rooted at a virtual '/', not the process cwd.
             self.protected |= {path.relative_to(path.anchor) for path in self.protected if path.is_absolute()}
+            if self.snapshot_root is not None:
+                self.protected |= {
+                    path.relative_to(self.snapshot_root) for path in self.protected
+                    if path.is_absolute() and path != self.snapshot_root and path.is_relative_to(self.snapshot_root)
+                }
         self.read_roots = mount_read_roots(read_roots, workspace=self.workspace, spill_dir=self.spill_dir,
                                           protected=(p for p in self.protected if p.is_absolute()))
         self.path_prepend = validate_path_prepend(path_prepend)
@@ -617,7 +627,7 @@ class Tools:
         return path
 
     def _snapshot_path(self, raw: str) -> str:
-        relative = workspace_relative(raw, None)
+        relative = workspace_relative(raw, None, snapshot_root=self.snapshot_root)
         return str(self._checked(Path(relative)))
 
     def _physical_path(self, raw: str, *, write: bool = False) -> Path:

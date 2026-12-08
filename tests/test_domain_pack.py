@@ -174,8 +174,7 @@ def test_pack_macro_layout(pack, tmp_path, workspace):
     bare.mkdir()
     with pytest.raises(ValueError, match='missing pack.json.*--read-dir'):
         packs.load_pack(bare)
-    policy, checks = packs.resolve_execution_policy(explicit_read_dirs=[pack, bare], ambient_packs=[alias],
-                                                     include_probe_hint=False)
+    policy, checks = packs.resolve_execution_policy(explicit_read_dirs=[pack, bare], ambient_packs=[alias])
     assert checks == ('dsl-lint', '  true  ') and policy.path_prepend == (pack / 'bin',)
     assert policy.read_roots == (packs.load_pack(alias).mount, ReadMount(bare, bare))
     note, = policy.context_notes
@@ -353,7 +352,8 @@ def test_read_only_note_restored_once_after_fold(pack, workspace, tmp_path):
             return context.prepare_step_messages(store, bid, DEFAULT_SYSTEM_PROMPT, tools, contract, None, extra)
 
         messages, note = prepare()
-        assert note == {'role': 'context', 'content': policy.context_notes[0]}
+        assert 'STEWARD_PROBE:' not in policy.context_notes[0]
+        assert note == {'role': 'context', 'content': f'{policy.context_notes[0]} {worldline.PROBE_CONTEXT_NOTE}'}
         assert '\n\n' not in note['content'] and note['content'].count('STEWARD_PROBE:') == 1
         node = store.append_node(bid, [note])
         assert prepare()[1] is None

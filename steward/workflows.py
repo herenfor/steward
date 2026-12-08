@@ -162,8 +162,10 @@ async def run_probe(store: Store, node_id: str, goal: str, model, runner: BatchR
                            carry_history=True, source_branch=source_branch)
     store.append_user(branch_id, f"Investigation goal: {goal.strip()}\n\n"
                                  "Return a concise conclusion, then stop.")
-    tools = (tools_factory or Tools)(db=store.db, tree_id=store.tree_id(branch_id), permissions="read-only",
-                                     read_only_probe=True, spill_dir=spill_dir, **(policy or ExecutionPolicy()).tool_options(env))
+    origin = (store.branch(source_branch).workspace if source_branch else None) or store.branch_at(node_id).workspace
+    tools = (tools_factory or Tools)(db=store.db, tree_id=store.tree_id(branch_id), snapshot_root=origin,
+                                     permissions="read-only", read_only_probe=True, spill_dir=spill_dir,
+                                     **(policy or ExecutionPolicy()).tool_options(env))
     result = await loop.run_branch(store, branch_id, model, tools, runner,
                                    max_steps=max_steps, closing_spec=PROBE_CLOSING,
                                    default_system_prompt=PROBE_SYSTEM_PROMPT)
@@ -174,6 +176,7 @@ async def run_probe(store: Store, node_id: str, goal: str, model, runner: BatchR
 async def blind_review(store: Store, candidate_head: str, task: str, model,
                        runner: BatchRunner, *, baseline_tree: str | None = None,
                        policy: ExecutionPolicy | None = None, tools_factory=None,
+                       snapshot_root: str | Path | None = None,
                        max_steps: int = DEFAULT_REVIEW_MAX_STEPS, spill_dir: str | Path | None = None,
                        env: dict[str, str] | None = None,
                        reasoning_effort: str | None = None) -> ReviewResult:
@@ -184,8 +187,9 @@ async def blind_review(store: Store, candidate_head: str, task: str, model,
     if candidate_tree is None:
         return ReviewResult(None, "NO_DIFF", "candidate has no file snapshot", "",
                             0, "SKIPPED", None, True)
+    candidate_branch = store.branch_at(candidate_head)
     if baseline_tree is None:
-        baseline_tree = store.root_tree(store.branch_at(candidate_head).branch_id)
+        baseline_tree = store.root_tree(candidate_branch.branch_id)
     changed = (snapshots.changed_files(store.db, baseline_tree, candidate_tree)
                if baseline_tree else [])
     if not changed:
@@ -221,8 +225,10 @@ async def blind_review(store: Store, candidate_head: str, task: str, model,
                       f"Original task:\n{task}\n\nCandidate unified diff:\n{diff}\n\n"
                       "Inspect the snapshot with read/glob/grep, then output "
                       "VERDICT: APPROVED or VERDICT: NEEDS_FIX with a short reason.")
-    tools = (tools_factory or Tools)(db=store.db, tree_id=candidate_tree, permissions="read-only",
-                                     read_only_probe=True, spill_dir=spill_dir, **(policy or ExecutionPolicy()).tool_options(env))
+    tools = (tools_factory or Tools)(db=store.db, tree_id=candidate_tree,
+                                     snapshot_root=snapshot_root or candidate_branch.workspace,
+                                     permissions="read-only", read_only_probe=True, spill_dir=spill_dir,
+                                     **(policy or ExecutionPolicy()).tool_options(env))
     result = await loop.run_branch(store, branch_id, model, tools, runner,
                                    max_steps=max_steps, closing_spec=REVIEW_CLOSING,
                                    default_system_prompt=REVIEW_SYSTEM_PROMPT)
@@ -458,10 +464,12 @@ async def _run_shared_recon(store: Store, base_node: str, task: str, model,
     if hasattr(model, "bind_cache_group"):
         model.bind_cache_group(recon_branch, recon_branch)
     store.append_user(recon_branch, task, tree_id=base_tree)
+    origin = (store.branch(source_branch).workspace if source_branch else None) or store.branch_at(base_node).workspace
     tools = (tools_factory or Tools)(
         db=store.db,
         workspace=None,
         tree_id=base_tree,
+        snapshot_root=origin,
         spill_dir=spill,
         read_only_probe=True,
         permissions=permissions,
@@ -508,7 +516,8 @@ async def _run_shared_recon(store: Store, base_node: str, task: str, model,
         calls = set(res.tool_calls)
         fork_node = prev_head if calls and not calls.intersection(("read", "glob", "grep")) else res.head_id
         if not calls and not has_read and not prompted and idx < max_steps:
-            store.append_user(recon_branch, RECON_READ_PROMPT, tree_id=base_tree)
+            store.set_state(recon_branch, "READY")
+            store.append_node(recon_branch, [{"role": "context", "content": RECON_READ_PROMPT}], tree_id=base_tree)
             prompted = True
             continue
         if res.state != "RUNNING" or progress.stop_requested or (has_read and calls & {"edit", "write"}):

@@ -120,7 +120,7 @@ def test_loop_golden_trace(repo):
                tool(wrap, "wrap\n[exit code: 0]\n[steward: wrapped command does not record a verification "
                     f"receipt; run '{CHECK}' verbatim.]")]
     correction = [*wrapped, {"role": "assistant", "content": "Done?"},
-                  user(f"Run these checks on the current tree: '{CHECK}' (missing)")]
+                  {"role": "context", "content": f"Run these checks on the current tree: '{CHECK}' (missing)"}]
     verified = [*wrapped, assistant(check), tool(check, "[exit code: 0]")]
     for (bid, messages, defs), expected in zip(model.requests, [start, reads, changed, wrapped,
                                                                 correction, verified], strict=True):
@@ -156,7 +156,7 @@ def test_soft_fold_handoff_and_anchored_claim(repo):
     main, handoff = model.requests
     assert (main[0], main[2]) == (branch, tools.definitions())
     assert (handoff[0], handoff[2]) == (f"{branch}:handoff", None)
-    assert handoff[1][-1] == user(context.HANDOFF_PROMPT)
+    assert handoff[1][-1] == {"role": "context", "content": context.HANDOFF_PROMPT}
     model.bind_cache_group.assert_called_once_with(f"{branch}:handoff", branch)
     model.telemetry.clear_gauge.assert_called_once_with(branch)
     assert model.telemetry.token_gauge(branch) is None

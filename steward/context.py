@@ -160,14 +160,25 @@ def pending_context_note(messages, tools, contract, extra_note=None) -> dict | N
         if check != next((b for b in reversed(blocks) if b.startswith(CHECK_NOTE_PREFIX)), None):
             notes.append(check)
     extras = (extra_note,) if isinstance(extra_note, str) else extra_note or ()
-    paragraphs = (b for text in (*tools.context_notes, *extras) if text for b in text.split("\n\n") if b)
+    raw_blocks = [b for text in (*tools.context_notes, *extras) if text for b in text.split("\n\n") if b]
+    has_probe = PROBE_CONTEXT_NOTE in raw_blocks
+    has_mount = any(b.startswith(MOUNT_NOTE_PREFIX) for b in raw_blocks)
+    paragraphs = []
+    for b in raw_blocks:
+        if has_probe and b.startswith(MOUNT_NOTE_PREFIX):
+            paragraphs.append(b if PROBE_CONTEXT_NOTE in b else f"{b} {PROBE_CONTEXT_NOTE}")
+        elif has_probe and has_mount and b == PROBE_CONTEXT_NOTE:
+            continue
+        else:
+            paragraphs.append(b)
+    last_mount = next((b for b in reversed(blocks) if b.startswith(MOUNT_NOTE_PREFIX)), None)
     for extra in paragraphs:
         if extra in notes:
             continue
         if extra == PROBE_CONTEXT_NOTE and any(PROBE_CONTEXT_NOTE in b for b in blocks + notes):
             continue
         if extra.startswith(MOUNT_NOTE_PREFIX):
-            if extra == next((b for b in reversed(blocks) if b.startswith(MOUNT_NOTE_PREFIX)), None):
+            if last_mount == extra or (not has_probe and last_mount == f"{extra} {PROBE_CONTEXT_NOTE}"):
                 continue
         elif extra in blocks:
             continue
@@ -908,7 +919,7 @@ async def post_step_fold(store, branch_id, node_id, tree_id, model, system_promp
     ck_tree = prepared[3]
     # Handoff sees the exact cached prefix up to c_k; when tail is empty, include committed step results.
     history = sent_messages[:len(messages) - len(tail)] if tail else [*sent_messages, *messages[-result_count:]]
-    prompt = {"role": "user", "content": HANDOFF_PROMPT}
+    prompt = {"role": "context", "content": HANDOFF_PROMPT}
     handoff, claim_paths = '', []
     if hard is None or estimated_tokens(model, branch_id, history) + (_serialized_bytes(prompt) + 3) // 4 < hard:
         handoff, claim_paths = await _fold_handoff(store, branch_id, ck_tree, model, [*history, prompt], tool_definitions)

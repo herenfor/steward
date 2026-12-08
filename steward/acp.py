@@ -474,7 +474,7 @@ class _Server:
     def _resolve_policy(self, resolved, cwd, spill_dir, read_dirs, pack_dirs):
         policy, checks = packs.resolve_execution_policy(
             explicit_read_dirs=(*self.policy.read_roots, *read_dirs), explicit_packs=pack_dirs,
-            workspace=cwd, spill_dir=spill_dir, include_probe_hint=self.args.max_worldlines >= 1,
+            workspace=cwd, spill_dir=spill_dir,
             ambient_read_dirs=(*resolved["read_dirs"], *(self.args.read_dirs or ())),
             ambient_packs=(*resolved["packs"], *(self.args.packs or ())))
         # The aggregate mount paragraph replaces any server-only mount list.
@@ -865,6 +865,7 @@ class _Server:
         approve = partial(self.approve_bash, session) if session.mode == "accept-edits" else None
         factory = tools_factory or self.tools_factory or AcpTools
         return factory(db=session.store.db, workspace=None if session.mode == "read-only" else session.cwd,
+                       snapshot_root=session.cwd if session.mode == "read-only" else None,
                        tree_id=tree, spill_dir=session.spill.name, permissions=session.resolved["permissions"],
                        verification_commands=session.resolved["verification_commands"], dsbot=session.dsbot,
                        approve_bash=approve, **(policy or session.policy).tool_options())
@@ -877,6 +878,7 @@ class _Server:
         steps = _integer(params, "maxSteps", min(self.args.max_steps, workflows.DEFAULT_REVIEW_MAX_STEPS), 1)
         return await workflows.blind_review(session.store, branch.head_id, task, model, _AcpBatchRunner(4),
                                             policy=session.policy, tools_factory=self.tools_factory,
+                                            snapshot_root=session.cwd,
                                             baseline_tree=baseline, spill_dir=session.spill.name, max_steps=steps)
 
     async def review_result(self, session, params):

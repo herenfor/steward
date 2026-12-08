@@ -298,7 +298,8 @@ class SplitTurn:
                     allowed=tools.allowed, spill_dir=tools.spill_dir, env=tools.env,
                     read_roots=tools.read_roots, path_prepend=tools.path_prepend, context_notes=tools.context_notes,
                     protected=tools.protected, verification_commands=(),
-                    **({'read_only_probe': True, 'wire_definitions': tools.definitions()} if probe else {}))
+                    **({'read_only_probe': True, 'wire_definitions': tools.definitions(),
+                        'snapshot_root': tools.workspace or tools.snapshot_root} if probe else {}))
                 async with asyncio.timeout(self.timeout):
                     result = await loop.run_branch(store, bid, model, local, runner, max_steps=budget,
                                                    baseline_tree=tree, default_system_prompt=prompt,

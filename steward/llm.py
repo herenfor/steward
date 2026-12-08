@@ -138,7 +138,7 @@ async def request_with_recovery(model, messages: list[dict], tools: list[dict] |
                 first = "Give a brief next step or concise answer." if tools else "Give a short final report."
                 hint = first if attempt == 0 else "Finish in at most two sentences."
             request = [*request, {"role": "assistant", "content": report},
-                       {"role": "user", "content": hint}]
+                       {"role": "context", "content": hint}]
 
 
 async def complete_with_recovery(model, messages: list[dict], tools: list[dict] | None, *,

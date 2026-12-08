@@ -845,5 +845,5 @@ async def review_in_store(store: Store, branch_id: str, entry: dict, resolved: d
         store, branch.head_id, last_user_task(store, branch_id),
         model_factory(resolved, Telemetry(on_record=on_record)), BatchRunner(4),
         baseline_tree=entry.get("base_tree"), max_steps=max_steps, spill_dir=config.state_dir() / "spill",
-        policy=policy, tools_factory=tools_factory,
+        policy=policy, tools_factory=tools_factory, snapshot_root=entry.get("workspace") or branch.workspace,
     )

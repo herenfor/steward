@@ -123,7 +123,7 @@ def _run_policy(args, resolved):
     if args.session and not args.cwd and (found := session.find_session_entry(args.session)):
         cwd = found[0]
     policy, checks = packs.resolve_execution_policy(
-        workspace=cwd, spill_dir=config.state_dir() / "spill", include_probe_hint=args.max_worldlines >= 1,
+        workspace=cwd, spill_dir=config.state_dir() / "spill",
         explicit_read_dirs=args.read_dirs or (), explicit_packs=args.packs or (),
         ambient_read_dirs=resolved["read_dirs"], ambient_packs=resolved["packs"])
     packs.apply_pack_checks(resolved, checks)

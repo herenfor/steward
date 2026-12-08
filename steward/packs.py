@@ -8,7 +8,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
 
-from . import config, worldline
+from . import config
 from .paths import (READ_FLAGS, ExecutionPolicy, ReadMount, _mount_index, file_parent, mount_read_roots,
                     open_directory, validate_path_prepend)
 
@@ -79,8 +79,7 @@ def load_pack(raw_dir: str | Path) -> DomainPack:
     return _load_manifest(ReadMount.directory(raw_dir))
 
 
-def format_mount_note(read_roots: Sequence[ReadMount], packs_by_canon: dict[Path, DomainPack], *,
-                      include_probe_hint: bool) -> str:
+def format_mount_note(read_roots: Sequence[ReadMount], packs_by_canon: dict[Path, DomainPack]) -> str:
     if not read_roots:
         return ""
     items = []
@@ -91,12 +90,11 @@ def format_mount_note(read_roots: Sequence[ReadMount], packs_by_canon: dict[Path
         if m.index:
             details.append(f"index: {m.canon / m.index}")
         items.append(f"{m.canon} ({', '.join(details)})" if details else str(m.canon))
-    note = MOUNT_NOTE_PREFIX + "; ".join(items).replace("\r", "\\r").replace("\n", "\\n")
-    return note + (" " + worldline.PROBE_CONTEXT_NOTE if include_probe_hint else "")
+    return MOUNT_NOTE_PREFIX + "; ".join(items).replace("\r", "\\r").replace("\n", "\\n")
 
 
 def resolve_execution_policy(*, explicit_read_dirs=(), explicit_packs=(), ambient_read_dirs=(), ambient_packs=(),
-                             workspace=None, spill_dir=None, protected=(), include_probe_hint: bool = True
+                             workspace=None, spill_dir=None, protected=()
                              ) -> tuple[ExecutionPolicy, tuple[str, ...]]:
     options = dict(workspace=workspace, spill_dir=spill_dir, protected=(*protected, *config.sensitive_paths()))
     roots, pack_mounts = [], {}
@@ -109,7 +107,7 @@ def resolve_execution_policy(*, explicit_read_dirs=(), explicit_packs=(), ambien
     roots = mount_read_roots(roots)
     by_canon = {canon: _load_manifest(m) for canon, m in pack_mounts.items()}
     roots = tuple(by_canon[m.canon].mount if m.canon in by_canon else m for m in roots)
-    note = format_mount_note(roots, by_canon, include_probe_hint=include_probe_hint)
+    note = format_mount_note(roots, by_canon)
     policy = ExecutionPolicy(read_roots=roots, path_prepend=tuple(p.bin_dir for p in by_canon.values() if p.bin_dir),
                              context_notes=(note,) if note else ())
     return policy, tuple(dict.fromkeys(c for p in by_canon.values() for c in p.checks))

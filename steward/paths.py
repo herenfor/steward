@@ -21,11 +21,27 @@ def normalise_permissions(value, *, default=DEFAULT_PERMISSIONS):
     return value
 
 
-def workspace_relative(raw: str, workspace: Path | None) -> str:
+def workspace_relative(raw: str, workspace: Path | None, *, snapshot_root: Path | None = None) -> str:
     """Canonical tool and receipt path, relative to the same physical or snapshot root."""
-    path = Path(raw.strip().replace("\\", "/"))
+    cleaned = raw.strip().replace("\\", "/")
+    path = Path(cleaned)
     if workspace is None:
-        if path.is_absolute() or ".." in path.parts:
+        home_rel = cleaned == "~" or cleaned.startswith("~/")
+        if snapshot_root is not None and (path.is_absolute() or home_rel):
+            candidate = path.expanduser() if home_rel else path
+            if candidate.is_relative_to(snapshot_root):
+                parts: list[str] = []
+                for part in candidate.relative_to(snapshot_root).parts:
+                    if part in ("", "."):
+                        continue
+                    if part == "..":
+                        if not parts:
+                            raise ValueError("this view contains only snapshot-relative paths and session spill files")
+                        parts.pop()
+                    else:
+                        parts.append(part)
+                return "/".join(parts) if parts else "."
+        if path.is_absolute() or ".." in path.parts or home_rel:
             raise ValueError("this view contains only snapshot-relative paths and session spill files")
         return path.as_posix()
     lexical = Path(os.path.abspath(workspace / path))
