@@ -19,7 +19,7 @@ from . import config, loop, snapshots, trace, worldline
 from .context import is_genuine_user_task
 from .dag import Store
 from .llm import OpenAIStreamClient, RequestRecord, Telemetry
-from .paths import DEFAULT_PERMISSIONS
+from .paths import DEFAULT_PERMISSIONS, ExecutionPolicy
 from .race_apply import apply_tree_delta
 from .tools import DEFAULT_SYSTEM_PROMPT
 from .workflows import (
@@ -469,21 +469,28 @@ def _attached_model(resolved, telemetry, model_factory, attach_client):
 
 
 async def execute_turn(handle: SessionHandle, prompt: str, resolved: dict, telemetry: Telemetry, *,
+                       policy: ExecutionPolicy | None = None, tools_factory=None,
                        review: bool = False, max_steps: int = 120, new_turn: bool = False,
                        on_event=None, model_factory=make_model, attach_client=None) -> InplaceResult:
+    permissions = resolved.get('permissions', DEFAULT_PERMISSIONS)
+    policy = policy or ExecutionPolicy()
     turn = worldline.SplitTurn(handle.branch_id, explicit_split=resolved.get('explicit_split', False),
-                               max_worldlines=resolved.get('max_worldlines', 4))
+                               allow_split=permissions != 'read-only',
+                               allow_probe=bool(policy.read_roots) or resolved.get('explicit_probe', False),
+                               max_worldlines=resolved.get('max_worldlines', 4), child_tools=tools_factory)
     with worldline.trunk_scope(turn), _attached_model(resolved, telemetry, model_factory, attach_client) as client:
         return await run_turn_inplace(
             handle.store, handle.branch_id, prompt, client, BatchRunner(4),
             baseline_tree=handle.entry.get("base_tree"), review=review, max_steps=max_steps,
             spill_dir=config.state_dir() / "spill", on_event=on_event,
-            permissions=resolved.get("permissions", DEFAULT_PERMISSIONS),
+            policy=policy, tools_factory=tools_factory,
+            permissions=permissions,
             verification_commands=resolved.get("verification_commands", ()), new_turn=new_turn,
         )
 
 
 async def run_turn(handle: SessionHandle, prompt: str, resolved: dict, *, review: bool = False,
+                   policy: ExecutionPolicy | None = None, tools_factory=None,
                    max_steps: int = 120, new_turn: bool = False, on_event=None,
                    model_factory=make_model, attach_client=None, interrupted_reason=None) -> TurnOutcome:
     lease = SessionLease(handle, on_event, on_record=make_usage_sink(
@@ -495,6 +502,7 @@ async def run_turn(handle: SessionHandle, prompt: str, resolved: dict, *, review
                     "branch_id": handle.branch_id, "cwd": str(handle.cwd),
                     "model": resolved.get("model"), "review": review})
         result = await execute_turn(handle, prompt, resolved, telemetry, review=review,
+                                    policy=policy, tools_factory=tools_factory,
                                     max_steps=max_steps, new_turn=new_turn, on_event=lease.emit,
                                     model_factory=model_factory, attach_client=attach_client)
         await asyncio.sleep(0)  # Honor cancellation before recording the finished turn.
@@ -560,9 +568,12 @@ def create_race_root(cwd: Path, *, prefix='steward-race-') -> Path:
 
 
 async def run_race(handle: SessionHandle, prompt: str, resolved: dict, *, strategies: list[str],
+                   policy: ExecutionPolicy | None = None, tools_factory=None,
                    recon_steps: int = 0, max_steps: int = 120, share_deps: bool = True, on_event=None,
                    model_factory=make_model, attach_client=None, interrupted_reason=None) -> RaceOutcome:
     store, initial_branch_id, entry, cwd = handle.store, handle.branch_id, handle.entry, handle.cwd
+    if policy is not None:
+        policy.validate_workspace(cwd)
     n = len(strategies)
     lease = SessionLease(handle, on_event, on_record=make_usage_sink(handle.session_id, cwd, resolved))
     telemetry = lease.telemetry
@@ -601,6 +612,7 @@ async def run_race(handle: SessionHandle, prompt: str, resolved: dict, *, strate
                 store, base.head_id, prompt, client, BatchRunner(max(4, n * 2)),
                 source_branch=initial_branch_id, workspaces=[race_root / f"c{i}" for i in range(n)],
                 strategies=strategies, max_steps=max_steps, recon_steps=recon_steps,
+                policy=policy, tools_factory=tools_factory,
                 spill_dir=config.state_dir() / "spill", cleanup_losers=True,
                 setup_workspace=link_heavy_deps if share_deps else None, on_event=lease.emit,
                 base_tree=live_tree, permissions=permissions, verification_commands=checks,
@@ -824,6 +836,7 @@ def undo_in_store(store: Store, branch_id: str, entry: dict, target: str | None,
 
 
 async def review_in_store(store: Store, branch_id: str, entry: dict, resolved: dict, *,
+                          policy: ExecutionPolicy | None = None, tools_factory=None,
                           max_steps: int = DEFAULT_REVIEW_MAX_STEPS, model_factory=make_model) -> ReviewResult:
     branch = store.branch(branch_id)
     sid = entry.get("session_id")
@@ -832,4 +845,5 @@ async def review_in_store(store: Store, branch_id: str, entry: dict, resolved: d
         store, branch.head_id, last_user_task(store, branch_id),
         model_factory(resolved, Telemetry(on_record=on_record)), BatchRunner(4),
         baseline_tree=entry.get("base_tree"), max_steps=max_steps, spill_dir=config.state_dir() / "spill",
+        policy=policy, tools_factory=tools_factory,
     )

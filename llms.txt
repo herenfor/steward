@@ -30,8 +30,11 @@
 - `--max-tokens <int>` — positive integer output token cap.
 - `--fold-tokens <spec>` — causal fold high-water mark (`>= 8000`, e.g. `400k`, `475000`, or `none`).
 - `--max-steps <int>` — max tool steps per turn (default `120`).
+- `--read-dir <dir>` — mount an external Off-Bonsai read-only reference directory (repeatable; works in all modes, diskless views, worldlines, and races).
+- `--pack <dir>` — mount a `steward.pack.v1` Domain Pack (`pack.json` macro: read-only root + safe `<pack>/bin` `PATH` prepend + optional default `--check` + single-paragraph index route; repeatable).
 - `--split` — advertise active `STEWARD_SPLIT:` worldline slicing from step 1.
-- `--max-worldlines <int>` — max parallel worldlines per split (default `4`; `0` disables splitting).
+- `--probe` — enable diskless read-only `STEWARD_PROBE:` research branches (also auto-enabled when `--read-dir` / `--pack` is mounted; disabled when `--max-worldlines 0`).
+- `--max-worldlines <int>` — max parallel worldlines per split/probe (default `4`; `0` disables splitting and probes).
 - `--no-guide` — skip loading workspace `AGENTS.md` / `CLAUDE.md`.
 
 ### Subcommands
@@ -65,7 +68,8 @@
 
 ### Environment Variables
 - Paths: `STEWARD_HOME` (overrides both config & state roots), `XDG_CONFIG_HOME`, `XDG_STATE_HOME`, `STEWARD_KERNEL_BIN`.
-- Runtime overrides: `STEWARD_PERMISSIONS`, `STEWARD_BASE_URL`, `STEWARD_API`, `STEWARD_SERVICE_TIER`, `STEWARD_API_KEY`, `STEWARD_MODEL`, `STEWARD_EFFORT`, `STEWARD_MAX_TOKENS`, `STEWARD_FOLD_TOKENS`, `STEWARD_NO_PROGRESS`, `NO_COLOR`.
+- Runtime overrides: `STEWARD_PERMISSIONS`, `STEWARD_BASE_URL`, `STEWARD_API`, `STEWARD_SERVICE_TIER`, `STEWARD_API_KEY`, `STEWARD_MODEL`, `STEWARD_EFFORT`, `STEWARD_MAX_TOKENS`, `STEWARD_FOLD_TOKENS`, `STEWARD_BASH_LOGIN` (`0` switches `bash -lc` to `bash -c` to preserve csh/LSF module `PATH`), `STEWARD_NO_PROGRESS`, `NO_COLOR`.
+- Exported to tool subprocesses: `STEWARD_WORKSPACE`, `STEWARD_READ_ROOTS_JSON` (canonical JSON array of mounted read roots, derived strictly from active policy).
 - Fallback env (only when unconfigured): `OPENAI_BASE_URL`, `OPENAI_API_KEY`, `OPENAI_MODEL`.
 - Precedence: CLI flags > (`STEWARD_*` if implicit profile) > per-model config > profile config > (`STEWARD_*` if explicit `--profile`) > `OPENAI_*` > defaults.
 
@@ -94,9 +98,9 @@
 ### Permissions (`--permissions`)
 | Mode | Tools | File & Execution Boundary |
 | :--- | :--- | :--- |
-| `read-only` | `read`, `glob`, `grep` | Workspace non-symlink files & session spill only. |
-| `workspace-write` (default) | All 6 tools | Explicit `read`/`glob`/`grep` may read host paths (`~/`, symlinks); `edit`/`write` stay locked inside workspace (reject symlinks). |
-| `full-access` | All 6 tools | Also allows explicit non-symlink writes outside workspace (`race` candidates clamp to `workspace-write`). |
+| `read-only` | `read`, `glob`, `grep` | Workspace non-symlink files, mounted `read_roots`, & session spill only. |
+| `workspace-write` (default) | All 6 tools | Explicit `read`/`glob`/`grep` may read host paths & mounted `read_roots`; `edit`/`write` locked inside workspace (reject symlinks & `read_roots`). |
+| `full-access` | All 6 tools | Also allows explicit non-symlink writes outside workspace (`race` candidates clamp to `workspace-write`; `read_roots` remain hard read-only). |
 
 - Diskless review and recon always read snapshots & spill only. `bash` executes with host user permissions; use an outer OS sandbox to isolate shell processes.
 
@@ -127,6 +131,12 @@
   - Admission: `COMPLETE` with changes -> admitted; `COMPLETE` with `T_i == B_child` -> `COMPLETE (no changes)`; `INCOMPLETE`/`FAILED`/timeout -> `WITHHELD` (branch preserved, never merged into `M`). Global `--check` verification stays on Trunk and runs on `P` (children run slice-local checks freely). Authored-delta `undo` reverses `M -> B_child` without reverting concurrent user edits.
 - **Level-triggered WAR/RAW causal bus**: tracks per-child committed tree deltas vs post-fork `read`/write interest set; coalesces repeated edits, suppresses pre-delivery reverts, emits clearing notices on post-delivery reverts, and rides onto unsent `role="tool"` output before commit (zero extra `user` turns).
 
+### Phase 12 Off-Bonsai Read-Only Mounts, Diskless Probe-Fold & Domain Pack Contract v1
+- **Layer 1 · Off-Bonsai `read_roots` (`--read-dir`)**: third orthogonal physical space alongside `workspace` and `spill_dir` (never captured into Bonsai `artifact_trees`/`artifact_blobs`). Bidirectional overlap with `workspace` rejected before `Store.create_root` (ambient `config.json`/ACP server defaults auto-skip conflicting mounts so you can edit a pack repo directly). Mount-root aliases resolve once (`canon`); strict S1 `O_NOFOLLOW` inside `canon` with terminal denial (never falls through to legacy host reads). `glob`/`grep` run off the event loop via pinned `dir_fd` + UTF-8 byte-literal prefilter (`50,000` entries / depth `32` / `10,000` files / `64 MiB` / `15s` soft budgets; reports partial truncation even on zero hits). Canonical `read_cache_key` (`canon/rel`) deduplicates reads across Trunk, diskless views, and split children.
+- **Layer 2 · Diskless Epistemic Probe-Fold (`STEWARD_PROBE: [...]`)**: zero-disk (`workspace=None`, `1 <= K <= max_worldlines`, `depth <= 1`) research branches reusing Trunk's committed `tree_id` (zero live recapture, zero `undo` edge) and exact 3/5/6/8 wire definitions + `system_prompt` + `bind_cache_group` (`append_only_rate = 1.0`), denying all tools except `read`/`glob`/`grep` at execution entry. Works in `read-only` mode; independent `max_probes = 2`, `10`-step child cap, `6`-step Trunk reserve, `trunk_steps` awakening isolation, and lease `STEWARD_STATUS: PROBE`. Returns one bounded `role="context"` evidence card (`<= 3 KB`/slice, `<= 12 KB` total) with `canon#Lstart-Lend` citations.
+- **Layer 3 & 4 · `Domain Pack Contract v1` (`docs/domain-pack-contract.md` & `pack.json`)**: `llms.txt`/`INDEX.md` thin router + `##`-heading atomic `.md` pages + Unix `--check` validators emitting `[DOC] <canon>#Lstart-Lend`. Optional `pack.json` (`schema: "steward.pack.v1"`, `name`, `version?`, `index?`, `bin?`, `checks?`) expands purely into a Layer 1 mount + `$BASH`-isolated positional `$3` `PATH` prepend + lowest-precedence default `--check` (lock > explicit `--check`/ACP `[]` clear > profile > pack) + one static single-paragraph `Reference mounts (read-only): ...` context note. Never auto-discovered from untrusted checkouts.
+- **Python embedder hooks**: `Tools` exposes `is_exclusive`, `mutates_state`, `has_verifier`, and `extract_receipt` predicates (plus optional `tools_factory` in `session.py`) while keeping default 6-tool behavior unchanged.
+
 ### Blind Review, Speculative Race & Causal Undo
 - **Blind review (`--review` / `steward review`)**: spawns a diskless, zero-history read-only branch seeing only the genuine user task + `baseline -> head` diff; returns `APPROVED | NEEDS_FIX | NO_DIFF | NO_VERDICT | ERROR` (`run --review` runs bounded auto-repair on `NEEDS_FIX`).
 - **Speculative race (`steward race`)**: optional shared diskless recon (`--recon` / `--recon-steps N`) warms KV cache (`prompt_cache_key`), then forks `N >= 2` isolated worktrees (optionally sharing read-only `node_modules`/`.venv` unless `--no-share-deps`) and applies ONLY the winning candidate's 3-way delta back to `--cwd`.
@@ -135,12 +145,12 @@
 ## 5. ACP v1 Server (`steward acp`)
 
 - **Transport**: JSON-RPC 2.0 over stdio (one UTF-8 JSON object per line; errors: `-32700` parse, `-32600` invalid request, `-32601` unknown method, `-32602` invalid params/mode/busy/unsupported effort).
-- **Handshake (`initialize`)**: `protocolVersion: 1`, `agentInfo: {name: "steward", version: "2.0.0"}`, `loadSession: true`, `sessionCapabilities: {list, resume, fork, close}`, `promptCapabilities: {image: true}`, `mcpCapabilities: {http: true, sse: false}`, `_meta.steering.supported: true`, `_meta.steward: {contractVersion: 1, methods: [...], hostBridge: {server: "dsbot", tools: ["dsbot_list_tools", "dsbot_call_tool"]}}`.
+- **Handshake (`initialize`)**: `protocolVersion: 1`, `agentInfo: {name: "steward", version: "2.0.0"}`, `loadSession: true`, `sessionCapabilities: {list, resume, fork, close}`, `promptCapabilities: {image: true}`, `mcpCapabilities: {http: true, sse: false}`, `_meta.steering.supported: true`, `_meta.steward: {contractVersion: 1, methods: [...], hostBridge: {server: "dsbot", tools: ["dsbot_list_tools", "dsbot_call_tool"]}, readMounts: true}`.
 - **Standard session methods**:
-  - `session/new(cwd, mcpServers?)` — open fresh root; returns `{sessionId, modes, models, configOptions}`.
-  - `session/load(sessionId, cwd?, mcpServers?)` — open & replay raw user/assistant history (including images).
-  - `session/resume(sessionId, cwd?, mcpServers?)` — open without replay.
-  - `session/fork(sessionId, cwd?, mcpServers?, _meta.steward.{nodeId?, carryHistory?})` — open composite branch `{db_sid}.{branch_id}` in same SQLite DB; returns `_meta.steward.{branchId, parentSessionId, fromNodeId}`.
+  - `session/new(cwd, mcpServers?, _meta.steward.{readDirs?, packs?}?)` — open fresh root; returns `{sessionId, modes, models, configOptions}`.
+  - `session/load(sessionId, cwd?, mcpServers?, _meta.steward.{readDirs?, packs?}?)` — open, re-authorize mounts & replay raw user/assistant history (including images).
+  - `session/resume(sessionId, cwd?, mcpServers?, _meta.steward.{readDirs?, packs?}?)` — open & re-authorize mounts without replay.
+  - `session/fork(sessionId, cwd?, mcpServers?, _meta.steward.{nodeId?, carryHistory?})` — open composite branch `{db_sid}.{branch_id}` in same SQLite DB (inheriting mounts and revalidating destination `cwd`); returns `_meta.steward.{branchId, parentSessionId, fromNodeId}`.
   - `session/list(cwd?, cursor?)` — paginated (page size 50) local session discovery (`sessions`, `nextCursor?`).
   - `session/prompt(sessionId, prompt: ContentBlock[])` — run turn (text-only `/compact`, `!undo`, `!review` execute locally).
   - `session/cancel(sessionId)` / `session/close(sessionId)` — cancel running turn (`INCOMPLETE`) / release resources.
@@ -184,7 +194,11 @@ steward race --cwd /path/to/repo --model work/gpt-5.4 --recon -n 3 \
 steward run --cwd /path/to/repo -c --output json -p "Finish the remaining failing test."
 steward run --cwd /path/to/repo -c --new-turn --output json -p "Update docs for the new flag."
 
-# 6. Independent review, rollback, and offline HTML flight recorder
+# 6. Mount Off-Bonsai reference docs or a Domain Pack with diskless probes
+steward run --cwd /path/to/repo --read-dir /opt/vendor/docs --probe "Check API constraints"
+steward run --cwd /path/to/repo --pack /opt/packs/sta-tcl "Update constraints and pass sta-lint"
+
+# 7. Independent review, rollback, and offline HTML flight recorder
 steward review --cwd /path/to/repo --output json
 steward undo --cwd /path/to/repo
 steward trace --cwd /path/to/repo --html /tmp/steward-trace.html

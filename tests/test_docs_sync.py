@@ -13,6 +13,7 @@ from steward import acp, cli, config, paths, tools
 ROOT = Path(__file__).resolve().parent.parent
 LLMS_TXT = ROOT / "llms.txt"
 MANUAL_HTML = ROOT / "docs" / "manual.html"
+DOMAIN_PACK_CONTRACT = ROOT / "docs" / "domain-pack-contract.md"
 README_MD = ROOT / "README.md"
 README_ZH_MD = ROOT / "README_zh.md"
 
@@ -94,7 +95,11 @@ def test_kernel_constants_and_acp_methods_synced_with_docs(doc_path: Path):
         *_REPL_COMMANDS,
         "reasoningEfforts",
         "STEWARD_SPLIT:",
+        "STEWARD_PROBE:",
         "merge_trees",
+        "pack.json",
+        "steward.pack.v1",
+        "readMounts",
     )
     missing = [tok for tok in required_tokens if not _has_token(text, tok)]
     assert not missing, f"{doc_path.name} missing contract tokens: {missing}"
@@ -121,7 +126,7 @@ def test_manual_html_is_offline_and_well_formed():
 
 
 def test_docs_privacy_and_readme_navigation():
-    for path in (LLMS_TXT, MANUAL_HTML, README_MD, README_ZH_MD):
+    for path in (LLMS_TXT, MANUAL_HTML, DOMAIN_PACK_CONTRACT, README_MD, README_ZH_MD):
         text = path.read_text(encoding="utf-8")
         assert not re.search(r"(?:/home/|/Users/|[A-Za-z]:\\)", text), f"local path leaked in {path.name}"
 
@@ -130,5 +135,6 @@ def test_docs_privacy_and_readme_navigation():
     assert "README_zh.md" in readme_en, "README.md missing link to README_zh.md"
     assert "README.md" in readme_zh, "README_zh.md missing link to README.md"
     for name, text in (("README.md", readme_en), ("README_zh.md", readme_zh)):
-        for link in ("docs/manual.html", "llms.txt", "docs/acp-contract.md", "docs/engineering-notes.md"):
+        for link in ("docs/manual.html", "llms.txt", "docs/acp-contract.md",
+                     "docs/domain-pack-contract.md", "docs/engineering-notes.md"):
             assert link in text, f"{name} missing link to {link}"

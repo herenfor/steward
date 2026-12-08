@@ -12,11 +12,14 @@ write barriers.
 """
 from __future__ import annotations
 
+import asyncio
+import json
 import os
 import re
 import stat
 import sys
 import tempfile
+import time
 import uuid
 from collections import deque
 from contextlib import suppress
@@ -29,7 +32,8 @@ from agent_runtime.batch import CommandSpec, TaskSpec
 from agent_runtime.task_state import TaskRecord, TaskState
 
 from . import config, snapshots
-from .paths import DEFAULT_PERMISSIONS, absolute_parent, normalise_permissions, workspace_relative
+from .paths import (DEFAULT_PERMISSIONS, READ_FLAGS, ReadMount, absolute_parent, file_parent, mount_read_roots,
+                    normalise_permissions, open_directory, validate_path_prepend, workspace_relative)
 
 DEFAULT_SYSTEM_PROMPT = """You are a pragmatic software engineer working in the repository at the current working directory.
 - Use `read`, `glob`, and `grep` for file inspection and search. During unknown-code investigation, follow the trail with parallel `read`/`glob`/`grep` calls in a single turn; on large files, use `read(..., outline=true)` to map symbol line numbers before reading target `offset`/`limit` slices.
@@ -55,6 +59,11 @@ MAX_GREP_MATCHES = 200
 MAX_GREP_CONTEXT = 20
 MAX_GREP_BYTES = 32 * 1024
 MAX_GREP_FILE_BYTES = 2 * 1024 * 1024
+MAX_MOUNT_ENTRIES = 50_000
+MAX_MOUNT_DEPTH = 32
+MAX_MOUNT_GREP_FILES = 10_000
+MAX_MOUNT_GREP_BYTES = 64 * 1024 * 1024
+SOFT_SCAN_DEADLINE_S = 15.0
 BASH_HEAD_BYTES = 2 * 1024
 BASH_TAIL_BYTES = 6 * 1024
 MAX_BASH_BYTES = BASH_HEAD_BYTES + BASH_TAIL_BYTES
@@ -266,6 +275,9 @@ class Tools:
     def __init__(self, *, db, workspace: str | Path | None = None, tree_id: str | None = None,
                  spill_dir: str | Path | None = None, env: dict[str, str] | None = None,
                  protected: Iterable[str | Path] = (), allowed: Iterable[str] | None = None,
+                 read_roots: Iterable[ReadMount | str | Path] = (), path_prepend: Iterable[str | Path] = (),
+                 context_notes: tuple[str, ...] = (),
+                 read_only_probe: bool = False, wire_definitions: list[dict] | None = None,
                  permissions: str = DEFAULT_PERMISSIONS,
                  verification_commands: Iterable[str] = ()) -> None:
         self.db = db
@@ -297,13 +309,21 @@ class Tools:
                 }
             # Snapshot names are rooted at a virtual '/', not the process cwd.
             self.protected |= {path.relative_to(path.anchor) for path in self.protected if path.is_absolute()}
+        self.read_roots = mount_read_roots(read_roots, workspace=self.workspace, spill_dir=self.spill_dir,
+                                          protected=(p for p in self.protected if p.is_absolute()))
+        self.path_prepend = validate_path_prepend(path_prepend)
+        self.context_notes = context_notes
         self._checked(self.spill_dir).mkdir(parents=True, exist_ok=True)
+        self.read_only_probe = read_only_probe
+        self._wire_definitions = wire_definitions
         self.allowed = frozenset(allowed) if allowed is not None else frozenset(TOOL_NAMES)
         self.verification_commands = tuple(dict.fromkeys(verification_commands))
         if any(not isinstance(command, str) or not command.strip() or len(command) >= 4000
                for command in self.verification_commands):
             raise ValueError("verification commands must be 1–3999 characters of shell text")
         unknown = self.allowed - set(TOOL_NAMES)
+        if unknown and wire_definitions:
+            unknown -= {d['function']['name'] for d in wire_definitions}
         if unknown:
             raise ValueError(f"unknown tools: {sorted(unknown)}")
         if self.permissions == "read-only":
@@ -313,6 +333,8 @@ class Tools:
     # -- declarations ------------------------------------------------------
 
     def definitions(self) -> list[dict]:
+        if self._wire_definitions is not None:
+            return list(self._wire_definitions)
         definitions = {
             "read": _definition(
                 "read",
@@ -396,9 +418,25 @@ class Tools:
     def is_exclusive(self, name: str) -> bool:
         return name in EXCLUSIVE_TOOLS
 
+    def mutates_state(self, name: str) -> bool:
+        return False if self.read_only_probe else name in ("edit", "write")
+
+    def has_verifier(self) -> bool:
+        return False if self.read_only_probe else "bash" in self.allowed
+
+    def extract_receipt(self, call, text: str) -> tuple[str, int] | None:
+        from .context import exit_code
+
+        if self.read_only_probe or call.name != "bash":
+            return None
+        rc = exit_code(text)
+        return (str(call.arguments.get("command", "")), rc) if rc is not None else None
+
     # -- invocation construction ------------------------------------------
 
     def invocation(self, name: str, arguments: dict, task_id: str) -> Invocation:
+        if self.read_only_probe and name not in ("read", "glob", "grep"):
+            return self._error_invocation(task_id, "Error: read-only probe worldline; only read, glob, and grep are allowed.")
         if name not in self.allowed:
             raise ValueError(f"tool is not available in this view: {name}")
         if not isinstance(arguments, dict):
@@ -408,6 +446,8 @@ class Tools:
 
         async def run() -> str:
             try:
+                if name in ("glob", "grep"):
+                    return await self._search(name, arguments)
                 return self._dispatch(name, arguments)
             except Exception as exc:  # noqa: BLE001 - tool errors are plain text
                 return f"Error: {exc}"
@@ -444,14 +484,20 @@ class Tools:
         spill = self._checked(self.spill_dir / f"bash-{safe}-{token}.log")
         script_path = self.spill_dir / f"cmd-{safe}-{token}.sh"
         self._atomic_write(self._checked(script_path), command.encode("utf-8"), 0o600)
-        script = 'exec </dev/null >"$1" 2>&1; bash "$2"'
+        script = 'exec </dev/null >"$1" 2>&1; BASH_BIN="$BASH"; [ -n "$3" ] && export PATH="$3${PATH:+:$PATH}"; exec "$BASH_BIN" "$2"'
+        no_login = self.env.get("STEWARD_BASH_LOGIN", os.environ.get("STEWARD_BASH_LOGIN")) == "0"
         argv = [sys.executable, "-c", _CHDIR_EXEC, str(self.workspace),
-                "bash", "-lc", script, "steward-bash", str(spill), str(script_path)]
+                "bash", "-c" if no_login else "-lc", script, "steward-bash", str(spill), str(script_path),
+                os.pathsep.join(str(p) for p in self.path_prepend)]
         env = dict(os.environ)
         for key in SENSITIVE_ENV_KEYS:
             if key not in self.env:
                 env.pop(key, None)
         env.update(self.env)
+        if self.read_roots:
+            env["STEWARD_READ_ROOTS_JSON"] = json.dumps([str(m.canon) for m in self.read_roots], ensure_ascii=False)
+        else:
+            env.pop("STEWARD_READ_ROOTS_JSON", None)
         if "GIT_PAGER" not in self.env:
             env["GIT_PAGER"] = "cat"
         if "PAGER" not in self.env:
@@ -497,23 +543,70 @@ class Tools:
             return self._edit(arguments)
         if name == "write":
             return self._write(arguments)
-        if name == "glob":
-            return self._glob(arguments)
-        if name == "grep":
-            return self._grep(arguments)
         raise ValueError(f"unknown tool: {name}")
+
+    async def _search(self, name, arguments):
+        base = _opt_str(arguments, "path")
+        if name == "glob":
+            base, query = _glob_target(base, _opt_str(arguments, "pattern", "*") or "*")
+            scan = _scan_mount_glob
+        else:
+            query, scan = arguments, _scan_mount_grep
+        if self.read_roots and base and base != "." and self._spill_path(base) is None:
+            mount, rel = await asyncio.to_thread(self._mount_target, base)
+            if mount:
+                return await asyncio.to_thread(scan, mount, rel, query, self.protected)
+        return self._glob(base, query) if name == "glob" else self._grep(arguments)
 
     # -- path safety -------------------------------------------------------
 
     def _spill_path(self, raw: str) -> Path | None:
-        path = Path(raw)
+        raw = raw.strip().replace("\\", "/")
+        path = Path(raw).expanduser() if raw.startswith("~/") else Path(raw)
         if path.is_absolute() and path.is_relative_to(self.spill_dir):
-            rel = workspace_relative(raw, self.spill_dir)
-            if rel == ".":
-                raise ValueError(f"not a file: {raw}")
+            rel = workspace_relative(str(path), self.spill_dir)
             path = self.spill_dir / rel
             return self._checked(path)
         return None
+
+    def _classify_mount(self, raw: str) -> tuple[str, ReadMount | None, str]:
+        if not self.read_roots:
+            return "none", None, ""
+        requested = Path(raw.strip().replace("\\", "/")).expanduser()
+        if not requested.is_absolute():
+            if self.workspace is None:
+                return "none", None, ""
+            requested = self.workspace / requested
+        roots = {root: m for m in self.read_roots for root in (m.alias, m.canon)}
+        path = Path("/")
+        mount = None
+        # Normalize one component at a time: '..' must never erase a denial.
+        for part in requested.parts[1:]:
+            if part == "..":
+                if mount and path == mount.canon:
+                    return "denied", None, f"path escapes read-only mount: {raw}"
+                path = path.parent
+                continue
+            path /= part
+            if mount is None:
+                mount = roots.get(path)
+                if mount:
+                    path = mount.canon
+            elif path.is_symlink():
+                return "denied", None, f"refusing to follow symlink inside read-only mount: {raw}"
+            elif self._is_protected(path):
+                return "denied", None, f"refusing to access a protected path: {path}"
+        if mount is None:
+            return "none", None, ""
+        return "mount", mount, path.relative_to(mount.canon).as_posix() if path != mount.canon else ""
+
+    def _mount_target(self, raw, *, write=False):
+        kind, mount, rel = self._classify_mount(raw)
+        if write and kind != "none":
+            raise ValueError(f"cannot modify read-only mount: {raw}")
+        if kind == "denied":
+            raise ValueError(rel)
+        return mount, rel
 
     def _is_protected(self, path: Path) -> bool:
         return path in self.protected or not self.protected.isdisjoint(path.parents)
@@ -528,6 +621,8 @@ class Tools:
         return str(self._checked(Path(relative)))
 
     def _physical_path(self, raw: str, *, write: bool = False) -> Path:
+        if write:
+            self._mount_target(raw, write=True)
         if self.workspace is None:
             raise ValueError("editing requires a physical workspace")
         if self.permissions == "read-only" or (write and self.permissions != "full-access"):
@@ -535,17 +630,23 @@ class Tools:
         path = self._checked(self.workspace / Path(raw.strip().replace("\\", "/")).expanduser())
         if write:
             path = path.parent.resolve() / path.name
+            self._mount_target(str(path), write=True)
             if path.is_symlink():
+                if self.read_roots:
+                    self._mount_target(str(path.resolve()), write=True)
                 raise ValueError(f"refusing to replace a symlink: {raw}")
             return self._checked(Path(os.path.normpath(path)))
         return self._checked(path.resolve())
 
     def _display(self, path: Path) -> str:
-        return str(path.relative_to(self.workspace) if path.is_relative_to(self.workspace) else path)
+        return str(path.relative_to(self.workspace) if self.workspace and path.is_relative_to(self.workspace) else path)
 
     def read_cache_key(self, raw: str) -> str | None:
         if self._spill_path(raw) is not None:
             return None
+        mount, rel = self._mount_target(raw)
+        if mount:
+            return str(mount.canon / rel)
         if self.workspace is None:
             return self._snapshot_path(raw)
         return self._display(self._physical_path(raw))
@@ -554,7 +655,10 @@ class Tools:
         return self._display(self._physical_path(raw, write=True))
 
     def _walk_files(self, root: Path) -> Iterable[str]:
-        if ".git" in root.parts:
+        mounts = {m.canon for m in self.read_roots}
+        if mounts:
+            root = root.resolve()
+        if ".git" in root.parts or any(root.is_relative_to(p) for p in mounts):
             return
 
         def onerror(exc):
@@ -563,7 +667,8 @@ class Tools:
 
         for parent, dirs, files in os.walk(root, followlinks=False, onerror=onerror):
             directory = Path(parent)
-            dirs[:] = sorted(d for d in dirs if d != ".git" and not self._is_protected(directory / d))
+            dirs[:] = sorted(d for d in dirs if d != ".git" and not self._is_protected(directory / d)
+                             and directory / d not in mounts)
             for name in sorted(files):
                 path = directory / name
                 with suppress(FileNotFoundError, PermissionError):
@@ -625,7 +730,12 @@ class Tools:
             raise ValueError("outline must be a boolean")
 
         spill = self._spill_path(file_path)
-        if spill is None and self.workspace is None:
+        mount, rel = self._mount_target(file_path) if spill is None else (None, "")
+        if mount:
+            if not rel:
+                raise ValueError("not a file")
+            lines = self._iter_lines(self._open_binary(mount.canon / rel, file_path, root=mount.canon), False)
+        elif spill is None and self.workspace is None:
             if self.tree_id is None:
                 raise ValueError("no snapshot is available for this view")
             relative = self._snapshot_path(file_path)
@@ -668,11 +778,12 @@ class Tools:
         body = "\n".join(f"{number}: {line}" for number, line in selected)
         return f"{body}\n\n{footer}"
 
-    def _open_binary(self, path: Path, label: str = ""):
+    def _open_binary(self, path: Path, label: str = "", *, root: Path | None = None):
         shown = label or str(path)
         try:
-            with absolute_parent(path) as (parent, name):
-                fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+            parent_dir = file_parent(root, path.relative_to(root).as_posix()) if root else absolute_parent(path)
+            with parent_dir as (parent, name):
+                fd = os.open(name, READ_FLAGS, dir_fd=parent)
         except (FileNotFoundError, NotADirectoryError) as exc:
             raise FileNotFoundError(f"file not found: {shown}") from exc
         mode = os.fstat(fd).st_mode
@@ -889,24 +1000,24 @@ class Tools:
 
     # -- glob --------------------------------------------------------------
 
-    def _glob(self, arguments: dict) -> str:
-        pattern = _opt_str(arguments, "pattern", "*") or "*"
-        base = _opt_str(arguments, "path")
-        parts = Path(pattern).parts
-        if Path(pattern).is_absolute() or ".." in parts or pattern.startswith("~/"):
-            if base and (Path(pattern).is_absolute() or pattern.startswith("~/")):
-                raise ValueError("use a relative glob pattern with an explicit path")
-            split = next((i for i, part in enumerate(parts) if any(c in part for c in "*?[{")), len(parts))
-            if not split or ".." in parts[split:]:
-                raise ValueError("glob '..' must precede the first wildcard")
-            base = str(Path(base or ".") / Path(*parts[:split]))
-            pattern = str(Path(*parts[split:])) if split < len(parts) else "*"
-        prefix, files = self._search_files(base or ".")
+    def _glob(self, base, pattern) -> str:
+        spill = self._spill_path(base) if base else None
+        if spill is not None:
+            mode = spill.stat().st_mode
+            if stat.S_ISDIR(mode):
+                prefix, files = self._display(spill), self._walk_files(spill)
+            elif stat.S_ISREG(mode):
+                prefix, files = str(spill), (str(spill),)
+            else:
+                raise ValueError(f"not a regular file: {spill}")
+        else:
+            prefix, files = self._search_files(base or ".")
         directory = prefix.rstrip("/") + "/"
+        match = _compile_glob(pattern)
         matches: list[str] = []
         for relative in files:
             candidate = relative.removeprefix(directory)
-            if _match_glob(relative, pattern) or (candidate != relative and _match_glob(candidate, pattern)):
+            if match(relative) or (candidate != relative and match(candidate)):
                 matches.append(relative)
                 if len(matches) > MAX_GLOB_MATCHES:
                     return "\n".join(matches[:-1]) + f"\n... (showing first {MAX_GLOB_MATCHES} matches)"
@@ -917,16 +1028,8 @@ class Tools:
     # -- grep --------------------------------------------------------------
 
     def _grep(self, arguments: dict) -> str:
-        pattern = arguments.get("pattern")
-        if not isinstance(pattern, str) or not pattern:
-            raise ValueError("grep requires a non-empty regular expression")
-        try:
-            regex = re.compile(pattern)
-        except re.error as exc:
-            raise ValueError(f"invalid regular expression: {exc}") from exc
+        regex, include, context = _grep_options(arguments)
         base = _opt_str(arguments, "path")
-        include = _opt_str(arguments, "include")
-        context = min(_int_arg(arguments, "context", 0, minimum=0), MAX_GREP_CONTEXT)
 
         spill = self._spill_path(base) if base else None
         if spill is not None:
@@ -937,11 +1040,10 @@ class Tools:
             if include:
                 files = (
                     relative for relative in files
-                    if _match_glob(relative, include)
-                    or _match_glob(relative.removeprefix(search_prefix.rstrip("/") + "/"), include)
+                    if include(relative) or include(relative.removeprefix(search_prefix.rstrip("/") + "/"))
                 )
             if self.workspace is None:
-                targets = self._grep_snapshot(list(files), _required_literals(pattern))
+                targets = self._grep_snapshot(list(files), _required_literals(regex.pattern))
             else:
                 targets = ((relative, self._grep_text(relative, explicit=relative == search_prefix)) for relative in files)
 
@@ -1115,7 +1217,7 @@ def _split_brace(inner: str) -> list[str]:
     return parts
 
 
-def _expand_braces(pattern: str) -> list[str]:
+def _expand_braces(pattern: str, *, _limit: int = 64) -> list[str]:
     start = pattern.find("{")
     if start < 0:
         return [pattern]
@@ -1132,13 +1234,15 @@ def _expand_braces(pattern: str) -> list[str]:
                     return [pattern]
                 expanded: list[str] = []
                 for part in parts:
-                    expanded.extend(_expand_braces(pattern[:start] + part + pattern[index + 1:]))
+                    expanded.extend(_expand_braces(pattern[:start] + part + pattern[index + 1:], _limit=_limit))
+                    if len(expanded) > _limit:
+                        raise ValueError(f"glob brace expansion exceeds {_limit} patterns")
                 return expanded
     return [pattern]
 
 
 def _glob_regex(pattern: str) -> str:
-    output = ["^"]
+    output = []
     index = 0
     while index < len(pattern):
         char = pattern[index]
@@ -1170,11 +1274,11 @@ def _glob_regex(pattern: str) -> str:
         else:
             output.append(re.escape(char))
             index += 1
-    output.append("$")
     return "".join(output)
 
 
-def _match_glob(path: str, pattern: str) -> bool:
+def _compile_glob(pattern: str):
+    alternatives = []
     for sub in _expand_braces(pattern):
         while sub.startswith("./"):
             sub = sub[2:]
@@ -1182,17 +1286,156 @@ def _match_glob(path: str, pattern: str) -> bool:
             continue
         if not any(char in sub for char in "*?["):
             prefix = sub.rstrip("/")
-            if (path == prefix or path.startswith(prefix + "/")
-                    or ("/" not in prefix and PurePosixPath(path).name == prefix)):
-                return True
-            continue
-        regex = _glob_regex(sub)
-        if "/" not in sub:
-            if re.fullmatch(regex, PurePosixPath(path).name) or re.fullmatch(regex, path):
-                return True
-        elif re.fullmatch(regex, path):
-            return True
-    return False
+            alternatives.append(re.escape(prefix) + r"(?:/[\s\S]*)?")
+            if "/" not in prefix:
+                alternatives.append(r"[\s\S]*/" + re.escape(prefix))
+        else:
+            expr = _glob_regex(sub)
+            alternatives.append((r"(?:[\s\S]*/)?" if "/" not in sub else "") + expr)
+    return re.compile("|".join(alternatives) or "(?!)").fullmatch
+
+
+def _glob_target(base, pattern):
+    pattern = pattern.strip().replace("\\", "/")
+    parts = Path(pattern).parts
+    absolute = Path(pattern).is_absolute() or pattern.startswith("~/")
+    if absolute or ".." in parts:
+        if base and absolute:
+            raise ValueError("use a relative glob pattern with an explicit path")
+        split = next((i for i, part in enumerate(parts) if any(c in part for c in "*?[{")), len(parts))
+        if not split or ".." in parts[split:]:
+            raise ValueError("glob '..' must precede the first wildcard")
+        base = str(Path(base or ".") / Path(*parts[:split]))
+        pattern = str(Path(*parts[split:])) if split < len(parts) else "*"
+    return base, pattern
+
+
+def _grep_options(arguments):
+    pattern = arguments.get("pattern")
+    if not isinstance(pattern, str) or not pattern:
+        raise ValueError("grep requires a non-empty regular expression")
+    try:
+        regex = re.compile(pattern)
+    except re.error as exc:
+        raise ValueError(f"invalid regular expression: {exc}") from exc
+    include = _opt_str(arguments, "include")
+    context = min(_int_arg(arguments, "context", 0, minimum=0), MAX_GREP_CONTEXT)
+    return regex, _compile_glob(include) if include else None, context
+
+
+class _PartialScan(Exception):
+    pass
+
+
+def _scan_mount(mount, rel, protected, visit, chunks):
+    """Keep each directory pinned until its last child's visit finishes."""
+    deadline = time.monotonic() + SOFT_SCAN_DEADLINE_S
+    entries = 0
+
+    def tick():
+        if time.monotonic() >= deadline:
+            raise _PartialScan("deadline")
+
+    def walk(fd, path, depth):
+        nonlocal entries
+        if depth > MAX_MOUNT_DEPTH:
+            raise _PartialScan("depth limit")
+        children = []
+        with os.scandir(fd) as it:
+            for entry in it:
+                tick()
+                entries += 1
+                if entries > MAX_MOUNT_ENTRIES:
+                    raise _PartialScan("entry limit")
+                children.append(entry)
+        for entry in sorted(children, key=lambda e: e.name):
+            tick()
+            child = path / entry.name
+            if entry.name == ".git" or child in protected:
+                continue
+            with suppress(FileNotFoundError, NotADirectoryError, PermissionError):
+                if entry.is_dir(follow_symlinks=False):
+                    with open_directory(entry.name, fd) as sub:
+                        walk(sub, child, depth + 1)
+                elif entry.is_file(follow_symlinks=False):
+                    visit(fd, entry.name, child)
+
+    base = mount.canon / rel
+    if ".git" in base.parts or base in protected or not protected.isdisjoint(base.parents):
+        return "(no matches)"
+    try:
+        tick()
+        if not rel:
+            with open_directory(base) as fd:
+                walk(fd, base, 0)
+        else:
+            with file_parent(mount.canon, rel) as (parent, name):
+                mode = os.stat(name, dir_fd=parent, follow_symlinks=False).st_mode
+                if stat.S_ISDIR(mode):
+                    with open_directory(name, parent) as fd:
+                        walk(fd, base, 0)
+                elif stat.S_ISREG(mode):
+                    visit(parent, name, base)
+                else:
+                    raise ValueError(f"not a regular file: {base}")
+        tick()
+    except _PartialScan as exc:
+        note = f"partial scan: {exc} — narrow path or include"
+        if not chunks:
+            return f"(no matches; {note})"
+        chunks.append(f"... (truncated; {note})")
+    return "\n".join(chunks) or "(no matches)"
+
+
+def _scan_mount_glob(mount, rel, pattern, protected):
+    match = _compile_glob(pattern)
+    chunks = []
+
+    def visit(fd, name, path):
+        if match(str(path)) or match(str(path.relative_to(mount.canon / rel))):
+            if len(chunks) >= MAX_GLOB_MATCHES:
+                raise _PartialScan("glob match limit")
+            chunks.append(str(path))
+
+    return _scan_mount(mount, rel, protected, visit, chunks)
+
+
+def _scan_mount_grep(mount, rel, arguments, protected):
+    regex, include, context = _grep_options(arguments)
+    byte_lits = [s.encode("utf-8") for s in _required_literals(regex.pattern)]
+    chunks = []
+    files = scanned = used = matches = 0
+
+    def visit(parent, name, path):
+        nonlocal files, scanned, used, matches
+        if include and not (include(str(path)) or include(str(path.relative_to(mount.canon / rel)))):
+            return
+        if files >= MAX_MOUNT_GREP_FILES:
+            raise _PartialScan("file limit")
+        files += 1
+        fd = os.open(name, READ_FLAGS, dir_fd=parent)
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_GREP_FILE_BYTES:
+                return
+            remaining = MAX_MOUNT_GREP_BYTES - scanned
+            if info.st_size > remaining:
+                raise _PartialScan("byte limit")
+            data = stream.read(min(remaining, MAX_GREP_FILE_BYTES) + 1)
+        scanned += len(data)
+        if scanned > MAX_MOUNT_GREP_BYTES:
+            raise _PartialScan("byte limit")
+        if len(data) > MAX_GREP_FILE_BYTES or b"\0" in data or not all(lit in data for lit in byte_lits):
+            return
+        try:
+            text = data.decode("utf-8")
+        except UnicodeDecodeError:
+            return
+        matches, used, truncated = Tools._grep_block(str(path), text, regex, context, chunks, used, matches)
+        if truncated:
+            raise _PartialScan("grep output limit")
+
+    return _scan_mount(mount, rel, protected, visit, chunks)
 
 
 # ---------------------------------------------------------------------------

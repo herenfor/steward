@@ -21,9 +21,10 @@ from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_ope
 
 from agent_runtime.batch import BatchReport, BatchRunner, CommandSpec, TaskSpec
 
-from . import config, context, loop, session as lifecycle, snapshots, workflows, worldline
+from . import config, context, loop, packs, session as lifecycle, snapshots, workflows, worldline
 from .dag import Store, VerificationContract
 from .llm import OpenAIStreamClient, Telemetry, _ACTIVE_BRANCH, _to_daemon_thread
+from .paths import ExecutionPolicy
 from .tools import DEFAULT_SYSTEM_PROMPT, Invocation, Tools, _definition, _opt_str, _req_str
 
 VERSION = "2.0.0"
@@ -190,10 +191,13 @@ class AcpTools(Tools):
         return Invocation(gated, finish)
 
     def definitions(self) -> list[dict]:
-        return super().definitions() + (list(_DSBOT_DEFINITIONS) if self.dsbot else [])
+        definitions = super().definitions()
+        if self.dsbot and self._wire_definitions is None:
+            definitions.extend(_DSBOT_DEFINITIONS)
+        return definitions
 
     def invocation(self, name: str, arguments: dict, task_id: str) -> Invocation:
-        if self.dsbot is None or name not in (_DSBOT_LIST, _DSBOT_CALL):
+        if self.read_only_probe or self.dsbot is None or name not in (_DSBOT_LIST, _DSBOT_CALL):
             return super().invocation(name, arguments, task_id)
         if self.trunk_only_dsbot:
             return self._error_invocation(task_id, 'Error: dsbot team tools are trunk-only; complete workspace '
@@ -324,6 +328,9 @@ class _Session:
     model_key: str
     allowed_efforts: tuple[str, ...]
     dsbot: _Dsbot | None
+    policy: ExecutionPolicy | None = None
+    pack_checks: tuple[str, ...] = ()
+    checks_cleared: bool = False
     cli_api: str | None = None
     bash_approved: bool = False
     permission_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
@@ -396,8 +403,10 @@ class _RpcError(ValueError):
 
 
 class _Server:
-    def __init__(self, args, write):
+    def __init__(self, args, write, *, policy=None, tools_factory=None):
         self.args = args
+        self.policy = policy or ExecutionPolicy()
+        self.tools_factory = tools_factory
         self.write = write
         self.sessions: dict[str, _Session] = {}
         self.pending: dict[str | int, asyncio.Future] = {}
@@ -462,6 +471,17 @@ class _Server:
             return
         self.reply(request, error={"code": code, "message": str(exc)})
 
+    def _resolve_policy(self, resolved, cwd, spill_dir, read_dirs, pack_dirs):
+        policy, checks = packs.resolve_execution_policy(
+            explicit_read_dirs=(*self.policy.read_roots, *read_dirs), explicit_packs=pack_dirs,
+            workspace=cwd, spill_dir=spill_dir, include_probe_hint=self.args.max_worldlines >= 1,
+            ambient_read_dirs=(*resolved["read_dirs"], *(self.args.read_dirs or ())),
+            ambient_packs=(*resolved["packs"], *(self.args.packs or ())))
+        # The aggregate mount paragraph replaces any server-only mount list.
+        notes = tuple(n for n in self.policy.context_notes if not n.startswith(packs.MOUNT_NOTE_PREFIX))
+        return ExecutionPolicy(policy.read_roots, tuple(dict.fromkeys(self.policy.path_prepend + policy.path_prepend)),
+                               self.policy.env, policy.context_notes + notes), checks
+
     def open_session(self, params: dict, method: str) -> tuple[_Session, dict]:
         dsbot = _Dsbot.attached(params.get("mcpServers", []))
         new, fork = method == "session/new", method == "session/fork"
@@ -481,47 +501,60 @@ class _Server:
         allowed = config.model_efforts(mid, pcfg, self.args.effort)
         resolved["reasoning_effort"] = config.converge_effort(resolved["reasoning_effort"], allowed)
         extra = {}
-        if new:
-            cwd = _workspace(_required_str(params, "cwd"))
+        meta = _object(_object(params, "_meta"), "steward")
+        dirs, pack_dirs = config.path_list(meta, "readDirs"), config.path_list(meta, "packs")
         with ExitStack() as stack:
-            store = stack.enter_context(Store(path))
-            if not new:
+            spill = tempfile.TemporaryDirectory(prefix="steward-acp-")
+            stack.callback(spill.cleanup)
+            if new:
+                cwd = _workspace(_required_str(params, "cwd"))
+            else:
+                store = stack.enter_context(Store(path))
                 entry = source.entry if source else self.resume_entry(store, sid, explicit)
                 branch = store.branch(entry["branch_id"])
                 cwd = Path(_required_str(params, "cwd")).expanduser().absolute() if "cwd" in params else branch.workspace
-                if fork:
-                    meta = _object(_object(params, "_meta"), "steward")
-                    target = _ancestor(store, branch.branch_id, meta)["id"] if "nodeId" in meta else branch.head_id
-                    if cwd.is_symlink() or (cwd.exists() and not cwd.is_dir()):
-                        raise ValueError("fork cwd must be a non-symlink directory")
-                    create = store.fork_in_place if cwd.exists() and any(cwd.iterdir()) else store.fork
-                    fork_id = create(target, cwd, source_branch=branch.branch_id, system_prompt=branch.system_prompt,
-                                     carry_history=_flag(meta, "carryHistory", True))
-                    extra = {"_meta": {"steward": {"branchId": fork_id, "parentSessionId": sid, "fromNodeId": target}}}
-                    sid = f"{sid.partition('.')[0]}.{fork_id}"
-                    branch = store.branch(fork_id)
-                    cwd = branch.workspace
-                else:
-                    cwd = _workspace(str(cwd))
-                    if cwd != branch.workspace:
-                        branch_id = store.fork_in_place(branch.head_id, cwd, source_branch=branch.branch_id)
-                        entry = {**entry, "branch_id": branch_id}
-                    elif any((s.branch_id == branch.branch_id or branch.branch_id in s.store.running_here)
-                             and path.samefile(s.store.path) for s in self.sessions.values()):
-                        raise ValueError("session branch is already open")
-                    elif branch.state == "RUNNING":
-                        store.set_state(branch.branch_id, "INCOMPLETE")
+            checks_cleared = False
+            if fork and source:
+                policy, pack_checks, checks_cleared = source.policy, source.pack_checks, source.checks_cleared
+                if source.resolved["checks_configured"]:
+                    resolved.update(checks_configured=True, verification_commands=source.resolved["verification_commands"])
             else:
+                policy, pack_checks = self._resolve_policy(resolved, branch.workspace if fork else cwd, spill.name,
+                                                           () if fork else dirs, () if fork else pack_dirs)
+            packs.apply_pack_checks(resolved, pack_checks)
+            if new:
                 guide = config.load_workspace_guide(cwd, enabled=not self.args.no_guide)
                 prompt = "\n\n".join(part for part in (
                     DEFAULT_SYSTEM_PROMPT, guide, _DSBOT_NOTE if dsbot else "") if part)
+                store = stack.enter_context(Store(path))
                 branch = store.branch(store.create_root(cwd, prompt))
+            elif fork:
+                policy.validate_workspace(cwd)
+                target = _ancestor(store, branch.branch_id, meta)["id"] if "nodeId" in meta else branch.head_id
+                if cwd.is_symlink() or (cwd.exists() and not cwd.is_dir()):
+                    raise ValueError("fork cwd must be a non-symlink directory")
+                create = store.fork_in_place if cwd.exists() and any(cwd.iterdir()) else store.fork
+                fork_id = create(target, cwd, source_branch=branch.branch_id, system_prompt=branch.system_prompt,
+                                 carry_history=_flag(meta, "carryHistory", True))
+                extra = {"_meta": {"steward": {"branchId": fork_id, "parentSessionId": sid, "fromNodeId": target}}}
+                sid = f"{sid.partition('.')[0]}.{fork_id}"
+                branch = store.branch(fork_id)
+                cwd = branch.workspace
+            else:
+                cwd = _workspace(str(cwd))
+                if cwd != branch.workspace:
+                    branch_id = store.fork_in_place(branch.head_id, cwd, source_branch=branch.branch_id)
+                    entry = {**entry, "branch_id": branch_id}
+                elif any((s.branch_id == branch.branch_id or branch.branch_id in s.store.running_here)
+                         and path.samefile(s.store.path) for s in self.sessions.values()):
+                    raise ValueError("session branch is already open")
+                elif branch.state == "RUNNING":
+                    store.set_state(branch.branch_id, "INCOMPLETE")
             if new or fork:
                 entry = {"session_id": sid, "branch_id": branch.branch_id,
                          "base_node": branch.head_id, "base_tree": branch.tree_id}
-            spill = tempfile.TemporaryDirectory(prefix="steward-acp-")
-            stack.callback(spill.cleanup)
             session = _Session(store, cwd, entry, spill, resolved, model_key, allowed, dsbot,
+                               policy=policy, pack_checks=pack_checks, checks_cleared=checks_cleared,
                                cli_api=resolved["api"] if self.args.api else None)
             session.save()
             stack.pop_all()
@@ -667,6 +700,8 @@ class _Server:
             if mode not in _MODES:
                 raise ValueError(f"unknown mode: {value}")
             session.resolved["permissions"] = _PERMISSIONS[mode]
+            if not session.checks_cleared:
+                packs.apply_pack_checks(session.resolved, session.pack_checks)
             if mode != "accept-edits":
                 session.bash_approved = False
         elif key == "model":
@@ -711,20 +746,21 @@ class _Server:
 
     def event(self, session: _Session, event: dict) -> None:
         call_id = event.get('call_id')
-        if 'slice' in event and call_id is not None:
+        prefix = f"[W{event['slice']}] " if 'slice' in event else f"[P{event['probe']}] " if 'probe' in event else ''
+        if prefix and call_id is not None:
             call_id = f"{event['branch_id']}:{event['step']}:{call_id}"
         if event["type"] == "tool.started":
             name = event["name"]
             meta = {"_meta": {"mcpServer": "dsbot"}} if name in (_DSBOT_LIST, _DSBOT_CALL) else {}
-            title = f"[W{event['slice']}] {name}" if 'slice' in event else name
+            title = prefix + name
             self.update(session.sid, "tool_call", toolCallId=call_id, name=name, title=title,
                         kind=_TOOL_KINDS.get(name, "other"), status="in_progress",
                         rawInput=event["arguments"], **meta)
         elif event["type"] == "tool.finished":
             status = "failed" if event["preview"].startswith(_FAILURE_PREFIXES) else "completed"
-            title = {'title': f"[W{event['slice']}] {event['name']}"} if 'slice' in event else {}
+            title = {'title': prefix + event['name']} if prefix else {}
             self.update(session.sid, "tool_call_update", toolCallId=call_id, status=status, **title)
-        elif event["type"] == "step.committed" and event["folded"] and 'slice' not in event:
+        elif event["type"] == "step.committed" and event["folded"] and not prefix:
             self.compaction(session)
 
     def undo(self, session: _Session, params: dict) -> dict:
@@ -749,11 +785,10 @@ class _Server:
         if "commands" in params:
             session.idle()
             commands = params["commands"]
-            if not isinstance(commands, list) or any(not isinstance(c, str) or not c.strip()
-                                                     or len(c) >= 4000 for c in commands):
-                raise ValueError("commands must list exact shell commands of 1–3999 characters")
-            session.resolved["verification_commands"] = tuple(dict.fromkeys(commands))
-            if not commands:
+            session.resolved["verification_commands"] = config.check_commands(commands, "commands")
+            session.checks_cleared = not commands
+            session.resolved["checks_configured"] = True
+            if session.checks_cleared:
                 session.store.clear_verification(session.branch_id)
         lock = session.store.verification_contract(session.branch_id)
         return {"commands": lock.commands if lock and lock.commands else session.resolved["verification_commands"],
@@ -799,6 +834,8 @@ class _Server:
                                        not all(isinstance(s, str) and s.strip() for s in strategies)):
             raise ValueError("strategies must list non-empty strings")
         strategies = lifecycle.resolve_race_strategies(count, strategies)
+        policy = session.policy or self.policy
+        policy.validate_workspace(session.cwd)
         store = session.store
         base = store.branch(session.branch_id)
         live = snapshots.capture(store.db, session.cwd, base_tree_id=base.tree_id,
@@ -807,6 +844,7 @@ class _Server:
         handle = lifecycle.SessionHandle(store, base.branch_id, entry, session.cwd)
         try:
             result = await lifecycle.run_race(handle, task, session.resolved, strategies=strategies,
+                                              policy=policy, tools_factory=self.tools_factory,
                                               attach_client=partial(self.gate_race_bash, session)
                                               if session.mode == "accept-edits" else None,
                                               recon_steps=_integer(params, "reconSteps", 0, 0),
@@ -823,12 +861,13 @@ class _Server:
                 "filesChanged": result.files_changed, "candidates": result.candidates, "text": result.text,
                 "error": result.error, "usage": _usage(result.telemetry.summary())}
 
-    def tools(self, session, tree):
+    def tools(self, session, tree, *, policy: ExecutionPolicy | None = None, tools_factory=None):
         approve = partial(self.approve_bash, session) if session.mode == "accept-edits" else None
-        return AcpTools(db=session.store.db, workspace=None if session.mode == "read-only" else session.cwd,
-                        tree_id=tree, spill_dir=session.spill.name, permissions=session.resolved["permissions"],
-                        verification_commands=session.resolved["verification_commands"], dsbot=session.dsbot,
-                        approve_bash=approve)
+        factory = tools_factory or self.tools_factory or AcpTools
+        return factory(db=session.store.db, workspace=None if session.mode == "read-only" else session.cwd,
+                       tree_id=tree, spill_dir=session.spill.name, permissions=session.resolved["permissions"],
+                       verification_commands=session.resolved["verification_commands"], dsbot=session.dsbot,
+                       approve_bash=approve, **(policy or session.policy).tool_options())
 
     async def review(self, session, params, model):
         branch = session.store.branch(session.branch_id)
@@ -837,6 +876,7 @@ class _Server:
         baseline = _required_str(params, "baseTree") if "baseTree" in params else session.entry["base_tree"]
         steps = _integer(params, "maxSteps", min(self.args.max_steps, workflows.DEFAULT_REVIEW_MAX_STEPS), 1)
         return await workflows.blind_review(session.store, branch.head_id, task, model, _AcpBatchRunner(4),
+                                            policy=session.policy, tools_factory=self.tools_factory,
                                             baseline_tree=baseline, spill_dir=session.spill.name, max_steps=steps)
 
     async def review_result(self, session, params):
@@ -938,7 +978,6 @@ class _Server:
                 session.save(undo_tree=branch.tree_id)
         else:
             session.save(base_node=branch.head_id, base_tree=tree, undo_tree=None)
-            store.clear_verification(branch_id)
         system_prompt = branch.system_prompt or DEFAULT_SYSTEM_PROMPT
         messages = []
         if session.dsbot and _DSBOT_NOTE not in system_prompt and not any(
@@ -949,10 +988,14 @@ class _Server:
             store.set_state(branch_id, "READY")
         messages.append({"role": "user", "content": text, **({"images": images} if images else {})})
         store.append_node(branch_id, messages, tree_id=tree)
-        tools = self.tools(session, tree)
-        turn = None if read_only else worldline.SplitTurn(
+        policy = getattr(session, 'policy', None) or self.policy
+        tools = self.tools(session, tree, policy=policy)
+        allow_probe = (bool(policy.read_roots) or getattr(self.args, 'probe', False)) and self.args.max_worldlines >= 1
+        turn = None if read_only and not allow_probe else worldline.SplitTurn(
             branch_id, explicit_split=self.args.split, max_worldlines=self.args.max_worldlines,
-            child_tools=partial(AcpTools, dsbot=session.dsbot, trunk_only_dsbot=True, approve_bash=tools.approve_bash))
+            allow_split=not read_only, allow_probe=allow_probe,
+            child_tools=partial(self.tools_factory or AcpTools, dsbot=session.dsbot, trunk_only_dsbot=True,
+                                approve_bash=tools.approve_bash))
         return await loop.run_branch(store, branch_id, model, tools, runner, baseline_tree=tree,
                                      max_steps=self.args.max_steps, default_system_prompt=system_prompt, turn=turn,
                                      on_event=partial(self.event, session))
@@ -1068,7 +1111,7 @@ class _Server:
                                                 "sessionCapabilities": {k: {} for k in ("list", "resume", "fork", "close")},
                                                 "promptCapabilities": {"image": True},
                                                 "_meta": {"steering": {"supported": True}, "steward": {
-                                                    "contractVersion": 1, "methods": _METHODS, "hostBridge": {
+                                                    "contractVersion": 1, "readMounts": True, "methods": _METHODS, "hostBridge": {
                                                         "server": "dsbot", "tools": [_DSBOT_LIST, _DSBOT_CALL]}}}}}
             elif method == "session/list":
                 result = self.list_sessions(params)
@@ -1126,7 +1169,7 @@ class _Server:
                 self.info_update(opened)
 
 
-async def run_acp_stdio(args, *, read_line=None, stdout=None) -> int:
+async def run_acp_stdio(args, *, read_line=None, stdout=None, policy=None, tools_factory=None) -> int:
     """Serve newline-delimited UTF-8 JSON. Only the event loop writes to stdout."""
     if read_line is None:
         stdin_fd = sys.stdin.fileno()
@@ -1152,7 +1195,7 @@ async def run_acp_stdio(args, *, read_line=None, stdout=None) -> int:
         stdout.write((json.dumps(message, separators=(",", ":")) + "\n").encode("utf-8"))
         stdout.flush()
 
-    server = _Server(args, write)
+    server = _Server(args, write, policy=policy, tools_factory=tools_factory)
     try:
         while line := await read_line():
             try:

@@ -26,7 +26,7 @@ except ImportError:  # Non-POSIX terminals use the line prompts.
 
 from agent_runtime.batch import BatchRunner
 
-from . import acp, config, loop, session, trace
+from . import acp, config, loop, packs, session, trace
 from .llm import Telemetry
 from .paths import VALID_PERMISSIONS, normalise_permissions
 from .session import (
@@ -111,11 +111,23 @@ def _resolved_for_run(args) -> dict:
             "base_url", "api", "service_tier", "api_key", "model", "effort", "max_tokens",
             "fold_tokens", "verification_commands", "permissions",
         )},
-    ) | {'explicit_split': args.split, 'max_worldlines': args.max_worldlines}
+    ) | {'explicit_split': args.split, 'explicit_probe': args.probe, 'max_worldlines': args.max_worldlines}
 
 
 def _cwd(args) -> Path:
     return Path(args.cwd or os.getcwd()).expanduser().resolve()
+
+
+def _run_policy(args, resolved):
+    cwd = _cwd(args)
+    if args.session and not args.cwd and (found := session.find_session_entry(args.session)):
+        cwd = found[0]
+    policy, checks = packs.resolve_execution_policy(
+        workspace=cwd, spill_dir=config.state_dir() / "spill", include_probe_hint=args.max_worldlines >= 1,
+        explicit_read_dirs=args.read_dirs or (), explicit_packs=args.packs or (),
+        ambient_read_dirs=resolved["read_dirs"], ambient_packs=resolved["packs"])
+    packs.apply_pack_checks(resolved, checks)
+    return policy, checks
 
 
 def _open_session(args) -> session.SessionHandle:
@@ -363,6 +375,7 @@ def _cmd_race(args) -> int:
 def _run_command(args, prompt, run, **options) -> int:
     try:
         resolved = _resolved_for_run(args)
+        policy, _ = _run_policy(args, resolved)
         handle = _open_session(args)
     except Exception as exc:
         print(f"steward: {exc}", file=sys.stderr)
@@ -382,7 +395,7 @@ def _run_command(args, prompt, run, **options) -> int:
         try:
             try:
                 outcome = _run_async(run(
-                    handle, prompt, resolved, **options, max_steps=args.max_steps,
+                    handle, prompt, resolved, **options, policy=policy, max_steps=args.max_steps,
                     on_event=_make_sink(args, progress), model_factory=_make_model,
                     attach_client=lambda client: _attach_progress(client, progress),
                     interrupted_reason=interrupted_reason,
@@ -428,12 +441,19 @@ def _run_command(args, prompt, run, **options) -> int:
 
 
 def _print_config(cfg: dict) -> None:
+    def mounts(section, indent=""):
+        for key in ("read_dirs", "packs"):
+            if key in section:
+                print(f"{indent}{key}: {json.dumps(section[key], ensure_ascii=False)}")
+
     print(f"config: {config.config_path()}")
     print(f"default_profile: {cfg.get('default_profile', 'default')}")
+    mounts(cfg)
     for name, profile in sorted((cfg.get("profiles") or {}).items()):
         if not isinstance(profile, dict):
             continue
         print(f"[{name}]")
+        mounts(profile, "  ")
         print(f"  base_url: {profile.get('base_url', '')}")
         if profile.get("api"):
             print(f"  api: {profile['api']}")
@@ -1061,6 +1081,7 @@ def _cmd_trace(args) -> int:
 def _cmd_repl(args) -> int:
     try:
         resolved = _resolved_for_run(args)
+        policy, pack_checks = _run_policy(args, resolved)
         handle = _open_session(args)
     except Exception as exc:
         print(f"steward: {exc}", file=sys.stderr)
@@ -1106,7 +1127,7 @@ def _cmd_repl(args) -> int:
                     store.running_here.clear()
                     try:
                         review = _run_async(session.review_in_store(
-                            store, handle.branch_id, entry, resolved, model_factory=_make_model))
+                            store, handle.branch_id, entry, resolved, policy=policy, model_factory=_make_model))
                         _review_notice(review, standalone=True)
                         print(f"{review.verdict}: {review.reason}")
                     except _SigtermInterrupt:
@@ -1134,6 +1155,7 @@ def _cmd_repl(args) -> int:
                 elif command == "/permissions":
                     try:
                         resolved["permissions"] = normalise_permissions(rest.strip(), default=resolved["permissions"])
+                        packs.apply_pack_checks(resolved, pack_checks)
                         print(f"permissions: {resolved['permissions']}")
                     except ValueError as exc:
                         print(exc, file=sys.stderr)
@@ -1152,7 +1174,7 @@ def _cmd_repl(args) -> int:
             try:
                 result = _run_async(session.execute_turn(
                     handle, text, resolved, telemetry, review=args.review, max_steps=args.max_steps,
-                    on_event=sink, new_turn=new_turn, model_factory=_make_model,
+                    on_event=sink, new_turn=new_turn, model_factory=_make_model, policy=policy,
                     attach_client=lambda client: _attach_progress(client, progress)))
                 progress.clear()
             except _SigtermInterrupt:
@@ -1215,7 +1237,11 @@ def _add_run_args(parser: argparse.ArgumentParser, *, top_level: bool,
 
 
 def _add_model_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--read-dir", dest="read_dirs", action="append", default=None,
+                        help="Mount a reference directory read-only.")
+    parser.add_argument("--pack", dest="packs", action="append", default=None, help="Mount a domain pack (pack.json).")
     parser.add_argument('--split', action='store_true', help='Offer independent workspace slices from step one.')
+    parser.add_argument('--probe', action='store_true', help='Offer diskless read-only research probes.')
     parser.add_argument('--max-worldlines', type=int, default=4, help='Maximum parallel slices (0 disables splitting).')
     parser.add_argument("--permissions", choices=VALID_PERMISSIONS, help="File access and tool permissions.")
     parser.add_argument("--base-url", default=None, help="Override OpenAI-compatible base URL.")
@@ -1233,11 +1259,20 @@ def _add_model_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--no-guide", action="store_true", dest="no_guide")
 
 
+class _Subcommand(argparse._SubParsersAction):
+    def __call__(self, parser, namespace, values, option_string=None):
+        # argparse overlays the subcommand namespace; mount lists must accumulate instead.
+        leading = {key: vars(namespace).pop(key) for key in ("packs", "read_dirs") if getattr(namespace, key)}
+        super().__call__(parser, namespace, values, option_string)
+        for key, paths in leading.items():
+            setattr(namespace, key, paths + (getattr(namespace, key, None) or []))
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="steward")
     parser.add_argument("-V", "--version", action="version", version=f"%(prog)s {acp.VERSION}")
     _add_run_args(parser, top_level=True)
-    sub = parser.add_subparsers(dest="command")
+    sub = parser.add_subparsers(dest="command", action=_Subcommand)
 
     acp_parser = sub.add_parser("acp", help="Serve the Agent Client Protocol on stdio.")
     _add_model_args(acp_parser)

@@ -1,4 +1,4 @@
-# Steward ACP contract · Phase 11
+# Steward ACP contract · Phase 12
 
 `steward acp` serves JSON-RPC 2.0 over stdio: one UTF-8 object per line, one flushed line per response or notification. The host owns presentation, permissions and its external services. Steward owns the turn, causal graph and workspace publication. The protocol does not expose a database or a shell transport.
 
@@ -16,6 +16,7 @@
 | `_meta.steward.contractVersion` | `1` |
 | `_meta.steward.methods` | `['_steward/status', '_steward/contract', '_steward/undo', '_steward/review', '_steward/race']` (ordered) |
 | `_meta.steward.hostBridge` | `{"server":"dsbot","tools":["dsbot_list_tools","dsbot_call_tool"]}` |
+| `_meta.steward.readMounts` | `true` (supports `_meta.steward.{readDirs, packs}` off-Bonsai mounts & diskless probes) |
 
 Invalid JSON: `-32700`. Invalid request: `-32600`. Unknown method: `-32601`. Invalid parameters, unknown sessions, mode violations and busy writes: `-32602`. Notifications have no reply. A client permission response carries the server's request ID, not the prompt ID.
 
@@ -25,10 +26,10 @@ Invalid JSON: `-32700`. Invalid request: `-32600`. Unknown method: `-32601`. Inv
 
 | Method | Parameters | Result / effect |
 | --- | --- | --- |
-| `session/new` | `cwd, mcpServers?` | Open a fresh root; return configuration. |
-| `session/load` | `sessionId, cwd?, mcpServers?` | Open; replay raw user/assistant history, including user images; return configuration. |
-| `session/resume` | same as `load` | Same resolution and configuration; **no replay**. |
-| `session/fork` | `sessionId, cwd?, mcpServers?, _meta.steward?` | Open a new branch; return configuration plus fork metadata, without replay. |
+| `session/new` | `cwd, mcpServers?, _meta.steward?` | Open a fresh root; validate explicit `readDirs`/`packs` before capture; return configuration. |
+| `session/load` | `sessionId, cwd?, mcpServers?, _meta.steward?` | Open; re-authorize mounts; replay raw user/assistant history, including user images; return configuration. |
+| `session/resume` | same as `load` | Same resolution, mount re-authorization and configuration; **no replay**. |
+| `session/fork` | `sessionId, cwd?, mcpServers?, _meta.steward?` | Open a new branch; inherit mounts and revalidate destination `cwd`; return configuration plus fork metadata, without replay. |
 | `session/list` | `cwd?, cursor?` | `sessions: SessionInfo[]`, `nextCursor?`. No session opened. |
 | `session/prompt` | `sessionId, prompt: ContentBlock[]` | One turn; `stopReason` and, for model turns, `usage`. |
 | `session/cancel` | `sessionId` | Cancel the active operation; interrupted running branches become `INCOMPLETE`. |
@@ -111,7 +112,8 @@ Before appending a regular user turn on an attached branch, check its system pro
 
 A `:handoff` request pins the main step's tool definitions and disables tool choice. Its serialized tools are identical to the main request even with the bridge attached. Review and race branches run their kernel workflows, not host-augmented tool catalogs.
 
-**Worldline split-fold (`depth <= 1`):** writable ACP turns support adaptive or `--split` worldline slicing (`--max-worldlines`, default `4`, `0` disables). When `dsbot` is attached, child worldlines keep the identical 8-tool wire schema and system prompt for Byte-0 prefix symmetry, while executing `dsbot_list_tools` or `dsbot_call_tool` at `depth == 1` returns a trunk-only error. In `accept-edits`, child `bash` requests serialize through a session-level permission lock with branch-and-step-qualified UI `toolCallId`s and `[W{i}]` titles (model call IDs stay unchanged); child text/thought deltas stay off the trunk message stream. Collapse publishes optimistically via `B -> M -> P` and records authored deltas so `!undo` / `_steward/undo` reverses `M -> B` without reverting unrelated live saves.
+- **Read-only mounts & Domain Packs (`_meta.steward.{readDirs, packs}`):** `session/new`, `session/load` and `session/resume` accept optional string arrays `readDirs` and `packs` (merged with server CLI `--read-dir`/`--pack` and `config.json` ambient defaults; ambient entries overlapping `cwd` are skipped to permit self-editing a pack repo, whereas explicit `_meta` overlaps fail fast before snapshot capture). `session/fork` inherits the open source policy and revalidates destination `cwd` before materialization; switching `model` or `profile` never mutates authorized mounts, and grants are never recovered from transcript text. `_steward/contract(commands=[])` clears active checks without re-injecting pack defaults. See [docs/domain-pack-contract.md](domain-pack-contract.md).
+- **Worldline split-fold & diskless probes (`depth <= 1`):** writable ACP turns support adaptive or `--split` worldline slicing (`--max-worldlines`, default `4`, `0` disables); both writable and `read-only` turns support diskless read-only `STEWARD_PROBE` whenever mounts are attached or `--probe` is set. When `dsbot` is attached, write-split children keep the identical 8-tool wire schema while rejecting `dsbot_*` as trunk-only; probe children keep Trunk's exact 3/5/6/8 wire definitions while denying all tools except `read`/`glob`/`grep` before `dsbot` dispatch or `approve_bash`. In `accept-edits`, child `bash` requests serialize through a session-level permission lock with branch-and-step-qualified UI `toolCallId`s and `[W{i}]` / `[P{i}]` titles (model call IDs stay unchanged); child text/thought deltas and child compaction events stay off the trunk stream. Collapse publishes optimistically via `B -> M -> P` and persists authored collapse metadata in `{sid}.db` so `!undo` / `_steward/undo` works across `session/fork` and multi-session `session/resume` without reverting unrelated live saves.
 
 ## Causal kernel primitives · contractVersion 1
 

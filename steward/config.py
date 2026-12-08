@@ -220,10 +220,28 @@ def profile_models(profile: dict) -> dict[str, dict]:
     return {}
 
 
-def _normalise_model_lists(profiles: dict) -> None:
+def path_list(data: dict, key: str) -> list[str]:
+    paths = data.get(key, [])
+    if not isinstance(paths, list) or any(not isinstance(p, str) or not p.strip() for p in paths):
+        raise ValueError(f"{key} must list non-empty strings")
+    return paths
+
+
+def check_commands(commands, field="verification_commands") -> tuple[str, ...]:
+    if (not isinstance(commands, (list, tuple))
+            or any(not isinstance(c, str) or not c.strip() or len(c) >= 4000 for c in commands)):
+        raise ValueError(f"{field} must list exact shell commands of 1–3999 characters")
+    return tuple(dict.fromkeys(commands))
+
+
+def _prepare_config(cfg, profiles):
     for profile in profiles.values():
         if isinstance(profile, dict) and isinstance(profile.get("models"), list):
             profile["models"] = profile_models(profile)
+    for section in (cfg, *profiles.values()):
+        if isinstance(section, dict):
+            for key in ("read_dirs", "packs"):
+                path_list(section, key)
 
 
 def load_config() -> dict:
@@ -242,7 +260,7 @@ def load_config() -> dict:
     if not isinstance(profiles, dict):
         raise ValueError("config profiles must be a JSON object")
     value["profiles"] = profiles
-    _normalise_model_lists(profiles)
+    _prepare_config(value, profiles)
     value.setdefault("default_profile", "default")
     return value
 
@@ -253,7 +271,7 @@ def save_config(config: dict) -> Path:
     profiles = config.get("profiles")
     if not isinstance(profiles, dict):
         raise ValueError("config profiles must be a JSON object")
-    _normalise_model_lists(profiles)
+    _prepare_config(config, profiles)
     path = config_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     _atomic_write(path, json.dumps(config, ensure_ascii=False, indent=2) + "\n", 0o600)
@@ -504,12 +522,9 @@ def resolve_profile(config: dict | None = None, profile: str | None = None,
         raise ValueError("max_tokens must be a positive integer")
     fold_tokens = normalise_fold_tokens(pick("fold_tokens"))
     commands = overrides.get("verification_commands")
+    checks_configured = commands is not None or "verification_commands" in selected
     if commands is None:
         commands = selected.get("verification_commands", [])
-    if (not isinstance(commands, (list, tuple))
-            or any(not isinstance(command, str) or not command.strip() or len(command) >= 4000
-                   for command in commands)):
-        raise ValueError("verification_commands must list exact shell commands of 1–3999 characters")
     resolved = {
         "profile": name,
         "permissions": normalise_permissions(pick("permissions")),
@@ -521,7 +536,9 @@ def resolve_profile(config: dict | None = None, profile: str | None = None,
         "max_tokens": max_tokens,
         "fold_tokens": fold_tokens,
         "reasoning_effort": normalise_effort(effort),
-        "verification_commands": tuple(dict.fromkeys(commands)),
+        "verification_commands": check_commands(commands),
+        "checks_configured": checks_configured,
+        **{k: tuple(dict.fromkeys(path_list(cfg, k) + path_list(selected, k))) for k in ("read_dirs", "packs")},
     }
     return resolved
 

@@ -25,8 +25,8 @@ from agent_runtime.batch import BatchRunner
 from . import context, loop, snapshots
 from .context import RECON_READ_PROMPT
 from .dag import Store
-from .paths import DEFAULT_PERMISSIONS, normalise_permissions
-from .tools import DEFAULT_SYSTEM_PROMPT, Invocation, Tools
+from .paths import DEFAULT_PERMISSIONS, ExecutionPolicy, normalise_permissions
+from .tools import DEFAULT_SYSTEM_PROMPT, Tools
 
 PROBE_SYSTEM_PROMPT = """You are a read-only investigator. Explore the repository snapshot and answer the investigation goal concisely. Do not modify files. Use `read`, `glob`, and `grep` only."""
 
@@ -149,6 +149,7 @@ def _stage_model(model, effort: str | None):
 
 
 async def run_probe(store: Store, node_id: str, goal: str, model, runner: BatchRunner, *,
+                    policy: ExecutionPolicy | None = None, tools_factory=None,
                     source_branch: str | None = None,
                     max_steps: int = 6, spill_dir: str | Path | None = None,
                     env: dict[str, str] | None = None,
@@ -161,7 +162,8 @@ async def run_probe(store: Store, node_id: str, goal: str, model, runner: BatchR
                            carry_history=True, source_branch=source_branch)
     store.append_user(branch_id, f"Investigation goal: {goal.strip()}\n\n"
                                  "Return a concise conclusion, then stop.")
-    tools = Tools(db=store.db, tree_id=store.tree_id(branch_id), permissions="read-only", env=env, spill_dir=spill_dir)
+    tools = (tools_factory or Tools)(db=store.db, tree_id=store.tree_id(branch_id), permissions="read-only",
+                                     read_only_probe=True, spill_dir=spill_dir, **(policy or ExecutionPolicy()).tool_options(env))
     result = await loop.run_branch(store, branch_id, model, tools, runner,
                                    max_steps=max_steps, closing_spec=PROBE_CLOSING,
                                    default_system_prompt=PROBE_SYSTEM_PROMPT)
@@ -171,6 +173,7 @@ async def run_probe(store: Store, node_id: str, goal: str, model, runner: BatchR
 
 async def blind_review(store: Store, candidate_head: str, task: str, model,
                        runner: BatchRunner, *, baseline_tree: str | None = None,
+                       policy: ExecutionPolicy | None = None, tools_factory=None,
                        max_steps: int = DEFAULT_REVIEW_MAX_STEPS, spill_dir: str | Path | None = None,
                        env: dict[str, str] | None = None,
                        reasoning_effort: str | None = None) -> ReviewResult:
@@ -218,7 +221,8 @@ async def blind_review(store: Store, candidate_head: str, task: str, model,
                       f"Original task:\n{task}\n\nCandidate unified diff:\n{diff}\n\n"
                       "Inspect the snapshot with read/glob/grep, then output "
                       "VERDICT: APPROVED or VERDICT: NEEDS_FIX with a short reason.")
-    tools = Tools(db=store.db, tree_id=candidate_tree, permissions="read-only", env=env, spill_dir=spill_dir)
+    tools = (tools_factory or Tools)(db=store.db, tree_id=candidate_tree, permissions="read-only",
+                                     read_only_probe=True, spill_dir=spill_dir, **(policy or ExecutionPolicy()).tool_options(env))
     result = await loop.run_branch(store, branch_id, model, tools, runner,
                                    max_steps=max_steps, closing_spec=REVIEW_CLOSING,
                                    default_system_prompt=REVIEW_SYSTEM_PROMPT)
@@ -231,14 +235,16 @@ async def blind_review(store: Store, candidate_head: str, task: str, model,
 
 
 async def _reviewed_turn(store, branch_id, task, model, runner, *, baseline, spill, env,
+                         policy: ExecutionPolicy | None = None, tools_factory=None,
                          permissions, verification_commands, default_system_prompt, max_steps, review,
                          review_max_steps, repair_max_steps, review_effort, repair_effort,
                          author_effort=None, repair_workspace=None, destroy_author_workspace=False,
                          on_event=None):
     async def run_stage(branch, effort, steps):
         bound = store.branch(branch)
-        tools = Tools(db=store.db, workspace=bound.workspace, tree_id=bound.tree_id, env=env, spill_dir=spill,
-                      permissions=permissions, verification_commands=verification_commands)
+        tools = (tools_factory or Tools)(db=store.db, workspace=bound.workspace, tree_id=bound.tree_id, spill_dir=spill,
+                                         permissions=permissions, verification_commands=verification_commands,
+                                         **(policy or ExecutionPolicy()).tool_options(env))
         return await loop.run_branch(store, branch, _stage_model(model, effort), tools, runner,
                                      baseline_tree=baseline, max_steps=steps,
                                      default_system_prompt=default_system_prompt, on_event=on_event)
@@ -251,6 +257,7 @@ async def _reviewed_turn(store, branch_id, task, model, runner, *, baseline, spi
         return author, None, None
     verdict = await blind_review(store, head.head_id, task, model, runner, baseline_tree=baseline,
                                  max_steps=review_max_steps, spill_dir=spill, env=env,
+                                 policy=policy, tools_factory=tools_factory,
                                  reasoning_effort=review_effort)
     if verdict.verdict != "NEEDS_FIX":
         return author, verdict, None
@@ -267,6 +274,7 @@ async def _reviewed_turn(store, branch_id, task, model, runner, *, baseline, spi
 
 async def solve_with_review(store: Store, base_node: str, task: str, model,
                             runner: BatchRunner, *, workspace: str | Path,
+                            policy: ExecutionPolicy | None = None, tools_factory=None,
                             author_max_steps: int = 120, review_max_steps: int = DEFAULT_REVIEW_MAX_STEPS,
                             permissions: str = DEFAULT_PERMISSIONS,
                             repair_max_steps: int = 25, probe_goal: str | None = None,
@@ -296,6 +304,7 @@ async def solve_with_review(store: Store, base_node: str, task: str, model,
     if probe_goal:
         probe = await run_probe(store, store.branch(author_branch).head_id, probe_goal,
                                 model, runner, spill_dir=spill, env=env,
+                                policy=policy, tools_factory=tools_factory,
                                 reasoning_effort=probe_effort, source_branch=author_branch)
         if probe.state == "COMPLETE" and probe.error is None and probe.text.strip():
             store.append_user(author_branch,
@@ -305,6 +314,7 @@ async def solve_with_review(store: Store, base_node: str, task: str, model,
                    else author_workspace.with_name(author_workspace.name + "-repair"))
     author, review, repair = await _reviewed_turn(
         store, author_branch, task, model, runner, baseline=base_tree, spill=spill, env=env,
+        policy=policy, tools_factory=tools_factory,
         permissions=permissions, verification_commands=verification_commands, default_system_prompt=default_system_prompt,
         max_steps=author_max_steps, review=True, review_max_steps=review_max_steps,
         repair_max_steps=repair_max_steps, author_effort=author_effort, review_effort=review_effort,
@@ -359,6 +369,8 @@ async def run_turn_inplace(
     model,
     runner: BatchRunner,
     *,
+    policy: ExecutionPolicy | None = None,
+    tools_factory=None,
     baseline_tree: str | None = None,
     review: bool = False,
     max_steps: int = 120,
@@ -405,6 +417,7 @@ async def run_turn_inplace(
         baseline = store.tree_id(branch_id) if prompt is not None else store.root_tree(branch_id)
     author, review_result, repair = await _reviewed_turn(
         store, branch_id, task, model, runner, baseline=baseline, spill=spill, env=env,
+        policy=policy, tools_factory=tools_factory,
         permissions=permissions, verification_commands=verification_commands,
         default_system_prompt=default_system_prompt, max_steps=max_steps, review=review,
         review_max_steps=review_max_steps, repair_max_steps=repair_max_steps,
@@ -430,23 +443,9 @@ async def run_turn_inplace(
     )
 
 
-class _ReconTools(Tools):
-    """Diskless read-only tool view that keeps the full 6-tool schema prefix intact."""
-
-    snapshot_nogit = True
-
-    def invocation(self, name: str, arguments: dict, task_id: str) -> Invocation:
-        if name in {"edit", "write", "bash"}:
-            return self._error_invocation(
-                task_id,
-                f"[steward: {name} is disabled during shared read-only recon; "
-                "finish gathering context with read/glob/grep or summarize findings without tools.]",
-            )
-        return super().invocation(name, arguments, task_id)
-
-
 async def _run_shared_recon(store: Store, base_node: str, task: str, model,
                             runner: BatchRunner, *, base_tree: str | None,
+                            policy: ExecutionPolicy | None = None, tools_factory=None,
                             source_branch: str | None = None,
                             max_steps: int, spill: Path,
                             permissions: str = DEFAULT_PERMISSIONS,
@@ -459,14 +458,15 @@ async def _run_shared_recon(store: Store, base_node: str, task: str, model,
     if hasattr(model, "bind_cache_group"):
         model.bind_cache_group(recon_branch, recon_branch)
     store.append_user(recon_branch, task, tree_id=base_tree)
-    tools = _ReconTools(
+    tools = (tools_factory or Tools)(
         db=store.db,
         workspace=None,
         tree_id=base_tree,
         spill_dir=spill,
-        env=env,
+        read_only_probe=True,
         permissions=permissions,
         verification_commands=verification_commands,
+        **(policy or ExecutionPolicy()).tool_options(env),
     )
     loop._emit(on_event, {"type": "recon.started", "branch_id": recon_branch, "max_steps": max_steps})
 
@@ -506,7 +506,7 @@ async def _run_shared_recon(store: Store, base_node: str, task: str, model,
         )
         steps_used += 1
         calls = set(res.tool_calls)
-        fork_node = prev_head if calls and calls <= {"edit", "write", "bash"} else res.head_id
+        fork_node = prev_head if calls and not calls.intersection(("read", "glob", "grep")) else res.head_id
         if not calls and not has_read and not prompted and idx < max_steps:
             store.append_user(recon_branch, RECON_READ_PROMPT, tree_id=base_tree)
             prompted = True
@@ -526,6 +526,7 @@ async def _run_shared_recon(store: Store, base_node: str, task: str, model,
 
 async def speculative_race(store: Store, base_node: str, task: str, model,
                            runner: BatchRunner, *, workspaces: list[str | Path],
+                           policy: ExecutionPolicy | None = None, tools_factory=None,
                            source_branch: str | None = None,
                            strategies: list[str] | None = None, max_steps: int = 120,
                            permissions: str = DEFAULT_PERMISSIONS,
@@ -549,6 +550,9 @@ async def speculative_race(store: Store, base_node: str, task: str, model,
         raise ValueError("speculative_race needs at least two workspaces")
     if len({str(path) for path in paths}) != len(paths):
         raise ValueError("race workspaces must be distinct")
+    if policy is not None:
+        for path in paths:
+            policy.validate_workspace(path)
     if strategies is not None:
         if len(strategies) != len(paths):
             raise ValueError("strategies must match the workspace count")
@@ -574,6 +578,7 @@ async def speculative_race(store: Store, base_node: str, task: str, model,
             source_branch=source_branch,
             base_tree=resolved_base_tree, max_steps=recon_steps,
             spill=spill, env=env, permissions=permissions, verification_commands=verification_commands,
+            policy=policy, tools_factory=tools_factory,
             default_system_prompt=default_system_prompt,
             on_event=on_event,
         )
@@ -599,21 +604,26 @@ async def speculative_race(store: Store, base_node: str, task: str, model,
             branch = store.fork_in_place(fork_node, path,
                                          system_prompt=default_system_prompt,
                                          source_branch=recon_branch or source_branch)
-            bound_ws = store.branch(branch).workspace or Path(path).resolve()
-            if setup_workspace is not None and bound_ws is not None:
-                setup_workspace(bound_ws)
-            store.append_user(branch, text, tree_id=resolved_base_tree)
         else:
             branch = store.fork(fork_node, workspace=path, system_prompt=default_system_prompt,
                                 source_branch=recon_branch or source_branch)
-            bound_ws = store.branch(branch).workspace or Path(path).resolve()
-            if setup_workspace is not None and bound_ws is not None:
-                setup_workspace(bound_ws)
-            store.append_user(branch, text)
+        bound_ws = store.branch(branch).workspace or path.resolve()
+        if setup_workspace is not None:
+            setup_workspace(bound_ws)
+        tools = (tools_factory or Tools)(db=store.db, workspace=bound_ws, tree_id=resolved_base_tree, spill_dir=spill,
+                                         permissions=permissions, verification_commands=verification_commands,
+                                         **(policy or ExecutionPolicy()).tool_options(env))
+        candidate_messages = []
+        if recon_branch:
+            # Recon has no verifier. Introduce candidate-only obligations before its task.
+            contract = loop._turn_contract(store, branch, tools, resolved_base_tree)
+            note = context.pending_context_note(store.projection(branch), tools, contract)
+            if note:
+                candidate_messages.append(note)
+        candidate_messages.append({"role": "user", "content": text})
+        store.append_node(branch, candidate_messages, tree_id=resolved_base_tree)
         if hasattr(model, "bind_cache_group"):
             model.bind_cache_group(branch, cache_group)
-        tools = Tools(db=store.db, workspace=bound_ws, tree_id=resolved_base_tree, env=env, spill_dir=spill,
-                      permissions=permissions, verification_commands=verification_commands)
         candidate_on_event = None
         if on_event is not None:
             def _wrap_event(event: dict, _idx: int = index, _bid: str = branch) -> None:

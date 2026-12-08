@@ -26,6 +26,8 @@ The LLM focuses strictly on reading code, editing code, and running checks; snap
   - **Blind Review**: forks a diskless, zero-history read-only branch auditing `baseline -> head` `tree_diff`; auto-forks a repair pass on `NEEDS_FIX`.
   - **Speculative Race**: optional shared diskless recon warms `prompt_cache_key`, then races $N$ isolated worktrees concurrently—publishing only the first candidate passing all `--check` gates (physical Occam's razor).
   - **Three-Tree Separation (`B, M, P`) & Authored Undo**: distinguishes split base `B`, authored merged tree `M`, and live published tree `P`; `steward undo` inverts `M -> B` only, **never deleting unrelated concurrent saves in the user's editor**.
+- **Off-Bonsai Read-Only Mounts, Diskless Probe-Fold & Domain Pack Contract v1 (`--read-dir` / `--pack` / `--probe`)**
+  Attach multi-hundred-MB reference manuals, hardware SDKs, or static validators without adding a 7th tool or bloating `{sid}.db` snapshots: Layer 1 (`--read-dir`) exposes strict `O_NOFOLLOW` Off-Bonsai read roots across every mode, diskless branch, worldline, and race; Layer 2 (`STEWARD_PROBE: [...]`) spawns zero-disk (`workspace=None`) Byte-0-identical research branches that evaporate raw manual reads into a bounded evidence card; Layer 3 & 4 (`pack.json`, `steward.pack.v1`) expand cleanly into read roots, interpreter-isolated `<pack>/bin` `PATH` injection, and `--check` diagnostics with `[DOC] <canon>#Lstart-Lend` pointers.
 - **Native ACP v1 Server & Stdlib Arrow-Key TUI**
   `steward config --discover` launches a pure-stdlib alternate-screen TUI to probe `/models`, auto-detect `responses` transport, synthesize 3-layer per-model `reasoning_efforts`, and curate `<profile>/<model>` whitelists. `steward acp` starts with zero network calls, driving per-model thinking sliders (`_meta.reasoningEfforts`), mid-turn `_session/steering`, and 2-meta-tool host bridge isolation.
 
@@ -71,7 +73,8 @@ crates/
 steward/                  Zero-dependency Python >= 3.12 microkernel
   tools.py                6 plain-text tools (symbol outline, multi-hunk/multi-file edit, diskless batch grep)
   llm.py                  Chat Completions & Responses SSE client, cache-group routing, pinned tool prefixes
-  loop.py / worldline.py  Segmented concurrency barrier, Worldline Split-Fold & WAR/RAW bus, CWSP fold, check lock
+  loop.py / worldline.py  Segmented concurrency barrier, Worldline Split-Fold, Diskless Probe-Fold & WAR/RAW bus, CWSP fold
+  packs.py / paths.py     Off-Bonsai ReadMount (S1 O_NOFOLLOW), ExecutionPolicy & steward.pack.v1 macro loader
   workflows.py            run_probe, blind_review, solve_with_review, speculative_race (--recon)
   cli.py / acp.py / trace.py  CLI, stdlib arrow-key TUI configurator, interactive REPL, ACP v1 server, HTML trace
 
@@ -123,6 +126,11 @@ steward race --cwd /path/to/repo \
   --check "cargo test --workspace" \
   "Eliminate intermittent channel-close deadlock"
 
+# Mount Off-Bonsai reference docs or a Domain Pack with diskless probes & static validator checks
+steward run --cwd /path/to/repo \
+  --pack /opt/packs/sta-tcl \
+  "Update timing constraints and pass sta-lint"
+
 # Blind review / live status / snapshot diff / concurrent-save-safe causal undo / offline HTML trace
 steward review --cwd /path/to/repo
 steward status --cwd /path/to/repo
@@ -154,7 +162,8 @@ cargo test
 
 - [Agent / LLM Machine Contract (`llms.txt`)](llms.txt) — High-density zero-drift specification locked by introspection tests for external agents.
 - [Interactive Operations Manual (`docs/manual.html`)](docs/manual.html) — 100% offline single-file HTML workbench (instant search, live command builder, concurrency selector, and architecture diagrams).
-- [ACP v1 Protocol Contract (`docs/acp-contract.md`)](docs/acp-contract.md) — Session lifecycle, per-model `reasoningEfforts` sync, 2-meta-tool bridge isolation, and 5 `_steward/*` primitives.
+- [ACP v1 Protocol Contract (`docs/acp-contract.md`)](docs/acp-contract.md) — Session lifecycle, per-model `reasoningEfforts` sync, off-Bonsai `readMounts`, 2-meta-tool bridge isolation, and 5 `_steward/*` primitives.
+- [Domain Pack Contract v1 (`docs/domain-pack-contract.md`)](docs/domain-pack-contract.md) — Four-layer progressive specification for Off-Bonsai read-only mounts, diskless `STEWARD_PROBE`, `llms.txt` routers, `[DOC]` validator pointers, and `pack.json`.
 - [Engineering Notes](docs/engineering-notes.md) · [Benchmarks](docs/benchmarks.md) · [Rust Kernel Contract](docs/rust-kernel-contract.md) · [Process Runtime Semantics](docs/runtime.md).
 
 ## License

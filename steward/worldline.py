@@ -18,8 +18,16 @@ SPLIT_CONTEXT_NOTE = (
     "For independent workspace slices you may reply with only STEWARD_SPLIT: and a JSON array of distinct tasks:\n"
     'STEWARD_SPLIT: ["first focused task", "second focused task"]')
 COLLAPSE_NOTE = 'Worldline collapse. Evidence is slice-local; verify the published workspace.'
+PROBE_CONTEXT_NOTE = ('For deep read-only research across multiple reference docs (use direct read for 1-2 known files), '
+                      'reply with STEWARD_PROBE: ["focused research topic"].')
+PROBE_COLLAPSE_NOTE = 'Worldline probe collapse. Distilled read-only findings (not verification evidence):'
 _MARKER = "STEWARD_SPLIT:"
 _STATUS = "STEWARD_STATUS: SPLIT"
+_PROBE_MARKER = "STEWARD_PROBE:"
+_PROBE_STATUS = "STEWARD_STATUS: PROBE"
+_MAX_PROBE_STEPS = 10
+_MAX_PROBE_SLICE_BYTES = 3000
+_MAX_PROBE_CARD_BYTES = 12000
 _TRUNK_RESERVE = 6
 _MAX_SLICE_CHARS = 2400
 
@@ -29,31 +37,40 @@ class Declined(ValueError):
 
 
 def parse_split(text, maximum, *, lease=False):
+    return _parse_directive(text, _MARKER, _STATUS, 2, maximum, lease=lease)
+
+
+def parse_probe(text, maximum, *, lease=False):
+    return _parse_directive(text, _PROBE_MARKER, _PROBE_STATUS, 1, maximum, lease=lease)
+
+
+def _parse_directive(text, marker, status, min_items, max_items, *, lease=False):
     """None means ordinary reply; an invalid *request* needs serial continuation."""
     trimmed = text.strip()
-    pos = text.rfind('\n' + _MARKER)
+    checkpoint_error = f'expected two {status.split()[-1].lower()} checkpoint lines' if lease else None
+    pos = text.rfind('\n' + marker)
     if pos >= 0:
         if text[:pos].count('```') % 2 == 1 or (not lease and trimmed.endswith('```')):
             return None
         tail = text[pos + 1:]
-    elif (text if lease else trimmed).startswith(_MARKER):
+    elif (text if lease else trimmed).startswith(marker):
         tail = text if lease else trimmed
-    elif lease and (trimmed == _STATUS or trimmed.endswith(_STATUS) or text.lstrip().startswith(_MARKER)):
-        raise Declined('expected two split checkpoint lines')
+    elif lease and (trimmed.endswith(status) or trimmed.startswith(marker)):
+        raise Declined(checkpoint_error)
     else:
         return None
     if lease:
-        if tail.endswith('\n') or not tail.endswith('\n' + _STATUS):
-            raise Declined('expected two split checkpoint lines')
-        body = tail.removesuffix('\n' + _STATUS)
+        if not tail.endswith('\n' + status):
+            raise Declined(checkpoint_error)
+        body = tail.removesuffix('\n' + status)
     else:
         body = tail.strip()
     try:
-        tasks = json.loads(body.removeprefix(_MARKER))
+        tasks = json.loads(body.removeprefix(marker))
     except (ValueError, RecursionError):
         raise Declined('expected a JSON array') from None
-    if not isinstance(tasks, list) or not 2 <= len(tasks) <= maximum:
-        raise Declined(f'expected 2–{maximum} slices')
+    if not isinstance(tasks, list) or not min_items <= len(tasks) <= max_items:
+        raise Declined(f'expected {min_items}–{max_items} slices')
     if not all(isinstance(t, str) and 0 < len(t.strip()) <= _MAX_SLICE_CHARS for t in tasks):
         raise Declined('invalid slice description')
     tasks = [t.strip() for t in tasks]
@@ -63,6 +80,8 @@ def parse_split(text, maximum, *, lease=False):
 
 
 def read_paths(calls, tools):
+    if tools.workspace is None:
+        return
     for call in calls:
         if call.name != 'read' or not isinstance(call.arguments, dict):
             continue
@@ -171,20 +190,35 @@ class SplitTurn:
     offered: bool = False
     declined: bool = False
     observed: set = field(default_factory=set)
+    allow_split: bool = True
+    allow_probe: bool = False
+    max_probes: int = 2
+    probes_used: int = 0
+    probe_declined: bool = False
+    probe_offered: bool = False
 
     def eligible(self, remaining):
-        return (not self.declined and self.splits_used < self.max_splits
+        return (self.allow_split and not self.declined and self.splits_used < self.max_splits
                 and self.max_worldlines >= 2 and remaining >= 2 + _TRUNK_RESERVE)
 
-    def awaken(self, steps, remaining):
-        awake = self.explicit_split or steps >= 8 or len(self.observed) >= 5
+    def probe_eligible(self, remaining):
+        return (self.allow_probe and not self.probe_declined and self.probes_used < self.max_probes
+                and self.max_worldlines >= 1 and remaining >= 1 + _TRUNK_RESERVE)
+
+    def awaken(self, trunk_steps, remaining):
+        awake = self.explicit_split or trunk_steps >= 8 or len(self.observed) >= 5
         if awake and not self.offered and self.eligible(remaining):
             self.offered = True
             return True
         return False
 
+    def context_notes(self, split_eligible):
+        self.probe_offered |= self.allow_probe
+        return (SPLIT_CONTEXT_NOTE if self.offered and split_eligible else None,
+                PROBE_CONTEXT_NOTE if self.allow_probe else None)
+
     def observe(self, db, before, batch, calls, tools):
-        if self.offered or self.splits_used >= self.max_splits:
+        if not self.allow_split or self.offered or self.splits_used >= self.max_splits:
             return
         paths = set()
         for call, message in zip(calls, batch.messages):
@@ -201,27 +235,37 @@ class SplitTurn:
         self.observed.update(batch_changes(db, before, batch))
 
     async def respond(self, store, model, tools, runner, reply, prefix, remaining, prompt, on_event,
-                      *, lease, sent, eligible):
-        """A split is a continuation, including when its prefix cannot be replayed."""
+                      *, lease, sent):
+        """A directive is a continuation, including when its prefix cannot be replayed."""
         from .loop import StepResult, _assistant_message
 
+        probe = self.allow_probe or self.probe_offered
         try:
-            tasks = parse_split(reply.text, self.max_worldlines, lease=lease)
+            tasks = parse_probe(reply.text, self.max_worldlines, lease=lease) if probe else None
+            if tasks is None and (self.allow_split or self.offered or self.declined or self.splits_used):
+                probe = False
+                tasks = parse_split(reply.text, self.max_worldlines, lease=lease)
             if tasks is None:
                 return None
-            if not eligible:
+            eligible = self.probe_eligible if probe else self.eligible
+            if remaining is None or not eligible(remaining):
                 raise Declined('offer expired')
             projection = store.projection(self.trunk, default_system_prompt=prompt)
             if not reply.prefix_reproducible or sent != [*projection, *prefix]:
                 raise Declined('transient request prefix')
-            spent = await self.coordinate(store, model, tools, runner, [*prefix, _assistant_message(reply)],
-                                          tasks, remaining, prompt, on_event)
+            coordinate = self.coordinate_probe if probe else self.coordinate
+            spent = await coordinate(store, model, tools, runner, [*prefix, _assistant_message(reply)],
+                                     tasks, remaining, prompt, on_event)
         except Declined as exc:
-            if self.declined:
+            repeated = self.probe_declined if probe else self.declined
+            if repeated:
                 store.set_state(self.trunk, 'INCOMPLETE')
             else:
-                self.declined = True
-                note = f'Split declined ({exc}); continue serially on this workspace.'
+                if probe:
+                    self.probe_declined = True
+                else:
+                    self.declined = True
+                note = f'{"Probe" if probe else "Split"} declined ({exc}); continue serially on this workspace.'
                 # Neither a transient lease question nor a malformed proposal is committed.
                 notes = prefix[:-1] if lease else prefix
                 store.append_node(self.trunk, [*notes, {'role': 'context', 'content': note}])
@@ -229,18 +273,13 @@ class SplitTurn:
         branch = store.branch(self.trunk)
         return StepResult(self.trunk, branch.head_id, branch.tree_id, branch.state, '', resume=True, child_steps=spent)
 
-    async def coordinate(self, store, model, tools, runner, messages, tasks, remaining, prompt, on_event):
-        from . import loop, session
+    async def _run_children(self, store, model, tools, runner, node, tree, tasks, budget, prompt, on_event,
+                            *, paths=None, bus=None):
+        from . import loop, workflows
 
-        if remaining < len(tasks) + _TRUNK_RESERVE:
-            raise Declined('insufficient verification headroom')
-        cwd = tools.workspace
-        branch = store.branch(self.trunk)
-        base = await loop._capture_workspace(store, tools, branch.tree_id)
-        child_base = snapshots.race_base(store.db, base)
-        files = set(snapshots.list_files(store.db, child_base))
+        system = store.branch(self.trunk).system_prompt
+        probe = paths is None
         children, jobs = [], []
-        budget = (remaining - _TRUNK_RESERVE) // len(tasks)
 
         async def run(i, bid, path):
             reason = ''
@@ -251,18 +290,22 @@ class SplitTurn:
                 reason = event.get('stop_reason', reason)
                 step = event.get('step', step)
                 if on_event:
-                    on_event({**event, 'slice': i, 'step': step})
+                    on_event({**event, ('probe' if probe else 'slice'): i, 'step': step})
 
             try:
                 local = (self.child_tools or Tools)(
-                    db=store.db, workspace=path, tree_id=child_base, permissions='workspace-write',
+                    db=store.db, workspace=path, tree_id=tree, permissions=tools.permissions if probe else 'workspace-write',
                     allowed=tools.allowed, spill_dir=tools.spill_dir, env=tools.env,
-                    protected=tools.protected, verification_commands=())
+                    read_roots=tools.read_roots, path_prepend=tools.path_prepend, context_notes=tools.context_notes,
+                    protected=tools.protected, verification_commands=(),
+                    **({'read_only_probe': True, 'wire_definitions': tools.definitions()} if probe else {}))
                 async with asyncio.timeout(self.timeout):
                     result = await loop.run_branch(store, bid, model, local, runner, max_steps=budget,
-                                                   baseline_tree=child_base, default_system_prompt=prompt,
-                                                   on_event=emit, channel=(bus, i))
-                return result.steps, result.error or reason or result.text
+                                                   baseline_tree=tree, default_system_prompt=prompt,
+                                                   closing_spec=workflows.PROBE_CLOSING if probe else loop.AUTHOR_CLOSING,
+                                                   on_event=emit, channel=None if probe else (bus, i))
+                summary = result.text if probe else reason or result.text
+                return result.steps, result.error or summary
             except TimeoutError:
                 store.set_state(bid, 'INCOMPLETE')
                 return budget, 'timeout'
@@ -270,6 +313,76 @@ class SplitTurn:
                 store.set_state(bid, 'FAILED')
                 return budget, str(exc)
 
+        try:
+            for i, focus in enumerate(tasks, 1):
+                await asyncio.sleep(0)
+                if probe:
+                    path = None
+                    bid = store.fork(node, workspace=None, source_branch=self.trunk, system_prompt=system, carry_history=True)
+                    lens = (f'[P{i}/{len(tasks)}] Read-only diskless probe: only read, glob, and grep can execute. '
+                            'Return a concise distilled contract card with exact <canon_path>#L<start>-L<end> '
+                            f'citations, parameter rules, and constraints: {focus}')
+                else:
+                    path = paths[i - 1]
+                    bid = store.fork_in_place(node, path, source_branch=self.trunk, system_prompt=system, tree_id=tree)
+                    lens = (f'[W{i}/{len(tasks)}] Isolated snapshot workspace: sibling [W*] notices report separate '
+                            'sibling disks that auto-merge at collapse (not visible on your disk). '
+                            'Modify only files for this slice and run slice-local checks '
+                            f'(leave full-suite checks to trunk): {focus}')
+                children.append(bid)
+                store.append_node(bid, [{'role': 'context', 'content': lens}], tree_id=tree)
+                if hasattr(model, 'bind_cache_group'):
+                    model.bind_cache_group(bid, self.trunk)
+                jobs.append(asyncio.create_task(run(i, bid, path)))
+            await asyncio.wait(jobs)
+            return children, [job.result() for job in jobs]
+        finally:
+            for job in jobs:
+                if not job.done():
+                    job.cancel()
+            await asyncio.gather(*jobs, return_exceptions=True)
+            for bid in children:
+                if store.branch(bid).state in ('READY', 'RUNNING'):
+                    store.set_state(bid, 'INCOMPLETE')
+
+    async def coordinate_probe(self, store, model, tools, runner, messages, tasks, remaining, prompt, on_event):
+        from . import loop
+
+        if remaining < len(tasks) + _TRUNK_RESERVE:
+            raise Declined('insufficient verification headroom')
+        budget = min(_MAX_PROBE_STEPS, (remaining - _TRUNK_RESERVE) // len(tasks))
+        tree = store.branch(self.trunk).tree_id
+        node = store.append_node(self.trunk, messages, tree_id=tree)
+        self.probes_used += 1
+        loop._emit(on_event, {'type': 'worldline.probe_split', 'branch_id': self.trunk, 'node_id': node})
+        try:
+            children, results = await self._run_children(store, model, tools, runner, node, tree, tasks, budget,
+                                                         prompt, on_event)
+            lines = [PROBE_COLLAPSE_NOTE]
+            for i, (focus, bid, (_, summary)) in enumerate(zip(tasks, children, results), 1):
+                lines.append(f'[P{i}] {store.branch(bid).state}: {focus} (branch={bid}); '
+                             f'{_clip(summary, _MAX_PROBE_SLICE_BYTES)}')
+            card = _clip('\n'.join(lines), _MAX_PROBE_CARD_BYTES)
+            await asyncio.sleep(0)
+            node = store.append_node(self.trunk, [{'role': 'context', 'content': card}], tree_id=tree)
+            loop._emit(on_event, {'type': 'worldline.probe_collapse', 'branch_id': self.trunk, 'node_id': node,
+                                  'tree_id': tree})
+            await asyncio.sleep(0)
+            return sum(steps for steps, _ in results)
+        except asyncio.CancelledError:
+            store.set_state(self.trunk, 'INCOMPLETE')
+            raise
+
+    async def coordinate(self, store, model, tools, runner, messages, tasks, remaining, prompt, on_event):
+        from . import loop, session
+
+        if remaining < len(tasks) + _TRUNK_RESERVE:
+            raise Declined('insufficient verification headroom')
+        cwd = tools.workspace
+        base = await loop._capture_workspace(store, tools, store.branch(self.trunk).tree_id)
+        child_base = snapshots.race_base(store.db, base)
+        files = set(snapshots.list_files(store.db, child_base))
+        budget = (remaining - _TRUNK_RESERVE) // len(tasks)
         root = session.create_race_root(cwd, prefix='steward-split-')
         try:
             if root.is_relative_to(cwd):
@@ -284,29 +397,8 @@ class SplitTurn:
                                       tree_id=base)
             self.splits_used += 1
             loop._emit(on_event, {'type': 'worldline.split', 'branch_id': self.trunk, 'node_id': split})
-            try:
-                for i, (path, focus) in enumerate(zip(paths, tasks), 1):
-                    await asyncio.sleep(0)
-                    bid = store.fork_in_place(split, path, source_branch=self.trunk, system_prompt=branch.system_prompt,
-                                              tree_id=child_base)
-                    children.append(bid)
-                    lens = (
-                        f'[W{i}/{len(tasks)}] Isolated snapshot workspace: sibling [W*] notices report separate '
-                        'sibling disks that auto-merge at collapse (not visible on your disk). '
-                        'Modify only files for this slice and run slice-local checks '
-                        f'(leave full-suite checks to trunk): {focus}'
-                    )
-                    store.append_node(bid, [{'role': 'context', 'content': lens}], tree_id=child_base)
-                    if hasattr(model, 'bind_cache_group'):
-                        model.bind_cache_group(bid, self.trunk)
-                    jobs.append(asyncio.create_task(run(i, bid, path)))
-                await asyncio.wait(jobs)
-            finally:
-                for job in jobs:
-                    if not job.done():
-                        job.cancel()
-                await asyncio.gather(*jobs, return_exceptions=True)
-            results = [job.result() for job in jobs]
+            children, results = await self._run_children(store, model, tools, runner, split, child_base, tasks, budget,
+                                                         prompt, on_event, paths=paths, bus=bus)
             merged, ledger = _merge(store, child_base, tasks, children, results)
 
             def publish(live):
@@ -326,9 +418,6 @@ class SplitTurn:
             store.set_state(self.trunk, 'INCOMPLETE')
             raise
         finally:
-            for bid in children:
-                if store.branch(bid).state in ('READY', 'RUNNING'):
-                    store.set_state(bid, 'INCOMPLETE')
             shutil.rmtree(root, ignore_errors=True)
 
 
@@ -361,7 +450,7 @@ def _merge(store, base, tasks, children, results):
 def batch_changes(db, previous, batch):
     """Interest survives a write and revert within a single committed tool batch."""
     yield from (p for p in batch.edited_paths if not Path(p).is_absolute())
-    for tree in [*(t for _, _, _, t in batch.bash_results), batch.tree_id]:
+    for tree in [*(t for *_, t in batch.receipts), batch.tree_id]:
         if previous != tree:
             yield from snapshots.changed_files(db, previous, tree)
             previous = tree

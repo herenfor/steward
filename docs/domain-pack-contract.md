@@ -1,0 +1,106 @@
+# Steward Domain Pack Contract · v1
+
+> **Progressive, zero-tool-bloat external knowledge & deterministic validator contract.**
+> `TOOL_NAMES` remains locked at 6 plain-text tools (`read`, `edit`, `write`, `glob`, `grep`, `bash`), `DEFAULT_SYSTEM_PROMPT` remains byte-unchanged, and external reference directories stay **Off-Bonsai** (never ingested into snapshot trees or blobs).
+
+---
+
+## 1. Four-Layer Progressive Architecture
+
+Every layer works independently; a bare directory of Markdown or header files needs zero packaging to gain 90% of the value.
+
+| Layer | Mechanism | Scope & Guarantee |
+| --- | --- | --- |
+| **Layer 1 · Off-Bonsai Read Roots** | `--read-dir <dir>` / `config.json` `read_dirs` / ACP `readDirs` | Read-only reference space visible uniformly across `workspace-write`, `read-only`, `workspace=None` (diskless), `Worldline Split-Fold`, and `race`. Hard-denies `edit`/`write`/`patch` even in `full-access`. |
+| **Layer 2 · Diskless Epistemic Probe-Fold** | `STEWARD_PROBE: ["topic", ...]` (`1 <= K <= max_worldlines`, `depth <= 1`) | Zero-disk (`workspace=None`) read-only research branches sharing 100% Byte-0 wire prefix (`system_prompt` + identical 3/5/6/8 tool definitions + `bind_cache_group`). Heavy manual reads evaporate; only a bounded `role="context"` contract card returns to Trunk. |
+| **Layer 3 · Knowledge Tree & Oracle Convention** | `llms.txt` router + outline-friendly `.md` + Unix `--check` validator | Plain UTF-8 files + ordinary executables emitting `[DOC] <canon_path>#L<start>-L<end>` pointers for 1-hop `read(offset, limit)` repair loops. |
+| **Layer 4 · `pack.json` Macro** | `--pack <dir>` / `config.json` `packs` / ACP `packs` | Pure declarative macro expanding to Layer 1 mount + safe `<pack>/bin` `PATH` prepend + optional default `--check` + single-paragraph `role="context"` index route. |
+
+**Exact Off-Bonsai boundary:** mounting a 500 MB / 20,000-file reference directory adds **0 bytes** to Bonsai `artifact_trees`, `artifact_blobs`, `workspace_stat_cache`, or `materialize`/`merge_trees` copies. Individual snippets explicitly returned by `read`/`grep` still enter the branch's tool-event log in `{sid}.db` as ordinary transcript records. Tool routing is not an OS read-only mount; `read_roots` maps 1-to-1 onto future `bwrap --ro-bind <canon> <canon>` sandboxes.
+
+---
+
+## 2. Static Knowledge Tree Convention (Layer 3A)
+
+1. **Entry Router (`llms.txt` or `INDEX.md`)**:
+   - Place `llms.txt` (preferred) or `INDEX.md` at the mount root (recommended `<= 150` lines).
+   - Keep it a pure routing table: `"topic / command / API / error-code prefix -> relative path"`. Do not inline lengthy manuals.
+   - Bare `--read-dir` mounts automatically probe root `llms.txt` (then `INDEX.md`) with `O_NOFOLLOW` and advertise the entry path in the mount notice.
+2. **Atomic Reference Pages (`reference/*.md`)**:
+   - One command, API family, or error-code group per UTF-8 `.md` file (recommended `<= 200` lines).
+   - Use canonical `##` headings (`## Syntax`, `## Arguments`, `## Constraints`, `## Diagnostics`, `## Example`) so `read(..., outline=true)` maps exact line numbers without reading full files.
+3. **Tree Hygiene (S1 Strict No-Symlink Inside Mount)**:
+   - Mount-root aliases (e.g. `~/sdk/current -> /opt/vendor/sdk-2026.1`) are resolved once at open time to canonical path `canon`.
+   - Inside `canon`, every directory descent and leaf open uses strict `O_NOFOLLOW` + `fstat(S_ISREG)`. Internal symlinks and `..` escapes are terminally denied across all permission modes (never falling through to permissive host reads).
+   - External `glob`/`grep` scans run off the asyncio event loop with pinned `dir_fd`s, skip `.git` and symlinks (do not interpret `.gitignore`), and enforce soft multi-dimensional budgets (`50,000` entries, depth `32`, `10,000` grep files, `64 MiB` scanned, `15s` soft deadline), reporting partial-scan truncation even on zero matches.
+
+---
+
+## 3. Deterministic Oracle Stdio & Diagnostic Pointers (Layer 3B)
+
+Static validators are ordinary executables (shell, Python, compiled binaries) wired through `--check` and SQLite command receipts—no Python plugin class or RPC protocol required.
+
+- **Exit codes**: `0` = valid; non-zero = violation(s) found. Must be non-interactive, deterministic, and fast-failing.
+- **Line-anchored `[DOC]` pointers**: On failure, emit compiler-style file/line diagnostics paired with a canonical documentation pointer:
+  ```text
+  design.dsl:14: error: negative hold uncertainty (-0.2) is invalid on latch arc
+  [DOC] /opt/packs/sta-tcl/reference/set_clock_uncertainty.md#L40-L85
+  ```
+  Derive `<pack_root>` from the script's own canonical location (`dirname "$0"/..`) or `STEWARD_READ_ROOTS_JSON` (exported by Steward as a JSON array of canonical mount paths) so the model can pass the exact path directly into `read(file_path=..., offset=40, limit=46)` in one round trip.
+- **Interpreter isolation**: Steward resolves `"$BASH"` from the trusted host environment *before* prepending validated `<pack>/bin` directories via positional `$3`, so a pack can never hijack the shell interpreter itself. Set `STEWARD_BASH_LOGIN=0` in `csh`/LSF clusters to run `bash -c` instead of `bash -lc` and preserve module-loaded `PATH`.
+
+---
+
+## 4. Thin `pack.json` Macro Schema (`steward.pack.v1`, Layer 4)
+
+Place `pack.json` as a regular (non-symlink) UTF-8 file at the pack root. Unknown keys are rejected.
+
+```json
+{
+  "schema": "steward.pack.v1",
+  "name": "sta-tcl",
+  "version": "1.0.0",
+  "index": "llms.txt",
+  "bin": "bin",
+  "checks": ["sta-lint"]
+}
+```
+
+| Field | Required | Contract |
+| --- | :---: | --- |
+| `schema` | Yes | Exact string `"steward.pack.v1"`. |
+| `name` | Yes | `[A-Za-z0-9_.-]{1,64}`. |
+| `version` | No | Non-empty string (`<= 64` chars). |
+| `index` | No | Symlink-free relative path to a regular UTF-8 index file inside the pack root (defaults to auto-probed `llms.txt` or `INDEX.md`). |
+| `bin` | No | Symlink-free relative directory inside the pack root; its canonical path (must contain no `:`, `\r`, `\n`, `\0`) is safely prepended to `PATH` for `bash`. |
+| `checks` | No | Array of exact shell verification commands (`1–3999` chars each, deduplicated). |
+
+**Expansion equivalence:** `--pack <dir>` is strictly a macro expanding to: `read_root += canon` + `path_prepend += canon/<bin>` + default `checks` (lowest precedence) + one static single-paragraph `role="context"` entry route (`Reference mounts (read-only): ...`).
+
+---
+
+## 5. Runtime Mount, Probe-Fold, Trust & Precedence Rules
+
+- **Explicit authorization only**: Steward never auto-discovers `pack.json` or `.steward.json` inside a target repository. Mounts come solely from CLI (`--read-dir`, `--pack`), user-owned `~/.config/steward/config.json` (top-level or `profiles.<name>` `read_dirs` / `packs`), or ACP `session/new` (`_meta.steward.{readDirs, packs}`).
+- **Bidirectional overlap & self-bootstrap rule**: A read-only mount may never contain or be contained by the active workspace, `spill_dir`, `protected` paths, or another mount (validated before `Store.create_root` and before `session/fork` materialization). Explicit CLI / ACP `_meta` overlaps fail fast; ambient defaults from `config.json` / `steward acp` startup flags automatically skip any entry overlapping the active workspace so you can `cd <pack_dir>` and edit the pack itself without deadlock.
+- **`--check` precedence**: (1) existing non-empty branch verification lock > (2) explicit CLI `--check` or ACP `_steward/contract` (`[]` clears without re-injecting pack checks) > (3) profile `verification_commands` > (4) mounted pack `checks` (suppressed in `read-only` mode).
+- **Diskless `STEWARD_PROBE` (`depth <= 1`)**: Offered automatically whenever `read_roots` / `packs` are mounted (embedded in the static single-paragraph mount note) or when `--probe` is passed (zero tokens on unmounted tasks; disabled when `--max-worldlines 0`). Works in `read-only` mode as well as writable turns. Children reuse Trunk's committed `tree_id` (zero disk copy, zero live recapture, zero `undo` delta), execute `read`/`glob`/`grep` only, reserve 6 closing steps for Trunk, cap each child at 10 steps (`max_probes = 2`), and keep `probe_declined`/`probes_used` independent of `STEWARD_SPLIT` and `trunk_steps`.
+
+---
+
+## 6. Minimal Complete Domain Pack Layout
+
+```text
+sta-tcl/
+├── pack.json                  # {"schema":"steward.pack.v1","name":"sta-tcl","index":"llms.txt","bin":"bin","checks":["sta-lint"]}
+├── llms.txt                   # <=150-line router: "set_clock_uncertainty | ERR_HOLD_* -> reference/set_clock_uncertainty.md"
+├── reference/
+│   └── set_clock_uncertainty.md   # ## Syntax / ## Arguments / ## Constraints / ## Diagnostics
+└── bin/
+    └── sta-lint               # chmod +x; exits 0 or emits "[DOC] <pack_canon>/reference/set_clock_uncertainty.md#L28-L42"
+```
+
+```bash
+steward run --cwd /path/to/chip-repo --pack /opt/packs/sta-tcl \
+  "Update timing constraints in constraints/top.tcl and pass sta-lint"
+```

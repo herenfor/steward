@@ -26,6 +26,8 @@
   - **独立无盘盲审**：作者收敛后派生零历史、零物理目录的只读审查分支审计 `tree_diff`，`NEEDS_FIX` 自动分叉修复。
   - **共享探路 + 多路竞速**：`steward race --recon -n 3 --check "..."` 先共享读码预热 `prompt_cache_key`，再并发跑多路隔离候选，通过物理奥卡姆剃刀仅发布首个过检胜出增量。
   - **三树分离（`B, M, P`）与精确 `undo`**：区分分裂基线树 `B`、作者合成树 `M` 与宿主实时树 `P`；`steward undo` 仅逆转作者增量 `M -> B`，**绝不误删用户在编辑器中并发保存的无关文件**。
+- **快照外置只读参考空间、无盘查册坍缩与 Domain Pack Contract v1（`--read-dir` / `--pack` / `--probe`）**
+  不增加第 7 个模型工具、不污染 Bonsai 快照库，即可挂载百兆级外部参考手册、硬件 SDK 与零成本静态校验器：Layer 1（`--read-dir`）以严格 S1 `O_NOFOLLOW` 全模式穿透读写/只读/无盘/世界线/竞速分支；Layer 2（`STEWARD_PROBE: [...]`）在 `workspace=None` 上以 100% Byte-0 线缆同构派生无盘只读查册分支，翻阅万页手册后仅将精炼契约卡坍缩回主干；Layer 3 & 4（`pack.json` / `steward.pack.v1`）以极薄宏串联 `llms.txt` 路由、解释器隔离的 `<pack>/bin` 注入与带 `[DOC] <canon>#Lstart-Lend` 行号指针的 `--check` 校验器。
 - **原生 ACP v1 服务与多凭据池方向键 TUI**
   `steward config --discover` 提供纯标准库备选屏方向键 TUI，按需嗅探 `/models` 协议与三层思考档位并写入本地白名单；`steward acp` 零网络阻塞启动，支持 `<profile>/<model>` 多池切换、`_meta.reasoningEfforts` 每模型独立思考滑块联动、`_session/steering` 中途转向及 `ds-bot` 2-Meta-Tool 隔离桥接。
 
@@ -71,7 +73,8 @@ crates/
 steward/                  Python >= 3.12 零第三方依赖微内核
   tools.py                6 个纯文本工具（符号 outline、多处/跨文件 edit、无盘批量 grep）
   llm.py                  Responses / Chat 双协议 SSE 客户端、缓存组路由与工具前缀钉死、Token 计量表
-  loop.py / worldline.py  分段并发屏障、因果世界线分裂坍缩与 WAR/RAW 总线、双水位折叠、验证收据锁
+  loop.py / worldline.py  分段并发屏障、因果世界线分裂坍缩、无盘查册坍缩与 WAR/RAW 总线、双水位折叠、验证收据锁
+  packs.py / paths.py     快照外置 ReadMount（S1 O_NOFOLLOW）、ExecutionPolicy 与 steward.pack.v1 打包宏加载器
   workflows.py            run_probe、blind_review、solve_with_review、speculative_race (--recon)
   cli.py / acp.py / trace.py  CLI 入口、原生方向键 TUI 配置器、交互式 REPL、ACP v1 服务、离线 HTML 飞行记录仪
 
@@ -121,6 +124,11 @@ steward race --cwd /path/to/repo \
   --check "cargo test --workspace" \
   "消除通道关闭时的偶发死锁"
 
+# 挂载外部只读参考手册或 Domain Pack（自动开启无盘查册坍缩与静态校验器闭环）
+steward run --cwd /path/to/repo \
+  --pack /opt/packs/sta-tcl \
+  "更新时序约束并通过 sta-lint 校验"
+
 # 审查 / 状态 / 快照 Diff / 保留宿主并发修改的因果回滚 / 离线 HTML 飞行记录仪
 steward review --cwd /path/to/repo
 steward status --cwd /path/to/repo
@@ -152,7 +160,8 @@ cargo test
 
 - [交互式操作手册（`docs/manual.html`）](docs/manual.html)：100% 离线单文件 HTML 工作台，含即时搜索、交互式命令拼装器、并发范式选型表与架构图解。
 - [Agent / LLM 机器契约（`llms.txt`）](llms.txt)：由自省单测锁死零漂移的高密度技术规格，供外部 Agent 直接加载。
-- [ACP v1 协议契约（`docs/acp-contract.md`）](docs/acp-contract.md)：ACP 会话生命周期、每模型思考档位联动、2-Meta-Tool 隔离桥与 5 个 `_steward/*` 原语。
+- [ACP v1 协议契约（`docs/acp-contract.md`）](docs/acp-contract.md)：ACP 会话生命周期、每模型思考档位联动、只读参考挂载 `readMounts`、2-Meta-Tool 隔离桥与 5 个 `_steward/*` 原语。
+- [Domain Pack 领域包契约 v1（`docs/domain-pack-contract.md`）](docs/domain-pack-contract.md)：四层渐进式外部知识挂载、无盘只读查册坍缩 `STEWARD_PROBE`、`llms.txt` 路由、`[DOC]` 校验指针与极薄 `pack.json` 规范。
 - [开发手记：All Context You Need; All Attention You Need](docs/engineering-notes.md)：双水位折叠、无盘盲审与前缀缓存热力学复盘。
 - [实测与基准报告（`docs/benchmarks.md`）](docs/benchmarks.md) · [Rust 内核契约（`docs/rust-kernel-contract.md`）](docs/rust-kernel-contract.md) · [执行层语义（`docs/runtime.md`）](docs/runtime.md)。
 

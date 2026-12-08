@@ -775,6 +775,15 @@ steward config --show   # 安全查看配置（自动脱敏 api_key）</pre>
               </select>
             </div>
 
+            <div class="field" data-for="run race acp">
+              <label for="bReadDir">只读参考目录（<code>--read-dir</code>，可选）</label>
+              <input id="bReadDir" type="text" value="" placeholder="例如 /opt/vendor/docs">
+            </div>
+            <div class="field" data-for="run race acp">
+              <label for="bPack">领域包目录（<code>--pack</code>，含 <code>pack.json</code>）</label>
+              <input id="bPack" type="text" value="" placeholder="例如 /opt/packs/sta-tcl">
+            </div>
+
             <div class="field" data-for="run acp">
               <label for="bMaxWorldlines">最大并发世界线（<code>--max-worldlines</code>，0 禁用）</label>
               <select id="bMaxWorldlines">
@@ -821,6 +830,7 @@ steward config --show   # 安全查看配置（自动脱敏 api_key）</pre>
               <div class="toggle-row">
                 <label class="toggle" data-for="run"><input id="bReview" type="checkbox" checked> 开启无盘盲审与自动返修（<code>--review</code>）</label>
                 <label class="toggle" data-for="run acp"><input id="bSplit" type="checkbox"> 首步开启主动世界线分裂（<code>--split</code>）</label>
+                <label class="toggle" data-for="run acp"><input id="bProbe" type="checkbox"> 开启无盘只读查册坍缩（<code>--probe</code>）</label>
                 <label class="toggle" data-for="run race"><input id="bContinue" type="checkbox"> 续跑当前工作区会话（<code>-c</code>）</label>
                 <label class="toggle" data-for="run"><input id="bNewTurn" type="checkbox"> 独立新任务边界折叠（<code>--new-turn</code>）</label>
                 <label class="toggle" data-for="race"><input id="bNoShareDeps" type="checkbox"> 禁用依赖软链（<code>--no-share-deps</code>）</label>
@@ -1102,6 +1112,47 @@ steward config --show   # 安全查看配置（自动脱敏 api_key）</pre>
             </p>
           </div>
         </div>
+
+        <h3>快照外置只读参考空间、无盘查册与 Domain Pack（Phase 12）</h3>
+        <p>
+          遵循四层渐进式契约（完整规范见 <a href="./domain-pack-contract.md">docs/domain-pack-contract.md</a>），不引入第 7 个模型工具，也不将数百 MB 外部参考资料扫入 Bonsai 快照库：
+          <strong>Layer 1</strong> 通过 <code>--read-dir</code>（或 <code>config.json</code> / ACP <code>_meta.steward.readDirs</code>）挂载快照外置只读根（挂载别名仅解析一次，内部严格 S1 <code>O_NOFOLLOW</code> 禁止软链越界，<code>edit</code>/<code>write</code> 即使在 <code>full-access</code> 下也硬拒绝，全模式含 <code>read-only</code> 与无盘分支一致可见，并卸载至后台线程做 <code>dir_fd</code> 多维预算扫描）；
+          <strong>Layer 2</strong> 通过对偶指令 <code>STEWARD_PROBE: ["主题"]</code>（<code>1 ≤ K ≤ max_worldlines</code>，亦支持租约 <code>STEWARD_STATUS: PROBE</code>）在 <code>workspace=None</code> 上零拷贝派生无盘只读查册分支，原样透传主干 3/5/6/8 工具 Schema 与 <code>system_prompt</code> 保持 Byte-0 缓存同构，翻完海量手册后仅向主干坍缩 1 条带精确 <code>path#Lstart-Lend</code> 引用的有界证据卡（零磁盘改写、零 <code>undo</code> 边、<code>read-only</code> 模式同样可用）；
+          <strong>Layer 3 &amp; 4</strong> 约定 <code>llms.txt</code> 薄路由 + <code>##</code> 标题原子文档 + 带 <code>[DOC] &lt;canon&gt;#Lstart-Lend</code> 指针的 Unix <code>--check</code> 校验器，可选极薄 <code>pack.json</code>（<code>schema: "steward.pack.v1"</code>，<code>--pack</code>）按宏展开为只读根 + 解释器隔离的 <code>&lt;pack&gt;/bin</code> 安全 <code>PATH</code> 注入 + 最低优先级默认校验 + 单段 <code>role="context"</code> 路由提示（绝不自动加载仓库内未授权包；环境变量 <code>STEWARD_BASH_LOGIN=0</code> 支持 csh/LSF 集群保留外部 <code>PATH</code>）。
+        </p>
+        <div class="diagram-box" aria-label="Phase 12 四层只读参考空间与无盘查册坍缩图">
+          <svg viewBox="0 0 880 144" xmlns="http://www.w3.org/2000/svg" role="img">
+            <rect x="14" y="22" width="194" height="100" rx="10" fill="rgba(56,189,248,0.12)" stroke="#38bdf8"/>
+            <text x="111" y="48" text-anchor="middle" fill="#38bdf8" font-size="12" font-weight="700">L1 · Off-Bonsai ReadMount</text>
+            <text x="111" y="70" text-anchor="middle" fill="#93a4ba" font-size="10.5">--read-dir · 零入库膨胀</text>
+            <text x="111" y="88" text-anchor="middle" fill="#93a4ba" font-size="10.5">S1 O_NOFOLLOW · 双向互斥</text>
+            <text x="111" y="106" text-anchor="middle" fill="#93a4ba" font-size="10.5">线程 dir_fd 预算扫描</text>
+
+            <line x1="208" y1="72" x2="236" y2="72" stroke="#38bdf8" stroke-width="1.5" marker-end="url(#arr)"/>
+
+            <rect x="240" y="22" width="204" height="100" rx="10" fill="rgba(167,139,250,0.14)" stroke="#a78bfa"/>
+            <text x="342" y="48" text-anchor="middle" fill="#a78bfa" font-size="12" font-weight="700">L2 · Diskless Probe-Fold</text>
+            <text x="342" y="70" text-anchor="middle" fill="#93a4ba" font-size="10.5">STEWARD_PROBE:[…] (K≥1)</text>
+            <text x="342" y="88" text-anchor="middle" fill="#93a4ba" font-size="10.5">workspace=None · Byte-0 同构</text>
+            <text x="342" y="106" text-anchor="middle" fill="#93a4ba" font-size="10.5">过程蒸发 → 1 张有界证据卡</text>
+
+            <line x1="444" y1="72" x2="472" y2="72" stroke="#a78bfa" stroke-width="1.5" marker-end="url(#arr)"/>
+
+            <rect x="476" y="22" width="194" height="100" rx="10" fill="rgba(52,211,153,0.12)" stroke="#34d399"/>
+            <text x="573" y="48" text-anchor="middle" fill="#34d399" font-size="12" font-weight="700">L3 · Contract v1</text>
+            <text x="573" y="70" text-anchor="middle" fill="#93a4ba" font-size="10.5">llms.txt 路由 + ## 原子文档</text>
+            <text x="573" y="88" text-anchor="middle" fill="#93a4ba" font-size="10.5">--check 退出码收据门禁</text>
+            <text x="573" y="106" text-anchor="middle" fill="#93a4ba" font-size="10.5">[DOC] path#Lstart-Lend</text>
+
+            <line x1="670" y1="72" x2="698" y2="72" stroke="#34d399" stroke-width="1.5" marker-end="url(#arr)"/>
+
+            <rect x="702" y="22" width="164" height="100" rx="10" fill="rgba(251,191,36,0.12)" stroke="#fbbf24"/>
+            <text x="784" y="48" text-anchor="middle" fill="#fbbf24" font-size="12" font-weight="700">L4 · pack.json 宏</text>
+            <text x="784" y="70" text-anchor="middle" fill="#93a4ba" font-size="10.5">--pack · steward.pack.v1</text>
+            <text x="784" y="88" text-anchor="middle" fill="#93a4ba" font-size="10.5">$BASH 隔离 PATH 注入</text>
+            <text x="784" y="106" text-anchor="middle" fill="#93a4ba" font-size="10.5">ACP readMounts: true</text>
+          </svg>
+        </div>
       </section>
 
       <!-- Chapter 5 -->
@@ -1240,7 +1291,7 @@ steward config --show   # 安全查看配置（自动脱敏 api_key）</pre>
               </tr>
               <tr>
                 <td>共享模型与运行时参数</td>
-                <td><code>--split</code> · <code>--max-worldlines</code> · <code>--permissions</code> · <code>--base-url</code> · <code>--api</code> · <code>--service-tier</code> · <code>--api-key</code> · <code>--model</code> · <code>--profile</code> · <code>--effort</code> · <code>--max-tokens</code> · <code>--fold-tokens</code> · <code>--max-steps</code> · <code>--no-guide</code></td>
+                <td><code>--read-dir</code> · <code>--pack</code> · <code>--split</code> · <code>--probe</code> · <code>--max-worldlines</code> · <code>--permissions</code> · <code>--base-url</code> · <code>--api</code> · <code>--service-tier</code> · <code>--api-key</code> · <code>--model</code> · <code>--profile</code> · <code>--effort</code> · <code>--max-tokens</code> · <code>--fold-tokens</code> · <code>--max-steps</code> · <code>--no-guide</code></td>
                 <td>同时适用于 <code>run</code>、<code>race</code>、<code>acp</code> 与顶层 <code>steward</code> 调用。</td>
               </tr>
             </tbody>
@@ -1488,7 +1539,12 @@ steward config --show   # 安全查看配置（自动脱敏 api_key）</pre>
     if (effort && effort !== "none") parts.push("--effort", effort);
     if (perms !== "workspace-write") parts.push("--permissions", perms);
     if (fold) parts.push("--fold-tokens", fold);
+    const readDir = $("#bReadDir").value.trim();
+    if (readDir) parts.push("--read-dir", shQuote(readDir));
+    const packDir = $("#bPack").value.trim();
+    if (packDir) parts.push("--pack", shQuote(packDir));
     if ((mode === "run" || mode === "acp") && $("#bSplit").checked) parts.push("--split");
+    if ((mode === "run" || mode === "acp") && $("#bProbe").checked) parts.push("--probe");
     if (mode === "run" || mode === "acp") {
       const mw = $("#bMaxWorldlines").value;
       if (mw !== "4") parts.push("--max-worldlines", mw);
@@ -1551,7 +1607,10 @@ steward config --show   # 安全查看配置（自动脱敏 api_key）</pre>
     $("#bOutput").value = "text";
     $("#bPrompt").value = "修复分页边界越界问题并补充回归测试";
     $("#bReview").checked = true;
+    $("#bReadDir").value = "";
+    $("#bPack").value = "";
     $("#bSplit").checked = false;
+    $("#bProbe").checked = false;
     $("#bMaxWorldlines").value = "4";
     $("#bContinue").checked = false;
     $("#bNewTurn").checked = false;

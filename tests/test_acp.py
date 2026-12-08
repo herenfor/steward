@@ -299,6 +299,7 @@ def test_lifecycle_and_exact_causal_resume(workspace, monkeypatch):
                                                   "sessionCapabilities": {"list": {}, "resume": {}, "fork": {}, "close": {}},
                                                   "promptCapabilities": {"image": True}, "_meta": {
                                                       "steering": {"supported": True}, "steward": {
+                                                          "readMounts": True,
                                                           "contractVersion": 1, "methods": ["_steward/status", "_steward/contract",
                                                               "_steward/undo", "_steward/review", "_steward/race"],
                                                           "hostBridge": {"server": "dsbot", "tools": [

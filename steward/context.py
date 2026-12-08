@@ -82,7 +82,7 @@ def closing_prompt(stop_reason: str, has_changes: bool,
 
 def lease_checkpoint_prompt(steps: int, max_steps: int, wrote_workspace: bool,
                             has_changes: bool, verified_on_current_tree: bool, *,
-                            blast_radius: str, last_bash_exit: int | None = None, allow_split=False) -> str:
+                            blast_radius: str, last_bash_exit: int | None = None, allow_split=False, allow_probe=False) -> str:
     mode = "workspace_modified" if wrote_workspace else "read_only"
     note = _ledger_note(has_changes, verified_on_current_tree, last_bash_exit, blast_radius)
     return (
@@ -100,7 +100,10 @@ def lease_checkpoint_prompt(steps: int, max_steps: int, wrote_workspace: bool,
         "user decision needed; output a clear handoff summary above this line.\n"
         + ('- STEWARD_STATUS: SPLIT — for independent slices reply with exactly two lines:\n'
            'STEWARD_SPLIT: ["first focused task", "second focused task"]\n'
-           'STEWARD_STATUS: SPLIT\n' if allow_split else '') + "Do not call tools.]"
+           'STEWARD_STATUS: SPLIT\n' if allow_split else '')
+        + ('- STEWARD_STATUS: PROBE — for diskless read-only research reply with exactly two lines:\n'
+           'STEWARD_PROBE: ["focused research topic"]\nSTEWARD_STATUS: PROBE\n' if allow_probe else '')
+        + "Do not call tools.]"
     )
 
 
@@ -139,21 +142,36 @@ def renewed_lease_hint(steps: int, max_steps: int, new_limit: int, note: str) ->
 
 
 def pending_context_note(messages, tools, contract, extra_note=None) -> dict | None:
-    if "bash" not in tools.allowed and not extra_note:
+    from .packs import MOUNT_NOTE_PREFIX
+    from .worldline import PROBE_CONTEXT_NOTE
+
+    verifier = tools.has_verifier()
+    if not verifier and not extra_note and not tools.context_notes:
         return None
     blocks = [block for msg in messages if msg.get("role") == "context"
               for block in msg["content"].split("\n\n")]
     notes = []
     nogit = getattr(tools, "snapshot_nogit", False) or (
         tools.workspace is not None and not (tools.workspace / ".git").exists())
-    if "bash" in tools.allowed and nogit and NOGIT_NOTE not in blocks:
+    if verifier and nogit and NOGIT_NOTE not in blocks:
         notes.append(NOGIT_NOTE)
-    if "bash" in tools.allowed and contract.commands:
+    if verifier and contract.commands:
         check = CHECK_NOTE_PREFIX + json.dumps(contract.commands, ensure_ascii=False)
         if check != next((b for b in reversed(blocks) if b.startswith(CHECK_NOTE_PREFIX)), None):
             notes.append(check)
-    if extra_note and extra_note not in blocks:
-        notes.append(extra_note)
+    extras = (extra_note,) if isinstance(extra_note, str) else extra_note or ()
+    paragraphs = (b for text in (*tools.context_notes, *extras) if text for b in text.split("\n\n") if b)
+    for extra in paragraphs:
+        if extra in notes:
+            continue
+        if extra == PROBE_CONTEXT_NOTE and any(PROBE_CONTEXT_NOTE in b for b in blocks + notes):
+            continue
+        if extra.startswith(MOUNT_NOTE_PREFIX):
+            if extra == next((b for b in reversed(blocks) if b.startswith(MOUNT_NOTE_PREFIX)), None):
+                continue
+        elif extra in blocks:
+            continue
+        notes.append(extra)
     return {"role": "context", "content": "\n\n".join(notes)} if notes else None
 
 
@@ -262,7 +280,7 @@ class ProgressTracker:
             self.stop_requested = True
 
 
-def annotate_step_observations(tool_calls, tool_messages, bash_results, *,
+def annotate_step_observations(tool_calls, tool_messages, receipts, *,
                                prev_tree, new_tree, step_index, max_steps,
                                progress: ProgressTracker | None, commands) -> None:
     """Annotate the transcript, without changing the raw command receipts."""
@@ -275,10 +293,9 @@ def annotate_step_observations(tool_calls, tool_messages, bash_results, *,
                                           for call in tool_calls))
 
     # Keep this after observe(): bash failure detection matches a trailing exit code.
-    if commands and bash_results:
+    if commands and receipts:
         outputs = {msg["tool_call_id"]: msg for msg in tool_messages}
-        for call, *_ in bash_results:
-            command = call.arguments["command"]
+        for call, command, *_ in receipts:
             if command not in commands:
                 for check in commands:
                     if check in command:
@@ -370,7 +387,7 @@ def collect_context_reads(store: Store, branch_id: str, tools: Tools) -> dict[st
                     path = _context_read_path(args, tools)
                     if path is not None:
                         pending_reads[cid] = path
-                elif name in {"edit", "write"}:
+                elif tools.mutates_state(name):
                     for touched in touched_paths_in_call(name, args, tools):
                         prior.pop(touched, None)
         elif role == "tool":
