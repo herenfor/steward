@@ -21,6 +21,7 @@ COLLAPSE_NOTE = 'Worldline collapse. Evidence is slice-local; verify the publish
 _MARKER = "STEWARD_SPLIT:"
 _STATUS = "STEWARD_STATUS: SPLIT"
 _TRUNK_RESERVE = 6
+_MAX_SLICE_CHARS = 2400
 
 
 class Declined(ValueError):
@@ -29,21 +30,31 @@ class Declined(ValueError):
 
 def parse_split(text, maximum, *, lease=False):
     """None means ordinary reply; an invalid *request* needs serial continuation."""
-    body = text.strip()
-    if not body.startswith(_MARKER) and body != _STATUS and not (lease and body.endswith('\n' + _STATUS)):
+    trimmed = text.strip()
+    pos = text.rfind('\n' + _MARKER)
+    if pos >= 0:
+        if text[:pos].count('```') % 2 == 1 or (not lease and trimmed.endswith('```')):
+            return None
+        tail = text[pos + 1:]
+    elif (text if lease else trimmed).startswith(_MARKER):
+        tail = text if lease else trimmed
+    elif lease and (trimmed == _STATUS or trimmed.endswith(_STATUS) or text.lstrip().startswith(_MARKER)):
+        raise Declined('expected two split checkpoint lines')
+    else:
         return None
     if lease:
-        lines = text.splitlines()
-        if len(lines) != 2 or not lines[0].startswith(_MARKER) or lines[1] != _STATUS:
+        if tail.endswith('\n') or not tail.endswith('\n' + _STATUS):
             raise Declined('expected two split checkpoint lines')
-        body = lines[0]
+        body = tail.removesuffix('\n' + _STATUS)
+    else:
+        body = tail.strip()
     try:
         tasks = json.loads(body.removeprefix(_MARKER))
     except (ValueError, RecursionError):
         raise Declined('expected a JSON array') from None
     if not isinstance(tasks, list) or not 2 <= len(tasks) <= maximum:
         raise Declined(f'expected 2–{maximum} slices')
-    if not all(isinstance(t, str) and 0 < len(t.strip()) <= 600 for t in tasks):
+    if not all(isinstance(t, str) and 0 < len(t.strip()) <= _MAX_SLICE_CHARS for t in tasks):
         raise Declined('invalid slice description')
     tasks = [t.strip() for t in tasks]
     if len(set(tasks)) != len(tasks):
@@ -183,6 +194,8 @@ class SplitTurn:
                 paths.update(message['content'].splitlines())
             elif call.name == 'grep':
                 paths.update(re.findall(r'^(.+?):\d+: ', message['content'], re.M))
+            elif call.name == 'bash':
+                paths.update(line.strip().removeprefix('./') for line in message['content'].splitlines())
         if paths:
             self.observed.update(paths.intersection(snapshots.list_files(db, batch.tree_id)))
         self.observed.update(batch_changes(db, before, batch))
@@ -277,7 +290,12 @@ class SplitTurn:
                     bid = store.fork_in_place(split, path, source_branch=self.trunk, system_prompt=branch.system_prompt,
                                               tree_id=child_base)
                     children.append(bid)
-                    lens = f'[W{i}/{len(tasks)}] Work serially on this slice only: {focus}'
+                    lens = (
+                        f'[W{i}/{len(tasks)}] Isolated snapshot workspace: sibling [W*] notices report separate '
+                        'sibling disks that auto-merge at collapse (not visible on your disk). '
+                        'Modify only files for this slice and run slice-local checks '
+                        f'(leave full-suite checks to trunk): {focus}'
+                    )
                     store.append_node(bid, [{'role': 'context', 'content': lens}], tree_id=child_base)
                     if hasattr(model, 'bind_cache_group'):
                         model.bind_cache_group(bid, self.trunk)

@@ -212,19 +212,27 @@ def test_awakening_is_a_single_append(repo, case, expected):
         assert b[:len(a)] == a
 
 
-@pytest.mark.parametrize('text', ['Prose: ' + SPLIT, '```\n' + SPLIT + '\n```'])
+@pytest.mark.parametrize('text', ['Prose: ' + SPLIT, '```\n' + SPLIT + '\n```', 'Example:\n```\n' + SPLIT + '\n```'])
 def test_split_never_matches_a_substring(text):
     assert worldline.parse_split(text, 4) is None
+
+
+def test_split_accepts_stage_preamble_and_multiline_json():
+    preamble = 'core/model.py is ready. Splitting exporters:\n\nSTEWARD_SPLIT: [\n  "json slice",\n  "csv slice"\n]'
+    assert worldline.parse_split(preamble, 4) == ['json slice', 'csv slice']
+    assert worldline.parse_split(preamble + '\nSTEWARD_STATUS: SPLIT', 4, lease=True) == ['json slice', 'csv slice']
 
 
 @pytest.mark.parametrize('text,lease', [(SPLIT + ' and more', False), (' ' + LEASE, True), (SPLIT, True),
     (LEASE.replace('\n', '\n '), True), ('STEWARD_STATUS: SPLIT', True), ('STEWARD_SPLIT: [1,2]', False),
     ('STEWARD_SPLIT: ["a"," a "]', False), ('STEWARD_SPLIT: ["a"," "]', False),
-    ('STEWARD_SPLIT: ["a","' + 'x' * 601 + '"]', False), ('STEWARD_SPLIT: ["a","b","c"]', False)])
+    ('STEWARD_SPLIT: ["a","' + 'x' * (worldline._MAX_SLICE_CHARS + 1) + '"]', False), ('STEWARD_SPLIT: ["a","b","c"]', False)])
 def test_invalid_whole_reply(text, lease):
     with pytest.raises(worldline.Declined):
         worldline.parse_split(text, 2, lease=lease)
     assert worldline.parse_split('  STEWARD_SPLIT: [" a", "b "]  ', 2) == ['a', 'b']
+    long_slice = 'x' * 1200
+    assert worldline.parse_split(f'STEWARD_SPLIT: ["a", "{long_slice}"]', 2) == ['a', long_slice]
 
 
 @pytest.mark.parametrize('cause', ['malformed', 'renewed', 'external', 'quota', 'correction', 'recovery'])

@@ -430,10 +430,10 @@ async def step(store: Store, branch_id: str, model, tools: Tools, runner: BatchR
         if reply.tool_calls:
             break
 
-        if offered or (_turn and (_turn.declined or _turn.splits_used)):
+        if _turn:
             split = await _turn.respond(store, model, tools, runner, reply, prefix, remaining,
                                         default_system_prompt, on_event, lease=False,
-                                        eligible=bool(offered and remaining is not None and _turn.eligible(remaining)),
+                                        eligible=bool(remaining is not None and _turn.eligible(remaining)),
                                         sent=None if _lease_hint or correction else sent_messages)
             if split:
                 split.folded = folded
