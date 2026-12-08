@@ -16,6 +16,7 @@ MANUAL_HTML = ROOT / "docs" / "manual.html"
 DOMAIN_PACK_CONTRACT = ROOT / "docs" / "domain-pack-contract.md"
 README_MD = ROOT / "README.md"
 README_ZH_MD = ROOT / "README_zh.md"
+SKILL_MD = ROOT / "skills" / "steward" / "SKILL.md"
 
 _STANDARD_ACP_METHODS = (
     "initialize",
@@ -126,7 +127,7 @@ def test_manual_html_is_offline_and_well_formed():
 
 
 def test_docs_privacy_and_readme_navigation():
-    for path in (LLMS_TXT, MANUAL_HTML, DOMAIN_PACK_CONTRACT, README_MD, README_ZH_MD):
+    for path in (LLMS_TXT, MANUAL_HTML, DOMAIN_PACK_CONTRACT, README_MD, README_ZH_MD, SKILL_MD):
         text = path.read_text(encoding="utf-8")
         assert not re.search(r"(?:/home/|/Users/|[A-Za-z]:\\)", text), f"local path leaked in {path.name}"
 
@@ -138,3 +139,35 @@ def test_docs_privacy_and_readme_navigation():
         for link in ("docs/manual.html", "llms.txt", "docs/acp-contract.md",
                      "docs/domain-pack-contract.md", "docs/engineering-notes.md"):
             assert link in text, f"{name} missing link to {link}"
+
+
+def test_skill_md_synced_with_cli_and_capabilities():
+    text = SKILL_MD.read_text(encoding="utf-8")
+    subcommands, _ = _cli_surface()
+    missing_cmds = sorted(cmd for cmd in subcommands if not _has_token(text, cmd))
+    assert not missing_cmds, f"SKILL.md missing CLI subcommands: {missing_cmds}"
+
+    required_tokens = (
+        *config.EFFORT_ORDER,
+        *paths.VALID_PERMISSIONS,
+        "--cwd",
+        "--output",
+        "--check",
+        "--review",
+        "--permissions",
+        "--split",
+        "--max-worldlines",
+        "--read-dir",
+        "--pack",
+        "--probe",
+        "--recon",
+        "--no-share-deps",
+        "--new-turn",
+        "--model",
+        "--profile",
+        "--effort",
+        "STEWARD_PROBE",
+        "STEWARD_BASH_LOGIN=0",
+    )
+    missing = [tok for tok in required_tokens if not _has_token(text, tok)]
+    assert not missing, f"SKILL.md missing capability tokens: {missing}"

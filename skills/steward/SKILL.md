@@ -1,94 +1,134 @@
 ---
 name: steward
-description: Delegates self-contained coding, debugging, speculative multi-candidate racing, zero-history blind code review, causal snapshot rollback, and offline trace export to the local Steward CLI worker (~/.local/bin/steward). Use when isolating heavy repository exploration or multi-step edits out of the main agent context, racing parallel implementation strategies against a test check, running an independent diff review, or inspecting and rolling back Steward causal sessions.
+description: >-
+  Delegates self-contained coding, multi-module causal worldline split-fold,
+  Off-Bonsai reference manual / Domain Pack tasks (--read-dir / --pack / --probe),
+  speculative multi-candidate racing, zero-history blind code review,
+  concurrent-save-safe causal snapshot rollback, and offline trace export to the
+  local Steward CLI worker (~/.local/bin/steward). Use when isolating heavy
+  repository or manual exploration and multi-step edits out of the main agent
+  context, slicing broad refactors across parallel worldlines, racing hypotheses
+  against a tight check, running independent diff reviews, or serving ACP v1.
 ---
 
 # Steward CLI Worker
 
-Steward (`~/.local/bin/steward`) is a headless causal-snapshot coding worker backed by a Rust Bonsai snapshot tree and SQLite causal DAG. Invoke it to execute bounded tasks in an isolated context window with parallel tool batching, dual-limit cognitive folding (`250K` attention soft limit + pre-flight hard window guardrail), SHA-256 anchored file claims, hard verification gates (`--check`), diskless batch `grep`, and instant rollback.
+Steward (`~/.local/bin/steward`) is a 6-tool causal-snapshot coding microkernel backed by a Rust Bonsai snapshot engine (with K-way Myers `merge_trees` and diskless `grep`) and a SQLite causal DAG. Invoke it to execute bounded tasks in an isolated context window with Byte-0 KV-cache preservation, 4-section CWSP hysteresis folding (`180K/250K`), causal worldline split-fold (`ALL-of-K`), diskless epistemic probe-fold (`STEWARD_PROBE`), Off-Bonsai read-only mounts (`--read-dir` / `--pack`), hard verification receipts (`--check`), and concurrent-save-preserving rollback (`undo`).
 
-## When to Use
+## When to Use & Concurrency Selection
 
-- **Context-isolated execution (`run`)**: Multi-file bug investigation, refactoring, or feature work that would otherwise fill your main context with raw file reads and test logs.
-- **Speculative parallel strategies (`race`)**: Ambiguous bugs or performance fixes where racing 2–4 independent candidates against `--check` finds a verified patch faster than sequential trial-and-error.
-- **Independent diff audit (`review`)**: Zero-history blind review that inspects only the task prompt and snapshot diff without seeing the author's chain of thought.
-- **Session recovery & forensics (`status`, `undo`, `trace`)**: Resuming an interrupted (`130`/`143`) or `INCOMPLETE` run, reverting a bad turn via causal snapshot, or exporting an offline HTML flight-recorder report.
+- **Context-isolated coding & broad multi-module work (`run`, `ALL-of-K`)**: Multi-file features, migrations, or refactors. Steward executes shared spine edits on Trunk, adaptively splits independent slices across 2–4 isolated worldlines (or eagerly with `--split`), merges authored hunks in Rust (`merge_trees`), and verifies on the live workspace.
+- **Manual-heavy / proprietary SDK / EDA tasks (`run --read-dir` / `--pack`)**: Mounts multi-hundred-MB reference trees or Domain Packs (`steward.pack.v1`) Off-Bonsai (0 bytes added to snapshot `.db`) and evaporates heavy manual lookups via diskless `STEWARD_PROBE` branches.
+- **Ambiguous narrow bugs with a tight oracle (`race`, `ANY-of-N`)**: Races 2–4 competing hypotheses concurrently and publishes only the first candidate passing `--check` (physical Occam's razor). **Only use `race` when `--check` is tight**; weak checks bias toward superficial guard-clause shortcuts.
+- **Independent diff audit (`review`)**: Diskless, zero-history blind review inspecting only the task prompt, `tree_diff`, and snapshot/mounted reference files.
+- **Forensics, recovery & IDE/bot hosting (`status`, `diff`, `undo`, `trace`, `acp`)**: Inspect causal state, invert authored deltas (`M -> B`) without deleting concurrent user edits, export an offline HTML trace, or serve ACP v1 over stdio.
 
 Skip Steward for trivial 1–2 file lookups or single-line edits that are faster to apply directly.
 
 ## Invocation Rules
 
 1. **Binary path**: Prefer `~/.local/bin/steward` (non-login subshells may omit `~/.local/bin` from `PATH`).
-2. **Explicit workspace & structured output**: Always pass `--cwd <repo_dir>` and `--output json` when calling from an agent.
-3. **Verification gates (`--check`)**: Whenever the project has deterministic checks (unit tests, typechecker, linter), pass repeatable `--check "<exact_cmd>"`. Steward records shell receipts per snapshot tree and refuses `COMPLETE` (or `race` winner publication) until every configured check passes on the final tree.
-4. **Prompt quality**: State the goal, relevant files/constraints, and acceptance criteria in `-p "..."`. Steward starts with a fresh context unless `-c` is passed.
-5. **Credentials safety**: Never read `~/.config/steward/config.json` directly. Use `~/.local/bin/steward config --show` (which masks `api_key`) or `~/.local/bin/steward config --check` to verify connectivity.
+2. **Explicit workspace & structured output**: Always pass `--cwd <repo_dir>` and `--output json` when invoking from an outer agent.
+3. **Verification gates (`--check`)**: Pass repeatable `--check "<exact_cmd>"` whenever deterministic checks exist. Steward records per-tree command receipts and blocks `COMPLETE` (or `race` winner publication) until every check passes on the final tree.
+4. **Prompt quality**: State the goal, target files/invariants, and acceptance criteria in `"..."` (or `-p "..."`). Steward opens a fresh session unless `-c` is passed.
+5. **Cluster shell environment**: In `csh` / LSF / `module load` environments where `bash -lc` login profiles overwrite `PATH`, set `STEWARD_BASH_LOGIN=0` so Steward runs `bash -c` and preserves inherited toolchains.
+6. **Credentials safety**: Never read `~/.config/steward/config.json` directly. Use `~/.local/bin/steward config --show` (masks `api_key`) or `~/.local/bin/steward config --check`.
 
 ## Core Workflows
 
-### 1. Context-Isolated Task (`run`)
+### 1. Context-Isolated Execution & Worldline Split-Fold (`run`)
 
 ```bash
 ~/.local/bin/steward run \
   --cwd /path/to/repo \
   --check "pytest -q tests/test_target.py" \
   --output json \
-  -p "Fix the off-by-one pagination bug in src/pager.py and add a regression test."
+  -p "Refactor the exporter interface in core/model.py and update the JSON, CSV, and Markdown exporters."
 ```
 
-- Add `--review` to run an automatic zero-history blind review (plus a bounded repair turn if `NEEDS_FIX` is found) before returning.
-- Control file-tool scope with `--permissions read-only|workspace-write|full-access` (also configurable via `STEWARD_PERMISSIONS` or `steward config --permissions ...`):
-  - `read-only`: closed workspace/snapshot audit (`read`, `glob`, `grep` only; refuses symlinks and external paths).
-  - `workspace-write` (default): writes stay locked inside `--cwd` (refusing symlinks), while explicit `read`/`glob`/`grep` can inspect host files (`~/...`, sibling worktrees, symlinked dependencies).
-  - `full-access`: allows explicit external `edit`/`write` when running inside an outer OS sandbox (`race` candidates clamp back to `workspace-write`; diskless `review`/`recon` always stay snapshot-only).
-- Override model settings per call only when requested (`--profile <name>`, `--model <id>`, `--effort low|medium|high|xhigh`).
+- **Worldline Split-Fold (`--split` / `--max-worldlines <K>`)**: Enabled adaptively by default (`--max-worldlines 4`) once broad multi-file scope is observed. Pass `--split` to offer worldline slicing from Step 1 on known multi-module tasks; pass `--max-worldlines 0` to enforce strictly serial single-branch execution.
+- **Blind review gate (`--review`)**: Appends an automatic zero-history blind review (plus one bounded repair pass on `NEEDS_FIX`) before returning.
+- **Permission modes (`--permissions read-only|workspace-write|full-access`)**:
+  - `read-only`: no `bash`, `edit`, or `write`; reads only the workspace snapshot plus any explicitly authorized `--read-dir` / `--pack` mounts (diskless `STEWARD_PROBE` remains available).
+  - `workspace-write` (default): writes stay strictly inside `--cwd` (refusing symlinks); explicit `read`/`glob`/`grep` can inspect host files and mounted `--read-dir` / `--pack` roots.
+  - `full-access`: permits explicit external host `edit`/`write` inside an outer sandbox, while **still hard-denying writes to `--read-dir` / `--pack` mounts** (`race` and worldline slice children clamp writes to their isolated worktrees).
+- **Model & pool selection**: Override per call only when requested via `--profile <name>`, `--model <id>` or cross-pool `--model <profile>/<model>`, and `--effort none|minimal|low|medium|high|xhigh|max|ultra` (automatically converged to the model's supported tier). Humans can curate multi-key pools interactively via `~/.local/bin/steward config --discover`.
 
-### 2. Speculative Multi-Candidate Race (`race`)
+### 2. Off-Bonsai Reference Manuals & Domain Packs (`--read-dir`, `--pack`, `--probe`)
+
+```bash
+# Mount a Domain Pack (pack.json: read-only manual + safe <pack>/bin PATH + default checks + diskless STEWARD_PROBE)
+~/.local/bin/steward run \
+  --cwd /path/to/chip-repo \
+  --pack /opt/packs/sta-tcl \
+  --output json \
+  -p "Migrate constraints/top.tcl to the new timing spec and pass sta-lint."
+
+# Or mount one or more bare reference directories (auto-detects root llms.txt / INDEX.md)
+~/.local/bin/steward run \
+  --cwd /path/to/repo \
+  --read-dir /opt/vendor/sdk-docs \
+  --read-dir /opt/vendor/include \
+  --output json \
+  -p "Implement the DMA ring buffer wrapper matching the vendor header contracts."
+```
+
+- Repeatable `--read-dir <dir>` and `--pack <dir>` work across `run`, `race`, and `acp` (and in `read-only` audits and diskless `review` / `recon` / `STEWARD_PROBE` branches) with strict S1 `O_NOFOLLOW` traversal and zero Bonsai snapshot bloat.
+- Mounting any `--read-dir` / `--pack` automatically unlocks **`STEWARD_PROBE:`** (`1 <= K <= max_worldlines` zero-disk read-only research branches that evaporate heavy manual reads into a bounded `<canon_path>#L<start>-L<end>` contract card). Pass `--probe` to enable diskless probes even without external mounts.
+- Explicit CLI `--check` overrides `pack.json` default `checks`.
+
+### 3. Speculative Multi-Candidate Race (`race`)
 
 ```bash
 ~/.local/bin/steward race \
   --cwd /path/to/repo \
+  --recon \
   -n 3 \
   --check "cargo test -p core" \
   --output json \
-  -p "Eliminate the deadlock when closing idle channels."
+  -p "Eliminate the intermittent deadlock when closing idle channels."
 ```
 
-- Pass `--recon` (or `--recon-steps <N>`) on unfamiliar or multi-file bugs so Steward runs a shared diskless read-only exploration trunk first, warming the KV cache and loading key files once before forking the candidate worktrees.
-- Pass repeatable `--strategy "<hint>"` to steer each candidate explicitly (when both `-n` and `--strategy` are given, counts must match).
-- By default, `race` shares host `node_modules` / `.venv` read-only across isolated candidate worktrees. Pass **`--no-share-deps`** whenever the task installs, upgrades, or mutates packages.
-- Delta-only publication writes **only** paths changed by the winning candidate back to `--cwd` and preserves unrelated concurrent edits on the host.
+- Pass `--recon` (or `--recon-steps <N>`) on unfamiliar bugs so a shared diskless exploration trunk warms the KV cache once before forking `N` isolated candidate worktrees.
+- Pass repeatable `--strategy "<hint>"` to steer candidates explicitly (if both `-n` and `--strategy` are provided, counts must match).
+- `race` shares host `node_modules` / `.venv` read-only by default; pass **`--no-share-deps`** whenever candidates install, upgrade, or mutate dependencies.
+- Delta-only publication writes only paths modified by the winning candidate back to `--cwd`, preserving unrelated live edits.
 
-### 3. Continuation vs. New Independent Turn
+### 4. Continuation vs. New Independent Turn
 
-- **Resume pending/interrupted work** (preserves history and any active verification lock):
+- **Resume pending or interrupted work** (preserves history and any active verification lock):
   ```bash
   ~/.local/bin/steward run --cwd /path/to/repo -c --output json \
-    -p "Continue fixing the failing edge case and re-run the check."
+    -p "Finish the remaining failing edge case and re-run the check."
   ```
-- **Start an independent task in the same workspace session** (deterministically folds heavy prior-turn history at the turn boundary, resets task baseline, and clears prior verification locks):
+- **Start a new independent task in the same workspace session** (folds heavy prior-turn history at the turn boundary, resets task baseline, and clears prior verification locks):
   ```bash
   ~/.local/bin/steward run --cwd /path/to/repo -c --new-turn --output json \
-    -p "Now update docs/cli.md to document the new flag."
+    -p "Now update docs/cli.md to document the new option."
   ```
 
-### 4. Blind Review, Inspection, Rollback, & Trace
+### 5. Blind Review, Forensics, Concurrent-Save-Safe Rollback & ACP Server
 
 ```bash
-# Zero-history review of current session changes against baseline (0 = APPROVED, 1 = NEEDS_FIX / NO_VERDICT / ERROR)
+# Zero-history blind review against session baseline (exit 0 = APPROVED, 1 = NEEDS_FIX / NO_VERDICT / ERROR)
 ~/.local/bin/steward review --cwd /path/to/repo --output json
 
-# Inspect active session state, changed files, verification_required, and recent receipts
+# Inspect active session state, list saved workspace sessions, or view token/cache telemetry stats
 ~/.local/bin/steward status --cwd /path/to/repo --output json
+~/.local/bin/steward sessions --output json
+~/.local/bin/steward stats --output json
 
 # View unified snapshot diff against session baseline
 ~/.local/bin/steward diff --cwd /path/to/repo
 
-# Roll back workspace files and branch head to before the last user turn (or --to <node_id>)
+# Invert authored turn/worldline deltas (M -> B) without deleting unrelated concurrent saves (or --to <node_id>)
 ~/.local/bin/steward undo --cwd /path/to/repo
 
-# Export self-contained offline HTML flight recorder (branches, folded nodes, diffs, telemetry)
+# Export self-contained offline HTML flight recorder (branches, worldlines, folded nodes, diffs, telemetry)
 ~/.local/bin/steward trace --cwd /path/to/repo --html /tmp/steward-trace.html
+
+# Start zero-network ACP v1 stdio JSON-RPC server for IDE / bot hosts
+~/.local/bin/steward acp --read-dir /opt/vendor/docs
 ```
 
 ## Exit Codes & JSON Schemas
@@ -97,7 +137,7 @@ Skip Steward for trivial 1–2 file lookups or single-line edits that are faster
 | :--- | :--- |
 | `0` | Task reached `COMPLETE` (without `--review` hitting `ERROR`), or `review` verdict is `APPROVED`. |
 | `1` | Task ended `INCOMPLETE` / `FAILED`, `run --review` hit review `ERROR` (author branch remains `COMPLETE`; re-run `steward review`), no verified `race` winner, or `review` returned non-`APPROVED`. |
-| `2` | CLI usage / argument validation error. |
+| `2` | CLI usage / argument / mount validation error. |
 | `130` / `143` | Gracefully interrupted (`SIGINT` / `SIGTERM`); active branches saved as `INCOMPLETE` (resumable with `-c`). |
 
 - **`run --output json` (`steward.result.v1`)**: `session_id`, `branch_id`, `head_id`, `tree_id`, `state`, `steps`, `files_changed`, `text`, `error`, `review`, `telemetry`, `elapsed_ms`.
