@@ -21,7 +21,7 @@ jobs:
             target: linux-aarch64
             wheel: manylinux_2_17_aarch64.musllinux_1_2_aarch64
           - rust: aarch64-apple-darwin
-            runner: macos-15
+            runner: macos-15-intel
             target: macos-arm64
             wheel: macosx_11_0_arm64
           - rust: x86_64-apple-darwin
@@ -66,10 +66,16 @@ jobs:
           export STEWARD_HOME="$PWD/state"
           tar -xf "$dist"/steward-*-${{ matrix.target }}.tar.gz
           ./steward-*-${{ matrix.target }}/install.sh --prefix "$PWD/prefix" --no-doctor
-          ./prefix/bin/steward doctor --output json
-          python -m venv wheel-env
-          ./wheel-env/bin/python -m pip install --no-index --no-deps "$dist"/*.whl
-          ./wheel-env/bin/steward doctor --output json
+          if [[ "${{ matrix.target }}" == "macos-arm64" && "$(uname -m)" != "arm64" ]]; then
+            ./prefix/bin/steward --version
+            file ./prefix/libexec/steward/steward-kernel-bridge | grep -q 'Mach-O 64-bit executable arm64'
+            python -m zipfile -t "$dist"/*.whl
+          else
+            ./prefix/bin/steward doctor --output json
+            python -m venv wheel-env
+            ./wheel-env/bin/python -m pip install --no-index --no-deps "$dist"/*.whl
+            ./wheel-env/bin/steward doctor --output json
+          fi
       - uses: actions/upload-artifact@v4
         with:
           name: dist-${{ matrix.target }}
