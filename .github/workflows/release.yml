@@ -21,7 +21,7 @@ jobs:
             target: linux-aarch64
             wheel: manylinux_2_17_aarch64.musllinux_1_2_aarch64
           - rust: aarch64-apple-darwin
-            runner: macos-14
+            runner: macos-15
             target: macos-arm64
             wheel: macosx_11_0_arm64
           - rust: x86_64-apple-darwin
