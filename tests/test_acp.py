@@ -154,12 +154,12 @@ def test_cli_version_and_stdio_entrypoint():
     root = Path(__file__).resolve().parents[1]
     for flag in ("--version", "-V"):
         probe = subprocess.run([*argv, flag], cwd=root, capture_output=True, check=True, timeout=1)
-        assert probe.stdout == b"steward 2.0.0\n"
+        assert probe.stdout == f"steward {acp.VERSION}\n".encode()
         assert probe.stderr == b""
     init = b'{"jsonrpc":"2.0","id":1,"method":"initialize"}\n'
     probe = subprocess.run([*argv, "acp", "--no-guide"], input=init, cwd=root,
                            capture_output=True, check=True, timeout=1)
-    assert json.loads(probe.stdout)["result"]["agentInfo"]["version"] == "2.0.0"
+    assert json.loads(probe.stdout)["result"]["agentInfo"]["version"] == acp.VERSION
     assert probe.stderr == b""
 
 
@@ -293,7 +293,7 @@ def test_lifecycle_and_exact_causal_resume(workspace, monkeypatch):
     async def exercise():
         async with server("--max-tokens", "256") as wire:
             init = await wire.call("initialize")
-            assert init == {"protocolVersion": 1, "agentInfo": {"name": "steward", "version": "2.0.0"},
+            assert init == {"protocolVersion": 1, "agentInfo": {"name": "steward", "version": acp.VERSION},
                             "agentCapabilities": {"loadSession": True,
                                                   "mcpCapabilities": {"http": True, "sse": False},
                                                   "sessionCapabilities": {"list": {}, "resume": {}, "fork": {}, "close": {}},

@@ -4,13 +4,23 @@
 
 > **All Context You Need; All Attention You Need.**
 > A minimal **Causal-Snapshot Coding Microkernel** for long-horizon software engineering and self-hosted evolution.
-> `v2.0.0` · `Apache-2.0` · `Python >= 3.12 (0 PyPI runtime deps)` · `Rust Bonsai + SQLite` · `ACP v1`
+> `v2.1.0` · `Apache-2.0` · `Python >= 3.12 (0 PyPI runtime deps)` · `Rust Bonsai + SQLite` · `ACP v1`
 
 Most coding agents push state management into sprawling prompts, human-style subagent polling loops, and mutable serial shells—causing quadratic token replay and severe attention dilution as sessions grow. **Steward** takes the opposite path: it exposes **permanently only 6 plain-text physical tools** (`read`, `edit`, `write`, `glob`, `grep`, `bash`) to the model, while a deterministic **Rust causal engine + zero-dependency Python stdlib scheduler** manages **Bonsai content-addressed snapshot trees, an SQLite causal DAG, Causal Worldline Split-Fold, dual-watermark working-set folding, zero-history diskless blind review, and speculative racing**.
 
 The LLM focuses strictly on reading code, editing code, and running checks; snapshot isolation, Byte-0 KV-cache pinning, K-way line-level merging, verification locks, and causal rollback are handled entirely underwater by the microkernel.
 
 ---
+
+## Personal developer installation
+
+Use Python 3.12+ and Bash with a [prebuilt release](https://github.com/herenfor/steward/releases) for Linux x86_64/aarch64, macOS arm64/x86_64, or WSL2 (choose the Linux build). No git checkout, Rust toolchain, or PyPI dependencies are required.
+
+- **Archive:** Extract the matching `.tar.gz` and run `./install.sh`. It installs to `$HOME/.local` by default; add its `bin` directory to `PATH`. Use `--prefix DIR` to change the location, `--skill antigravity|claude|codex|all` to install the optional companion skill, or `--no-doctor` to skip the diagnostic.
+- **Remote:** `curl -fsSL https://github.com/herenfor/steward/releases/latest/download/install.sh | sh` selects and verifies the archive against `SHA256SUMS` before extracting it.
+- **Wheel:** In an activated virtual environment, run `python -m pip install --no-index --no-deps ./steward-*.whl` from a directory containing the matching wheel.
+
+`steward doctor --output json` checks Python, Bash, bridge compatibility, and writable state without network access. It reports model configuration readiness without printing the API key. An unconfigured model does not cause a nonzero exit; run `steward config` to set it up.
 
 ## Key Capabilities
 
@@ -86,23 +96,20 @@ agent_runtime/            Deterministic process-group supervisor
 
 ## Quick Start
 
-### 1. Build & Configure Model Pools
+### 1. Configure Model Pools
 
-Requires **Python >= 3.12** and a **Rust toolchain** (zero third-party Python packages at runtime):
+After installing a release, use `steward` on your `PATH`. From a source checkout instead, run `cargo build --release -p steward-kernel-bridge` and use `./bin/steward` in the examples.
 
 ```bash
-# Build the Rust causal kernel bridge
-cargo build --release -p steward-kernel-bridge
-
 # Configure an API credential pool profile (supports Chat Completions & Responses APIs)
-./bin/steward config --profile work \
+steward config --profile work \
   --base-url https://api.openai.com/v1 \
   --api-key "$STEWARD_API_KEY" \
   --set-default
 
 # Launch the arrow-key TUI to discover /models, infer responses transport & efforts, and select whitelist
-./bin/steward config --profile work --discover
-./bin/steward config --show
+steward config --profile work --discover
+steward config --show
 ```
 
 ### 2. Core Workflows & ACP Editor Integration

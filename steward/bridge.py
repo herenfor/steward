@@ -11,6 +11,7 @@ import json
 import os
 import selectors
 import shutil
+import sys
 import subprocess
 import threading
 from pathlib import Path
@@ -59,28 +60,59 @@ def _build_binary() -> Path:
 
 
 def resolve_binary() -> Path:
-    """Resolve the prebuilt bridge, building it once only as a last resort."""
+    """Resolve an installed bridge, or build only from a source checkout."""
     global _BINARY_PATH
     with _BINARY_LOCK:
-        if _BINARY_PATH is not None and _BINARY_PATH.is_file():
-            return _BINARY_PATH
-        configured = os.environ.get("STEWARD_KERNEL_BIN")
+        configured = os.environ.get("STEWARD_KERNEL_BIN", "").strip()
         if configured:
             binary = Path(configured).expanduser()
             if not binary.is_file():
                 raise FileNotFoundError(f"STEWARD_KERNEL_BIN does not exist: {binary}")
-            _BINARY_PATH = binary
-            return binary
-        for candidate in (
-            _REPO_ROOT / "bin" / "steward-kernel-bridge",
-            _REPO_ROOT / "target" / "release" / "steward-kernel-bridge",
-            _REPO_ROOT / "target" / "debug" / "steward-kernel-bridge",
-        ):
+            return binary.resolve()
+        package = Path(__file__).resolve().parent
+        pkg_parent = package.parent
+        argv0 = sys.argv[0] if sys.argv else ""
+        has_argv_path = bool(argv0) and (
+            os.sep in argv0 or (os.altsep is not None and os.altsep in argv0)
+        )
+        argv_candidates: tuple[Path, ...] = ()
+        if has_argv_path:
+            argv_dir = Path(argv0).resolve().parent
+            argv_candidates = (
+                argv_dir / "steward-kernel-bridge",
+                argv_dir.parent / "libexec" / "steward-kernel-bridge",
+                argv_dir.parent / "libexec" / "steward" / "steward-kernel-bridge",
+            )
+        candidates = (
+            package / "_bin" / "steward-kernel-bridge",
+            pkg_parent / "steward-kernel-bridge",
+            pkg_parent / "bin" / "steward-kernel-bridge",
+            pkg_parent / "libexec" / "steward-kernel-bridge",
+            *argv_candidates,
+        )
+        for candidate in candidates:
             if candidate.is_file():
-                _BINARY_PATH = candidate
                 return candidate
-        _BINARY_PATH = _build_binary()
-        return _BINARY_PATH
+        if binary := shutil.which("steward-kernel-bridge"):
+            return Path(binary).absolute()
+        if (_REPO_ROOT / "Cargo.toml").is_file():
+            for candidate in (_REPO_ROOT / "target/release/steward-kernel-bridge",
+                             _REPO_ROOT / "target/debug/steward-kernel-bridge"):
+                if candidate.is_file():
+                    return candidate
+            if _BINARY_PATH is None or not _BINARY_PATH.is_file():
+                _BINARY_PATH = _build_binary()
+            return _BINARY_PATH
+        raise FileNotFoundError(
+            "steward-kernel-bridge not found; install a prebuilt Steward release archive/wheel, "
+            "set STEWARD_KERNEL_BIN, or build from a git checkout with cargo"
+        )
+
+
+def bridge_version(binary: Path | None = None) -> str:
+    return subprocess.check_output(
+        [str(binary or resolve_binary()), "--version"], text=True, timeout=5
+    ).strip()
 
 
 def _mapped_error(message: str) -> Exception:

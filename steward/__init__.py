@@ -4,6 +4,8 @@ Surface: a clean system prompt, six plain-text tools and a streaming model
 client.  Underwater: content-addressed Bonsai snapshots, an append-only
 causal node graph, anchored claims, receipts, folding and diskless forks.
 """
+__version__ = "2.1.0"
+
 from . import snapshots
 from .dag import Branch, Store
 from .llm import (
@@ -42,6 +44,7 @@ from .workflows import (
 )
 
 __all__ = [
+    "__version__",
     "Branch", "Store", "snapshots",
     "capture", "read_text", "list_files", "tree_diff", "changed_files",
     "materialize", "tree_stats",

@@ -8,10 +8,12 @@ import codecs
 import getpass
 import json
 import os
+import platform
 import select
 import shutil
 import signal
 import sys
+import tempfile
 import threading
 import time
 import unicodedata
@@ -26,7 +28,9 @@ except ImportError:  # Non-POSIX terminals use the line prompts.
 
 from agent_runtime.batch import BatchRunner
 
-from . import acp, config, loop, packs, session, trace
+from . import __version__, acp, config, loop, packs, session, trace
+from .bridge import bridge_version, resolve_binary
+from .dag import Store
 from .llm import Telemetry
 from .paths import VALID_PERMISSIONS, normalise_permissions
 from .session import (
@@ -1057,6 +1061,71 @@ def _cmd_stats(args) -> int:
     return 0
 
 
+def _cmd_doctor(args) -> int:
+    bash_path = shutil.which("bash")
+    python = {"executable": sys.executable, "version": platform.python_version(),
+              "ok": sys.version_info >= (3, 12)}
+    kernel = {"path": None, "bridge_version": None, "version_matches": False,
+              "latency_ms": None, "ok": False}
+    try:
+        binary = resolve_binary()
+        kernel["path"] = str(binary)
+        version = bridge_version(binary)
+        kernel["bridge_version"] = version
+        kernel["version_matches"] = version == f"steward-kernel-bridge {__version__}"
+        started = time.perf_counter()
+        with Store(":memory:") as store:
+            store.branch(store.create_root(None))
+            kernel["latency_ms"] = round((time.perf_counter() - started) * 1000, 3)
+        kernel["ok"] = kernel["version_matches"]
+    except Exception as exc:
+        kernel["error"] = str(exc)
+    state = {"path": None, "ok": False}
+    try:
+        state_path = config.state_dir()
+        state["path"] = str(state_path)
+        with tempfile.TemporaryDirectory(prefix=".doctor-", dir=state_path) as tmp:
+            with Store(Path(tmp) / "probe.db") as store:
+                store.create_root(None)
+        state["ok"] = True
+    except Exception as exc:
+        state["error"] = str(exc)
+    cfg_path = config.config_path()
+    cfg = {"config_path": str(cfg_path), "exists": cfg_path.is_file(), "profile": args.profile,
+           "model": None, "api": None, "base_url": None, "api_key_configured": False, "ready": False}
+    try:
+        overrides = {key: getattr(args, key) for key in ("base_url", "api", "api_key", "model")}
+        resolved = config.resolve_profile(config.load_config(), args.profile, overrides)
+    except (ValueError, TypeError):
+        # Validation errors can contain raw values from config or overrides.
+        cfg["hint"] = "Fix the config file or overrides, then rerun steward doctor."
+    else:
+        cfg.update({key: resolved[key] for key in ("profile", "model", "api", "base_url")})
+        cfg["api_key_configured"] = bool(resolved["api_key"])
+        cfg["ready"] = bool(cfg["base_url"] and cfg["model"] and cfg["api_key_configured"])
+        if not cfg["ready"]:
+            cfg["hint"] = "Run steward config to set the base URL, model, and API key."
+    bash = {"path": bash_path, "ok": bool(bash_path)}
+    payload = {"schema": "steward.doctor.v1", "version": __version__, "python": python,
+               "bash": bash, "kernel_bridge": kernel, "state_dir": state, "config": cfg}
+    if args.output in {"json", "jsonl"}:
+        print(json.dumps(payload, ensure_ascii=False))
+    else:
+        print(f"Steward {__version__}")
+        for name in ("python", "bash", "kernel_bridge", "state_dir", "config"):
+            check = payload[name]
+            if name == "config":
+                status = "ready" if check["ready"] else "not ready"
+            else:
+                status = "ok" if check["ok"] else "failed"
+            fields = ", ".join(f"{key}={value}" for key, value in check.items()
+                               if key not in {"ok", "ready", "hint"} and value is not None)
+            print(f"{name}: {status} ({fields})")
+        if hint := cfg.get("hint"):
+            print(hint)
+    return 0 if all(check["ok"] for check in (python, bash, kernel, state)) else 1
+
+
 def _cmd_trace(args) -> int:
     handle = _open_existing(args)
     if handle is None:
@@ -1298,6 +1367,11 @@ def _parser() -> argparse.ArgumentParser:
     config_parser.add_argument("--show", action="store_true")
     config_parser.add_argument("--check", action="store_true")
 
+    doctor_parser = sub.add_parser("doctor", help="Check Steward runtime and configuration readiness.")
+    doctor_parser.add_argument("--output", choices=("text", "json", "jsonl"), default=argparse.SUPPRESS)
+    for option in ("--profile", "--base-url", "--api", "--api-key", "--model"):
+        doctor_parser.add_argument(option, default=argparse.SUPPRESS)
+
     run_parser = sub.add_parser("run", help="Run one turn in the current workspace.")
     _add_run_args(run_parser, top_level=False)
 
@@ -1373,6 +1447,8 @@ def _main(argv: list[str] | None) -> int:
         except (ValueError, RuntimeError) as exc:
             print(f"config: {exc}", file=sys.stderr)
             return 1
+    if args.command == "doctor":
+        return _cmd_doctor(args)
     if args.command == "run":
         return _cmd_run(args)
     if args.command == "race":

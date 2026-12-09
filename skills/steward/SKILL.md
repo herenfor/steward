@@ -27,6 +27,8 @@ Skip Steward for trivial 1–2 file lookups or single-line edits that are faster
 
 ## Invocation Rules
 
+Personal installations can use prebuilt release archives on Linux, macOS, and WSL2 without a checkout, Rust, or PyPI dependencies. Extract the matching release and run `./install.sh` with `--skill antigravity`, `--skill claude`, or `--skill codex` to install this skill. Use `steward doctor --output json` to confirm the runtime checks pass and `config.ready` before attempting model work. A missing model configuration does not change the runtime exit code, and diagnostics never print API keys.
+
 1. **Binary path**: Prefer `~/.local/bin/steward` (non-login subshells may omit `~/.local/bin` from `PATH`).
 2. **Explicit workspace & structured output**: Always pass `--cwd <repo_dir>` and `--output json` when invoking from an outer agent.
 3. **Verification gates (`--check`)**: Pass repeatable `--check "<exact_cmd>"` whenever deterministic checks exist. Steward records per-tree command receipts and blocks `COMPLETE` (or `race` winner publication) until every check passes on the final tree.

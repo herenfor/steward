@@ -21,13 +21,13 @@ from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_ope
 
 from agent_runtime.batch import BatchReport, BatchRunner, CommandSpec, TaskSpec
 
-from . import config, context, loop, packs, session as lifecycle, snapshots, workflows, worldline
+from . import __version__, config, context, loop, packs, session as lifecycle, snapshots, workflows, worldline
 from .dag import Store, VerificationContract
 from .llm import OpenAIStreamClient, Telemetry, _ACTIVE_BRANCH, _to_daemon_thread
 from .paths import ExecutionPolicy
 from .tools import DEFAULT_SYSTEM_PROMPT, Invocation, Tools, _definition, _opt_str, _req_str
 
-VERSION = "2.0.0"
+VERSION = __version__
 _MODES = {"read-only": "Read only", "accept-edits": "Workspace", "bypass": "Full access"}
 _PERMISSIONS = {"read-only": "read-only", "accept-edits": "workspace-write", "bypass": "full-access"}
 _MODE_ALIASES = dict.fromkeys(("plan", "ask", "readonly"), "read-only") | dict.fromkeys(

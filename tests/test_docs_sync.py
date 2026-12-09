@@ -3,12 +3,14 @@ from __future__ import annotations
 
 import argparse
 import re
+import tomllib
 from html.parser import HTMLParser
 from pathlib import Path
 
 import pytest
 
 from steward import acp, cli, config, paths, tools
+from steward import __version__
 
 ROOT = Path(__file__).resolve().parent.parent
 LLMS_TXT = ROOT / "llms.txt"
@@ -124,6 +126,16 @@ def test_manual_html_is_offline_and_well_formed():
     assert {"html", "head", "style", "body", "script", "svg"} <= tags_seen
     assert not external_refs, f"docs/manual.html must be 100% offline, found: {external_refs}"
     assert not re.search(r"@import\s|url\(\s*['\"]?https?:", html, re.I)
+
+
+def test_version_sources_match():
+    pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text())
+    cargo = tomllib.loads((ROOT / "Cargo.toml").read_text())
+    assert pyproject["project"]["version"] == __version__ == acp.VERSION
+    assert cargo["workspace"]["package"]["version"] == __version__
+    for doc in (README_MD, README_ZH_MD, MANUAL_HTML):
+        assert f"v{__version__}" in doc.read_text(encoding="utf-8")
+    assert f'version: "{__version__}"' in LLMS_TXT.read_text(encoding="utf-8")
 
 
 def test_docs_privacy_and_readme_navigation():

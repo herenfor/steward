@@ -9,6 +9,10 @@ __pycache__/
 htmlcov/
 
 # 运行产物
+/dist/
+/build/
+*.egg-info/
+/steward/_bin/
 *.db
 *.db-journal
 *.db-wal

@@ -13,6 +13,9 @@
 
 ## 2. CLI Surface (`steward`)
 
+### Personal release installation
+Prebuilt Steward release archives and wheels run on Linux x86_64/aarch64, macOS arm64/x86_64, and WSL2 without a checkout, Rust, or PyPI dependencies. Extract an archive and run `./install.sh --prefix "$HOME/.local"`, or run `curl -fsSL https://github.com/herenfor/steward/releases/latest/download/install.sh | sh`; then run `steward doctor --output json`. Doctor checks Python, bash, the embedded kernel bridge, writable state, and redacts API secrets.
+
 ### Top-Level Invocation
 - `steward [-V|--version] [-h|--help]`
 - `steward` (interactive TTY, no prompt) -> enters REPL.
@@ -38,6 +41,7 @@
 - `--no-guide` — skip loading workspace `AGENTS.md` / `CLAUDE.md`.
 
 ### Subcommands
+- **`steward doctor`** — diagnose runtime and configuration readiness (`--output text|json|jsonl`, `--profile`, `--base-url`, `--api`, `--api-key`, `--model`). JSON and JSONL emit one `steward.doctor.v1` report; exit 1 means a core runtime check failed, not merely that model setup is incomplete.
 - **`steward config`** — manage profiles, on-demand discovery, model whitelists, and per-model overrides:
   - Flags: `--profile`, `--permissions <mode|none>`, `--base-url`, `--api <proto|none>`, `--service-tier <tier|none>`, `--api-key`, `--model` (profile default model), `--effort`, `--efforts <csv|empty|auto>`, `--max-tokens`, `--fold-tokens`, `--discover`, `--models <csv|all|clear|none>`, `--add-model <csv>` (repeatable), `--remove-model <csv>` (repeatable), `--for-model <model_id>`, `--set-default`, `--show` (masks `api_key`), `--check` (live `/models` probe).
   - Interactive TTY: `steward config` or `steward config --profile <name> --discover` opens a zero-dependency arrow-key TUI (`↑/↓/j/k`, `PgUp/PgDn`, `Space` toggle, `a` toggle visible, `/` live filter, `Esc` clear/cancel, `Enter` confirm, `q`/`Ctrl-C` abort) followed by single-select default model & default effort; falls back cleanly to numbered line input off-TTY and respects `NO_COLOR`.
@@ -68,6 +72,7 @@
 
 ### Environment Variables
 - Paths: `STEWARD_HOME` (overrides both config & state roots), `XDG_CONFIG_HOME`, `XDG_STATE_HOME`, `STEWARD_KERNEL_BIN`.
+- SQLite: `STEWARD_SQLITE_JOURNAL` accepts `WAL`, `DELETE`, `TRUNCATE`, or `MEMORY` (case-insensitive). The default `WAL` falls back to `DELETE` if SQLite cannot enable WAL.
 - Runtime overrides: `STEWARD_PERMISSIONS`, `STEWARD_BASE_URL`, `STEWARD_API`, `STEWARD_SERVICE_TIER`, `STEWARD_API_KEY`, `STEWARD_MODEL`, `STEWARD_EFFORT`, `STEWARD_MAX_TOKENS`, `STEWARD_FOLD_TOKENS`, `STEWARD_BASH_LOGIN` (`0` switches `bash -lc` to `bash -c` to preserve csh/LSF module `PATH`), `STEWARD_NO_PROGRESS`, `NO_COLOR`.
 - Exported to tool subprocesses: `STEWARD_WORKSPACE`, `STEWARD_READ_ROOTS_JSON` (canonical JSON array of mounted read roots, derived strictly from active policy).
 - Fallback env (only when unconfigured): `OPENAI_BASE_URL`, `OPENAI_API_KEY`, `OPENAI_MODEL`.
@@ -145,7 +150,7 @@
 ## 5. ACP v1 Server (`steward acp`)
 
 - **Transport**: JSON-RPC 2.0 over stdio (one UTF-8 JSON object per line; errors: `-32700` parse, `-32600` invalid request, `-32601` unknown method, `-32602` invalid params/mode/busy/unsupported effort).
-- **Handshake (`initialize`)**: `protocolVersion: 1`, `agentInfo: {name: "steward", version: "2.0.0"}`, `loadSession: true`, `sessionCapabilities: {list, resume, fork, close}`, `promptCapabilities: {image: true}`, `mcpCapabilities: {http: true, sse: false}`, `_meta.steering.supported: true`, `_meta.steward: {contractVersion: 1, methods: [...], hostBridge: {server: "dsbot", tools: ["dsbot_list_tools", "dsbot_call_tool"]}, readMounts: true}`.
+- **Handshake (`initialize`)**: `protocolVersion: 1`, `agentInfo: {name: "steward", version: "2.1.0"}`, `loadSession: true`, `sessionCapabilities: {list, resume, fork, close}`, `promptCapabilities: {image: true}`, `mcpCapabilities: {http: true, sse: false}`, `_meta.steering.supported: true`, `_meta.steward: {contractVersion: 1, methods: [...], hostBridge: {server: "dsbot", tools: ["dsbot_list_tools", "dsbot_call_tool"]}, readMounts: true}`.
 - **Standard session methods**:
   - `session/new(cwd, mcpServers?, _meta.steward.{readDirs?, packs?}?)` — open fresh root; returns `{sessionId, modes, models, configOptions}`.
   - `session/load(sessionId, cwd?, mcpServers?, _meta.steward.{readDirs?, packs?}?)` — open, re-authorize mounts & replay raw user/assistant history (including images).

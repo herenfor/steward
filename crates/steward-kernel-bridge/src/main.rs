@@ -3,9 +3,13 @@ use std::io::{self, BufRead, Write};
 use steward_kernel_bridge::Bridge;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let path = std::env::args()
+    let path = std::env::args_os()
         .nth(1)
         .ok_or("usage: steward-kernel-bridge <sqlite-path>")?;
+    if path == "-V" || path == "--version" {
+        println!("steward-kernel-bridge {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
     let mut bridge = Bridge::open(path)?;
     let mut stdout = io::BufWriter::new(io::stdout().lock());
     for line in io::stdin().lock().split(b'\n') {

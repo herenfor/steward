@@ -1,6 +1,6 @@
 [package]
 name = "steward-kernel-sqlite"
-version = "0.1.0"
+version.workspace = true
 edition = "2024"
 rust-version.workspace = true
 description = "SQLite storage adapter for the Steward semantic kernel"

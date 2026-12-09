@@ -530,7 +530,7 @@ tr.search-hidden { display: none; }
       <div class="brand-mark">S</div>
       <div>
         <h1>Steward</h1>
-        <span>v2.0.0 · 因果微内核手册</span>
+        <span>v2.1.0 · 因果微内核手册</span>
       </div>
     </div>
     <div>
@@ -1223,6 +1223,7 @@ steward config --show   # 安全查看配置（自动脱敏 api_key）</pre>
         </div>
 
         <h3>CLI 子命令与参数总表</h3>
+        <p>个人开发者可下载 Linux x86_64/aarch64、macOS arm64/x86_64 或 WSL2 预构建发行版，解压后运行 <code>./install.sh --prefix "$HOME/.local"</code>；无需源码检出、Rust 或 PyPI 依赖。使用 <code>steward doctor --output json</code> 检查安装，API 密钥不会输出。</p>
         <div class="table-wrap">
           <table>
             <thead>
@@ -1233,6 +1234,11 @@ steward config --show   # 安全查看配置（自动脱敏 api_key）</pre>
                 <td><code>steward</code>（顶层）</td>
                 <td><code>-V</code> / <code>--version</code> · <code>-h</code> / <code>--help</code> · <code>-p</code> / <code>--prompt</code> + 全部 <code>run</code> 参数</td>
                 <td>无提示词在 TTY 下进入交互式 REPL；传 <code>-p</code> 或管道 stdin 时直接单次执行。</td>
+              </tr>
+              <tr>
+                <td><code>steward doctor</code></td>
+                <td><code>--output text|json|jsonl</code> · <code>--profile</code> · <code>--model</code> · <code>--api</code> · <code>--base-url</code> · <code>--api-key</code></td>
+                <td>离线检查 Python、bash、bridge 版本和状态目录；模型配置未完成不影响运行时检查的退出码。</td>
               </tr>
               <tr>
                 <td><code>steward config</code></td>

@@ -62,7 +62,23 @@ impl SqliteStore {
     pub fn from_connection(mut connection: Connection) -> Result<Self, SqliteStoreError> {
         connection.set_transaction_behavior(rusqlite::TransactionBehavior::Immediate);
         connection.execute_batch("PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;")?;
-        connection.execute_batch("PRAGMA journal_mode=WAL;")?;
+        match std::env::var("STEWARD_SQLITE_JOURNAL")
+            .unwrap_or_default()
+            .to_ascii_uppercase()
+            .as_str()
+        {
+            mode @ ("DELETE" | "TRUNCATE" | "MEMORY") => {
+                connection.pragma_update(None, "journal_mode", mode)?;
+            }
+            _ => {
+                if connection
+                    .execute_batch("PRAGMA journal_mode=WAL;")
+                    .is_err()
+                {
+                    connection.execute_batch("PRAGMA journal_mode=DELETE;")?;
+                }
+            }
+        }
         connection.execute_batch(SCHEMA)?;
         snapshot::ensure_schema(&connection)?;
         let migration = connection.transaction()?;

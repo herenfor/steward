@@ -4,13 +4,23 @@
 
 > **All Context You Need; All Attention You Need.**
 > 面向长程软件工程与自举演进的**因果快照编码微内核**（Causal Snapshot Coding Microkernel）
-> `v2.0.0` · `Apache-2.0` · `Python >= 3.12（零第三方运行时依赖）` · `Rust Bonsai + SQLite` · `ACP v1`
+> `v2.1.0` · `Apache-2.0` · `Python >= 3.12（零第三方运行时依赖）` · `Rust Bonsai + SQLite` · `ACP v1`
 
 大多数编码 Agent 把状态管理堆进提示词、聊天轮询与串行 Shell，任务越长上下文越脏、重放账单越呈平方级膨胀。**Steward** 选择做极致的减法：向模型**永远只暴露 6 个纯文本物理工具**（`read`、`edit`、`write`、`glob`、`grep`、`bash`），而在水面之下由 **Rust 语义内核 + 零 PyPI 依赖 Python 调度层** 确定性维护 **Bonsai 内容寻址快照树、SQLite 因果 DAG、因果世界线分裂与坍缩（`Split-Fold`）、双水位工作集折叠、零先验无盘盲审与投机竞速（`race`）**。
 
 模型只专注读码、改码与跑验证；快照隔离、Byte-0 前缀缓存钉死、三路行级合并、验证收据锁与因果回滚全部由微内核接管。
 
 ---
+
+## 个人开发者安装
+
+使用 Python 3.12+ 和 Bash，下载适用于 Linux x86_64/aarch64、macOS arm64/x86_64 或 WSL2（使用 Linux 发行包）的[预构建发行版](https://github.com/herenfor/steward/releases)。不需要检出源码、安装 Rust 工具链或下载 PyPI 依赖。
+
+- **归档包：** 解压对应的 `.tar.gz` 并运行 `./install.sh`，默认安装到 `$HOME/.local`，请将其 `bin` 目录加入 `PATH`。可用 `--prefix DIR` 更改路径，`--skill antigravity|claude|codex|all` 安装配套技能，或用 `--no-doctor` 跳过诊断。
+- **远程安装：** `curl -fsSL https://github.com/herenfor/steward/releases/latest/download/install.sh | sh` 会选择对应发行包，按 `SHA256SUMS` 校验后再解压。
+- **Wheel：** 激活 Python 虚拟环境后，在对应 wheel 所在目录执行 `python -m pip install --no-index --no-deps ./steward-*.whl`。
+
+运行 `steward doctor --output json` 可离线检查 Python、Bash、内核桥接程序版本和状态目录。诊断不会输出 API 密钥；尚未配置模型不影响运行时检查的退出码，可以运行 `steward config` 完成配置。
 
 ## 核心特性
 
@@ -86,21 +96,20 @@ agent_runtime/            确定性进程组执行底座
 
 ## 快速上手
 
-### 1. 编译与 TUI 模型池配置
+### 1. TUI 模型池配置
+
+安装发行版后直接使用 `steward`。若从源码检出运行，请先执行 `cargo build --release -p steward-kernel-bridge`，再将示例中的 `steward` 替换为 `./bin/steward`。
 
 ```bash
-# 编译 Rust 语义内核桥接二进制
-cargo build --release -p steward-kernel-bridge
-
 # 配置 API 凭据池 Profile（支持 OpenAI Chat Completions 与 Responses 协议）
-./bin/steward config --profile work \
+steward config --profile work \
   --base-url https://api.openai.com/v1 \
   --api-key "$STEWARD_API_KEY" \
   --set-default
 
 # 打开纯标准库方向键 TUI：按需拉取 /models、嗅探 responses 协议与每模型思考档位并勾选白名单
-./bin/steward config --profile work --discover
-./bin/steward config --show
+steward config --profile work --discover
+steward config --show
 ```
 
 ### 2. 常用工作流与 ACP 编辑器接入

@@ -1,0 +1,116 @@
+name: Release
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    strategy:
+      matrix:
+        include:
+          - rust: x86_64-unknown-linux-musl
+            runner: ubuntu-24.04
+            target: linux-x86_64
+            wheel: manylinux_2_17_x86_64.musllinux_1_2_x86_64
+          - rust: aarch64-unknown-linux-musl
+            runner: ubuntu-24.04-arm
+            target: linux-aarch64
+            wheel: manylinux_2_17_aarch64.musllinux_1_2_aarch64
+          - rust: aarch64-apple-darwin
+            runner: macos-14
+            target: macos-arm64
+            wheel: macosx_11_0_arm64
+          - rust: x86_64-apple-darwin
+            runner: macos-15-intel
+            target: macos-x86_64
+            wheel: macosx_11_0_x86_64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - name: Build bridge and package release
+        env:
+          RUST_TARGET: ${{ matrix.rust }}
+          ARCHIVE_TARGET: ${{ matrix.target }}
+          WHEEL_PLATFORM: ${{ matrix.wheel }}
+          MACOSX_DEPLOYMENT_TARGET: '11.0'
+        run: |
+          export CARGO_PROFILE_RELEASE_STRIP=symbols
+          if [[ $RUNNER_OS == Linux ]]; then
+            # Use the native musl compiler for bundled SQLite and final linking.
+            target_key=${RUST_TARGET//-/_}
+            target_upper=$(printf '%s' "$target_key" | tr '[:lower:]' '[:upper:]')
+            export "CC_${target_key}=musl-gcc"
+            export "CARGO_TARGET_${target_upper}_LINKER=musl-gcc"
+          fi
+          cargo build --locked --release --target "$RUST_TARGET" -p steward-kernel-bridge
+          python tools/build_dist.py --out-dir dist \
+            --bridge "target/$RUST_TARGET/release/steward-kernel-bridge" \
+            --target "$ARCHIVE_TARGET" --wheel-platform "$WHEEL_PLATFORM"
+      - name: Smoke-test installed archive and wheel outside the checkout
+        run: |
+          dist="$PWD/dist"
+          cd "$(mktemp -d)"
+          unset PYTHONPATH STEWARD_KERNEL_BIN
+          export STEWARD_HOME="$PWD/state"
+          tar -xf "$dist"/steward-*-${{ matrix.target }}.tar.gz
+          ./steward-*-${{ matrix.target }}/install.sh --prefix "$PWD/prefix" --no-doctor
+          ./prefix/bin/steward doctor --output json
+          python -m venv wheel-env
+          ./wheel-env/bin/python -m pip install --no-index --no-deps "$dist"/*.whl
+          ./wheel-env/bin/steward doctor --output json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.target }}
+          path: |
+            dist/steward-*-${{ matrix.target }}.tar.gz
+            dist/*.whl
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: matrix.target == 'linux-x86_64'
+        with:
+          name: dist-common
+          path: |
+            dist/*.tar.gz
+            !dist/steward-*-linux-x86_64.tar.gz
+            dist/install.sh
+          if-no-files-found: error
+
+  release:
+    needs: package
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: dist-*
+          path: release
+          merge-multiple: true
+      - name: Verify tag and write release checksums
+        working-directory: release
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            test -f "steward-${GITHUB_REF_NAME#v}.tar.gz"
+          fi
+          sha256sum *.tar.gz *.whl install.sh > SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release
+          path: release/*
+      - uses: softprops/action-gh-release@v2
+        if: startsWith(github.ref, 'refs/tags/')
+        with:
+          files: release/*
+          fail_on_unmatched_files: true
