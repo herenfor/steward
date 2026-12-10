@@ -49,6 +49,7 @@ Personal installations can use prebuilt release archives on Linux, macOS, and WS
 ```
 
 - **Worldline Split-Fold (`--split` / `--max-worldlines <K>`)**: Enabled adaptively by default (`--max-worldlines 4`) once broad multi-file scope is observed. Pass `--split` to offer worldline slicing from Step 1 on known multi-module tasks; pass `--max-worldlines 0` to enforce strictly serial single-branch execution.
+- **Worldline orchestration pattern (`Spine -> Disjoint Slices -> Merge Check`)**: When delegating multi-package builds with `--split`, structure `-p` so Trunk defines any shared types/interfaces spine first, then fans out `2–4` non-overlapping package/file slices across parallel worldlines (preventing conflicting edits on shared headers), merges authored hunks via `merge_trees`, and runs integration `--check` gates on Trunk.
 - **Blind review gate (`--review`)**: Appends an automatic zero-history blind review (plus one bounded repair pass on `NEEDS_FIX`) before returning.
 - **Permission modes (`--permissions read-only|workspace-write|full-access`)**:
   - `read-only`: no `bash`, `edit`, or `write`; reads only the workspace snapshot plus any explicitly authorized `--read-dir` / `--pack` mounts (diskless `STEWARD_PROBE` remains available).
@@ -126,7 +127,8 @@ Personal installations can use prebuilt release archives on Linux, macOS, and WS
 # Invert authored turn/worldline deltas (M -> B) without deleting unrelated concurrent saves (or --to <node_id>)
 ~/.local/bin/steward undo --cwd /path/to/repo
 
-# Reap orphaned bash process groups / setsid escapees after a crash and verify fencing before resuming
+# Hard-preempt a live runaway/wedged session (--force) or sweep dead-owner orphans, verifying fenced: true
+~/.local/bin/steward reap --session <id> --force --undo --output json
 ~/.local/bin/steward reap --session <id> --output json
 ~/.local/bin/steward reap --all --output json
 

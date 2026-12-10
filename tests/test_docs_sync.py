@@ -186,6 +186,9 @@ def test_skill_md_synced_with_cli_and_capabilities():
         "--model",
         "--profile",
         "--effort",
+        "--force",
+        "--undo",
+        "merge_trees",
         "STEWARD_PROBE",
         "STEWARD_BASH_LOGIN=0",
     )
