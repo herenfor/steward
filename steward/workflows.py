@@ -22,7 +22,7 @@ from typing import Callable
 
 from agent_runtime.batch import BatchRunner
 
-from . import context, loop, snapshots
+from . import context, llm, loop, snapshots
 from .context import RECON_READ_PROMPT
 from .dag import Store
 from .paths import DEFAULT_PERMISSIONS, ExecutionPolicy, normalise_permissions
@@ -158,17 +158,19 @@ async def run_probe(store: Store, node_id: str, goal: str, model, runner: BatchR
     if not isinstance(goal, str) or not goal.strip():
         raise ValueError("probe goal must be non-empty text")
     model = _stage_model(model, reasoning_effort)
+    source = store.branch(source_branch) if source_branch else store.branch_at(node_id)
     branch_id = store.fork(node_id, workspace=None, system_prompt=PROBE_SYSTEM_PROMPT,
-                           carry_history=True, source_branch=source_branch)
+                           carry_history=True, source_branch=source.branch_id)
     store.append_user(branch_id, f"Investigation goal: {goal.strip()}\n\n"
                                  "Return a concise conclusion, then stop.")
-    origin = (store.branch(source_branch).workspace if source_branch else None) or store.branch_at(node_id).workspace
+    origin = source.workspace or store.branch_at(node_id).workspace
     tools = (tools_factory or Tools)(db=store.db, tree_id=store.tree_id(branch_id), snapshot_root=origin,
                                      permissions="read-only", read_only_probe=True, spill_dir=spill_dir,
                                      **(policy or ExecutionPolicy()).tool_options(env))
-    result = await loop.run_branch(store, branch_id, model, tools, runner,
-                                   max_steps=max_steps, closing_spec=PROBE_CLOSING,
-                                   default_system_prompt=PROBE_SYSTEM_PROMPT)
+    with llm.causal_scope(role="probe", branch=branch_id, parent_branch=source.branch_id):
+        result = await loop.run_branch(store, branch_id, model, tools, runner,
+                                       max_steps=max_steps, closing_spec=PROBE_CLOSING,
+                                       default_system_prompt=PROBE_SYSTEM_PROMPT)
     return ProbeResult(branch_id, result.state, result.steps, result.text,
                        result.error, result.tool_counts)
 
@@ -229,9 +231,10 @@ async def blind_review(store: Store, candidate_head: str, task: str, model,
                                      snapshot_root=snapshot_root or candidate_branch.workspace,
                                      permissions="read-only", read_only_probe=True, spill_dir=spill_dir,
                                      **(policy or ExecutionPolicy()).tool_options(env))
-    result = await loop.run_branch(store, branch_id, model, tools, runner,
-                                   max_steps=max_steps, closing_spec=REVIEW_CLOSING,
-                                   default_system_prompt=REVIEW_SYSTEM_PROMPT)
+    with llm.causal_scope(role="review", branch=branch_id, parent_branch=candidate_branch.branch_id):
+        result = await loop.run_branch(store, branch_id, model, tools, runner,
+                                       max_steps=max_steps, closing_spec=REVIEW_CLOSING,
+                                       default_system_prompt=REVIEW_SYSTEM_PROMPT)
     if result.error is not None or result.state == "FAILED":
         return ReviewResult(branch_id, "ERROR", result.error or "review failed", result.text,
                             result.steps, "FAILED", result.error, False, result.tool_counts)
@@ -504,14 +507,15 @@ async def _run_shared_recon(store: Store, base_node: str, task: str, model,
             "`bash` yet; once key locations and root causes are clear, reply with a concise "
             "technical map without tool calls so implementation candidates can fork.]"
         )
-        res = await loop.step(
-            store, recon_branch, model, tools, runner,
-            default_system_prompt=default_system_prompt,
-            step_index=idx, max_steps=max_steps,
-            _progress=progress, _lease_hint=hint,
-            _contract=contract, _wrote_workspace=False,
-            on_event=_recon_event,
-        )
+        with llm.causal_scope(role="recon", branch=recon_branch, parent_branch=source_branch):
+            res = await loop.step(
+                store, recon_branch, model, tools, runner,
+                default_system_prompt=default_system_prompt,
+                step_index=idx, max_steps=max_steps,
+                _progress=progress, _lease_hint=hint,
+                _contract=contract, _wrote_workspace=False,
+                on_event=_recon_event,
+            )
         steps_used += 1
         calls = set(res.tool_calls)
         fork_node = prev_head if calls and not calls.intersection(("read", "glob", "grep")) else res.head_id
@@ -581,6 +585,7 @@ async def speculative_race(store: Store, base_node: str, task: str, model,
     recon_branch: str | None = None
     recon_used = 0
     fork_node = base_node
+    source_branch = source_branch or store.branch_at(base_node).branch_id
     if recon_steps > 0 and resolved_base_tree is not None:
         recon_branch, fork_node, recon_used = await _run_shared_recon(
             store, base_node, task, model, runner,
@@ -645,7 +650,8 @@ async def speculative_race(store: Store, base_node: str, task: str, model,
                                     max_steps=max_steps,
                                     default_system_prompt=default_system_prompt,
                                     on_event=candidate_on_event)
-        tasks[asyncio.create_task(coroutine)] = branch
+        with llm.causal_scope(role="slice", branch=branch, parent_branch=recon_branch or source_branch):
+            tasks[asyncio.create_task(coroutine)] = branch
 
     results: dict[str, object] = {}
     verification: dict[str, str] = {}

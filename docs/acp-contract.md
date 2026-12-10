@@ -1,4 +1,4 @@
-# Steward ACP contract · Phase 12
+# Steward ACP contract · Phase 13
 
 `steward acp` serves JSON-RPC 2.0 over stdio: one UTF-8 object per line, one flushed line per response or notification. The host owns presentation, permissions and its external services. Steward owns the turn, causal graph and workspace publication. The protocol does not expose a database or a shell transport.
 
@@ -14,7 +14,7 @@
 | `mcpCapabilities` | `{"http":true,"sse":false}` |
 | `_meta.steering` | `{"supported":true}` |
 | `_meta.steward.contractVersion` | `1` |
-| `_meta.steward.methods` | `['_steward/status', '_steward/contract', '_steward/undo', '_steward/review', '_steward/race']` (ordered) |
+| `_meta.steward.methods` | `['_steward/status', '_steward/contract', '_steward/undo', '_steward/review', '_steward/race', '_steward/reap']` (ordered) |
 | `_meta.steward.hostBridge` | `{"server":"dsbot","tools":["dsbot_list_tools","dsbot_call_tool"]}` |
 | `_meta.steward.readMounts` | `true` (supports `_meta.steward.{readDirs, packs}` off-Bonsai mounts & diskless probes) |
 
@@ -126,6 +126,7 @@ All methods below require an open `sessionId`. IDs and tree references are opaqu
 | `_steward/undo` | `nodeId?` | `changed, undoneToNodeId, branchId, headId, treeId` |
 | `_steward/review` | `task?, baseTree?, maxSteps?` | `verdict, reason, branchId, steps, usage` |
 | `_steward/race` | `prompt: string, candidates?, strategies?, reconSteps?, maxSteps?, shareDeps?` | `state, winnerBranch, branchId, treeId, verification, materialized, filesChanged, candidates, text, error, usage` |
+| `_steward/reap` | `graceMs?: integer >= 0` (default 500), `undo?: bool` (default false) | `sessionId, cancelled, killedPgids, killedEscapedPids, fenced, recoveredBranches, undone, changed` |
 
 - **Status:** compare the saved baseline to the committed head tree. Return sorted changed paths, blast-radius summary, ordered fold and command-receipt records; include unified diff only on request. `verification` contains `commands, status, exitCode, locked`; evaluate exact checks on the current tree after the last external-write boundary. Reads are valid mid-turn.
 - **Contract:** omission reads the effective commands and baseline, including any active branch lock. Setting requires idle; preserve each non-blank string exactly (1–3999 characters), deduplicate in first-seen order. `[]` clears the configured checks and the active lock.
@@ -134,3 +135,11 @@ All methods below require an open `sessionId`. IDs and tree references are opaqu
 - **Race:** idle and writable. Resolve at least two candidate strategies (default three); explicit count and strategy list must agree. `reconSteps` defaults to zero; positive values share read-only recon before candidates diverge. `shareDeps` defaults to true. Candidates run in isolated workspaces with the session's resolved checks. Only publication writes the winning delta back to the live workspace.
 - **Race permissions:** in `accept-edits`, authorize each candidate bash call under the parent session before dispatching its batch. Call IDs are branch-qualified. A denial fails that candidate without executing the batch; `allow_always` applies to the session. `bypass` needs no host approval.
 - **Publication:** a materialized winner moves the active branch, not the session ID. Record the pre-race head and live baseline for undo. Verification of a candidate tree is not proof for a different merged tree. With no publication the original branch and its undo baseline remain active.
+
+## Preemption and host disconnect
+
+Use `_steward/reap` when a cancellation acknowledgement is not enough. It cancels the turn, escalates after `graceMs`, and checks for surviving command writers. The open store bridge stays available. Only `fenced: true` permits recovery and optional writable-mode undo. Closing stdin triggers bounded cancellation and arms a separate 3.5-second kill watchdog. Cancelling a model request shuts down its active HTTP socket; it does not wait for the next SSE frame.
+
+After server death use `steward reap --session ID --output json` (`steward.reap.v1`). It operates on the root database, not just one open ACP fork. `--force` against a live ACP owner terminates the server process; prefer the RPC to stop just one session. Linux can find `setsid` escapees by inherited environment token; systems without `/proc` can signal recorded groups but cannot certify a known escape.
+
+Model requests to `127.0.0.1`, `localhost` or `::1` carry non-empty `X-Steward-Session`, `X-Steward-Branch`, `X-Steward-Parent-Branch` and `X-Steward-Role` headers. External endpoints do not receive these IDs unless `STEWARD_CAUSAL_HEADERS=1` is explicitly set.

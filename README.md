@@ -138,11 +138,12 @@ steward run --cwd /path/to/repo \
   --pack /opt/packs/sta-tcl \
   "Update timing constraints and pass sta-lint"
 
-# Blind review / live status / snapshot diff / concurrent-save-safe causal undo / offline HTML trace
+# Blind review / live status / diff / causal undo / out-of-band process reap / offline HTML trace
 steward review --cwd /path/to/repo
 steward status --cwd /path/to/repo
 steward diff   --cwd /path/to/repo
 steward undo   --cwd /path/to/repo
+steward reap   --session <id> --output json
 steward trace  --cwd /path/to/repo --html /tmp/steward-trace.html
 ```
 
@@ -156,7 +157,13 @@ Connect Steward to **Zed**, **`ds-bot`**, or any **Agent Client Protocol (ACP v1
 }
 ```
 
-### 3. Offline Test Suite
+### 3. Hard Preemption, Process Fencing & Loopback Causal Headers
+
+- **Crash-surviving process-group reaper (`steward reap`)**: Every `bash` process group and bridge process is durably recorded before execution (`sessions/<root>.live.json`). After a `SIGKILL` or host crash, run `steward reap --session <id> --output json` (`steward.reap.v1`) to sweep orphaned process groups (plus Linux `setsid` escapees via inherited `AGENT_RUNTIME_TOKEN`), verify `fenced: true`, and only then recover `RUNNING` branches to `INCOMPLETE`. Use `--all` to sweep dead orphans while skipping live owners; `--force` and optional three-tree `--undo` require a single target.
+- **In-band ACP preemption (`_steward/reap`) & `stdin`-EOF watchdog**: For a live ACP session, call `_steward/reap` to escalate cancellation (`SIGTERM` → `SIGKILL`), fence command children, and optionally roll back authored edits without killing the open store bridge. Closing `steward acp`'s `stdin` pipe triggers bounded shutdown backed by an independent 3.5-second `SIGKILL` watchdog, and cancelling any model request immediately shuts down its underlying HTTP socket.
+- **Loopback causal headers**: Local proxy endpoints (`127.0.0.1`, `localhost`, `::1`) automatically receive non-empty `X-Steward-Session`, `X-Steward-Branch`, `X-Steward-Parent-Branch`, and `X-Steward-Role` headers for lease control and KV-cache affinity; external endpoints receive none unless `STEWARD_CAUSAL_HEADERS=1` is explicitly set.
+
+### 4. Offline Test Suite
 
 ```bash
 cargo test
@@ -169,7 +176,7 @@ cargo test
 
 - [Agent / LLM Machine Contract (`llms.txt`)](llms.txt) — High-density zero-drift specification locked by introspection tests for external agents.
 - [Interactive Operations Manual (`docs/manual.html`)](docs/manual.html) — 100% offline single-file HTML workbench (instant search, live command builder, concurrency selector, and architecture diagrams).
-- [ACP v1 Protocol Contract (`docs/acp-contract.md`)](docs/acp-contract.md) — Session lifecycle, per-model `reasoningEfforts` sync, off-Bonsai `readMounts`, 2-meta-tool bridge isolation, and 5 `_steward/*` primitives.
+- [ACP v1 Protocol Contract (`docs/acp-contract.md`)](docs/acp-contract.md) — Session lifecycle, per-model `reasoningEfforts` sync, off-Bonsai `readMounts`, 2-meta-tool bridge isolation, and 6 `_steward/*` primitives.
 - [Domain Pack Contract v1 (`docs/domain-pack-contract.md`)](docs/domain-pack-contract.md) — Four-layer progressive specification for Off-Bonsai read-only mounts, diskless `STEWARD_PROBE`, `llms.txt` routers, `[DOC]` validator pointers, and `pack.json`.
 - [Engineering Notes](docs/engineering-notes.md) · [Benchmarks](docs/benchmarks.md) · [Rust Kernel Contract](docs/rust-kernel-contract.md) · [Process Runtime Semantics](docs/runtime.md).
 

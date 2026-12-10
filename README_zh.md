@@ -138,11 +138,12 @@ steward run --cwd /path/to/repo \
   --pack /opt/packs/sta-tcl \
   "更新时序约束并通过 sta-lint 校验"
 
-# 审查 / 状态 / 快照 Diff / 保留宿主并发修改的因果回滚 / 离线 HTML 飞行记录仪
+# 审查 / 状态 / 快照 Diff / 保留宿主并发修改的因果回滚 / 崩溃孤儿进程收割 / 离线 HTML 飞行记录仪
 steward review --cwd /path/to/repo
 steward status --cwd /path/to/repo
 steward diff   --cwd /path/to/repo
 steward undo   --cwd /path/to/repo
+steward reap   --session <id> --output json
 steward trace  --cwd /path/to/repo --html /tmp/steward-trace.html
 ```
 
@@ -156,7 +157,13 @@ steward trace  --cwd /path/to/repo --html /tmp/steward-trace.html
 }
 ```
 
-### 3. 离线测试套件
+### 3. 硬抢占、带外进程收割与本地因果头
+
+- **抗 `SIGKILL` 进程组台账与带外收割（`steward reap`）**：每个 `bash` 进程组与桥接进程在启动前都会原子落盘至 `sessions/<root>.live.json`。当外层被 `kill -9` 或宿主异常崩溃时，执行 `steward reap --session <id> --output json`（`steward.reap.v1`）即可按身份校验清剿残留进程组（Linux 下同步扫描 `AGENT_RUNTIME_TOKEN` 追杀 `setsid` 逃逸孙进程），待严格确认 `fenced: true` 后再将 `RUNNING` 分支恢复为 `INCOMPLETE`。`--all` 自动跳过存活会话；`--force` 强杀存活会话与三路回滚 `--undo` 仅允许针对单一会话执行。
+- **ACP 会话内抢占（`_steward/reap`）与 `stdin` 断管看门狗**：对打开中的 ACP 会话，调用 `_steward/reap` 可立即升级终止卡死子进程（`SIGTERM` → `SIGKILL`）并可选回滚改动，同时保持桥接库连接不断开；关闭 `steward acp` 的 `stdin` 管道会触发有界停机及独立 3.5 秒 `SIGKILL` 兜底看门狗，取消模型请求则会立刻关断底层流式 Socket 止损。
+- **本地回环因果头**：面向 `127.0.0.1`、`localhost`、`::1` 的代理请求默认附带 `X-Steward-Session`、`X-Steward-Branch`、`X-Steward-Parent-Branch` 与 `X-Steward-Role`，便于本地租约截断与缓存路由；外网公有端点默认零附加头，仅在显式设置 `STEWARD_CAUSAL_HEADERS=1` 时开启。
+
+### 4. 离线测试套件
 
 ```bash
 cargo test
@@ -169,7 +176,7 @@ cargo test
 
 - [交互式操作手册（`docs/manual.html`）](docs/manual.html)：100% 离线单文件 HTML 工作台，含即时搜索、交互式命令拼装器、并发范式选型表与架构图解。
 - [Agent / LLM 机器契约（`llms.txt`）](llms.txt)：由自省单测锁死零漂移的高密度技术规格，供外部 Agent 直接加载。
-- [ACP v1 协议契约（`docs/acp-contract.md`）](docs/acp-contract.md)：ACP 会话生命周期、每模型思考档位联动、只读参考挂载 `readMounts`、2-Meta-Tool 隔离桥与 5 个 `_steward/*` 原语。
+- [ACP v1 协议契约（`docs/acp-contract.md`）](docs/acp-contract.md)：ACP 会话生命周期、每模型思考档位联动、只读参考挂载 `readMounts`、2-Meta-Tool 隔离桥与 6 个 `_steward/*` 原语。
 - [Domain Pack 领域包契约 v1（`docs/domain-pack-contract.md`）](docs/domain-pack-contract.md)：四层渐进式外部知识挂载、无盘只读查册坍缩 `STEWARD_PROBE`、`llms.txt` 路由、`[DOC]` 校验指针与极薄 `pack.json` 规范。
 - [开发手记：All Context You Need; All Attention You Need](docs/engineering-notes.md)：双水位折叠、无盘盲审与前缀缓存热力学复盘。
 - [实测与基准报告（`docs/benchmarks.md`）](docs/benchmarks.md) · [Rust 内核契约（`docs/rust-kernel-contract.md`）](docs/rust-kernel-contract.md) · [执行层语义（`docs/runtime.md`）](docs/runtime.md)。

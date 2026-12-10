@@ -19,9 +19,9 @@ from pathlib import Path
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
-from agent_runtime.batch import BatchReport, BatchRunner, CommandSpec, TaskSpec
+from agent_runtime.batch import BatchReport, CommandSpec, TaskSpec
 
-from . import __version__, config, context, loop, packs, session as lifecycle, snapshots, workflows, worldline
+from . import __version__, config, context, llm, loop, packs, reap, session as lifecycle, snapshots, workflows, worldline
 from .dag import Store, VerificationContract
 from .llm import OpenAIStreamClient, Telemetry, _ACTIVE_BRANCH, _to_daemon_thread
 from .paths import ExecutionPolicy
@@ -35,7 +35,7 @@ _MODE_ALIASES = dict.fromkeys(("plan", "ask", "readonly"), "read-only") | dict.f
     ("yolo", "bypassPermissions"), "bypass") | {value: mode for mode, value in _PERMISSIONS.items()}
 _DSBOT_LIST = "dsbot_list_tools"
 _DSBOT_CALL = "dsbot_call_tool"
-_METHODS = [f"_steward/{name}" for name in ("status", "contract", "undo", "review", "race")]
+_METHODS = [f"_steward/{name}" for name in ("status", "contract", "undo", "review", "race", "reap")]
 _DSBOT_NOTE = (
     "Use dsbot_list_tools to discover DS Bot team actions and inspect their schemas.\n"
     "Use dsbot_call_tool with a discovered tool name and its arguments to perform a team action."
@@ -158,7 +158,7 @@ class _PermissionCommand(CommandSpec):
         return TaskSpec(self.task_id, denied, 1)
 
 
-class _AcpBatchRunner(BatchRunner):
+class _AcpBatchRunner(reap.TrackedBatchRunner):
     async def run(self, specs: list[TaskSpec | CommandSpec]) -> BatchReport:
         # The loop emits tool.started before handing off each exclusive bash call.
         # Authorize before dispatch so BatchRunner owns the command through cleanup.
@@ -335,6 +335,7 @@ class _Session:
     bash_approved: bool = False
     permission_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     turn: asyncio.Task | None = None
+    preempting: bool = False
     steerable: bool = False
     turn_request: dict | None = None
     heartbeat: asyncio.TimerHandle | None = None
@@ -373,16 +374,10 @@ class _Session:
         return lifecycle.make_model(self.resolved, telemetry)
 
     def flush_live(self, active: bool) -> None:
-        try:
-            config.write_live_state(self.sid, {
-                "owner_pid": os.getpid() if active else None,
-                "owner_ns": config.pid_namespace_id() if active else None,
-                "owner_token": config.proc_start_token(os.getpid()) if active else None,
-                "updated_ms": int(time.time() * 1000),
-                "live_unrecorded": active,
-            })
-        except OSError:
-            pass
+        reap.update_live_state(self.sid, lambda state: state.update(
+            owner_pid=os.getpid() if active else None, owner_ns=config.pid_namespace_id() if active else None,
+            owner_token=config.proc_start_token(os.getpid()) if active else None,
+            updated_ms=int(time.time() * 1000), live_unrecorded=active))
         if active:
             self.heartbeat = asyncio.get_running_loop().call_later(
                 loop.HEARTBEAT_INTERVAL_SECONDS, self.flush_live, True)
@@ -390,10 +385,16 @@ class _Session:
             self.heartbeat.cancel()
             self.heartbeat = None
 
-    def interrupt(self) -> None:
-        for branch_id in self.store.running_here:
-            if self.store.branch(branch_id).state == "RUNNING":
-                self.store.set_state(branch_id, "INCOMPLETE")
+    def interrupt(self) -> list[str]:
+        recovered: list[str] = []
+        for branch_id in list(self.store.running_here):
+            try:
+                if self.store.branch(branch_id).state == "RUNNING":
+                    self.store.set_state(branch_id, "INCOMPLETE")
+                    recovered.append(branch_id)
+            except Exception:
+                pass
+        return recovered
 
 
 class _RpcError(ValueError):
@@ -510,7 +511,7 @@ class _Server:
                 cwd = _workspace(_required_str(params, "cwd"))
             else:
                 store = stack.enter_context(Store(path))
-                entry = source.entry if source else self.resume_entry(store, sid, explicit)
+                entry = source.entry if source else lifecycle.resume_entry(store, sid, explicit)
                 branch = store.branch(entry["branch_id"])
                 cwd = Path(_required_str(params, "cwd")).expanduser().absolute() if "cwd" in params else branch.workspace
             checks_cleared = False
@@ -561,36 +562,6 @@ class _Server:
         self.sessions[sid] = session
         return session, extra
 
-    @staticmethod
-    def resume_entry(store: Store, sid: str, explicit_branch: str | None, index=None) -> dict:
-        try:
-            explicit = store.branch(explicit_branch) if explicit_branch else None
-        except KeyError:
-            raise FileNotFoundError(f"session branch is missing: {sid}") from None
-        matches = [entry for entry in (config.load_index() if index is None else index).values()
-                   if isinstance(entry, dict) and entry.get("session_id") == sid]
-        if matches:
-            return max(reversed(matches), key=lambda entry: entry["updated_ms"])
-        # The CLI index keeps only the latest session for each workspace.
-        if explicit:
-            candidates = (explicit,)
-        else:
-            real = [b for b in store.branches() if b.workspace is not None
-                    and not any(p.startswith(("steward-split-", "steward-race-")) for p in b.workspace.parts)]
-            candidates = reversed([b for b in real if b.workspace == real[0].workspace]) if real else ()
-        for branch in candidates:
-            if branch.workspace is not None:
-                chain = store.raw_chain(branch.branch_id)
-                for parent, node in reversed(list(zip(chain, chain[1:]))):
-                    if any(message["role"] == "user" for message in node["messages"]):
-                        break
-                else:
-                    parent = node = chain[0]
-                return {"session_id": sid, "branch_id": branch.branch_id,
-                        "base_node": parent["id"], "base_tree": node["tree_id"],
-                        "updated_ms": max(branch.created_ms, chain[-1]["created_ms"])}
-        raise ValueError("session has no workspace branch")
-
     def list_sessions(self, params: dict) -> dict:
         cwd = Path(_required_str(params, "cwd")).expanduser().resolve() if "cwd" in params else None
         cursor = params.get("cursor", 0)
@@ -610,7 +581,7 @@ class _Server:
                     try:
                         path, explicit = _session_path(sid)
                         store = stack.enter_context(Store(path))
-                        entry = self.resume_entry(store, sid, explicit, index)
+                        entry = lifecycle.resume_entry(store, sid, explicit, index)
                     except FileNotFoundError:
                         continue
                 branch = store.branch(entry["branch_id"])
@@ -876,7 +847,8 @@ class _Server:
                 lifecycle.last_user_task(session.store, branch.branch_id))
         baseline = _required_str(params, "baseTree") if "baseTree" in params else session.entry["base_tree"]
         steps = _integer(params, "maxSteps", min(self.args.max_steps, workflows.DEFAULT_REVIEW_MAX_STEPS), 1)
-        return await workflows.blind_review(session.store, branch.head_id, task, model, _AcpBatchRunner(4),
+        return await workflows.blind_review(session.store, branch.head_id, task, model,
+                                            _AcpBatchRunner(4, session_id=session.sid),
                                             policy=session.policy, tools_factory=self.tools_factory,
                                             snapshot_root=session.cwd,
                                             baseline_tree=baseline, spill_dir=session.spill.name, max_steps=steps)
@@ -946,7 +918,8 @@ class _Server:
                 result = await self.review(session, {}, model)
                 message = f"{result.verdict}: {result.reason}"
             else:
-                result = await self.run_turn(session, text, images, branch, model, _AcpBatchRunner(4))
+                result = await self.run_turn(session, text, images, branch, model,
+                                             _AcpBatchRunner(4, session_id=session.sid))
                 message = result.text
                 for index, parts in streamed.items():
                     streamed_text = "".join(parts).strip()
@@ -1025,7 +998,8 @@ class _Server:
         session.steerable = steerable
         if request["method"] != "_steward/race":  # run_race owns its lease.
             session.flush_live(True)
-        session.turn = asyncio.create_task(operation)
+        with llm.causal_scope(session=session.sid, branch=session.branch_id, role="trunk", parent_branch=None):
+            session.turn = asyncio.create_task(operation)
         session.turn.add_done_callback(lambda task: self.finish_prompt(session, task))
 
     def steer(self, session, params):
@@ -1050,9 +1024,10 @@ class _Server:
     def finish_prompt(self, session: _Session, task: asyncio.Task) -> None:
         request = session.turn_request
         session.turn = session.turn_request = None
-        if task.cancelled():
+        if task.cancelled() and not session.preempting:
             session.interrupt()
-        session.store.running_here.clear()
+        if not session.preempting:
+            session.store.running_here.clear()
         if session.heartbeat is not None:
             session.flush_live(False)
         try:
@@ -1063,24 +1038,72 @@ class _Server:
             if request is not None:
                 self.reply(request, result=result)
 
-    def cancel(self, session: _Session) -> None:
+    def cancel(self, session: _Session) -> list[str]:
         task = session.turn
         if task is not None and not task.cancelling() and task.cancel():
-            session.interrupt()
-            self.reply(session.turn_request, result={"stopReason": "cancelled"})
+            recovered = [] if session.preempting else session.interrupt()
+            try:
+                if session.turn_request is not None:
+                    self.reply(session.turn_request, result={"stopReason": "cancelled"})
+            except OSError:
+                pass
             session.turn_request = None
+            return recovered
+        return []
+
+    async def stop_turn(self, session, grace):
+        task = session.turn
+        self.cancel(session)
+        if task is not None and not task.done():
+            await asyncio.wait((task,), timeout=grace)
+            if not task.done():
+                task.cancel()  # Forward a second cancel into the runtime's SIGKILL phase.
+                await asyncio.wait((task,), timeout=1.0)
+        return task
+
+    async def reap(self, session: _Session, params: dict) -> dict:
+        grace = _integer(params, "graceMs", 500, 0) / 1000
+        undo = _flag(params, "undo", False)
+        if undo:
+            session.writable()
+        root = reap.root_session_id(session.sid)
+        groups = reap.session_groups(reap._read(root), root, session.sid)
+        running = set(session.store.running_here)
+        present = {g['pgid'] for g in groups if reap._alive(g['pgid'], g['start_token'])}
+        session.preempting = True
+        try:
+            task = await self.stop_turn(session, grace)
+            sweep = await _to_daemon_thread(partial(reap.sweep_session_children, session.sid, grace=grace,
+                                                    extra_groups=groups, stopped=task is None or task.done()))
+            fenced = sweep['fenced']
+            recovered = []
+            if fenced:
+                for bid in running | session.store.running_here | {session.branch_id}:
+                    state = session.store.branch(bid).state
+                    if state == 'RUNNING':
+                        session.store.set_state(bid, 'INCOMPLETE')
+                    if state == 'RUNNING' or (bid in running and state == 'INCOMPLETE'):
+                        recovered.append(bid)
+                session.store.running_here.clear()
+            changed = self.undo(session, {})['changed'] if undo and fenced else False
+            return dict(sessionId=session.sid, cancelled=task is not None, fenced=fenced,
+                        recoveredBranches=sorted(recovered), changed=changed, undone=undo and fenced,
+                        killedPgids=sorted(set(sweep['killed_pgids']) | (present if fenced else set())),
+                        killedEscapedPids=sweep['killed_escaped_pids'])
+        finally:
+            session.preempting = False
 
     async def close(self, session: _Session) -> None:
+        task = await self.stop_turn(session, 2.0)
+        sweep = await _to_daemon_thread(partial(reap.sweep_session_children, session.sid,
+                                                stopped=task is None or task.done()))
+        if not sweep['fenced']:
+            raise RuntimeError('session did not stop')
         try:
-            self.cancel(session)
-            if session.turn is not None:
-                await asyncio.wait((session.turn,))
+            session.store.close()
         finally:
-            del self.sessions[session.sid]
-            try:
-                session.store.close()
-            finally:
-                session.spill.cleanup()
+            session.spill.cleanup()
+            self.sessions.pop(session.sid, None)
 
     async def dispatch(self, request: dict) -> None:
         if (not isinstance(request, dict) or request.get("jsonrpc") != "2.0"
@@ -1130,6 +1153,8 @@ class _Server:
                     result = self.status(session, params)
                 elif method == "_steward/contract":
                     result = self.contract(session, params)
+                elif method == "_steward/reap":
+                    result = await self.reap(session, params)
                 else:
                     session.idle()
                     if method == "_steward/undo":
@@ -1171,16 +1196,57 @@ class _Server:
                 self.info_update(opened)
 
 
+def _arm_eof_watchdog(server: _Server, *, deadline: float = 3.5):
+    def snapshot():
+        identities = {}
+        for session in server.sessions.copy().values():
+            bridge = session.store.db
+            pid = bridge.pid if bridge else None
+            identities[session.sid, pid] = bridge, config.proc_start_token(pid) if pid else None
+        return identities
+
+    armed = snapshot()
+
+    def _watchdog() -> None:
+        for (sid, pid), (bridge, token) in (armed | snapshot()).items():
+            try:
+                # Popen.poll distinguishes our child from a recycled numeric PID.
+                extra = [dict(pid=pid, pgid=pid, start_token=token)] if pid and bridge.pid == pid else []
+                reap.emergency_kill_session(sid, bridges=extra)
+            except (OSError, ValueError):
+                continue  # One inaccessible session must not disable the other fuses.
+
+    timer = threading.Timer(deadline, _watchdog)
+    timer.daemon = True
+    timer.start()
+
+    def disarm(*, failed=False):
+        timer.cancel()
+        if failed:
+            _watchdog()  # A failed cleanup must not exit ahead of the daemon.
+
+    return disarm
+
+
 async def run_acp_stdio(args, *, read_line=None, stdout=None, policy=None, tools_factory=None) -> int:
     """Serve newline-delimited UTF-8 JSON. Only the event loop writes to stdout."""
+    watchdog = None
     if read_line is None:
         stdin_fd = sys.stdin.fileno()
         pending = bytearray()
 
+        def read_chunk():
+            nonlocal watchdog
+            chunk = os.read(stdin_fd, 65536)
+            if not chunk and watchdog is None:
+                # Do not wait for the event loop to schedule the EOF continuation.
+                watchdog = _arm_eof_watchdog(server)
+            return chunk
+
         async def read_line():
             # Read the fd, not a buffered stream whose lock could be held at shutdown.
             while (end := pending.find(b"\n")) < 0:
-                chunk = await _to_daemon_thread(os.read, stdin_fd, 65536)
+                chunk = await _to_daemon_thread(read_chunk)
                 if not chunk:
                     line = bytes(pending)
                     pending.clear()
@@ -1207,5 +1273,12 @@ async def run_acp_stdio(args, *, read_line=None, stdout=None, policy=None, tools
             else:
                 await server.dispatch(request)
     finally:
-        await asyncio.gather(*(server.close(session) for session in list(server.sessions.values())))
+        watchdog = watchdog or _arm_eof_watchdog(server)
+        try:
+            await asyncio.gather(*(server.close(session) for session in list(server.sessions.values())))
+        except BaseException:
+            watchdog(failed=True)
+            raise
+        else:
+            watchdog()
     return 0

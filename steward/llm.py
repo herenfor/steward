@@ -16,10 +16,13 @@ request on the same branch.
 from __future__ import annotations
 
 import asyncio
+from contextlib import contextmanager
 import contextvars
 import http.client
 import json
+import os
 import re
+import socket
 import threading
 import time
 import uuid
@@ -28,7 +31,7 @@ from email.utils import parsedate_to_datetime
 from typing import Any, Callable
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlparse
-from urllib.request import ProxyHandler, Request, build_opener, urlopen
+from urllib.request import HTTPHandler, HTTPSHandler, ProxyHandler, Request, build_opener
 
 
 # -- Wire types, errors & telemetry ------------------------------------------
@@ -43,10 +46,30 @@ API_ALIASES = {
     "responses": "responses",
     "openai-responses": "responses",
 }
+VALID_CAUSAL_ROLES = frozenset({"trunk", "slice", "probe", "recon", "review"})
 _SERVICE_TIER_RE = re.compile(r"[a-z][a-z0-9_-]{0,31}")
+_ACTIVE_SESSION: contextvars.ContextVar[str | None] = contextvars.ContextVar("_ACTIVE_SESSION", default=None)
 _ACTIVE_BRANCH: contextvars.ContextVar[str | None] = contextvars.ContextVar("_ACTIVE_BRANCH", default=None)
+_ACTIVE_PARENT_BRANCH: contextvars.ContextVar[str | None] = contextvars.ContextVar("_ACTIVE_PARENT_BRANCH", default=None)
+_ACTIVE_ROLE: contextvars.ContextVar[str | None] = contextvars.ContextVar("_ACTIVE_ROLE", default=None)
 _ACTIVE_REQUEST: contextvars.ContextVar[str | None] = contextvars.ContextVar("_ACTIVE_REQUEST", default=None)
+_ACTIVE_ABORT: contextvars.ContextVar["_AbortHandle | None"] = contextvars.ContextVar("_ACTIVE_ABORT", default=None)
 _UNSET = object()
+
+
+@contextmanager
+def causal_scope(*, session=_UNSET, branch=_UNSET, parent_branch=_UNSET, role=_UNSET):
+    """Bind causal request correlation headers for the dynamic extent of a block."""
+    if role is not _UNSET and role is not None and role not in VALID_CAUSAL_ROLES:
+        raise ValueError(f"invalid causal role: {role!r}")
+    bindings = ((_ACTIVE_SESSION, session), (_ACTIVE_BRANCH, branch),
+                (_ACTIVE_PARENT_BRANCH, parent_branch), (_ACTIVE_ROLE, role))
+    tokens = [(var, var.set(value)) for var, value in bindings if value is not _UNSET]
+    try:
+        yield
+    finally:
+        for var, tok in reversed(tokens):
+            var.reset(tok)
 
 
 def normalise_api(api: Any) -> str | None:
@@ -1149,10 +1172,77 @@ def _parse_responses_json(raw: bytes, *, model: str, on_delta: _OnDelta | None =
 
 # -- Stateful caching & transport client -------------------------------------
 
-async def _to_daemon_thread(fn: Callable[..., Any], *args: Any) -> Any:
+def _is_loopback_url(url: str) -> bool:
+    host = (urlparse(url).hostname or "").lower()
+    return host in {"127.0.0.1", "localhost", "::1"}
+
+
+class _AbortHandle:
+    """Thread-safe socket/response abort latch for immediate HTTP stream cancellation."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._aborted = False
+        self._sock: socket.socket | None = None
+
+    def attach(self, sock: socket.socket) -> None:
+        with self._lock:
+            if not self._aborted:
+                self._sock = sock
+                return
+        sock.close()
+        raise ModelTransportError("model request aborted", retryable=False)
+
+    def abort(self) -> None:
+        with self._lock:
+            self._aborted = True
+            sock, self._sock = self._sock, None
+        if sock is not None:
+            # Wake getresponse()/readline(); the worker owns the buffered reader
+            # and closes it. Closing that reader here would take its read lock.
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+
+def urlopen(request: Request, *, timeout: float):
+    abort = _ACTIVE_ABORT.get()
+    handlers = [ProxyHandler({})] if _is_loopback_url(request.full_url) else []
+    if abort is not None:
+        class _HTTPConn(http.client.HTTPConnection):
+            def connect(self) -> None:
+                super().connect()
+                abort.attach(self.sock)
+
+        class _HTTPSConn(http.client.HTTPSConnection):
+            def connect(self) -> None:
+                super().connect()
+                abort.attach(self.sock)
+
+        class _HTTPHandler(HTTPHandler):
+            def http_open(self, req):
+                return self.do_open(_HTTPConn, req)
+
+        class _HTTPSHandler(HTTPSHandler):
+            def https_open(self, req):
+                return self.do_open(_HTTPSConn, req)
+
+        handlers.extend((_HTTPHandler(), _HTTPSHandler()))
+    return build_opener(*handlers).open(request, timeout=timeout)
+
+
+async def _to_daemon_thread(fn: Callable[..., Any], *args: Any,
+                            on_cancel: Callable[[], None] | None = None) -> Any:
     """Run blocking HTTP I/O on a daemon thread so SIGINT/SIGTERM never hangs Runner.close()."""
     loop = asyncio.get_running_loop()
     fut = loop.create_future()
+    if on_cancel is not None:
+        fut.add_done_callback(lambda f: on_cancel() if f.cancelled() else None)
     ctx = contextvars.copy_context()
 
     def _resolve(result: Any, exc: BaseException | None) -> None:
@@ -1343,14 +1433,18 @@ class OpenAIStreamClient:
             self.telemetry.begin_attempt(req_id, branch_id, attempts)
             try:
                 callback = self.on_delta if on_delta is None else on_delta
-                token = _ACTIVE_BRANCH.set(branch_id)
+                abort_handle = _AbortHandle()
+                token = _ACTIVE_BRANCH.set(branch_id or _ACTIVE_BRANCH.get())
                 req_token = _ACTIVE_REQUEST.set(req_id)
+                abort_token = _ACTIVE_ABORT.set(abort_handle)
                 try:
                     if callback is None:
-                        reply = await _to_daemon_thread(self._stream_once, payload)
+                        reply = await _to_daemon_thread(self._stream_once, payload, on_cancel=abort_handle.abort)
                     else:
-                        reply = await _to_daemon_thread(self._stream_once, payload, callback)
+                        reply = await _to_daemon_thread(self._stream_once, payload, callback,
+                                                        on_cancel=abort_handle.abort)
                 finally:
+                    _ACTIVE_ABORT.reset(abort_token)
                     _ACTIVE_REQUEST.reset(req_token)
                     _ACTIVE_BRANCH.reset(token)
             except Exception as exc:
@@ -1456,18 +1550,29 @@ class OpenAIStreamClient:
             headers["session-id"] = cache_id
             headers["conversation_id"] = cache_id
             headers["x-client-request-id"] = cache_id
+        if _is_loopback_url(self.url) or os.environ.get("STEWARD_CAUSAL_HEADERS") == "1":
+            for header, value in (
+                ("X-Steward-Session", _ACTIVE_SESSION.get()),
+                ("X-Steward-Branch", _ACTIVE_BRANCH.get()),
+                ("X-Steward-Parent-Branch", _ACTIVE_PARENT_BRANCH.get()),
+                ("X-Steward-Role", _ACTIVE_ROLE.get()),
+            ):
+                if value:
+                    headers[header] = value
         return headers
 
     def _stream_once(self, payload: dict, on_delta: _OnDelta | None = None) -> ModelReply:
         body = _wire_json(payload).encode("utf-8")
-        request = Request(self.url, body, self._headers(), method="POST")
+        request = Request(self.url, body, method="POST")
+        for key, value in self._headers().items():
+            # A loopback proxy can redirect. Do not forward causal IDs or credentials.
+            if key.startswith('X-Steward-') or key == 'Authorization':
+                request.add_unredirected_header(key, value)
+            else:
+                request.add_header(key, value)
         socket_timeout = min(self.timeout, self.idle_timeout)
         try:
-            host = (urlparse(request.full_url).hostname or "").lower()
-            if host in {"127.0.0.1", "localhost", "::1"}:
-                response = build_opener(ProxyHandler({})).open(request, timeout=socket_timeout)
-            else:
-                response = urlopen(request, timeout=socket_timeout)
+            response = urlopen(request, timeout=socket_timeout)
         except HTTPError as exc:
             try:
                 message = _extract_http_error(exc.read(4000))
@@ -1482,6 +1587,9 @@ class OpenAIStreamClient:
 
         try:
             with response:
+                raw = getattr(getattr(response, 'fp', None), 'raw', None)
+                if (abort := _ACTIVE_ABORT.get()) is not None and isinstance(sock := getattr(raw, '_sock', None), socket.socket):
+                    abort.attach(sock)
                 content_type = response.headers.get("Content-Type", "")
                 if self.api == "responses":
                     if "text/event-stream" not in content_type.lower():

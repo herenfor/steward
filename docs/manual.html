@@ -1163,7 +1163,7 @@ steward config --show   # 安全查看配置（自动脱敏 api_key）</pre>
         </div>
         <p>
           <code>steward acp</code> 通过 stdio 提供 <strong>JSON-RPC 2.0 ACP v1</strong> 服务（完整协议规范见 <a href="./acp-contract.md">docs/acp-contract.md</a>）。
-          前端壳子无需改动一行代码，即可直接获得多凭据池模型搜索下拉框、每模型独立思考强度滑块、会话内中途中继转向与 5 个因果微内核原语。
+          前端壳子无需改动一行代码，即可直接获得多凭据池模型搜索下拉框、每模型独立思考强度滑块、会话内中途中继转向与 6 个因果微内核原语。
         </p>
 
         <div class="code-block">
@@ -1200,11 +1200,19 @@ steward config --show   # 安全查看配置（自动脱敏 api_key）</pre>
             </p>
           </div>
           <div class="card">
-            <h4><span class="badge b-violet">5 个因果微内核扩展原语</span></h4>
+            <h4><span class="badge b-violet">6 个因果微内核扩展原语</span></h4>
             <p>
               <code>_steward/status</code>（支持回合中查询）、<code>_steward/contract</code>（读写验证契约锁）、
-              <code>_steward/undo</code>（三路回滚）、<code>_steward/review</code>（无盘盲审）与
-              <code>_steward/race</code>（多路竞速，<code>accept-edits</code> 下自动受宿主审批门控）。
+              <code>_steward/undo</code>（三路回滚）、<code>_steward/review</code>（无盘盲审）、
+              <code>_steward/race</code>（多路竞速，<code>accept-edits</code> 下受宿主审批门控）与
+              <code>_steward/reap</code>（强抢占并围栏清剿指定会话的命令进程组，同时保持桥接库在线）。
+              取消模型请求时会立刻关断底层流式 Socket；宿主关闭 <code>stdin</code> 管道即触发有界清理并武装独立的 3.5 秒强杀看门狗。
+            </p>
+            <p>
+              发往回环地址（<code>127.0.0.1</code> / <code>localhost</code> / <code>::1</code>）的模型请求默认附带非空的
+              <code>X-Steward-Session</code>、<code>X-Steward-Branch</code>、
+              <code>X-Steward-Parent-Branch</code> 与 <code>X-Steward-Role</code> 因果关联头，便于本地代理做租约截断与前缀缓存亲和；
+              对外网端点默认完全隐藏，仅在显式配置 <code>STEWARD_CAUSAL_HEADERS=1</code> 时透传。
             </p>
           </div>
         </div>
@@ -1271,6 +1279,11 @@ steward config --show   # 安全查看配置（自动脱敏 api_key）</pre>
                 <td>检查会话、活跃分支、验证锁状态、实时缓存遥测、改动文件与命令收据。</td>
               </tr>
               <tr>
+                <td><code>steward reap</code></td>
+                <td><code>--session</code> · <code>--cwd</code> · <code>--all</code> · <code>--grace</code> · <code>--force</code> · <code>--undo</code> · <code>--output</code></td>
+                <td>带外孤儿进程收割与围栏恢复（<code>steward.reap.v1</code>）：先 <code>SIGTERM</code> 后按宽限期升级 <code>SIGKILL</code>，确认完全无残留（<code>fenced: true</code>）才恢复分支状态或执行三路回滚；<code>--all</code> 自动跳过存活会话，并拒绝与 <code>--force</code> / <code>--undo</code> 混用。</td>
+              </tr>
+              <tr>
                 <td><code>steward undo</code></td>
                 <td><code>--cwd</code> · <code>--session</code> · <code>--to</code></td>
                 <td>三路因果回滚到上一轮基线或指定祖先节点 <code>--to &lt;node_id&gt;</code>（原地分叉）。</td>
@@ -1328,8 +1341,8 @@ steward config --show   # 安全查看配置（自动脱敏 api_key）</pre>
               </tr>
               <tr>
                 <td>Steward 因果原语</td>
-                <td><code>_steward/status</code> · <code>_steward/contract</code> · <code>_steward/undo</code> · <code>_steward/review</code> · <code>_steward/race</code></td>
-                <td><code>contractVersion: 1</code>；将微内核状态、验证锁、三路回滚、无盘盲审与多路竞速正交暴露给宿主。</td>
+                <td><code>_steward/status</code> · <code>_steward/contract</code> · <code>_steward/undo</code> · <code>_steward/review</code> · <code>_steward/race</code> · <code>_steward/reap</code></td>
+                <td><code>contractVersion: 1</code>；将微内核状态、验证锁、三路回滚、无盘盲审、多路竞速与带外强抢占正交暴露给宿主。</td>
               </tr>
               <tr>
                 <td>退出码与 JSON Schema</td>

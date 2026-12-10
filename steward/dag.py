@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable
 
-from . import snapshots
+from . import reap, snapshots
 from .bridge import KernelBridge
 
 FINAL_STATES = frozenset({"COMPLETE", "FAILED", "INCOMPLETE"})
@@ -100,13 +100,24 @@ def _branch(branch: dict) -> Branch:
 class Store:
     """Causal graph backed by one ``steward-kernel-bridge`` process."""
 
-    def __init__(self, path: str | Path) -> None:
+    def __init__(self, path: str | Path, *, track: bool = True) -> None:
         self.path = str(path)
         self.db: KernelBridge | None = None
         self.running_here: set[str] = set()
+        self._registration: dict | None = None
+        self._live_sid = reap.session_id_for_db(path) if track else None
+
+    def _open_bridge(self) -> None:
+        self.db = KernelBridge(self.path)
+        if self._live_sid is not None and (pid := self.db.pid) is not None:
+            try:
+                self._registration = reap.register_bridge(self._live_sid, pid)
+            except BaseException:
+                self.db.close()
+                raise
 
     def __enter__(self) -> "Store":
-        self.db = KernelBridge(self.path)
+        self._open_bridge()
         return self
 
     def __exit__(self, exc_type, exc, traceback) -> None:
@@ -116,6 +127,9 @@ class Store:
         if self.db is not None:
             self.db.close()
             self.db = None
+        if self._registration is not None:
+            reap.unregister_bridge(self._live_sid, self._registration)
+            self._registration = None
 
     def is_alive(self) -> bool:
         return self.db is not None and self.db.is_alive()
@@ -123,7 +137,7 @@ class Store:
     def reconnect(self) -> None:
         if not self.is_alive():
             self.close()
-            self.db = KernelBridge(self.path)
+            self._open_bridge()
 
     def _kernel(self) -> KernelBridge:
         if self.db is None:

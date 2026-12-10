@@ -7,6 +7,7 @@ import builtins
 import codecs
 import getpass
 import json
+import math
 import os
 import platform
 import select
@@ -28,7 +29,7 @@ except ImportError:  # Non-POSIX terminals use the line prompts.
 
 from agent_runtime.batch import BatchRunner
 
-from . import __version__, acp, config, loop, packs, session, trace
+from . import __version__, acp, config, loop, packs, reap, session, trace
 from .bridge import bridge_version, resolve_binary
 from .dag import Store
 from .llm import Telemetry
@@ -1025,6 +1026,55 @@ def _cmd_sessions(args) -> int:
     return 0
 
 
+def _format_reap_line(result: dict) -> str:
+    sid = result["session_id"]
+    if 'error' in result:
+        return f"{sid}: {result['error']}"
+    if result["skipped_alive"]:
+        return f"{sid}: skipped (live owner; pass --force to terminate)"
+    status = "fenced" if result["fenced"] else "UNFENCED"
+    return f"{sid}: {status}; {len(result['recovered_branches'])} branches recovered"
+
+
+def _cmd_reap(args) -> int:
+    if not math.isfinite(args.grace) or args.grace < 0:
+        print("steward reap: --grace must be >= 0", file=sys.stderr)
+        return 2
+    if args.reap_all and (args.force or args.undo or args.session is not None or args.cwd is not None):
+        print("steward reap: --all cannot be combined with --force, --undo, --session, or --cwd",
+              file=sys.stderr)
+        return 2
+    if args.cwd is not None and args.session is not None:
+        print('steward reap: choose either --cwd or --session', file=sys.stderr)
+        return 2
+    output = args.output
+    if args.reap_all:
+        sids = reap.discover_reap_sessions()
+    elif args.session is not None:
+        sids = [args.session]
+    else:
+        entry = config.lookup_session(_cwd(args))
+        if entry is None or not entry.get("session_id"):
+            print("steward reap: no session for this workspace", file=sys.stderr)
+            return 1
+        sids = [entry['session_id']]
+    results = []
+    for sid in sids:
+        try:
+            result = reap.reap_session(sid, force=args.force, grace=args.grace, undo=args.undo)
+        except (OSError, ValueError) as exc:
+            result = dict(schema=reap.REAP_SCHEMA, session_id=sid, fenced=False, skipped_alive=False, error=str(exc))
+        results.append(result)
+    targets = [r for r in results if not (args.reap_all and r['skipped_alive'])]
+    fenced = all(r['fenced'] for r in targets)
+    if args.reap_all and output == 'json':
+        print(json.dumps(dict(schema=reap.REAP_SCHEMA, all=True, fenced=fenced, sessions=results)))
+    else:
+        for item in results:
+            print(_format_reap_line(item) if output == 'text' else json.dumps(item))
+    return 0 if fenced and not any('error' in r for r in targets) else 1
+
+
 def _cmd_undo(args) -> int:
     handle = _open_existing(args)
     if handle is None:
@@ -1401,6 +1451,20 @@ def _parser() -> argparse.ArgumentParser:
     trace_parser.add_argument("--html", default=None, help="Write self-contained offline HTML report to PATH.")
     trace_parser.add_argument("--output", choices=("text", "json"), default=argparse.SUPPRESS)
 
+    reap_parser = sub.add_parser(
+        "reap", help="Reap orphaned process groups, verify fencing, and recover session state.")
+    reap_parser.add_argument("--session", default=argparse.SUPPRESS, help="Target session id.")
+    reap_parser.add_argument("--cwd", default=argparse.SUPPRESS, help="Target workspace directory.")
+    reap_parser.add_argument("--all", dest="reap_all", action="store_true",
+                             help="Reap all orphaned sessions (skips live owners).")
+    reap_parser.add_argument("--force", action="store_true",
+                             help="Terminate a live session owner before sweeping children.")
+    reap_parser.add_argument("--grace", type=float, default=0.5,
+                             help="Seconds between SIGTERM and SIGKILL (default 0.5).")
+    reap_parser.add_argument("--undo", action="store_true",
+                             help="After fencing, revert session edits while preserving concurrent user saves.")
+    reap_parser.add_argument("--output", choices=("text", "json", "jsonl"), default=argparse.SUPPRESS)
+
     for name in ("review", "diff", "status", "sessions", "undo", "stats"):
         child = sub.add_parser(name)
         if name in {"review", "diff", "status", "undo"}:
@@ -1463,6 +1527,8 @@ def _main(argv: list[str] | None) -> int:
         return _cmd_status(args)
     if args.command == "sessions":
         return _cmd_sessions(args)
+    if args.command == "reap":
+        return _cmd_reap(args)
     if args.command == "undo":
         return _cmd_undo(args)
     if args.command == "stats":

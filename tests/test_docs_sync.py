@@ -16,6 +16,7 @@ ROOT = Path(__file__).resolve().parent.parent
 LLMS_TXT = ROOT / "llms.txt"
 MANUAL_HTML = ROOT / "docs" / "manual.html"
 DOMAIN_PACK_CONTRACT = ROOT / "docs" / "domain-pack-contract.md"
+ACP_CONTRACT = ROOT / "docs" / "acp-contract.md"
 README_MD = ROOT / "README.md"
 README_ZH_MD = ROOT / "README_zh.md"
 SKILL_MD = ROOT / "skills" / "steward" / "SKILL.md"
@@ -138,8 +139,15 @@ def test_version_sources_match():
     assert f'version: "{__version__}"' in LLMS_TXT.read_text(encoding="utf-8")
 
 
+@pytest.mark.parametrize('path', [LLMS_TXT, MANUAL_HTML, ACP_CONTRACT, README_MD, README_ZH_MD, SKILL_MD])
+def test_preemption_contract(path):
+    text = path.read_text(encoding='utf-8')
+    for token in ('steward.reap.v1', '_steward/reap', 'X-Steward-Session', 'STEWARD_CAUSAL_HEADERS=1'):
+        assert _has_token(text, token), f'{path.name} missing {token}'
+
+
 def test_docs_privacy_and_readme_navigation():
-    for path in (LLMS_TXT, MANUAL_HTML, DOMAIN_PACK_CONTRACT, README_MD, README_ZH_MD, SKILL_MD):
+    for path in (LLMS_TXT, MANUAL_HTML, DOMAIN_PACK_CONTRACT, ACP_CONTRACT, README_MD, README_ZH_MD, SKILL_MD):
         text = path.read_text(encoding="utf-8")
         assert not re.search(r"(?:/home/|/Users/|[A-Za-z]:\\)", text), f"local path leaked in {path.name}"
 

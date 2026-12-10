@@ -156,6 +156,15 @@ def new_session_id() -> str:
     return time.strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:8]
 
 
+def boot_id() -> str | None:
+    """OS boot identifier (Linux /proc/sys/kernel/random/boot_id) when available."""
+    try:
+        value = Path("/proc/sys/kernel/random/boot_id").read_text(encoding="utf-8").strip()
+        return value or None
+    except OSError:
+        return None
+
+
 def pid_namespace_id() -> int | None:
     try:
         return os.stat("/proc/self/ns/pid").st_ino
@@ -166,8 +175,8 @@ def pid_namespace_id() -> int | None:
 def proc_start_token(pid: int) -> str | None:
     """OS process-creation token (Linux /proc/<pid>/stat field 22) when available."""
     try:
-        raw = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
-        return raw.rsplit(")", 1)[1].split()[19]
+        raw = Path(f"/proc/{pid}/stat").read_bytes()
+        return raw.rsplit(b")", 1)[1].split()[19].decode()
     except (OSError, IndexError, ValueError):
         return None
 
@@ -581,7 +590,9 @@ def save_index(index: dict) -> None:
 
 def update_session_index(workspace: str | Path, entry: dict) -> None:
     index = load_index()
-    index[str(Path(workspace).resolve())] = entry
+    # Never copy a transient process identity table into the durable workspace index.
+    index[str(Path(workspace).resolve())] = {k: v for k, v in entry.items()
+                                             if k not in ('process_groups', 'bridges', 'boot_id')}
     save_index(index)
 
 

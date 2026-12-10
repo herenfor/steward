@@ -60,6 +60,9 @@ Prebuilt Steward release archives and wheels run on Linux x86_64/aarch64, macOS 
   - Flags: `--output text|json`.
 - **`steward undo`** — causal 3-way delta rollback (forks in place; preserves unrelated edits; rejects conflicts):
   - Flags: `--cwd`, `--session`, `--to <node_id>`.
+- **`steward reap`** — after an owner crash, terminate recorded bash groups and store bridges; Linux also scans same-UID `/proc` environments for tagged escapees. Verify the fence before recovering `RUNNING` branches as `INCOMPLETE`.
+  - Select `--session ID`, `--cwd DIR` (default: current directory), or `--all`. `--force` terminates a live owner; `--grace SECONDS` sets the TERM-to-KILL interval (default 0.5); `--undo` reverses authored changes after fencing. `--all` skips live sessions and rejects `--force` and `--undo`.
+  - `--output text|json|jsonl`; schema `steward.reap.v1`. Exit 0: fenced (or skipped live with `--all`); 1: refused/failed; 2: invalid options.
 - **`steward stats`** — aggregate flight-recorder telemetry (`runs.jsonl`):
   - Flags: `--output text|json`.
 - **`steward trace`** — inspect causal DAG or export offline single-file HTML flight recorder:
@@ -165,12 +168,14 @@ Prebuilt Steward release archives and wheels run on Linux x86_64/aarch64, macOS 
   - `configOptions` exposes `mode` (`read-only | accept-edits | bypass`), `model` (matching `availableModels`), and dynamic `thought_level` (strictly aligned with active model's allowed efforts; unsupported levels return `-32602`; switching models converges effort deterministically).
 - **Mid-turn steering (`_session/steering`)**: accepts text-only `prompt` + `_meta.steering.{idleBehavior: "promptRequired"|"enqueue", supersedes?: bool}`; appends to branch inbox absorbed at next step boundary without cancelling or breaking prefix cache.
 - **Host bridge isolation (`dsbot`)**: loopback HTTP server `dsbot` exposed ONLY via 2 fixed meta-tools `dsbot_list_tools(query?, name?)` and `dsbot_call_tool(name, arguments?)` (`kind: "fetch"`, `_meta.mcpServer: "dsbot"`). Byte-0 immutability preserved on load/resume/fork via one-node `[context, user]` injection. During worldline splits, child worldlines keep the exact same 8-tool wire schema (preserving Byte-0 KV cache) while execution rejects `dsbot_*` calls as trunk-only; concurrent child `bash` approvals serialize on a session lock with branch/step-qualified UI call IDs.
-- **5 Causal Kernel Primitives (`_steward/*`)**:
+- **6 Causal Kernel Primitives (`_steward/*`)**:
   - `_steward/status(sessionId, includeDiff?)` — mid-turn safe status, blast radius, verification, folds, receipts.
   - `_steward/contract(sessionId, commands?)` — read or replace exact verification commands (`[]` clears lock).
   - `_steward/undo(sessionId, nodeId?)` — idle writable causal 3-way rollback.
   - `_steward/review(sessionId, task?, baseTree?, maxSteps?)` — idle diskless blind review.
   - `_steward/race(sessionId, prompt, candidates?, strategies?, reconSteps?, maxSteps?, shareDeps?)` — idle writable parallel race (gates candidate `bash` under parent session in `accept-edits`).
+  - `_steward/reap(sessionId, graceMs?, undo?)` — cancel and fence an open session's commands without killing its bridge. Cancel shuts down the active model socket; stdin EOF arms an independent 3.5-second kill backstop.
+- **Causal HTTP headers**: `X-Steward-Session`, `X-Steward-Branch`, `X-Steward-Parent-Branch` (when forked), `X-Steward-Role` (`trunk|slice|probe|recon|review`). Sent only to `127.0.0.1`, `localhost`, `::1`, or by explicit `STEWARD_CAUSAL_HEADERS=1` opt-in.
 - **Notifications (`session/update`)**: `available_commands_update`, `session_info_update`, `user_message_chunk`, `agent_message_chunk`, `agent_thought_chunk`, `tool_call`, `tool_call_update`, `compaction_update` (`compactionId`, `in_progress` -> `completed`), `usage_update` (`{used, size}`).
 
 ## 6. High-Frequency Recipes

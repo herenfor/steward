@@ -149,6 +149,11 @@ class KernelBridge:
             start_new_session=True,
         )
 
+    @property
+    def pid(self) -> int | None:
+        # The EOF watchdog must not wait for a wedged request's I/O lock.
+        return self._process.pid if self._process.poll() is None else None
+
     def is_alive(self) -> bool:
         with self._lock:
             return not self._closed and self._process.poll() is None

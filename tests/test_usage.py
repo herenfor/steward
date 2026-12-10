@@ -175,7 +175,7 @@ def test_run_review_repair_fold_and_standalone_review(workspace, monkeypatch, ca
         "author", "high", "chat", "flex", 300_010, 300_000, 10, 9, 20, 3]
     live = config.read_live_state(sid)
     assert live.keys() == {"owner_pid", "owner_ns", "owner_token", "live_unrecorded", "live_steps",
-                           "live_telemetry", "updated_ms"}
+                           "live_telemetry", "updated_ms", "boot_id", "bridges", "process_groups"}
     assert live["live_telemetry"].keys() == {
         "calls", "attempts", "failed_attempts", "retries", "last_error", "prompt_tokens", "cached_tokens",
         "uncached_tokens", "cache_hit_rate", "append_only_rate", "completion_tokens", "reasoning_tokens",

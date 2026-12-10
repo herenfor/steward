@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tarfile
 import zipfile
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -78,7 +79,7 @@ def test_sqlite_journal_override(monkeypatch, tmp_path):
     path = tmp_path / "journal.db"
     with Store(path) as store:
         assert store.create_root(None)
-        with sqlite3.connect(path) as reader:
+        with closing(sqlite3.connect(path)) as reader:
             assert reader.execute("PRAGMA journal_mode").fetchone() == ("delete",)
 
 

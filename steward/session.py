@@ -13,9 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from agent_runtime.batch import BatchRunner
-
-from . import config, loop, snapshots, trace, worldline
+from . import config, llm, loop, reap, snapshots, trace, worldline
 from .context import is_genuine_user_task
 from .dag import Store
 from .llm import OpenAIStreamClient, RequestRecord, Telemetry
@@ -128,16 +126,38 @@ def find_session_entry(session_id: str) -> tuple[Path, dict] | None:
 
 
 def _write_live(session_id: str, entry: dict) -> None:
+    fields = ('owner_pid', 'owner_ns', 'owner_token', 'live_steps', 'live_telemetry', 'updated_ms')
+    reap.update_live_state(session_id, lambda state: state.update(
+        {k: entry.get(k) for k in fields}, live_unrecorded=bool(entry.get('live_unrecorded'))))
+
+
+def resume_entry(store: Store, sid: str, explicit_branch: str | None, index=None) -> dict:
     try:
-        config.write_live_state(session_id, {
-            "owner_pid": entry.get("owner_pid"), "owner_ns": entry.get("owner_ns"),
-            "owner_token": entry.get("owner_token"),
-            "live_unrecorded": bool(entry.get("live_unrecorded")),
-            "live_steps": entry.get("live_steps"), "live_telemetry": entry.get("live_telemetry"),
-            "updated_ms": entry["updated_ms"],
-        })
-    except Exception:  # best effort: unavailable live status must not break a turn
-        pass
+        explicit = store.branch(explicit_branch) if explicit_branch else None
+    except KeyError:
+        raise FileNotFoundError(f"session branch is missing: {sid}") from None
+    matches = [entry for entry in (config.load_index() if index is None else index).values()
+               if isinstance(entry, dict) and entry.get("session_id") == sid]
+    if matches:
+        return max(reversed(matches), key=lambda entry: entry["updated_ms"])
+    if explicit:
+        candidates = (explicit,)
+    else:
+        real = [b for b in store.branches() if b.workspace is not None
+                and not any(p.startswith(("steward-split-", "steward-race-")) for p in b.workspace.parts)]
+        candidates = reversed([b for b in real if b.workspace == real[0].workspace]) if real else ()
+    for branch in candidates:
+        if branch.workspace is not None:
+            chain = store.raw_chain(branch.branch_id)
+            for parent, node in reversed(list(zip(chain, chain[1:]))):
+                if any(message["role"] == "user" for message in node["messages"]):
+                    break
+            else:
+                parent = node = chain[0]
+            return {"session_id": sid, "branch_id": branch.branch_id,
+                    "base_node": parent["id"], "base_tree": node["tree_id"],
+                    "updated_ms": max(branch.created_ms, chain[-1]["created_ms"])}
+    raise ValueError("session has no workspace branch")
 
 
 def reconcile_session_liveness(store: Store, entry: dict, cwd: Path | None, *,
@@ -478,9 +498,12 @@ async def execute_turn(handle: SessionHandle, prompt: str, resolved: dict, telem
                                allow_split=permissions != 'read-only',
                                allow_probe=bool(policy.read_roots) or resolved.get('explicit_probe', False),
                                max_worldlines=resolved.get('max_worldlines', 4), child_tools=tools_factory)
-    with worldline.trunk_scope(turn), _attached_model(resolved, telemetry, model_factory, attach_client) as client:
+    sid = handle.entry.get('session_id')
+    with (llm.causal_scope(session=sid, branch=handle.branch_id, role="trunk", parent_branch=None),
+          reap.TrackedBatchRunner(4, session_id=sid) as runner,
+          worldline.trunk_scope(turn), _attached_model(resolved, telemetry, model_factory, attach_client) as client):
         return await run_turn_inplace(
-            handle.store, handle.branch_id, prompt, client, BatchRunner(4),
+            handle.store, handle.branch_id, prompt, client, runner,
             baseline_tree=handle.entry.get("base_tree"), review=review, max_steps=max_steps,
             spill_dir=config.state_dir() / "spill", on_event=on_event,
             policy=policy, tools_factory=tools_factory,
@@ -607,9 +630,11 @@ async def run_race(handle: SessionHandle, prompt: str, resolved: dict, *, strate
         lease.emit({"type": "session.started", "session_id": handle.session_id,
                     "branch_id": initial_branch_id, "cwd": str(cwd), "model": resolved.get("model"),
                     "mode": "race", "candidates": n, "recon_steps": recon_steps})
-        with _attached_model(resolved, telemetry, model_factory, attach_client) as client:
+        with (llm.causal_scope(session=handle.session_id, branch=initial_branch_id, role="trunk", parent_branch=None),
+              reap.TrackedBatchRunner(max(4, n * 2), session_id=handle.session_id) as runner,
+              _attached_model(resolved, telemetry, model_factory, attach_client) as client):
             race = await speculative_race(
-                store, base.head_id, prompt, client, BatchRunner(max(4, n * 2)),
+                store, base.head_id, prompt, client, runner,
                 source_branch=initial_branch_id, workspaces=[race_root / f"c{i}" for i in range(n)],
                 strategies=strategies, max_steps=max_steps, recon_steps=recon_steps,
                 policy=policy, tools_factory=tools_factory,
@@ -841,9 +866,10 @@ async def review_in_store(store: Store, branch_id: str, entry: dict, resolved: d
     branch = store.branch(branch_id)
     sid = entry.get("session_id")
     on_record = make_usage_sink(sid, entry.get("workspace") or branch.workspace or "", resolved) if sid else None
-    return await blind_review(
-        store, branch.head_id, last_user_task(store, branch_id),
-        model_factory(resolved, Telemetry(on_record=on_record)), BatchRunner(4),
-        baseline_tree=entry.get("base_tree"), max_steps=max_steps, spill_dir=config.state_dir() / "spill",
-        policy=policy, tools_factory=tools_factory, snapshot_root=entry.get("workspace") or branch.workspace,
-    )
+    with llm.causal_scope(session=sid, role="review", parent_branch=branch_id):
+        return await blind_review(
+            store, branch.head_id, last_user_task(store, branch_id),
+            model_factory(resolved, Telemetry(on_record=on_record)), reap.TrackedBatchRunner(4, session_id=sid),
+            baseline_tree=entry.get("base_tree"), max_steps=max_steps, spill_dir=config.state_dir() / "spill",
+            policy=policy, tools_factory=tools_factory, snapshot_root=entry.get("workspace") or branch.workspace,
+        )

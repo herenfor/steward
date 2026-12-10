@@ -126,6 +126,10 @@ Personal installations can use prebuilt release archives on Linux, macOS, and WS
 # Invert authored turn/worldline deltas (M -> B) without deleting unrelated concurrent saves (or --to <node_id>)
 ~/.local/bin/steward undo --cwd /path/to/repo
 
+# Reap orphaned bash process groups / setsid escapees after a crash and verify fencing before resuming
+~/.local/bin/steward reap --session <id> --output json
+~/.local/bin/steward reap --all --output json
+
 # Export self-contained offline HTML flight recorder (branches, worldlines, folded nodes, diffs, telemetry)
 ~/.local/bin/steward trace --cwd /path/to/repo --html /tmp/steward-trace.html
 
@@ -137,11 +141,12 @@ Personal installations can use prebuilt release archives on Linux, macOS, and WS
 
 | Exit Code | Meaning |
 | :--- | :--- |
-| `0` | Task reached `COMPLETE` (without `--review` hitting `ERROR`), or `review` verdict is `APPROVED`. |
-| `1` | Task ended `INCOMPLETE` / `FAILED`, `run --review` hit review `ERROR` (author branch remains `COMPLETE`; re-run `steward review`), no verified `race` winner, or `review` returned non-`APPROVED`. |
-| `2` | CLI usage / argument / mount validation error. |
+| `0` | Task reached `COMPLETE` (without `--review` hitting `ERROR`), `review` verdict is `APPROVED`, or all targeted `reap` sessions achieved `fenced: true` (`--all` skips live owners). |
+| `1` | Task ended `INCOMPLETE` / `FAILED`, `run --review` hit review `ERROR` (author branch remains `COMPLETE`; re-run `steward review`), no verified `race` winner, `review` returned non-`APPROVED`, or `reap` refused a live owner without `--force` / failed fencing. |
+| `2` | CLI usage / argument / mount validation error (including `--all --force` or `--all --undo`). |
 | `130` / `143` | Gracefully interrupted (`SIGINT` / `SIGTERM`); active branches saved as `INCOMPLETE` (resumable with `-c`). |
 
 - **`run --output json` (`steward.result.v1`)**: `session_id`, `branch_id`, `head_id`, `tree_id`, `state`, `steps`, `files_changed`, `text`, `error`, `review`, `telemetry`, `elapsed_ms`.
 - **`race --output json` (`steward.race.v1`)**: `session_id`, `branch_id`, `recon_branch`, `recon_steps`, `winner_branch`, `tree_id`, `state`, `verification` (`passed` | `failed` | `unverified` | `unknown`), `winner_verification`, `files_changed`, `candidates`, `text`, `error`.
 - **`review --output json` (`steward.review.v1`)**: `verdict` (`APPROVED` | `NEEDS_FIX` | `NO_DIFF` | `NO_VERDICT` | `ERROR`), `reason`, `steps`, `state`, `error`, `skipped`.
+- **`reap --output json|jsonl` (`steward.reap.v1`)**: `session_id`, `fenced`, `skipped_alive`, `boot_mismatch`, `killed_owner_pid`, `killed_pgids`, `skipped_reused_pgids`, `killed_escaped_pids`, `killed_bridge_pids`, `recovered_branches`, `undone`, `changed`, `undone_to_node_id`. For an open ACP session, prefer `_steward/reap` so the server and store bridge stay alive; cancelling any model request immediately aborts its HTTP socket, and loopback proxies receive `X-Steward-Session` / `X-Steward-Branch` / `X-Steward-Parent-Branch` / `X-Steward-Role` headers (external endpoints require `STEWARD_CAUSAL_HEADERS=1`).

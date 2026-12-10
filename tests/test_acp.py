@@ -301,7 +301,8 @@ def test_lifecycle_and_exact_causal_resume(workspace, monkeypatch):
                                                       "steering": {"supported": True}, "steward": {
                                                           "readMounts": True,
                                                           "contractVersion": 1, "methods": ["_steward/status", "_steward/contract",
-                                                              "_steward/undo", "_steward/review", "_steward/race"],
+                                                              "_steward/undo", "_steward/review", "_steward/race",
+                                                              "_steward/reap"],
                                                           "hostBridge": {"server": "dsbot", "tools": [
                                                               "dsbot_list_tools", "dsbot_call_tool"]}}}}}
             new = await wire.call("session/new", cwd=str(workspace))
@@ -695,7 +696,8 @@ def test_review_and_undo(workspace, monkeypatch):
                        r["schema"] == "steward.usage.v1" and r["session_id"] == sid and
                        r["cwd"] == str(workspace) and r["context_window"] is None for r in rows)
             assert config.read_live_state(sid).keys() == {
-                "owner_pid", "owner_ns", "owner_token", "updated_ms", "live_unrecorded"}
+                "owner_pid", "owner_ns", "owner_token", "updated_ms", "live_unrecorded",
+                "boot_id", "bridges", "process_groups"}
             await wire.call("session/set_mode", sessionId=sid, modeId="accept-edits")
             conflict = await wire.reply(wire.send("session/prompt", {"sessionId": sid, "prompt": blocks("!undo")}))
             assert "workspace conflict" in conflict["error"]["message"]

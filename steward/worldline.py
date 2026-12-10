@@ -275,7 +275,7 @@ class SplitTurn:
 
     async def _run_children(self, store, model, tools, runner, node, tree, tasks, budget, prompt, on_event,
                             *, paths=None, bus=None):
-        from . import loop, workflows
+        from . import llm, loop, workflows
 
         system = store.branch(self.trunk).system_prompt
         probe = paths is None
@@ -334,7 +334,8 @@ class SplitTurn:
                 store.append_node(bid, [{'role': 'context', 'content': lens}], tree_id=tree)
                 if hasattr(model, 'bind_cache_group'):
                     model.bind_cache_group(bid, self.trunk)
-                jobs.append(asyncio.create_task(run(i, bid, path)))
+                with llm.causal_scope(role='probe' if probe else 'slice', branch=bid, parent_branch=self.trunk):
+                    jobs.append(asyncio.create_task(run(i, bid, path)))
             await asyncio.wait(jobs)
             return children, [job.result() for job in jobs]
         finally:

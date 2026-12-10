@@ -30,7 +30,7 @@ from .context import (
     fold_receipt as _fold_receipt,
 )
 from .dag import Store, VerificationContract
-from .llm import ToolCall, _serialized_bytes, complete_with_recovery, request_with_recovery
+from .llm import ToolCall, _ACTIVE_ROLE, _serialized_bytes, complete_with_recovery, request_with_recovery
 from .tools import DEFAULT_SYSTEM_PROMPT, Invocation, Tools
 
 FOLD_HIGH_WATER_BYTES = context.DEFAULT_FOLD_LIMITS.high_water_bytes
@@ -727,6 +727,7 @@ async def run_branch(store: Store, branch_id: str, model, tools: Tools, runner: 
         else:
             turn.allow_split = can_split
     pending_lease_hint: str | None = None
+    role = _ACTIVE_ROLE.set(_ACTIVE_ROLE.get() or "trunk")
     try:
         while steps < max_steps:
             result = await step(store, branch_id, model, tools, runner,
@@ -783,6 +784,8 @@ async def run_branch(store: Store, branch_id: str, model, tools: Tools, runner: 
     except Exception as exc:  # Cancellation is not a failed branch.
         error = f"{type(exc).__name__}: {exc}"
         store.set_state(branch_id, "FAILED")
+    finally:
+        _ACTIVE_ROLE.reset(role)
     branch = store.branch(branch_id)
     return RunResult(branch_id, branch.state, steps, text, branch.tree_id, error,
                      folded, dict(counts))
