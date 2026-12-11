@@ -9,7 +9,6 @@ from email.utils import formatdate
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
-from urllib.error import HTTPError
 
 import pytest
 
@@ -63,29 +62,20 @@ def test_diskless_protection_is_lexical_and_spill_protection_resolves(repo, tmp_
     (ws / 'token').write_text('secret')
     spill = tmp_path / 'spill'
     spill.mkdir()
-    (spill / 'secret.log').touch()
+    (spill / 'logs').mkdir()
+    log = spill / 'logs' / ('bash-' + '0' * 32 + '.log')
+    log.touch()
     alias = tmp_path / 'link'
     alias.symlink_to(spill)
     tree = snapshots.capture(store.db, ws)
-    real_resolve = Path.resolve
-    resolved_during_init = []
-
-    def guarded_resolve(self, *args, **kwargs):
-        resolved_during_init.append(self)
-        if self != alias:
-            pytest.fail(f'host resolve outside spill_dir during diskless init: {self}')
-        return real_resolve(self, *args, **kwargs)
-
-    monkeypatch.setattr(Path, 'resolve', guarded_resolve)
-    tools = Tools(db=store.db, tree_id=tree, spill_dir=alias,
-                  protected=['private', '/token', alias / 'secret.log'])
-    assert resolved_during_init == [alias]
-    monkeypatch.setattr(Path, 'resolve', real_resolve)
-    assert 'protected' in call(tools, 'read', file_path=str(spill / 'secret.log'))
+    with pytest.raises(OSError):
+        Tools(db=store.db, tree_id=tree, spill_dir=alias)
+    tools = Tools(db=store.db, tree_id=tree, spill_dir=spill, protected=['private', '/token', log])
+    assert 'protected' in call(tools, 'read', file_path=str(log))
     # A relative snapshot exclusion must never exclude the corresponding host directory.
     closed = Tools(db=store.db, tree_id=tools.tree_id, spill_dir=spill, protected=['.'])
     assert 'protected' in call(closed, 'read', file_path='file')
-    assert not call(closed, 'read', file_path=str(spill / 'secret.log')).startswith('Error:')
+    assert not call(closed, 'read', file_path=str(log)).startswith('Error:')
     # Snapshot paths must never be resolved or opened on the host.
     def no_host(*args, **kwargs):
         pytest.fail('host I/O during snapshot lookup')
@@ -181,11 +171,11 @@ def test_permissions_and_sensitive_files(repo, tmp_path, mode):
     custom.mkdir()
     (custom / 'notes').write_text('confidential')
     paths += [custom / 'notes', Path(store.path)]
-    spill = config.state_dir() / 'spill'
+    spill = config.session_spill_dir('test')
     tools = Tools(db=store.db, workspace=ws, spill_dir=spill, permissions=mode, protected=[custom])
     (spill / 'ok.log').write_text('ordinary output')
-    assert 'ordinary output' in call(tools, 'read', file_path=str(spill / 'ok.log'))
-    assert 'ordinary output' in call(tools, 'grep', path=str(spill / 'ok.log'), pattern='output')
+    assert 'protected' in call(tools, 'read', file_path=str(spill / 'ok.log'))
+    assert 'protected' in call(tools, 'grep', path=str(spill / 'ok.log'), pattern='output')
     for i, path in enumerate(paths):
         alias = ws / f'link{i}'
         alias.symlink_to(path.parent, target_is_directory=True)
@@ -204,7 +194,7 @@ def test_permissions_and_sensitive_files(repo, tmp_path, mode):
                 tools.invocation(name, {}, 'x')
     # A physical root captured for a later diskless reviewer must be clean too.
     tree = store.tree_id(store.create_root(ws))
-    assert set(snapshots.list_files(store.db, tree)) == {'file', '.steward/state/spill/ok.log'}
+    assert set(snapshots.list_files(store.db, tree)) == {'file'}
     assert call(tools, 'grep', pattern='confidential') == '(no matches)'
 
 
@@ -223,10 +213,11 @@ def test_fifo_and_diskless(repo, tmp_path, mode):
     assert fifo.is_fifo()
     diskless = Tools(db=store.db, tree_id=snapshots.capture(store.db, ws), permissions=mode, spill_dir=spill)
     (ws / 'file').write_text('changed')
-    (spill / 'log').write_text('spilled')
+    log = spill / 'logs' / ('bash-' + '0' * 32 + '.log')
+    log.write_text('spilled')
     (spill / 'escape').symlink_to(ws / 'file')
     assert 'original' in call(diskless, 'read', file_path='file')
-    assert 'spilled' in call(diskless, 'read', file_path=str(spill / 'log'))
+    assert 'spilled' in call(diskless, 'read', file_path=str(log))
     for raw in (str(ws / 'file'), str(spill / 'escape'), '../ws/file', '~/ws/file'):
         assert 'changed' not in call(diskless, 'read', file_path=raw)
         assert 'changed' not in call(diskless, 'grep', path=raw, pattern='changed')
@@ -336,13 +327,15 @@ def test_http_backoff_and_retry_after(monkeypatch):
                     {'Retry-After': '120'}, {'Retry-After': 'bad header'}])
 
     def unavailable(*args, **kwargs):
-        raise HTTPError('http://offline', 503, 'unavailable', next(headers), io.BytesIO(b'busy'))
+        response = io.BytesIO(b'busy')
+        response.status, response.headers = 503, next(headers)
+        return response
 
     monkeypatch.setattr(llm.time, 'time', lambda: now)
-    monkeypatch.setattr(llm, 'urlopen', unavailable)
     sleep = AsyncMock()
     monkeypatch.setattr(asyncio, 'sleep', sleep)
     client = OpenAIStreamClient('http://offline', 'test')
+    monkeypatch.setattr(client._pool, 'response', unavailable)
     with pytest.raises(ModelHTTPError, match='503') as caught:
         asyncio.run(client.complete([{'role': 'user', 'content': 'hi'}]))
     assert caught.value.retry_after is None
@@ -470,7 +463,7 @@ def test_acp_read_only_turn_uses_initial_snapshot(repo, tmp_path, monkeypatch):
     branch = store.branch(store.create_root(ws))
     server = acp._Server(SimpleNamespace(max_steps=4), lambda _: None)
     audit = SimpleNamespace(store=store, branch_id=branch.branch_id, mode='read-only', cwd=ws, sid='audit',
-                            spill=SimpleNamespace(name=str(tmp_path / 'spill')), dsbot=None,
+                            spill=tmp_path / 'spill', dsbot=None,
                             resolved={'permissions': 'read-only', 'verification_commands': ()})
     capture = snapshots.capture
     captures = []

@@ -1939,7 +1939,8 @@ def test_adaptive_hot_tail_folding_and_live_diff(tmp_path):
 
     spill_dir = tmp_path / "spill"
     spill_dir.mkdir()
-    spill_file = spill_dir / "external.log"
+    (spill_dir / 'logs').mkdir()
+    spill_file = spill_dir / 'logs' / ('bash-' + '0' * 32 + '.log')
     spill_file.write_text("spill-output\n", encoding="utf-8")
 
     class MediumReader:
@@ -2817,12 +2818,14 @@ def test_bash_preview_offsets_match_the_raw_spill(tmp_path):
     import io
     from steward.tools import _bash_preview, BASH_HEAD_BYTES, BASH_TAIL_BYTES
 
-    spill = tmp_path / "command.log"
+    (tmp_path / 'logs').mkdir()
+    spill = tmp_path / 'logs' / ('bash-' + '0' * 32 + '.log')
     rows = [f"row {i} {'猫' * 20}" for i in range(1, 501)]
     raw = "".join(f"old frame\r\x1b[32m{row}\x1b[0m\r\n" for row in rows).encode()
     spill.write_bytes(raw)
     with spill.open("rb") as stream:
-        preview = _bash_preview(stream, spill)
+        preview, truncated = _bash_preview(stream, spill)
+    assert truncated
     marker = re.search(r"truncated lines (\d+)-(\d+) of 500; read offset=(\d+)", preview)
     first, last, offset = map(int, marker.groups())
     assert 1 < first == offset <= last < 500
@@ -2835,7 +2838,8 @@ def test_bash_preview_offsets_match_the_raw_spill(tmp_path):
         assert _call(tools, "read", {"file_path": str(spill), "offset": offset, "limit": 1}).startswith(
             f"{offset}: {rows[offset-1]}\n")
     giant = ("始" + "猫" * 100_000 + "終").encode()
-    preview = _bash_preview(io.BytesIO(giant), spill)
+    preview, truncated = _bash_preview(io.BytesIO(giant), spill)
+    assert truncated
     assert preview.startswith("始") and preview.endswith("終\n")
     assert "truncated lines 1-1 of 1" in preview and "�" not in preview
     assert len(preview.encode()) < BASH_HEAD_BYTES + BASH_TAIL_BYTES + 300
@@ -2957,7 +2961,7 @@ def test_internal_dir_symlink_and_edit_revert_check_parity(tmp_path):
         assert "symlink" in _call(tools, "write", {"file_path": "sym/a.txt", "content": "x\n"})
         assert "not a file" in _call(tools, "read", {"file_path": "."})
         assert "not a file" in _call(tools, "read", {"file_path": str(ws)})
-        assert "not a file" in _call(tools, "read", {"file_path": str(tools.spill_dir)})
+        assert "protected spill" in _call(tools, "read", {"file_path": str(tools.spill_dir)})
         assert (ws / "real" / "a.txt").read_text() == "base\n"
 
         # Editing then reverting back to baseline must NOT bypass an unpassed --check!

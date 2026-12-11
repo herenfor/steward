@@ -6,12 +6,13 @@ import pytest
 from steward import bridge, snapshots
 
 
-@pytest.fixture
-def db(tmp_path, monkeypatch):
+@pytest.fixture(params=['inline', 'pool'])
+def db(tmp_path, monkeypatch, request):
     binary = Path(__file__).resolve().parents[1] / "target/release/steward-kernel-bridge"
     monkeypatch.setenv("STEWARD_KERNEL_BIN", str(binary))
     monkeypatch.setattr(bridge, "_BINARY_PATH", None)
-    with bridge.KernelBridge(tmp_path / "state.db") as kernel:
+    pool = tmp_path / "blobs.db" if request.param == 'pool' else None
+    with bridge.KernelBridge(tmp_path / "state.db", blob_pool=pool) as kernel:
         yield kernel
 
 

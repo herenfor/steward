@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable
 
-from . import reap, snapshots
+from . import config, reap, snapshots
 from .bridge import KernelBridge
 
 FINAL_STATES = frozenset({"COMPLETE", "FAILED", "INCOMPLETE"})
@@ -100,21 +100,27 @@ def _branch(branch: dict) -> Branch:
 class Store:
     """Causal graph backed by one ``steward-kernel-bridge`` process."""
 
-    def __init__(self, path: str | Path, *, track: bool = True) -> None:
+    def __init__(self, path: str | Path, *, track: bool = True, blob_pool: str | Path | None = None) -> None:
         self.path = str(path)
         self.db: KernelBridge | None = None
         self.running_here: set[str] = set()
         self._registration: dict | None = None
-        self._live_sid = reap.session_id_for_db(path) if track else None
+        sid = reap.session_id_for_db(path)
+        self.session_id = sid
+        self._storage_lock = None
+        self._live_sid = sid if track else None
+        self.blob_pool = config.blob_pool_path() if sid and blob_pool is None else blob_pool
 
     def _open_bridge(self) -> None:
-        self.db = KernelBridge(self.path)
-        if self._live_sid is not None and (pid := self.db.pid) is not None:
-            try:
+        if self.session_id and self._storage_lock is None:
+            self._storage_lock = config.storage_lock(Path(self.path).absolute().parent.parent)
+        try:
+            self.db = KernelBridge(self.path, blob_pool=self.blob_pool)
+            if self._live_sid is not None and (pid := self.db.pid) is not None:
                 self._registration = reap.register_bridge(self._live_sid, pid)
-            except BaseException:
-                self.db.close()
-                raise
+        except BaseException:
+            self.close()
+            raise
 
     def __enter__(self) -> "Store":
         self._open_bridge()
@@ -124,6 +130,14 @@ class Store:
         self.close()
 
     def close(self) -> None:
+        try:
+            self._close_bridge()
+        finally:
+            if self._storage_lock is not None:
+                self._storage_lock.close()
+                self._storage_lock = None
+
+    def _close_bridge(self) -> None:
         if self.db is not None:
             self.db.close()
             self.db = None
@@ -136,7 +150,7 @@ class Store:
 
     def reconnect(self) -> None:
         if not self.is_alive():
-            self.close()
+            self._close_bridge()
             self._open_bridge()
 
     def _kernel(self) -> KernelBridge:

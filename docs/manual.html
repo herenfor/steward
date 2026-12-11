@@ -1279,6 +1279,11 @@ steward config --show   # 安全查看配置（自动脱敏 api_key）</pre>
                 <td>检查会话、活跃分支、验证锁状态、实时缓存遥测、改动文件与命令收据。</td>
               </tr>
               <tr>
+                <td><code>steward gc</code></td>
+                <td><code>--dry-run</code> · <code>--apply</code> · <code>--prune-older-than 30d</code> · <code>--migrate</code> · <code>--export-inline SESSION --out COPY.db</code> · <code>--output</code></td>
+                <td>离线维护，默认仅预览。关闭会话后可迁移内联 blob、清理旧 spill 与无引用 blob，或导出独立会话文件。按天清理时保留索引引用的会话及未确认停止的会话。</td>
+              </tr>
+              <tr>
                 <td><code>steward reap</code></td>
                 <td><code>--session</code> · <code>--cwd</code> · <code>--all</code> · <code>--grace</code> · <code>--force</code> · <code>--undo</code> · <code>--output</code></td>
                 <td>带外孤儿进程收割与围栏恢复（<code>steward.reap.v1</code>）：先 <code>SIGTERM</code> 后按宽限期升级 <code>SIGKILL</code>，确认完全无残留（<code>fenced: true</code>）才恢复分支状态或执行三路回滚；<code>--all</code> 自动跳过存活会话，并拒绝与 <code>--force</code> / <code>--undo</code> 混用。</td>

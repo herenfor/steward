@@ -28,6 +28,57 @@ impl Drop for Temp {
 fn task(s: &str) -> Event {
     Event::new(EventKind::UserMessage, s, 1)
 }
+
+#[test]
+fn concurrent_sessions_share_only_blob_bytes() {
+    let dir = Temp::new();
+    let pool = dir.0.join("blobs/blobs.db");
+    let start = Barrier::new(4);
+    thread::scope(|scope| {
+        for i in 0..4 {
+            let path = dir.0.join(format!("{i}.db"));
+            let ws = dir.0.join(format!("ws{i}"));
+            fs::create_dir(&ws).unwrap();
+            fs::write(ws.join("same"), "abc".repeat(4096)).unwrap();
+            fs::write(ws.join("unique"), i.to_string()).unwrap();
+            let (pool, start) = (&pool, &start);
+            scope.spawn(move || {
+                start.wait();
+                let mut store = SqliteStore::open_with_pool(&path, Some(pool)).unwrap();
+                let tree = store.capture(&ws, None, &[]).unwrap();
+                assert_eq!(read_text(&store, &tree, "unique").unwrap(), i.to_string());
+                assert_eq!(tree_stats(&store).unwrap().blobs, 2);
+                let count: usize = store.connection().query_row("SELECT count(*) FROM artifact_blobs", [], |r| r.get(0)).unwrap();
+                assert_eq!(count, 0);
+                assert!(SqliteStore::open(&path).err().unwrap().to_string().contains("requires --blob-pool"));
+            });
+        }
+    });
+    let db = rusqlite::Connection::open(pool).unwrap();
+    assert_eq!(db.query_row("SELECT count(*) FROM artifact_blobs", [], |r| r.get::<_, usize>(0)).unwrap(), 5);
+}
+#[test]
+fn pool_commit_precedes_tree_and_cache_commit() {
+    let dir = Temp::new();
+    let pool_path = dir.0.join("blobs.db");
+    let ws = dir.0.join("work");
+    fs::create_dir(&ws).unwrap();
+    fs::write(ws.join("note"), "bytes first").unwrap();
+    let mut store = SqliteStore::open_with_pool(dir.0.join("session.db"), Some(&pool_path)).unwrap();
+    store.connection().execute_batch(
+        "CREATE TRIGGER fail_cache BEFORE INSERT ON workspace_stat_cache
+         BEGIN SELECT RAISE(ABORT,'session write failed'); END;",
+    ).unwrap();
+    assert!(store.capture(&ws, None, &[]).is_err());
+    assert_eq!(tree_stats(&store).unwrap().trees, 0);
+    let pool = rusqlite::Connection::open(pool_path).unwrap();
+    let bytes: Vec<u8> = pool.query_row("SELECT content FROM artifact_blobs", [], |r| r.get(0)).unwrap();
+    assert_eq!(bytes, b"bytes first");
+    store.connection().execute_batch("DROP TRIGGER fail_cache").unwrap();
+    let tree = store.capture(&ws, None, &[]).unwrap();
+    assert_eq!(read_text(&store, &tree, "note").unwrap(), "bytes first");
+}
+
 fn check_history<S: EventStore>(mut s: S)
 where
     S::Error: std::fmt::Debug,

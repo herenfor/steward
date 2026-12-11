@@ -7,11 +7,10 @@ import json
 import logging
 import os
 import sys
-import tempfile
 import threading
 import time
 from collections.abc import Awaitable, Callable
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from functools import partial
@@ -183,6 +182,7 @@ class AcpTools(Tools):
 
         call_id = task_id if self.trunk_only_dsbot else task_id.split(":", 1)[-1]
         gated = _PermissionCommand(task_id, spec.argv, spec.timeout, env=spec.env, grace=spec.grace,
+                                   resources=spec.resources,
                                    approve=partial(self.approve_bash, call_id, arguments))
 
         def finish(record) -> str:
@@ -323,7 +323,7 @@ class _Session:
     store: Store
     cwd: Path
     entry: dict
-    spill: tempfile.TemporaryDirectory
+    spill: Path
     resolved: dict
     model_key: str
     allowed_efforts: tuple[str, ...]
@@ -505,8 +505,6 @@ class _Server:
         meta = _object(_object(params, "_meta"), "steward")
         dirs, pack_dirs = config.path_list(meta, "readDirs"), config.path_list(meta, "packs")
         with ExitStack() as stack:
-            spill = tempfile.TemporaryDirectory(prefix="steward-acp-")
-            stack.callback(spill.cleanup)
             if new:
                 cwd = _workspace(_required_str(params, "cwd"))
             else:
@@ -520,7 +518,7 @@ class _Server:
                 if source.resolved["checks_configured"]:
                     resolved.update(checks_configured=True, verification_commands=source.resolved["verification_commands"])
             else:
-                policy, pack_checks = self._resolve_policy(resolved, branch.workspace if fork else cwd, spill.name,
+                policy, pack_checks = self._resolve_policy(resolved, branch.workspace if fork else cwd, config.session_spill_dir(sid),
                                                            () if fork else dirs, () if fork else pack_dirs)
             packs.apply_pack_checks(resolved, pack_checks)
             if new:
@@ -554,7 +552,7 @@ class _Server:
             if new or fork:
                 entry = {"session_id": sid, "branch_id": branch.branch_id,
                          "base_node": branch.head_id, "base_tree": branch.tree_id}
-            session = _Session(store, cwd, entry, spill, resolved, model_key, allowed, dsbot,
+            session = _Session(store, cwd, entry, config.session_spill_dir(sid), resolved, model_key, allowed, dsbot,
                                policy=policy, pack_checks=pack_checks, checks_cleared=checks_cleared,
                                cli_api=resolved["api"] if self.args.api else None)
             session.save()
@@ -837,7 +835,7 @@ class _Server:
         factory = tools_factory or self.tools_factory or AcpTools
         return factory(db=session.store.db, workspace=None if session.mode == "read-only" else session.cwd,
                        snapshot_root=session.cwd if session.mode == "read-only" else None,
-                       tree_id=tree, spill_dir=session.spill.name, permissions=session.resolved["permissions"],
+                       tree_id=tree, spill_dir=session.spill, permissions=session.resolved["permissions"],
                        verification_commands=session.resolved["verification_commands"], dsbot=session.dsbot,
                        approve_bash=approve, **(policy or session.policy).tool_options())
 
@@ -851,13 +849,13 @@ class _Server:
                                             _AcpBatchRunner(4, session_id=session.sid),
                                             policy=session.policy, tools_factory=self.tools_factory,
                                             snapshot_root=session.cwd,
-                                            baseline_tree=baseline, spill_dir=session.spill.name, max_steps=steps)
+                                            baseline_tree=baseline, spill_dir=session.spill, max_steps=steps)
 
     async def review_result(self, session, params):
-        model = session.model(main=False)
-        result = await self.review(session, params, model)
-        return {"verdict": result.verdict, "reason": result.reason, "branchId": result.branch_id,
-                "steps": result.steps, "usage": _usage(model.telemetry.summary())}
+        with closing(session.model(main=False)) as model:
+            result = await self.review(session, params, model)
+            return {"verdict": result.verdict, "reason": result.reason, "branchId": result.branch_id,
+                    "steps": result.steps, "usage": _usage(model.telemetry.summary())}
 
     async def prompt(self, session: _Session, text: str, images: list[dict[str, str]]) -> dict:
         sid, store, branch_id = session.sid, session.store, session.branch_id
@@ -875,65 +873,65 @@ class _Server:
 
         started = time.monotonic()
         resolved = session.resolved
-        model = session.model(main=command != "!review")
-        telemetry = model.telemetry
-        if command == "/compact":
-            effective = self.contract(session, {})
-            contract = VerificationContract(effective["baseline"], effective["commands"])
-            if context.maybe_fold(store, branch_id, branch.head_id, branch.tree_id, system_prompt,
-                                  tools=self.tools(session, branch.tree_id), contract=contract, min_reclaim=1,
-                                  reasoning_mode=model.reasoning_mode, low_water_bytes=model.soft_fold_low_tokens * 4,
-                                  keep_tail=True):
-                self.compaction(session)
-                self.usage_update(session, model, system_prompt, True)
-                session.save()
-                self.info_update(session)
-            else:
-                self.chunk(sid, "agent_message_chunk", "Nothing to compact.")
-            return response
-        active = threading.Event()
-        active.set()
-        event_loop = asyncio.get_running_loop()
-        streamed: dict[int, list[str]] = {}
+        with closing(session.model(main=command != "!review")) as model:
+            telemetry = model.telemetry
+            if command == "/compact":
+                effective = self.contract(session, {})
+                contract = VerificationContract(effective["baseline"], effective["commands"])
+                if context.maybe_fold(store, branch_id, branch.head_id, branch.tree_id, system_prompt,
+                                      tools=self.tools(session, branch.tree_id), contract=contract, min_reclaim=1,
+                                      reasoning_mode=model.reasoning_mode, low_water_bytes=model.soft_fold_low_tokens * 4,
+                                      keep_tail=True):
+                    self.compaction(session)
+                    self.usage_update(session, model, system_prompt, True)
+                    session.save()
+                    self.info_update(session)
+                else:
+                    self.chunk(sid, "agent_message_chunk", "Nothing to compact.")
+                return response
+            active = threading.Event()
+            active.set()
+            event_loop = asyncio.get_running_loop()
+            streamed: dict[int, list[str]] = {}
 
-        def emit_delta(kind: str, piece: str, attempt: int) -> None:
-            if not active.is_set() or session.turn_request is None:
-                return
-            if kind == "reasoning":
-                self.chunk(sid, "agent_thought_chunk", piece)
-            elif kind == "text" and command != "!review":
-                streamed.setdefault(attempt, []).append(piece)
-                self.chunk(sid, "agent_message_chunk", piece)
+            def emit_delta(kind: str, piece: str, attempt: int) -> None:
+                if not active.is_set() or session.turn_request is None:
+                    return
+                if kind == "reasoning":
+                    self.chunk(sid, "agent_thought_chunk", piece)
+                elif kind == "text" and command != "!review":
+                    streamed.setdefault(attempt, []).append(piece)
+                    self.chunk(sid, "agent_message_chunk", piece)
 
-        def on_delta(kind: str, piece: str) -> None:
-            # The HTTP worker can outlive a cancelled turn.
-            if command != '!review' and _ACTIVE_BRANCH.get() not in (None, branch_id):
-                return
-            if active.is_set():
-                event_loop.call_soon_threadsafe(emit_delta, kind, piece, len(telemetry.attempts))
+            def on_delta(kind: str, piece: str) -> None:
+                # The HTTP worker can outlive a cancelled turn.
+                if command != '!review' and _ACTIVE_BRANCH.get() not in (None, branch_id):
+                    return
+                if active.is_set():
+                    event_loop.call_soon_threadsafe(emit_delta, kind, piece, len(telemetry.attempts))
 
-        model.on_delta = on_delta
-        try:
-            if command == "!review":
-                result = await self.review(session, {}, model)
-                message = f"{result.verdict}: {result.reason}"
-            else:
-                result = await self.run_turn(session, text, images, branch, model,
-                                             _AcpBatchRunner(4, session_id=session.sid))
-                message = result.text
-                for index, parts in streamed.items():
-                    streamed_text = "".join(parts).strip()
-                    if telemetry.attempts[index].ok and message.strip() in (
-                            streamed_text, loop._split_lease_status(streamed_text)[0].strip()):
-                        message = ""
-                        break
-                if result.error:
-                    message += ("\n\n" if result.text else "") + f"Error: {result.error}"
-        finally:
-            active.clear()
-        self.chunk(sid, "agent_message_chunk", message)
-        self.usage_update(session, model, system_prompt, command != "!review" and result.folded)
-        summary = telemetry.summary()
+            model.on_delta = on_delta
+            try:
+                if command == "!review":
+                    result = await self.review(session, {}, model)
+                    message = f"{result.verdict}: {result.reason}"
+                else:
+                    result = await self.run_turn(session, text, images, branch, model,
+                                                 _AcpBatchRunner(4, session_id=session.sid))
+                    message = result.text
+                    for index, parts in streamed.items():
+                        streamed_text = "".join(parts).strip()
+                        if telemetry.attempts[index].ok and message.strip() in (
+                                streamed_text, loop._split_lease_status(streamed_text)[0].strip()):
+                            message = ""
+                            break
+                    if result.error:
+                        message += ("\n\n" if result.text else "") + f"Error: {result.error}"
+            finally:
+                active.clear()
+            self.chunk(sid, "agent_message_chunk", message)
+            self.usage_update(session, model, system_prompt, command != "!review" and result.folded)
+            summary = telemetry.summary()
         session.save()
         self.info_update(session)
         config.append_run({"session_id": sid, "branch_id": branch_id, "cwd": str(session.cwd),
@@ -1102,7 +1100,6 @@ class _Server:
         try:
             session.store.close()
         finally:
-            session.spill.cleanup()
             self.sessions.pop(session.sid, None)
 
     async def dispatch(self, request: dict) -> None:

@@ -99,7 +99,8 @@ def test_all_views_read_canonical_paths_without_sweeping(repo, tmp_path, mode):
                   read_roots=[alias], permissions=permissions)
     page = str(canon / 'guide/page.md')
     assert tools.read_cache_key('local') == 'local'
-    assert tools.read_cache_key(str(tools.spill_dir / 'x')) is None
+    with pytest.raises(ValueError, match='protected spill'):
+        tools.read_cache_key(str(tools.spill_dir / 'x'))
     for root in ('~/current', str(canon), str(alias)):
         file = root + '/guide/page.md'
         assert tools.read_cache_key(file) == page

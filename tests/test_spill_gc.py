@@ -1,0 +1,170 @@
+"""Session spill publication and storage maintenance, against real child processes."""
+import asyncio
+import json
+import os
+import re
+import sqlite3
+import stat
+from contextlib import closing
+from pathlib import Path
+
+import pytest
+
+from agent_runtime.batch import BatchRunner
+from steward import Store, cli, config, snapshots
+from steward.tools import Tools
+
+
+@pytest.fixture
+def workspace(tmp_path, monkeypatch):
+    monkeypatch.setenv('STEWARD_HOME', str(tmp_path / 'home'))
+    ws = tmp_path / 'repo'
+    ws.mkdir()
+    (ws / 'note').write_text('shared content')
+    return ws
+
+
+def call(tools, name, **args):
+    inv = tools.invocation(name, args, 'call')
+    return inv.finish(asyncio.run(BatchRunner(1).run([inv.spec])).records[0])
+
+
+def gc(capsys, *args, code=0):
+    assert cli.main(['gc', '--output', 'json', *map(str, args)]) == code
+    report = json.loads(capsys.readouterr().out)
+    assert report['schema'] == 'steward.gc.v1'
+    return report
+
+
+def files(root):
+    return {p.relative_to(root): p.read_bytes() for p in root.rglob('*') if p.is_file()}
+
+
+def test_spill_publication_and_session_isolation(workspace):
+    ns = config.session_spill_dir('alpha')
+    with Store(config.session_db_path('alpha')) as store:
+        tree = snapshots.capture(store.db, workspace)
+        tools = Tools(db=store.db, workspace=workspace, spill_dir=ns, permissions='full-access')
+        assert call(tools, 'bash', command='echo inline; exit 7') == 'inline\n[exit code: 7]'
+        assert not files(ns) and not list((ns / 'work').iterdir())
+        text = call(tools, 'bash', command='seq 1 6000')
+        log = Path(re.search(r'full output at (.*?)\]', text)[1])
+        assert set(files(ns)) == {log.relative_to(ns)} and log.parent == ns / 'logs'
+        assert re.fullmatch(r'bash-[0-9a-f]{32}\.log', log.name)
+        assert stat.S_IMODE(log.stat().st_mode) == 0o600
+        assert all(stat.S_IMODE(p.stat().st_mode) == 0o700 for p in (ns, ns / 'logs', ns / 'work'))
+        review = Tools(db=store.db, tree_id=tree, permissions='read-only', spill_dir=ns)
+        other = config.session_spill_dir('beta') / 'logs' / log.name
+        other.parent.mkdir(parents=True)
+        other.write_text('another session')
+        alias = ns / 'logs' / ('bash-' + '0' * 32 + '.log')
+        alias.symlink_to(other)
+        private = ns / 'work' / 'private'
+        private.touch()
+        for view in (tools, review):
+            assert '1: 1' in call(view, 'read', file_path=str(log), limit=1)
+            assert '6000: 6000' in call(view, 'grep', path=str(log), pattern='^6000$')
+            for target in (other, alias, private, ns.parent, log.parent):
+                assert call(view, 'read', file_path=str(target)).startswith('Error:')
+                assert call(view, 'grep', path=str(target), pattern='.').startswith('Error:')
+            assert call(view, 'glob', path=str(log)).startswith('Error:')
+        with pytest.raises(ValueError, match='protected spill'):
+            Tools(db=store.db, tree_id=tree, spill_dir=ns.parent)
+    for bad in ('a/b', '../other', '..', 'a..b'):
+        with pytest.raises(ValueError):
+            config.session_spill_dir(bad)
+
+
+def test_cancel_removes_scratch_even_without_finish(workspace):
+    ns = config.session_spill_dir('cancel')
+    with Store(':memory:') as store:
+        tools = Tools(db=store.db, workspace=workspace, spill_dir=ns)
+        async def cancel():
+            runner = BatchRunner(1)
+            inv = tools.invocation('bash', {'command': 'touch started; sleep 30'}, 'slow')
+            future = asyncio.create_task(runner.run([inv.spec]))
+            async with asyncio.timeout(5):
+                while not (workspace / 'started').exists():
+                    await asyncio.sleep(.01)
+            script, = ns.glob('work/*/cmd-*.sh')
+            assert stat.S_IMODE(script.stat().st_mode) == 0o600
+            future.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await future
+        asyncio.run(cancel())
+    assert not files(ns) and not list((ns / 'work').iterdir())
+
+
+def test_storage_flock_and_cloexec(workspace, capsys):
+    root = config.state_dir()
+    with Store(config.session_db_path('first')) as first:
+        with Store(config.session_db_path('second'), track=False):
+            tools = Tools(db=first.db, workspace=workspace, spill_dir=config.session_spill_dir('first'))
+            fd_targets = call(tools, 'bash', command='ls -l /proc/$$/fd')
+            assert 'storage.lock' not in fd_targets and '[exit code: 0]' in fd_targets
+            before = files(root)
+            assert gc(capsys, '--apply', '--migrate', code=1)['error'] == 'storage in use'
+            assert files(root) == before
+        assert gc(capsys, code=1)['error'] == 'storage in use'
+    assert gc(capsys)['dry_run']
+
+
+def test_gc_migrate_rebuild_sweep_export(workspace, tmp_path, capsys):
+    legacy = tmp_path / 'legacy.db'
+    ns = config.session_spill_dir('legacy')
+    ns.mkdir(parents=True)
+    spill = ns.parent
+    keep, unused, script = [spill / name for name in ('bash-keep.log', 'bash-unused.log', 'cmd-old.sh')]
+    for p in (keep, unused, script):
+        p.write_text('old')
+    with Store(legacy) as store:
+        branch = store.create_root(workspace)
+        tree = store.tree_id(branch)
+        store.append_user(branch, f'full output at {keep}')
+    db = legacy.rename(config.session_db_path('legacy'))
+    with Store(config.session_db_path('new'), track=False):
+        pass
+    pool = config.blob_pool_path()
+    with closing(sqlite3.connect(pool)) as conn, conn:
+        conn.execute("INSERT INTO artifact_blobs VALUES('orphan',1,0,x'61')")
+    inode = spill.stat().st_ino
+    before = files(config.state_dir())
+    preview = gc(capsys, '--migrate')
+    assert preview['dry_run'] and preview['bytes_before'] == preview['bytes_after']
+    assert preview['migratable_sessions'] == 1 and preview['inline_blob_bytes'] == len('shared content')
+    assert preview['sweep']['removed_blobs'] == 1 and preview['legacy_spill_orphans'] == 2
+    assert files(config.state_dir()) == before and spill.stat().st_ino == inode
+    actual = gc(capsys, '--apply', '--migrate')
+    assert actual['migrated_sessions'] == 1
+    assert actual['sweep']['removed_blobs'] == 1 and actual['sweep']['kept_blobs'] == 1
+    assert spill.stat().st_ino != inode and set(spill.iterdir()) == {ns, keep}
+    with Store(db, track=False) as store:
+        assert snapshots.read_text(store.db, tree, 'note') == 'shared content'
+    out = tmp_path / 'export.db'
+    gc(capsys, '--export-inline', 'legacy', '--out', out)
+    pool.unlink()
+    with Store(out) as store:
+        assert snapshots.read_text(store.db, tree, 'note') == 'shared content'
+
+
+def test_gc_prunes_only_expired_fenced_unindexed_sessions(workspace, capsys, monkeypatch):
+    monkeypatch.setattr(config, 'boot_time_ms', lambda: 120_000)
+    for sid in ('indexed', 'prune', 'owner', 'recent'):
+        path = config.session_db_path(sid)
+        with Store(path, track=False) as store:
+            store.create_root(workspace)
+        if sid != 'recent':
+            os.utime(path, (1, 1))
+    ns = config.session_spill_dir('prune')
+    ns.mkdir(parents=True)
+    config.save_index({str(workspace): {'session_id': 'indexed'}, '/stale': {'session_id': 'missing'}})
+    config.write_live_state('owner', {'owner_pid': os.getpid()})
+    config.write_live_state('prune', {'owner_pid': 999999, 'owner_ns': -1, 'updated_ms': 1000})
+    plan = gc(capsys, '--dry-run', '--prune-older-than', '5d')
+    assert plan['pruned_sessions'] == ['prune'] and plan['unfenced'] == ['owner']
+    assert ns.exists() and config.session_db_path('prune').exists()
+    actual = gc(capsys, '--apply', '--prune-older-than', '5')
+    assert actual['pruned_sessions'] == ['prune']
+    assert not ns.exists() and not config.session_db_path('prune').exists()
+    assert {p.stem for p in config.sessions_dir().glob('*.db')} == {'owner', 'recent', 'indexed'}
+    assert list(config.load_index()) == [str(workspace)]

@@ -30,9 +30,10 @@ def root_session_id(sid: str) -> str:
 
 def session_id_for_db(db_path: str | Path) -> str | None:
     path = Path(db_path)
-    if (path.suffix == '.db' and path.parent.name == 'sessions' and
-            path.parent.resolve() == config.sessions_dir().resolve()):
-        return path.stem
+    if path.suffix == '.db':
+        parent = path.parent.resolve()
+        if parent.name == 'sessions' and parent == config.sessions_dir().resolve():
+            return path.stem
     return None
 
 
@@ -61,7 +62,12 @@ def _read(root):
 
 def _different_boot(live):
     current = config.boot_id()
-    return current is not None and live.get('boot_id') not in (None, current)
+    if current is not None and live.get('boot_id') not in (None, current):
+        return True
+    if live.get('boot_id') is None and type(updated := live.get('updated_ms')) is int:
+        btime = config.boot_time_ms()
+        return btime is not None and updated + 60_000 < btime
+    return False
 
 
 def update_live_state(sid, mutate):
@@ -397,7 +403,22 @@ def _recover(root, sid, result, undo):
             result.update(undone=True, undone_to_node_id=target)
 
 
+def session_is_quiet(root):
+    """Observe the same fence as reap without signalling, opening a Store or writing a ledger."""
+    try:
+        live = _read(root)
+        return _different_boot(live) or (not any(_owners(live)) and
+                _Targets(root, live['process_groups'], live['bridges']).visit())
+    except (ValueError, OSError):
+        return False
+
+
 def reap_session(session_id, *, force=False, grace=0.5, undo=False):
+    with config.storage_lock():
+        return _reap_session(session_id, force, grace, undo)
+
+
+def _reap_session(session_id, force, grace, undo):
     from . import session
 
     if not math.isfinite(grace) or grace < 0:

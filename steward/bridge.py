@@ -131,15 +131,18 @@ def _mapped_error(message: str) -> Exception:
 class KernelBridge:
     """One long-lived ``steward-kernel-bridge`` child process."""
 
-    def __init__(self, db_path: str | Path, *, timeout: float = 30.0) -> None:
+    def __init__(self, db_path: str | Path, *, blob_pool: str | Path | None = None, timeout: float = 30.0) -> None:
         if timeout <= 0:
             raise ValueError("bridge timeout must be positive")
         self.db_path = str(db_path)
         self.timeout = float(timeout)
         self._lock = threading.Lock()
         self._closed = False
+        args = [str(resolve_binary()), self.db_path]
+        if blob_pool is not None:
+            args.extend(["--blob-pool", str(blob_pool)])
         self._process = subprocess.Popen(
-            [str(resolve_binary()), self.db_path],
+            args,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,

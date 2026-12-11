@@ -78,7 +78,7 @@ All runs below use the **same frontier Responses API model**; **Effective Billin
 crates/
   steward-kernel/         Pure causal engine: event/branch model, ignore rules, Myers K-way diff/merge, SHA-256
   steward-kernel-sqlite/  Storage engine: Bonsai keyframe/delta trees, merge_trees topology repair, Zlib CAS blobs
-  steward-kernel-bridge/  Long-lived single-connection JSONL pipe bridge (zero network, zero external deps)
+  steward-kernel-bridge/  Long-lived JSONL pipe bridge with optional shared blob storage
 
 steward/                  Zero-dependency Python >= 3.12 microkernel
   tools.py                6 plain-text tools (symbol outline, multi-hunk/multi-file edit, diskless batch grep)

@@ -1,5 +1,5 @@
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use steward_kernel::{BranchState, Event, EventKind, EventStore, WorkspaceRef};
@@ -213,9 +213,15 @@ pub struct Bridge {
 }
 
 impl Bridge {
-    pub fn open(path: impl AsRef<std::path::Path>) -> Result<Self, SqliteStoreError> {
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, SqliteStoreError> {
+        Self::open_with_pool(path, None)
+    }
+    pub fn open_with_pool(
+        path: impl AsRef<Path>,
+        pool: Option<&Path>,
+    ) -> Result<Self, SqliteStoreError> {
         Ok(Self {
-            store: SqliteStore::open(path)?,
+            store: SqliteStore::open_with_pool(path, pool)?,
         })
     }
     pub fn handle_json(&mut self, line: &str) -> Response {
@@ -463,10 +469,11 @@ impl Bridge {
             }
             Request::WorkspaceFiles {
                 workspace_dir,
-                protected,
-            } => Ok(
-                serde_json::json!({"files": steward_kernel_sqlite::workspace_files(self.store.connection(), &workspace_dir, &protected).map_err(display_error)?}),
-            ),
+                mut protected,
+            } => {
+                protected.extend(self.store.database_files().map_err(display_error)?);
+                Ok(serde_json::json!({"files": steward_kernel_sqlite::workspace_files(self.store.connection(), &workspace_dir, &protected).map_err(display_error)?}))
+            }
             Request::IgnorePatterns { workspace_dir } => Ok(serde_json::json!(
                 steward_kernel_sqlite::ignore_patterns(&workspace_dir).map_err(display_error)?
             )),
@@ -480,7 +487,7 @@ impl Bridge {
                 is_dir
             ))),
             Request::DatabaseFiles => Ok(
-                serde_json::json!({"files": steward_kernel_sqlite::database_files(self.store.connection()).map_err(display_error)?}),
+                serde_json::json!({"files": self.store.database_files().map_err(display_error)?}),
             ),
             Request::ListFiles { tree_id } => Ok(
                 serde_json::json!({"files": list_files(self.store.connection(), &tree_id).map_err(display_error)?}),
@@ -489,7 +496,7 @@ impl Bridge {
                 serde_json::json!({"entries": entries(self.store.connection(), &tree_id).map_err(display_error)?.iter().map(wire_entry).collect::<Vec<_>>() }),
             ),
             Request::ReadText { tree_id, path } => Ok(
-                serde_json::json!({"text": read_text(self.store.connection(), &tree_id, &path).map_err(display_error)?}),
+                serde_json::json!({"text": read_text(&self.store, &tree_id, &path).map_err(display_error)?}),
             ),
             Request::GrepCandidates {
                 tree_id,
@@ -514,13 +521,13 @@ impl Bridge {
                 head_tree,
                 path,
             } => Ok(
-                serde_json::json!({"diff": file_diff(self.store.connection(), base_tree.as_deref(), head_tree.as_deref(), &path).map_err(display_error)?}),
+                serde_json::json!({"diff": file_diff(&self.store, base_tree.as_deref(), head_tree.as_deref(), &path).map_err(display_error)?}),
             ),
             Request::TreeDiff {
                 base_tree,
                 head_tree,
             } => Ok(
-                serde_json::json!({"diff": tree_diff(self.store.connection(), base_tree.as_deref(), head_tree.as_deref()).map_err(display_error)?}),
+                serde_json::json!({"diff": tree_diff(&self.store, base_tree.as_deref(), head_tree.as_deref()).map_err(display_error)?}),
             ),
             Request::Materialize {
                 tree_id,
@@ -529,11 +536,11 @@ impl Bridge {
             } => {
                 let path = PathBuf::from(target);
                 Ok(
-                    serde_json::json!({"paths": materialize(self.store.connection(), &tree_id, &path, &paths).map_err(display_error)?}),
+                    serde_json::json!({"paths": materialize(&self.store, &tree_id, &path, &paths).map_err(display_error)?}),
                 )
             }
             Request::TreeStats => {
-                let stats = tree_stats(self.store.connection()).map_err(display_error)?;
+                let stats = tree_stats(&self.store).map_err(display_error)?;
                 Ok(
                     serde_json::json!({"trees":stats.trees,"tree_json_bytes":stats.tree_json_bytes,"keyframes":stats.keyframes,"deltas":stats.deltas,"keyframe_bytes":stats.keyframe_bytes,"delta_bytes":stats.delta_bytes,"blobs":stats.blobs,"blob_bytes":stats.blob_bytes,"stored_bytes":stats.stored_bytes,"cached_paths":stats.cached_paths,"cached_workspaces":stats.cached_workspaces}),
                 )

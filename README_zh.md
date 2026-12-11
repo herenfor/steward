@@ -78,7 +78,7 @@
 crates/
   steward-kernel/         纯语义内核：因果事件模型、忽略规则、Myers K-路行级 Diff/Merge、SHA-256
   steward-kernel-sqlite/  持久化引擎：Bonsai 关键帧/增量树、merge_trees 拓扑合流、Zlib Blob、SQLite 因果账本
-  steward-kernel-bridge/  常驻单连接 JSONL 管道桥接进程（零网络、零外部副作用）
+  steward-kernel-bridge/  常驻 JSONL 管道桥接进程，支持共享 blob 存储
 
 steward/                  Python >= 3.12 零第三方依赖微内核
   tools.py                6 个纯文本工具（符号 outline、多处/跨文件 edit、无盘批量 grep）

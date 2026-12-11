@@ -208,7 +208,9 @@ def test_diskless_snapshot_root_lexical_mapping_and_isolation(tmp_path):
     (mount_dir / "doc.md").write_text("mount doc\n")
     spill = tmp_path / "spill"
     spill.mkdir()
-    (spill / "out.log").write_text("spill line\n")
+    (spill / 'logs').mkdir()
+    log = spill / 'logs' / ('bash-' + '0' * 32 + '.log')
+    log.write_text("spill line\n")
 
     with Store(tmp_path / "s.db") as store:
         branch = store.create_root(ws)
@@ -235,8 +237,8 @@ def test_diskless_snapshot_root_lexical_mapping_and_isolation(tmp_path):
         assert "src/a.py:1:" in _run(tools._search("grep", {"pattern": "snapshot_v1", "path": str(ws / "src")}))
 
         # 3) Precedence: spill_dir and read_roots still resolve normally.
-        assert "1: spill line" in tools._read({"file_path": str(spill / "out.log")})
-        assert tools.read_cache_key(str(spill / "out.log")) is None
+        assert "1: spill line" in tools._read({"file_path": str(log)})
+        assert tools.read_cache_key(str(log)) is None
         assert "1: mount doc" in tools._read({"file_path": str(mount_dir / "doc.md")})
         assert tools.read_cache_key(str(mount_dir / "doc.md")) == str((mount_dir / "doc.md").resolve())
 

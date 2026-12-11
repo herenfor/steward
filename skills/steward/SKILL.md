@@ -131,6 +131,7 @@ Personal installations can use prebuilt release archives on Linux, macOS, and WS
 ~/.local/bin/steward reap --session <id> --force --undo --output json
 ~/.local/bin/steward reap --session <id> --output json
 ~/.local/bin/steward reap --all --output json
+~/.local/bin/steward gc --dry-run --migrate --prune-older-than 30d --output json
 
 # Export self-contained offline HTML flight recorder (branches, worldlines, folded nodes, diffs, telemetry)
 ~/.local/bin/steward trace --cwd /path/to/repo --html /tmp/steward-trace.html

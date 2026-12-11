@@ -1,3 +1,5 @@
+mod blobs;
+pub mod maintenance;
 mod snapshot;
 
 use std::collections::BTreeMap;
@@ -20,6 +22,7 @@ pub use snapshot::{
 };
 
 const SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS store_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS nodes (id TEXT PRIMARY KEY, parent TEXT REFERENCES nodes(id), workspace_id TEXT, supersedes TEXT, created_ms INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS events (node_id TEXT NOT NULL REFERENCES nodes(id) ON DELETE CASCADE, sequence INTEGER NOT NULL, kind TEXT NOT NULL, payload TEXT NOT NULL, version INTEGER NOT NULL, created_ms INTEGER NOT NULL, PRIMARY KEY (node_id, sequence));
 CREATE TABLE IF NOT EXISTS branches (id TEXT PRIMARY KEY, head_id TEXT NOT NULL REFERENCES nodes(id), workspace_root TEXT, system_prompt TEXT, state TEXT NOT NULL, created_ms INTEGER NOT NULL);
@@ -45,13 +48,44 @@ pub enum WorkspaceInput {
 
 pub struct SqliteStore {
     pub(crate) connection: Connection,
+    pool: Option<Connection>,
+}
+
+/// A bare session connection is the legacy, inline snapshot backend.
+pub trait SnapshotSource {
+    fn session(&self) -> &Connection;
+    fn blobs(&self) -> &Connection;
+}
+
+impl SnapshotSource for Connection {
+    fn session(&self) -> &Connection {
+        self
+    }
+    fn blobs(&self) -> &Connection {
+        self
+    }
+}
+
+impl SnapshotSource for SqliteStore {
+    fn session(&self) -> &Connection {
+        &self.connection
+    }
+    fn blobs(&self) -> &Connection {
+        self.pool.as_ref().unwrap_or(&self.connection)
+    }
 }
 
 pub type VerificationLock = (Option<String>, String, bool);
 
 impl SqliteStore {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, SqliteStoreError> {
-        Self::from_connection(Connection::open(path)?)
+        Self::open_with_pool(path, None)
+    }
+    pub fn open_with_pool(
+        path: impl AsRef<Path>,
+        pool: Option<&Path>,
+    ) -> Result<Self, SqliteStoreError> {
+        Self::initialize(Connection::open(path)?, pool)
     }
     pub fn in_memory() -> Result<Self, SqliteStoreError> {
         Self::open(":memory:")
@@ -59,7 +93,20 @@ impl SqliteStore {
     pub fn connection(&self) -> &Connection {
         &self.connection
     }
-    pub fn from_connection(mut connection: Connection) -> Result<Self, SqliteStoreError> {
+    pub fn database_files(&self) -> Result<Vec<PathBuf>, StoreError> {
+        let mut files = database_files(&self.connection)?;
+        if let Some(pool) = &self.pool {
+            files.extend(snapshot::pool_paths(pool)?);
+        }
+        Ok(files)
+    }
+    pub fn from_connection(connection: Connection) -> Result<Self, SqliteStoreError> {
+        Self::initialize(connection, None)
+    }
+    fn initialize(
+        mut connection: Connection,
+        pool_path: Option<&Path>,
+    ) -> Result<Self, SqliteStoreError> {
         connection.set_transaction_behavior(rusqlite::TransactionBehavior::Immediate);
         connection.execute_batch("PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;")?;
         match std::env::var("STEWARD_SQLITE_JOURNAL")
@@ -79,9 +126,29 @@ impl SqliteStore {
                 }
             }
         }
-        connection.execute_batch(SCHEMA)?;
-        snapshot::ensure_schema(&connection)?;
+        let on_disk = connection.path().is_some_and(|path| !path.is_empty());
         let migration = connection.transaction()?;
+        let new_db: bool = migration.query_row(
+            "SELECT NOT EXISTS(SELECT 1 FROM sqlite_schema)", [], |r| r.get(0),
+        )?;
+        migration.execute_batch(SCHEMA)?;
+        snapshot::ensure_schema(&migration)?;
+        let mode: Option<String> = migration.query_row(
+            "SELECT value FROM store_meta WHERE key='blob_storage'", [], |r| r.get(0),
+        ).optional()?;
+        let pool = match (mode.as_deref(), pool_path) {
+            (None, Some(path)) if new_db && on_disk => {
+                let pool = blobs::open_pool(path, true)?;
+                migration.execute("INSERT INTO store_meta VALUES ('blob_storage','pool.v1')", [])?;
+                Some(pool)
+            }
+            (Some("pool.v1"), Some(path)) => Some(blobs::open_pool(path, false)?),
+            (Some("pool.v1"), None) => {
+                return Err(StoreError::Backend("pool.v1 session requires --blob-pool <path>".into()).into());
+            }
+            (None | Some("inline"), _) => None,
+            (Some(mode), _) => return Err(StoreError::Backend(format!("unknown blob_storage: {mode}")).into()),
+        };
         let has_origin: bool = migration.query_row(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info('receipts') WHERE name='origin_id')",
             [],
@@ -103,7 +170,7 @@ impl SqliteStore {
             )?;
         }
         migration.commit()?;
-        Ok(Self { connection })
+        Ok(Self { connection, pool })
     }
 
     pub fn create_root_input(
@@ -116,7 +183,7 @@ impl SqliteStore {
             WorkspaceInput::Ref(reference) => (Some(reference), None),
             WorkspaceInput::Path(path) => {
                 let root = snapshot::validate_workspace(&path)?;
-                let tree = snapshot::capture(&mut self.connection, &root, None, &[])?;
+                let tree = self.capture(&root, None, &[])?;
                 (
                     Some(WorkspaceRef::new(tree)),
                     Some(root.to_string_lossy().into_owned()),
@@ -157,7 +224,7 @@ impl SqliteStore {
         let result = (|| {
             if let Some(workspace) = &source.workspace {
                 snapshot::materialize_into(
-                    &self.connection,
+                    self,
                     &workspace.id,
                     path,
                     &[],
@@ -494,8 +561,9 @@ impl SqliteStore {
         base_tree_id: Option<&str>,
         protected: &[PathBuf],
     ) -> Result<String, SqliteStoreError> {
-        Ok(snapshot::capture(
+        Ok(snapshot::capture_with_pool(
             &mut self.connection,
+            self.pool.as_mut(),
             workspace,
             base_tree_id,
             protected,
@@ -507,8 +575,9 @@ impl SqliteStore {
         base_tree: &str,
         slices: &[(usize, String)],
     ) -> Result<MergeResult, SqliteStoreError> {
-        Ok(snapshot::merge_trees(
+        Ok(snapshot::merge_with_pool(
             &mut self.connection,
+            self.pool.as_mut(),
             base_tree,
             slices,
         )?)
@@ -522,7 +591,7 @@ impl SqliteStore {
         max_bytes: Option<u64>,
     ) -> Result<GrepCandidates, SqliteStoreError> {
         Ok(snapshot::grep_candidates(
-            &self.connection,
+            self,
             tree_id,
             paths,
             literals,

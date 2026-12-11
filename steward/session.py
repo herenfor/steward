@@ -484,8 +484,12 @@ def _attached_model(resolved, telemetry, model_factory, attach_client):
     try:
         yield client
     finally:
-        if detach is not None:
-            detach()
+        try:
+            if detach is not None:
+                detach()
+        finally:
+            if (close := getattr(client, "close", None)) is not None:
+                close()
 
 
 async def execute_turn(handle: SessionHandle, prompt: str, resolved: dict, telemetry: Telemetry, *,
@@ -505,7 +509,7 @@ async def execute_turn(handle: SessionHandle, prompt: str, resolved: dict, telem
         return await run_turn_inplace(
             handle.store, handle.branch_id, prompt, client, runner,
             baseline_tree=handle.entry.get("base_tree"), review=review, max_steps=max_steps,
-            spill_dir=config.state_dir() / "spill", on_event=on_event,
+            spill_dir=config.session_spill_dir(sid) if sid else None, on_event=on_event,
             policy=policy, tools_factory=tools_factory,
             permissions=permissions,
             verification_commands=resolved.get("verification_commands", ()), new_turn=new_turn,
@@ -638,7 +642,7 @@ async def run_race(handle: SessionHandle, prompt: str, resolved: dict, *, strate
                 source_branch=initial_branch_id, workspaces=[race_root / f"c{i}" for i in range(n)],
                 strategies=strategies, max_steps=max_steps, recon_steps=recon_steps,
                 policy=policy, tools_factory=tools_factory,
-                spill_dir=config.state_dir() / "spill", cleanup_losers=True,
+                spill_dir=config.session_spill_dir(handle.session_id), cleanup_losers=True,
                 setup_workspace=link_heavy_deps if share_deps else None, on_event=lease.emit,
                 base_tree=live_tree, permissions=permissions, verification_commands=checks,
                 default_system_prompt=base.system_prompt or DEFAULT_SYSTEM_PROMPT,
@@ -866,10 +870,12 @@ async def review_in_store(store: Store, branch_id: str, entry: dict, resolved: d
     branch = store.branch(branch_id)
     sid = entry.get("session_id")
     on_record = make_usage_sink(sid, entry.get("workspace") or branch.workspace or "", resolved) if sid else None
-    with llm.causal_scope(session=sid, role="review", parent_branch=branch_id):
+    with (llm.causal_scope(session=sid, role="review", parent_branch=branch_id),
+          reap.TrackedBatchRunner(4, session_id=sid) as runner,
+          _attached_model(resolved, Telemetry(on_record=on_record), model_factory, None) as client):
         return await blind_review(
             store, branch.head_id, last_user_task(store, branch_id),
-            model_factory(resolved, Telemetry(on_record=on_record)), reap.TrackedBatchRunner(4, session_id=sid),
-            baseline_tree=entry.get("base_tree"), max_steps=max_steps, spill_dir=config.state_dir() / "spill",
+            client, runner,
+            baseline_tree=entry.get("base_tree"), max_steps=max_steps, spill_dir=config.session_spill_dir(sid) if sid else None,
             policy=policy, tools_factory=tools_factory, snapshot_root=entry.get("workspace") or branch.workspace,
         )

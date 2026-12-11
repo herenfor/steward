@@ -22,7 +22,7 @@ from typing import Callable
 
 from agent_runtime.batch import BatchRunner
 
-from . import context, llm, loop, snapshots
+from . import config, context, llm, loop, snapshots
 from .context import RECON_READ_PROMPT
 from .dag import Store
 from .paths import DEFAULT_PERMISSIONS, ExecutionPolicy, normalise_permissions
@@ -115,8 +115,12 @@ class InplaceResult:
     review: ReviewResult | None
 
 
-def _spill_dir(value: str | Path | None) -> Path:
-    return Path(value) if value is not None else Path(tempfile.mkdtemp(prefix="steward-spill-"))
+def _spill_dir(value: str | Path | None, store: Store) -> Path:
+    if value is not None:
+        return Path(value)
+    if store.session_id:
+        return config.session_spill_dir(store.session_id)
+    return Path(tempfile.mkdtemp(prefix="steward-spill-"))
 
 
 def _parse_verdict(text: str) -> tuple[str, str]:
@@ -165,7 +169,7 @@ async def run_probe(store: Store, node_id: str, goal: str, model, runner: BatchR
                                  "Return a concise conclusion, then stop.")
     origin = source.workspace or store.branch_at(node_id).workspace
     tools = (tools_factory or Tools)(db=store.db, tree_id=store.tree_id(branch_id), snapshot_root=origin,
-                                     permissions="read-only", read_only_probe=True, spill_dir=spill_dir,
+                                     permissions="read-only", read_only_probe=True, spill_dir=_spill_dir(spill_dir, store),
                                      **(policy or ExecutionPolicy()).tool_options(env))
     with llm.causal_scope(role="probe", branch=branch_id, parent_branch=source.branch_id):
         result = await loop.run_branch(store, branch_id, model, tools, runner,
@@ -229,7 +233,7 @@ async def blind_review(store: Store, candidate_head: str, task: str, model,
                       "VERDICT: APPROVED or VERDICT: NEEDS_FIX with a short reason.")
     tools = (tools_factory or Tools)(db=store.db, tree_id=candidate_tree,
                                      snapshot_root=snapshot_root or candidate_branch.workspace,
-                                     permissions="read-only", read_only_probe=True, spill_dir=spill_dir,
+                                     permissions="read-only", read_only_probe=True, spill_dir=_spill_dir(spill_dir, store),
                                      **(policy or ExecutionPolicy()).tool_options(env))
     with llm.causal_scope(role="review", branch=branch_id, parent_branch=candidate_branch.branch_id):
         result = await loop.run_branch(store, branch_id, model, tools, runner,
@@ -306,7 +310,7 @@ async def solve_with_review(store: Store, base_node: str, task: str, model,
         if type(value) is not int or value < 1:
             raise ValueError(f"{name} must be a positive integer")
     base_tree = store.node(base_node)["tree_id"]
-    spill = _spill_dir(spill_dir)
+    spill = _spill_dir(spill_dir, store)
     author_branch = store.fork(base_node, workspace=workspace,
                                system_prompt=default_system_prompt, carry_history=True)
     store.append_user(author_branch, task)
@@ -401,7 +405,7 @@ async def run_turn_inplace(
         raise ValueError("run_turn_inplace requires a physical workspace branch")
     workspace = branch.workspace
     task = prompt or "Review the current workspace changes."
-    spill = _spill_dir(spill_dir)
+    spill = _spill_dir(spill_dir, store)
 
     boundary_fold = False
     if prompt is not None:
@@ -580,7 +584,7 @@ async def speculative_race(store: Store, base_node: str, task: str, model,
     resolved_base_tree = node_tree if base_tree is None else base_tree
     if resolved_base_tree is not None:
         resolved_base_tree = snapshots.race_base(store.db, resolved_base_tree)
-    spill = _spill_dir(spill_dir)
+    spill = _spill_dir(spill_dir, store)
 
     recon_branch: str | None = None
     recon_used = 0

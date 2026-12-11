@@ -22,14 +22,14 @@ import tempfile
 import time
 import uuid
 from collections import deque
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from re import _parser
 from typing import Callable, Iterable
 
 from agent_runtime.batch import CommandSpec, TaskSpec
-from agent_runtime.task_state import TaskRecord, TaskState
+from agent_runtime.task_state import Cleanup, TaskRecord, TaskState
 
 from . import config, snapshots
 from .paths import (DEFAULT_PERMISSIONS, READ_FLAGS, ReadMount, absolute_parent, file_parent, mount_read_roots,
@@ -78,7 +78,7 @@ def _terminal_line(raw: bytes) -> bytes:
     return _SGR.sub(b"", frame)
 
 
-def _bash_preview(stream, spill: Path) -> str:
+def _bash_preview(stream, spill: Path) -> tuple[str, bool]:
     opening: list[bytes] = []
     tail: deque[bytes] = deque()
     size = opening_size = tail_size = 0
@@ -96,7 +96,7 @@ def _bash_preview(stream, spill: Path) -> str:
             tail_size -= len(tail.popleft())
 
     if size <= MAX_BASH_BYTES:
-        return b"".join(opening).decode("utf-8", "replace")
+        return b"".join(opening).decode("utf-8", "replace"), False
     while opening_size > BASH_HEAD_BYTES:
         opening_size -= len(opening.pop())
     prefix = (b"".join(opening).decode("utf-8", "replace") if opening
@@ -107,7 +107,7 @@ def _bash_preview(stream, spill: Path) -> str:
     end = total if partial_tail else total - len(tail)
     marker = (f"...[truncated lines {start}-{end} of {total}; read offset={start}; "
               f"full output at {spill}]...\n")
-    return prefix + marker + suffix
+    return prefix + marker + suffix, True
 
 
 def _line_body(line: str) -> str:
@@ -297,21 +297,25 @@ class Tools:
             if not root.is_dir():
                 raise ValueError("tool workspace must be a directory")
             self.workspace = root
-        raw_spill = Path(spill_dir).absolute() if spill_dir is not None else None
-        self.spill_dir = raw_spill.resolve() if raw_spill is not None else Path(
+        self.spill_dir = Path(spill_dir).absolute() if spill_dir is not None else Path(
             tempfile.mkdtemp(prefix="steward-spill-"))
         self.env = dict(env or {})
-        self.protected = {Path(path).absolute() for path in config.sensitive_paths()} | snapshots.database_files(db)
+        sensitive = {Path(path).absolute() for path in config.sensitive_paths()}
+        managed_parent = self.spill_dir.parent
+        if managed_parent.name == 'spill' and managed_parent in sensitive and self.spill_dir.name.startswith('s-'):
+            config.validate_session_id(self.spill_dir.name[2:])
+        else:
+            managed_parent = None
+        self.protected = sensitive | snapshots.database_files(db)
         self.protected.update((self.workspace or Path()) / path for path in protected)
+        self._log_exclusions = self.protected - {managed_parent, self.spill_dir}
+        if any(self.spill_dir.is_relative_to(p) for p in self._log_exclusions):
+            raise ValueError(f'protected spill directory: {self.spill_dir}')
+        self.protected.add(self.spill_dir)
         if self.workspace is not None:
             self.protected |= {path.resolve() for path in self.protected}
             self._checked(self.workspace)
         else:
-            if raw_spill is not None and raw_spill != self.spill_dir:
-                self.protected |= {
-                    self.spill_dir / path.relative_to(raw_spill)
-                    for path in self.protected if path.is_absolute() and path.is_relative_to(raw_spill)
-                }
             # Snapshot names are rooted at a virtual '/', not the process cwd.
             self.protected |= {path.relative_to(path.anchor) for path in self.protected if path.is_absolute()}
             if self.snapshot_root is not None:
@@ -323,7 +327,10 @@ class Tools:
                                           protected=(p for p in self.protected if p.is_absolute()))
         self.path_prepend = validate_path_prepend(path_prepend)
         self.context_notes = context_notes
-        self._checked(self.spill_dir).mkdir(parents=True, exist_ok=True)
+        if self.spill_dir in sensitive or '..' in self.spill_dir.parts:
+            raise ValueError(f'protected spill directory: {self.spill_dir}')
+        with absolute_parent(self.spill_dir / 'logs' / 'entry', create=True, mode=0o700):
+            pass  # Pin each component with O_NOFOLLOW, including the session namespace.
         self.read_only_probe = read_only_probe
         self._wire_definitions = wire_definitions
         self.allowed = frozenset(allowed) if allowed is not None else frozenset(TOOL_NAMES)
@@ -489,15 +496,50 @@ class Tools:
         if self.workspace is None:
             return self._error_invocation(task_id, "Error: bash requires a physical workspace")
 
-        safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", task_id)[:60] or "bash"
-        token = uuid.uuid4().hex[:8]
-        spill = self._checked(self.spill_dir / f"bash-{safe}-{token}.log")
-        script_path = self.spill_dir / f"cmd-{safe}-{token}.sh"
-        self._atomic_write(self._checked(script_path), command.encode("utf-8"), 0o600)
+        token = uuid.uuid4().hex
+        work = self.spill_dir / 'work' / token
+        script_path = work / f'cmd-{token}.sh'
+        part = work / f'out-{token}.part'
+        log = self.spill_dir / 'logs' / f'bash-{token}.log'
+        text, truncated = '', False
+
+        @contextmanager
+        def resources(record):
+            nonlocal text, truncated
+            # Allocate only after permission is granted, and clean up even if the
+            # batch is cancelled and its result formatter is never called.
+            with absolute_parent(part, create=True, mode=0o700) as (fd, name):
+                try:
+                    self._atomic_write(script_path, command.encode(), 0o600)
+                    os.close(os.open(name, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600, dir_fd=fd))
+                    yield
+                    if record.cleanup is Cleanup.INCOMPLETE:
+                        text = '[command children not fenced; output not published]\n'
+                    else:
+                        captured = (getattr(record.result, 'stdout', b'') or b'') + (getattr(record.result, 'stderr', b'') or b'')
+                        if captured and not part.stat().st_size:
+                            self._atomic_write(part, captured, 0o600)
+                        with self._open_binary(part) as stream:
+                            text, truncated = _bash_preview(stream, log)
+                finally:
+                    with suppress(FileNotFoundError):
+                        os.unlink(script_path.name, dir_fd=fd)
+                    if not truncated and record.cleanup is not Cleanup.INCOMPLETE:
+                        with suppress(FileNotFoundError):
+                            os.unlink(name, dir_fd=fd)
+                        work.rmdir()
+
+        def finish(record):
+            if truncated:
+                with absolute_parent(part) as (src, name), absolute_parent(log) as (dst, target):
+                    os.replace(name, target, src_dir_fd=src, dst_dir_fd=dst)
+                work.rmdir()
+            return self._finish_bash(record, text)
+
         script = 'exec </dev/null >"$1" 2>&1; BASH_BIN="$BASH"; [ -n "$3" ] && export PATH="$3${PATH:+:$PATH}"; exec "$BASH_BIN" "$2"'
         no_login = self.env.get("STEWARD_BASH_LOGIN", os.environ.get("STEWARD_BASH_LOGIN")) == "0"
         argv = [sys.executable, "-c", _CHDIR_EXEC, str(self.workspace),
-                "bash", "-c" if no_login else "-lc", script, "steward-bash", str(spill), str(script_path),
+                "bash", "-c" if no_login else "-lc", script, "steward-bash", str(part), str(script_path),
                 os.pathsep.join(str(p) for p in self.path_prepend)]
         env = dict(os.environ)
         for key in SENSITIVE_ENV_KEYS:
@@ -514,10 +556,10 @@ class Tools:
             env["PAGER"] = "cat"
         env["STEWARD_WORKSPACE"] = str(self.workspace)
         env["PWD"] = str(self.workspace)
-        spec = CommandSpec(task_id, argv, timeout_ms / 1000.0, env=env, grace=2.0)
-        return Invocation(spec, lambda record: self._finish_bash(record, spill))
+        spec = CommandSpec(task_id, argv, timeout_ms / 1000.0, env=env, grace=2.0, resources=resources)
+        return Invocation(spec, finish)
 
-    def _finish_bash(self, record: TaskRecord, spill: Path) -> str:
+    def _finish_bash(self, record: TaskRecord, text: str) -> str:
         result = record.result
         rc = int(getattr(result, "returncode", -1))
         note = ""
@@ -531,11 +573,6 @@ class Tools:
             note = f"[command failed: {record.error}]\n"
             rc = -1
 
-        captured = (getattr(result, "stdout", b"") or b"") + (getattr(result, "stderr", b"") or b"")
-        if not spill.exists() or (captured and not spill.stat().st_size):
-            self._atomic_write(spill, captured, 0o600)
-        with self._open_binary(spill) as stream:
-            text = _bash_preview(stream, spill)
         return self._with_exit_code(note + text, rc)
 
     @staticmethod
@@ -574,9 +611,10 @@ class Tools:
         raw = raw.strip().replace("\\", "/")
         path = Path(raw).expanduser() if raw.startswith("~/") else Path(raw)
         if path.is_absolute() and path.is_relative_to(self.spill_dir):
-            rel = workspace_relative(str(path), self.spill_dir)
-            path = self.spill_dir / rel
-            return self._checked(path)
+            if (path.parent != self.spill_dir / 'logs' or not re.fullmatch(r'bash-[0-9a-f]{32}\.log', path.name)
+                    or any(path.is_relative_to(p) for p in self._log_exclusions)):
+                raise ValueError(f'protected spill path: {path}; expected a published session log file')
+            return path  # _open_binary verifies regular file and refuses symlinks in every component.
         return None
 
     def _classify_mount(self, raw: str) -> tuple[str, ReadMount | None, str]:
@@ -1011,17 +1049,9 @@ class Tools:
     # -- glob --------------------------------------------------------------
 
     def _glob(self, base, pattern) -> str:
-        spill = self._spill_path(base) if base else None
-        if spill is not None:
-            mode = spill.stat().st_mode
-            if stat.S_ISDIR(mode):
-                prefix, files = self._display(spill), self._walk_files(spill)
-            elif stat.S_ISREG(mode):
-                prefix, files = str(spill), (str(spill),)
-            else:
-                raise ValueError(f"not a regular file: {spill}")
-        else:
-            prefix, files = self._search_files(base or ".")
+        if base and self._spill_path(base) is not None:
+            raise ValueError('glob is not available for session spill files')
+        prefix, files = self._search_files(base or ".")
         directory = prefix.rstrip("/") + "/"
         match = _compile_glob(pattern)
         matches: list[str] = []

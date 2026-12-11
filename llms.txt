@@ -60,6 +60,7 @@ Prebuilt Steward release archives and wheels run on Linux x86_64/aarch64, macOS 
   - Flags: `--output text|json`.
 - **`steward undo`** — causal 3-way delta rollback (forks in place; preserves unrelated edits; rejects conflicts):
   - Flags: `--cwd`, `--session`, `--to <node_id>`.
+- **`steward gc`** — offline storage maintenance; refuses with `storage in use` while sessions are open. Preview with `--dry-run` (default), or use `--apply`; `--prune-older-than 30d` skips indexed and unfenced sessions. `--migrate` converts inline sessions and compacts legacy spill storage. `--output json` returns `steward.gc.v1`. Use `--export-inline SESSION --out COPY.db` for a standalone copy.
 - **`steward reap`** — after an owner crash, terminate recorded bash groups and store bridges; Linux also scans same-UID `/proc` environments for tagged escapees. Verify the fence before recovering `RUNNING` branches as `INCOMPLETE`.
   - Select `--session ID`, `--cwd DIR` (default: current directory), or `--all`. `--force` terminates a live owner; `--grace SECONDS` sets the TERM-to-KILL interval (default 0.5); `--undo` reverses authored changes after fencing. `--all` skips live sessions and rejects `--force` and `--undo`.
   - `--output text|json|jsonl`; schema `steward.reap.v1`. Exit 0: fenced (or skipped live with `--all`); 1: refused/failed; 2: invalid options.

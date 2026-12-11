@@ -16,6 +16,8 @@ request on the same branch.
 from __future__ import annotations
 
 import asyncio
+import base64
+from collections import deque
 from contextlib import contextmanager
 import contextvars
 import http.client
@@ -23,15 +25,15 @@ import json
 import os
 import re
 import socket
+import ssl
 import threading
 import time
 import uuid
 from dataclasses import dataclass, field
 from email.utils import parsedate_to_datetime
 from typing import Any, Callable
-from urllib.error import HTTPError, URLError
-from urllib.parse import urlparse
-from urllib.request import HTTPHandler, HTTPSHandler, ProxyHandler, Request, build_opener
+from urllib.parse import SplitResult, unquote, urljoin, urlparse, urlsplit
+from urllib.request import Request, getproxies, proxy_bypass
 
 
 # -- Wire types, errors & telemetry ------------------------------------------
@@ -1209,31 +1211,132 @@ class _AbortHandle:
             except OSError:
                 pass
 
+    def detach(self) -> bool:
+        """Release ownership before another request can check out this socket."""
+        with self._lock:
+            self._sock = None
+            return not self._aborted
 
-def urlopen(request: Request, *, timeout: float):
-    abort = _ACTIVE_ABORT.get()
-    handlers = [ProxyHandler({})] if _is_loopback_url(request.full_url) else []
-    if abort is not None:
-        class _HTTPConn(http.client.HTTPConnection):
-            def connect(self) -> None:
-                super().connect()
-                abort.attach(self.sock)
 
-        class _HTTPSConn(http.client.HTTPSConnection):
-            def connect(self) -> None:
-                super().connect()
-                abort.attach(self.sock)
+_STALE_SOCKET = (http.client.BadStatusLine, ConnectionResetError, BrokenPipeError, EOFError, ssl.SSLEOFError)
 
-        class _HTTPHandler(HTTPHandler):
-            def http_open(self, req):
-                return self.do_open(_HTTPConn, req)
 
-        class _HTTPSHandler(HTTPSHandler):
-            def https_open(self, req):
-                return self.do_open(_HTTPSConn, req)
+@dataclass(frozen=True)
+class _Route:
+    scheme: str
+    host: str
+    port: int
+    proxy: SplitResult | None
 
-        handlers.extend((_HTTPHandler(), _HTTPSHandler()))
-    return build_opener(*handlers).open(request, timeout=timeout)
+    @classmethod
+    def for_url(cls, raw: str) -> _Route:
+        url = urlsplit(raw)
+        proxy = None
+        if not (_is_loopback_url(raw) or proxy_bypass(url.netloc)):
+            cfg = getproxies().get(url.scheme)
+            if cfg:
+                proxy = urlsplit(cfg if '://' in cfg else 'http://' + cfg)
+                if proxy.scheme not in ('http', 'https') or url.scheme == proxy.scheme == 'https':
+                    # HTTPSConnection uses plaintext CONNECT, then TLS to the target (not TLS-in-TLS).
+                    raise ModelTransportError('unsupported proxy transport', retryable=False)
+        return cls(url.scheme, url.hostname, url.port or (443 if url.scheme == 'https' else 80), proxy)
+
+    def proxy_headers(self) -> dict[str, str]:
+        if not self.proxy or self.proxy.username is None:
+            return {}
+        creds = f'{unquote(self.proxy.username)}:{unquote(self.proxy.password or "")}'.encode()
+        return {'Proxy-Authorization': 'Basic ' + base64.b64encode(creds).decode('ascii')}
+
+    def connection(self, timeout: float) -> http.client.HTTPConnection:
+        host, port = self.host, self.port
+        if self.proxy:
+            host = self.proxy.hostname
+            port = self.proxy.port or (443 if self.proxy.scheme == 'https' else 80)
+        tls = self.scheme == 'https' or (self.proxy and self.proxy.scheme == 'https')
+        cls = http.client.HTTPSConnection if tls else http.client.HTTPConnection
+        conn = cls(host, port, timeout=timeout)
+        if self.proxy and self.scheme == 'https':
+            conn.set_tunnel(self.host, self.port, headers=self.proxy_headers())
+        return conn
+
+
+class _ConnectionPool:
+    def __init__(self, idle_ttl: float) -> None:
+        self.ttl = idle_ttl
+        self.idle: dict[_Route, deque[tuple[float, http.client.HTTPConnection]]] = {}
+        self.lock = threading.Lock()
+        self.closed = False
+
+    def close(self) -> None:
+        with self.lock:
+            self.closed = True
+            for queue in self.idle.values():
+                for _, conn in queue:
+                    conn.close()
+            self.idle.clear()
+
+    def _checkout(self, route: _Route) -> http.client.HTTPConnection | None:
+        with self.lock:
+            if self.closed:
+                raise ModelTransportError("model client is closed", retryable=False)
+            queue = self.idle.get(route)
+            cutoff = time.monotonic() - self.ttl
+            while queue and queue[0][0] <= cutoff:
+                queue.popleft()[1].close()
+            return queue.pop()[1] if queue else None
+
+    @contextmanager
+    def response(self, request: Request, timeout: float):
+        route = _Route.for_url(request.full_url)
+        target = request.selector or '/'
+        headers = dict(request.header_items())
+        if route.proxy and route.scheme == 'http':
+            target = request.full_url
+            headers.update(route.proxy_headers())
+
+        abort = _ACTIVE_ABORT.get()
+        conn = self._checkout(route)
+        reused = conn is not None
+        while True:
+            if conn is None:
+                conn = route.connection(timeout)
+            clean = False
+            try:
+                try:
+                    if not reused:
+                        conn.connect()
+                    else:
+                        conn.sock.settimeout(timeout)
+                    if abort:
+                        abort.attach(conn.sock)
+                    conn.request(request.get_method(), target, request.data, headers)
+                    response = conn.getresponse()
+                except _STALE_SOCKET:
+                    if not reused:
+                        raise
+                    reused = False
+                    continue  # Retry only before headers, always on a fresh connection.
+
+                with response:
+                    yield response
+                    if not response.will_close:
+                        # SSE may finish at [DONE] before the HTTP message ends.
+                        while response.read(65536):
+                            pass
+                        if response.length:
+                            raise http.client.IncompleteRead(b'', response.length)
+                clean = not response.will_close
+                return
+            finally:
+                active = abort is None or abort.detach()
+                with self.lock:
+                    if clean and active and not self.closed:
+                        self.idle.setdefault(route, deque()).append((time.monotonic(), conn))
+                    else:
+                        conn.close()
+                conn = None
+                if not active:
+                    raise ModelTransportError('model request aborted', retryable=False)
 
 
 async def _to_daemon_thread(fn: Callable[..., Any], *args: Any,
@@ -1290,7 +1393,7 @@ class OpenAIStreamClient:
 
     def __init__(self, base_url: str, model: str, *, api_key: str = "",
                  api: str | None = None, service_tier: str | None = None,
-                 timeout: float = 900.0, idle_timeout: float = 180.0,
+                 timeout: float = 900.0, idle_timeout: float = 180.0, idle_ttl: float = 45.0,
                  max_retries: int = 5, retry_backoff: float = 1.0, retry_max_backoff: float = 16.0,
                  max_tokens: int | None = None,
                  fold_tokens: int | None = None,
@@ -1325,6 +1428,7 @@ class OpenAIStreamClient:
         self.api_key = api_key
         self.timeout = float(timeout)
         self.idle_timeout = float(idle_timeout)
+        self._pool = _ConnectionPool(idle_ttl)
         if max_tokens is not None and (type(max_tokens) is not int or max_tokens < 1):
             raise ValueError("max_tokens must be a positive integer")
         self.max_tokens = max_tokens
@@ -1344,6 +1448,9 @@ class OpenAIStreamClient:
         self._fill_missing_reasoning = False
         self._branch_tools: dict[str, list[dict]] = {}
         self._cache_roots: dict[str, str] = {}
+
+    def close(self) -> None:
+        self._pool.close()
 
     def bind_cache_group(self, branch_id: str, group_id: str) -> None:
         if branch_id and group_id:
@@ -1571,35 +1678,34 @@ class OpenAIStreamClient:
             else:
                 request.add_header(key, value)
         socket_timeout = min(self.timeout, self.idle_timeout)
+        received_headers = False
         try:
-            response = urlopen(request, timeout=socket_timeout)
-        except HTTPError as exc:
-            try:
-                message = _extract_http_error(exc.read(4000))
-            finally:
-                exc.close()
-            retryable = exc.code in {408, 409, 425, 429} or exc.code >= 500
-            raise ModelHTTPError(f"model HTTP {exc.code}: {message}",
-                                 status=exc.code, retryable=retryable,
-                                 retry_after=_retry_after(exc.headers.get("Retry-After") if exc.headers else None)) from None
-        except (URLError, TimeoutError, OSError) as exc:
-            raise ModelTransportError(f"model transport error: {exc}") from None
-
-        try:
-            with response:
-                raw = getattr(getattr(response, 'fp', None), 'raw', None)
-                if (abort := _ACTIVE_ABORT.get()) is not None and isinstance(sock := getattr(raw, '_sock', None), socket.socket):
-                    abort.attach(sock)
-                content_type = response.headers.get("Content-Type", "")
-                if self.api == "responses":
-                    if "text/event-stream" not in content_type.lower():
-                        return self._parse_responses_json(response.read(), on_delta)
-                    return self._parse_responses_sse(response, on_delta)
-                if "text/event-stream" not in content_type.lower():
-                    return self._parse_nonstream(response.read(), on_delta)
-                return self._parse_sse(response, on_delta)
-        except (http.client.HTTPException, OSError, TimeoutError) as exc:
-            raise ModelTransportError(f"model stream broke: {exc}") from None
+            for redirects in range(11):
+                received_headers = False
+                with self._pool.response(request, socket_timeout) as response:
+                    received_headers = True
+                    status = response.status
+                    if not 200 <= status < 300:
+                        location = response.headers.get('Location') or response.headers.get('URI')
+                        if location and redirects < 10 and (status in (301, 302, 303) or
+                                status in (307, 308) and request.get_method() == 'GET'):
+                            dest = urljoin(request.full_url, location.replace(' ', '%20'))
+                            if urlsplit(dest).scheme in ('http', 'https'):
+                                request = Request(dest, headers={k: v for k, v in request.headers.items()
+                                                                 if k.lower() != 'content-type'})
+                                continue
+                        message = _extract_http_error(response.read(4000))
+                        raise ModelHTTPError(f"model HTTP {status}: {message}", status=status,
+                                             retryable=status in {408, 409, 425, 429} or status >= 500,
+                                             retry_after=_retry_after(response.headers.get('Retry-After')))
+                    if 'text/event-stream' in response.headers.get('Content-Type', '').lower():
+                        parse = self._parse_responses_sse if self.api == 'responses' else self._parse_sse
+                        return parse(response, on_delta)
+                    parse = self._parse_responses_json if self.api == 'responses' else self._parse_nonstream
+                    return parse(response.read(), on_delta)
+        except (http.client.HTTPException, OSError, EOFError) as exc:
+            where = 'stream broke' if received_headers else 'transport error'
+            raise ModelTransportError(f"model {where}: {exc}") from None
 
     def _progress(self, phase: str, chars: int) -> None:
         self.telemetry.progress_attempt(_ACTIVE_REQUEST.get(), phase, chars)

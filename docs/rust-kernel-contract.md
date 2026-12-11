@@ -42,6 +42,20 @@ Python 或 TS 宿主决定何时调用模型、运行工具、记录证据和折
 - 文本按字节切行（保留换行）；Myers 编辑段按基树位置排序，闭足迹相交或接触即归入同一连通分量。仅比较该分量各写入者补齐未改基行后的完整字节。相同则采用，否则保留分量的基字节，不插冲突标记。`text_conflict` 的 `base_range`、`merged_range` 均为从零开始的半开行区间（同隙插入可为空）。`base_excerpt` 和各 `proposals[].excerpt` 为最多 4 KiB 的有损 UTF-8 预览，附原始 `base_byte_len` / `byte_len` 和 `base_truncated` / `truncated`。`approximate_alignment` 标示此文件是否使用过 Myers 回退。
 - 结果中的文件不能同时是另一文件的目录。对每个最外层冲突文件前缀，整棵子树恢复为基树，替换该处的全部诊断为一个 `path_topology`；`proposals` 按 slice 列出该子树中变更的路径。合法的单方文件与目录转换不回退。
 
+### 共享 blob 池与离线维护
+
+`steward-kernel-bridge <session.db> --blob-pool <blobs.db>` 为新会话启用 `pool.v1`。池使用独立的 WAL 连接，不使用 `ATTACH`。采集和合并先提交缺少的 blob，再提交会话树与缓存；zlib 仅在压缩后更小时使用。旧会话仍使用内联存储，已标记 `pool.v1` 的会话则必须提供池路径。
+
+以下命令向 stdout 输出单个 JSON 对象：
+
+```text
+steward-kernel-bridge --migrate-session <session.db> --blob-pool <blobs.db>
+steward-kernel-bridge --sweep-pool <blobs.db> --sessions-dir <sessions> [--dry-run]
+steward-kernel-bridge --export-inline <session.db> --blob-pool <blobs.db> --out <new.db>
+```
+
+迁移前关闭目标会话的 bridge；清扫前停止所有共享此池的写入者，并确保 `<sessions>` 包含引用此池的全部会话。清扫保留所有树的引用（不仅是当前 head）。独立备份应使用 `--export-inline`，不能仅复制 `pool.v1` 会话文件。
+
 ## JSONL 协议 v1
 
 生产与宿主接入直接运行 `target/release/steward-kernel-bridge <sqlite-path>`，将 `<sqlite-path>` 替换为状态库路径。发布时执行一次 `cargo build --release -p steward-kernel-bridge` 即可生成该单文件程序。SQLite 已编入二进制，Linux 产物使用系统基础运行库。进程从 stdin 读取 UTF-8 JSON，每行一个请求，立即向 stdout 输出一行结果。省略可选字段或传 `null` 表示无值；可省略的数组 `protected`、`paths` 在省略时取 `[]`。注意 `record_claim.paths` 必填。

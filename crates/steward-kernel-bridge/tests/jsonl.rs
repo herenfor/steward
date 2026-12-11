@@ -24,6 +24,20 @@ impl Client {
     }
 }
 #[test]
+fn pooled_session_requires_pool_argument() {
+    let temp = std::env::temp_dir().join(steward_kernel::new_id("steward-pool-"));
+    fs::create_dir(&temp).unwrap();
+    let session = temp.join("session.db");
+    let bridge = env!("CARGO_BIN_EXE_steward-kernel-bridge");
+    let created = Command::new(bridge).arg(&session).arg("--blob-pool").arg(temp.join("blobs.db")).output().unwrap();
+    assert!(created.status.success());
+    let missing = Command::new(bridge).arg(&session).output().unwrap();
+    assert!(!missing.status.success());
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("requires --blob-pool"));
+    fs::remove_dir_all(temp).unwrap();
+}
+
+#[test]
 fn whole_protocol_over_pipes() {
     let temp = std::env::temp_dir().join(steward_kernel::new_id("steward-jsonl-"));
     let dir = temp.join("work");

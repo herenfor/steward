@@ -1,6 +1,7 @@
 """Standard configuration, session locations, and the append-only flight recorder."""
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 import re
@@ -58,7 +59,7 @@ def _private_state_dir() -> Path:
 
 def sensitive_paths() -> tuple[Path, ...]:
     return (config_path(), *(root / name for root in (_configured_state_dir(), _private_state_dir())
-                             for name in ("sessions", "usage", "runs.jsonl")))
+                             for name in ("sessions", "usage", "runs.jsonl", "blobs", "spill", "storage.lock")))
 
 
 def state_dir() -> Path:
@@ -78,7 +79,7 @@ def state_dir() -> Path:
 
 
 def _prepare_state(root: Path, *, owner: int | None = None) -> None:
-    for index, path in enumerate((root, root / "sessions", root / "usage")):
+    for index, path in enumerate((root, root / "sessions", root / "usage", root / "blobs")):
         if not path.is_symlink():
             path.mkdir(mode=0o700, parents=(index == 0 and owner is None), exist_ok=True)
         info = path.lstat()
@@ -101,7 +102,49 @@ def _probe_sessions(path: Path, device: int, inode: int) -> None:
 
 
 def sessions_dir() -> Path:
-    return state_dir() / "sessions"
+    root = state_dir()
+    lock = storage_lock_path(root)
+    if not lock.exists():
+        os.close(os.open(lock, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600))
+    return root / "sessions"
+
+
+def blob_pool_path(state_dir: Path | None = None) -> Path:
+    root = sessions_dir().parent if state_dir is None else Path(state_dir)
+    return root / "blobs" / "blobs.db"
+
+
+def storage_lock_path(state_dir: Path | None = None) -> Path:
+    return (sessions_dir().parent if state_dir is None else Path(state_dir)) / "storage.lock"
+
+
+def storage_lock(root: Path | None = None, *, exclusive: bool = False):
+    # A busy GC need not probe the sessions directory (or change its mtime).
+    fast = exclusive and root is None and storage_lock_path(_configured_state_dir()).is_file()
+    path = storage_lock_path(_configured_state_dir() if fast else root)
+    fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600)
+    lock = os.fdopen(fd, 'rb+')
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB if exclusive else fcntl.LOCK_SH)
+        if fast and not os.path.samefile(fd, storage_lock_path()):
+            # State setup selected the private fallback instead.
+            lock.close()
+            return storage_lock(state_dir(), exclusive=True)
+    except BaseException:
+        lock.close()
+        raise
+    return lock
+
+
+def validate_session_id(session_id: str) -> str:
+    if not isinstance(session_id, str) or not _SESSION_ID.fullmatch(session_id) or '..' in session_id or session_id == '.':
+        raise ValueError(f"invalid session id: {session_id!r}")
+    return session_id
+
+
+def session_spill_dir(session_id: str) -> Path:
+    sid = validate_session_id(session_id)
+    return state_dir() / 'spill' / f's-{sid}'
 
 
 def usage_dir() -> Path:
@@ -109,9 +152,7 @@ def usage_dir() -> Path:
 
 
 def session_usage_path(session_id: str) -> Path:
-    if not isinstance(session_id, str) or not _SESSION_ID.fullmatch(session_id):
-        raise ValueError(f"invalid session id: {session_id!r}")
-    return usage_dir() / f"{session_id}.jsonl"
+    return usage_dir() / f"{validate_session_id(session_id)}.jsonl"
 
 
 def index_path() -> Path:
@@ -123,15 +164,11 @@ def runs_path() -> Path:
 
 
 def session_db_path(session_id: str) -> Path:
-    if not isinstance(session_id, str) or not _SESSION_ID.fullmatch(session_id):
-        raise ValueError(f"invalid session id: {session_id!r}")
-    return sessions_dir() / f"{session_id}.db"
+    return sessions_dir() / f"{validate_session_id(session_id)}.db"
 
 
 def session_live_path(session_id: str) -> Path:
-    if not isinstance(session_id, str) or not _SESSION_ID.fullmatch(session_id):
-        raise ValueError(f"invalid session id: {session_id!r}")
-    return sessions_dir() / f"{session_id}.live.json"
+    return sessions_dir() / f"{validate_session_id(session_id)}.live.json"
 
 
 def read_live_state(session_id: str | None) -> dict:
@@ -163,6 +200,17 @@ def boot_id() -> str | None:
         return value or None
     except OSError:
         return None
+
+
+def boot_time_ms() -> int | None:
+    """OS boot timestamp in ms (Linux /proc/stat btime) when available."""
+    try:
+        for line in Path("/proc/stat").read_text(encoding="utf-8").splitlines():
+            if line.startswith("btime "):
+                return int(line.split()[1]) * 1000
+    except (OSError, IndexError, ValueError):
+        pass
+    return None
 
 
 def pid_namespace_id() -> int | None:

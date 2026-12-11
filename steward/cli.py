@@ -29,7 +29,7 @@ except ImportError:  # Non-POSIX terminals use the line prompts.
 
 from agent_runtime.batch import BatchRunner
 
-from . import __version__, acp, config, loop, packs, reap, session, trace
+from . import __version__, acp, config, gc, loop, packs, reap, session, trace
 from .bridge import bridge_version, resolve_binary
 from .dag import Store
 from .llm import Telemetry
@@ -128,7 +128,7 @@ def _run_policy(args, resolved):
     if args.session and not args.cwd and (found := session.find_session_entry(args.session)):
         cwd = found[0]
     policy, checks = packs.resolve_execution_policy(
-        workspace=cwd, spill_dir=config.state_dir() / "spill",
+        workspace=cwd,
         explicit_read_dirs=args.read_dirs or (), explicit_packs=args.packs or (),
         ambient_read_dirs=resolved["read_dirs"], ambient_packs=resolved["packs"])
     packs.apply_pack_checks(resolved, checks)
@@ -1422,6 +1422,16 @@ def _parser() -> argparse.ArgumentParser:
     for option in ("--profile", "--base-url", "--api", "--api-key", "--model"):
         doctor_parser.add_argument(option, default=argparse.SUPPRESS)
 
+    gc_parser = sub.add_parser('gc', help='Preview or apply offline session, spill and blob maintenance.')
+    action = gc_parser.add_mutually_exclusive_group()
+    action.add_argument('--dry-run', action='store_true', help='Preview without changing storage (default).')
+    action.add_argument('--apply', action='store_true')
+    gc_parser.add_argument('--prune-older-than', type=gc.days, metavar='Nd')
+    gc_parser.add_argument('--migrate', action='store_true')
+    gc_parser.add_argument('--export-inline', metavar='SESSION')
+    gc_parser.add_argument('--out', type=Path)
+    gc_parser.add_argument('--output', choices=('text', 'json'), default=argparse.SUPPRESS)
+
     run_parser = sub.add_parser("run", help="Run one turn in the current workspace.")
     _add_run_args(run_parser, top_level=False)
 
@@ -1513,6 +1523,8 @@ def _main(argv: list[str] | None) -> int:
             return 1
     if args.command == "doctor":
         return _cmd_doctor(args)
+    if args.command == 'gc':
+        return gc.command(args)
     if args.command == "run":
         return _cmd_run(args)
     if args.command == "race":

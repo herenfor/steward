@@ -24,6 +24,7 @@ import sqlite3
 import time
 import uuid
 from collections import Counter
+from contextlib import AbstractContextManager, ExitStack, nullcontext
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable
 
@@ -50,6 +51,7 @@ class CommandSpec:
     timeout: float
     env: dict[str, str] | None = None
     grace: float = 2.0                   # 交给 run_command：SIGTERM 之后等工具收尾的时间
+    resources: Callable[[TaskRecord], AbstractContextManager] = nullcontext
 
 
 class CommandFailed(Exception):
@@ -78,10 +80,14 @@ class BatchRunner:
     async def run(self, specs: list[TaskSpec | CommandSpec]) -> BatchReport:
         for spec in specs:
             self.records[spec.task_id] = TaskRecord(spec.task_id, spec.timeout)
-        async with asyncio.TaskGroup() as tg:
-            tasks = [tg.create_task(self._run_one(spec, self.records[spec.task_id]), name=spec.task_id)
-                     for spec in specs]
-            await self._wait_forwarding_cancels(tasks)
+        with ExitStack() as resources:
+            for spec in specs:
+                if isinstance(spec, CommandSpec):
+                    resources.enter_context(spec.resources(self.records[spec.task_id]))
+            async with asyncio.TaskGroup() as tg:
+                tasks = [tg.create_task(self._run_one(spec, self.records[spec.task_id]), name=spec.task_id)
+                         for spec in specs]
+                await self._wait_forwarding_cancels(tasks)
         return self.report([s.task_id for s in specs])
 
     async def _wait_forwarding_cancels(self, tasks: list[asyncio.Task]) -> None:

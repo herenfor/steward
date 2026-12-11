@@ -69,7 +69,7 @@ def validate_relative_parts(path: str) -> tuple[str, ...]:
 
 
 @contextmanager
-def file_parent(root: int | Path, path: str, *, create: bool = False):
+def file_parent(root: int | Path, path: str, *, create: bool = False, mode: int = 0o777):
     """Pin the parent directory, refusing symlinks on every descent."""
     parts = validate_relative_parts(path)
     fd = os.dup(root) if isinstance(root, int) else os.open(root, DIRECTORY_FLAGS)
@@ -77,7 +77,7 @@ def file_parent(root: int | Path, path: str, *, create: bool = False):
         for part in parts[:-1]:
             if create:
                 try:
-                    os.mkdir(part, dir_fd=fd)
+                    os.mkdir(part, mode, dir_fd=fd)
                 except FileExistsError:
                     pass
             child = os.open(part, DIRECTORY_FLAGS, dir_fd=fd)
@@ -88,11 +88,11 @@ def file_parent(root: int | Path, path: str, *, create: bool = False):
         os.close(fd)
 
 
-def absolute_parent(path: Path, *, create: bool = False):
+def absolute_parent(path: Path, *, create: bool = False, mode: int = 0o777):
     """Pin every component of a canonical absolute path, including its ancestors."""
     if not path.name:
         raise ValueError(f"not a file: {path}")
-    return file_parent(path.anchor, path.relative_to(path.anchor).as_posix(), create=create)
+    return file_parent(path.anchor, path.relative_to(path.anchor).as_posix(), create=create, mode=mode)
 
 
 @dataclass(frozen=True)
