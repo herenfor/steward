@@ -237,11 +237,11 @@ checksum = "8ed6a63f02c8539c91a8685a86f4099661ba3da017932f6ebbea6de3f0fa7c90"
 
 [[package]]
 name = "steward-kernel"
-version = "2.1.0"
+version = "2.2.0"
 
 [[package]]
 name = "steward-kernel-bridge"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -251,7 +251,7 @@ dependencies = [
 
 [[package]]
 name = "steward-kernel-sqlite"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "flate2",
  "rusqlite",
