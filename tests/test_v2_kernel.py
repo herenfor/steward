@@ -1655,8 +1655,8 @@ def test_read_only_budget_hint_is_neutral(tmp_path):
 def test_openai_client_default_stream_timeout_is_relaxed():
     client = OpenAIStreamClient("http://example.invalid", "deepseek-flash")
     assert client.timeout == 900.0
-    assert client.idle_timeout == 180.0
-    assert min(client.timeout, client.idle_timeout) == 180.0
+    assert client.idle_timeout == 240.0
+    assert min(client.timeout, client.idle_timeout) == 240.0
 
 
 def test_reasoning_effort_payload_view_and_telemetry():
@@ -3719,7 +3719,7 @@ def test_shared_recon_retries_until_a_successful_read(tmp_path):
 
 
 def test_speculative_race_shared_recon_and_cache_group_prefix(tmp_path):
-    from steward.llm import _ACTIVE_BRANCH
+    from steward.llm import _ACTIVE_BRANCH, _cache_session_id
 
     ws = tmp_path / "ws"
     ws.mkdir()
@@ -3790,12 +3790,18 @@ def test_speculative_race_shared_recon_and_cache_group_prefix(tmp_path):
     assert len(recon_calls) == 2
     assert cand_calls
     recon_headers, recon_first = recon_calls[0]
-    for _bid, c_headers, c_payload in cand_calls:
-        # Candidates share identical cache routing key, system instructions, and 6-tool schema with recon.
-        assert c_payload["prompt_cache_key"] == recon_first["prompt_cache_key"]
-        assert c_headers["session_id"] == recon_headers["session_id"]
+    cand_keys = set()
+    for bid, c_headers, c_payload in cand_calls:
+        # Candidates keep identical system instructions & 6-tool schema while using independent per-branch cache keys.
+        expected_key = _cache_session_id(bid)
+        assert c_payload["prompt_cache_key"] == expected_key
+        assert c_headers["session_id"] == expected_key
+        assert c_payload["prompt_cache_key"] != recon_first["prompt_cache_key"]
+        assert c_headers["session_id"] != recon_headers["session_id"]
+        cand_keys.add(expected_key)
         assert c_payload["instructions"] == recon_first["instructions"]
         assert c_payload["tools"] == recon_first["tools"]
         serialized = json.dumps(c_payload["input"])
         assert "VAL = 0" in serialized
         assert "disabled during shared read-only recon" not in serialized
+    assert len(cand_keys) == len({bid for bid, _, _ in cand_calls})

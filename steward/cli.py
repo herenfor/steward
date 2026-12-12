@@ -115,7 +115,8 @@ def _resolved_for_run(args) -> dict:
         cfg, args.profile,
         {key: getattr(args, key, None) for key in (
             "base_url", "api", "service_tier", "api_key", "model", "effort", "max_tokens",
-            "fold_tokens", "verification_commands", "permissions",
+            "fold_tokens", *config.TIMEOUT_FIELDS,
+            "verification_commands", "permissions",
         )},
     ) | {'explicit_split': args.split, 'explicit_probe': args.probe, 'max_worldlines': args.max_worldlines,
          'mcp_servers': mcp.select_cli_servers(cfg, include=getattr(args, 'mcp_servers', None),
@@ -551,6 +552,9 @@ def _print_config(cfg: dict) -> None:
 
     print(f"config: {config.config_path()}")
     print(f"default_profile: {cfg.get('default_profile', 'default')}")
+    for key in config.TIMEOUT_FIELDS:
+        if cfg.get(key) is not None:
+            print(f"{key}: {cfg[key]}")
     mounts(cfg)
     for name, profile in sorted((cfg.get("profiles") or {}).items()):
         if not isinstance(profile, dict):
@@ -569,6 +573,9 @@ def _print_config(cfg: dict) -> None:
             print(f"  max_tokens: {profile['max_tokens']}")
         if profile.get("fold_tokens") is not None:
             print(f"  fold_tokens: {profile['fold_tokens']}")
+        for key in config.TIMEOUT_FIELDS:
+            if profile.get(key) is not None:
+                print(f"  {key}: {profile[key]}")
         print(f"  reasoning_effort: {profile.get('reasoning_effort')}")
         if "reasoning_efforts" in profile:
             print(f"  reasoning_efforts: {', '.join(config.normalise_efforts(profile['reasoning_efforts'])) or '[]'}")
@@ -576,7 +583,8 @@ def _print_config(cfg: dict) -> None:
             print("  models:")
             for mid, entry in profile["models"].items():
                 print(f"    {_model_line(mid, profile, {})}")
-                for field in ("api", "service_tier", "max_tokens", "fold_tokens", "reasoning_effort"):
+                for field in ("api", "service_tier", "max_tokens", "fold_tokens", "reasoning_effort",
+                              *config.TIMEOUT_FIELDS):
                     if field in entry:
                         print(f"      {field}: {entry[field]}")
         print(f"  api_key: {config.mask_api_key(profile.get('api_key'))}")
@@ -1441,6 +1449,16 @@ def _positive_tokens(value: str) -> int:
     return n
 
 
+def _positive_seconds(value: str) -> float:
+    try:
+        seconds = float(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("timeout must be a positive number of seconds") from exc
+    if not math.isfinite(seconds) or seconds <= 0:
+        raise argparse.ArgumentTypeError("timeout must be a positive number of seconds")
+    return seconds
+
+
 def _add_run_args(parser: argparse.ArgumentParser, *, top_level: bool,
                   include_review: bool = True) -> None:
     if top_level:
@@ -1474,6 +1492,8 @@ def _add_model_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument('--split', action='store_true', help='Offer independent workspace slices from step one.')
     parser.add_argument('--probe', action='store_true', help='Offer diskless read-only research probes.')
     parser.add_argument('--max-worldlines', type=int, default=4, help='Maximum parallel slices (0 disables splitting).')
+    parser.add_argument('--worldline-timeout', type=_positive_seconds, default=None,
+                        help='Hard timeout in seconds for each child worldline slice.')
     parser.add_argument("--permissions", choices=VALID_PERMISSIONS, help="File access and tool permissions.")
     parser.add_argument("--base-url", default=None, help="Override OpenAI-compatible base URL.")
     parser.add_argument("--api", default=None, help="Wire API protocol (chat or responses).")
@@ -1486,6 +1506,10 @@ def _add_model_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--max-tokens", type=_positive_tokens, help="Maximum model output tokens.")
     parser.add_argument("--fold-tokens", default=None,
                         help="Causal fold high-water mark in tokens (e.g. 475k, 475000, none).")
+    parser.add_argument("--timeout", type=_positive_seconds, default=None,
+                        help="Per-request total stream timeout in seconds (defaults by effort).")
+    parser.add_argument("--idle-timeout", type=_positive_seconds, default=None,
+                        help="Per-request SSE idle timeout in seconds (defaults by effort).")
     parser.add_argument("--max-steps", type=int, default=120, dest="max_steps")
     parser.add_argument("--no-guide", action="store_true", dest="no_guide")
 
@@ -1495,7 +1519,11 @@ class _Subcommand(argparse._SubParsersAction):
         # argparse overlays the subcommand namespace; mount lists must accumulate instead.
         leading = {key: vars(namespace).pop(key) for key in ("packs", "read_dirs", "mcp_servers")
                    if getattr(namespace, key, None)}
+        timeouts = {key: getattr(namespace, key) for key in config.TIMEOUT_FIELDS}
         super().__call__(parser, namespace, values, option_string)
+        for key, value in timeouts.items():
+            if getattr(namespace, key) is None:
+                setattr(namespace, key, value)
         for key, paths in leading.items():
             setattr(namespace, key, paths + (getattr(namespace, key, None) or []))
 

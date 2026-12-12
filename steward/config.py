@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import fcntl
 import json
+import math
 import os
 import re
 import stat
@@ -23,7 +24,8 @@ from .paths import normalise_permissions
 _CONFIG_NAME = "config.json"
 EFFORT_ORDER = ("none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra")
 EFFORT_LABELS = {e: "Extra high" if e == "xhigh" else e.title() for e in EFFORT_ORDER}
-_MODEL_FIELDS = {"api", "service_tier", "reasoning_effort", "max_tokens", "fold_tokens"}
+TIMEOUT_FIELDS = ("timeout", "idle_timeout", "worldline_timeout")
+_MODEL_FIELDS = {"api", "service_tier", "reasoning_effort", "max_tokens", "fold_tokens", *TIMEOUT_FIELDS}
 _SESSION_ID = re.compile(r"[A-Za-z0-9_.-]{1,120}")
 _SECRET_KEYS = frozenset({
     "api_key", "apikey", "authorization", "password", "secret", "token",
@@ -344,6 +346,9 @@ def _prepare_config(cfg, profiles):
         if isinstance(section, dict):
             for key in ("read_dirs", "packs"):
                 path_list(section, key)
+            for key in ("timeout", "idle_timeout", "worldline_timeout"):
+                if key in section:
+                    normalise_positive_seconds(section[key], key)
 
 
 def load_config() -> dict:
@@ -545,6 +550,25 @@ def model_catalog(cfg: dict) -> list[dict]:
     return entries
 
 
+def normalise_positive_seconds(value: Any, name: str) -> float | None:
+    if value is None or value == "":
+        return None
+    if isinstance(value, bool):
+        raise ValueError(f"{name} must be a positive number of seconds")
+    if isinstance(value, (int, float)):
+        seconds = float(value)
+    elif isinstance(value, str):
+        try:
+            seconds = float(value.strip())
+        except ValueError:
+            raise ValueError(f"{name} must be a positive number of seconds") from None
+    else:
+        raise ValueError(f"{name} must be a positive number of seconds")
+    if not math.isfinite(seconds) or seconds <= 0:
+        raise ValueError(f"{name} must be a positive number of seconds")
+    return seconds
+
+
 def normalise_fold_tokens(value: Any) -> int | None:
     if value is None or value == "" or value == "none":
         return None
@@ -585,7 +609,8 @@ def resolve_profile(config: dict | None = None, profile: str | None = None,
         selected = {}
     model_cfg = {}
 
-    def pick(key: str, *, cli_key: str | None = None, openai: bool = False, default=None):
+    def pick(key: str, *, cli_key: str | None = None, openai: bool = False,
+             top_level: bool = False, default=None):
         cli_key = cli_key or key
         value = overrides.get(cli_key)
         if value is not None and value != "":
@@ -603,7 +628,11 @@ def resolve_profile(config: dict | None = None, profile: str | None = None,
                 return converge_effort(cfg_value, model_efforts(model, selected))
             if cfg_value not in (None, ""):
                 return cfg_value
-        return env_value or (os.getenv(f"OPENAI_{key.upper()}") if openai else None) or default
+        if env_value is not None:
+            return env_value
+        if top_level and cfg.get(key) not in (None, ""):
+            return cfg[key]
+        return (os.getenv(f"OPENAI_{key.upper()}") if openai else None) or default
 
     model = pick("model", openai=True, default="")
     model_cfg = profile_models(selected).get(model, {})
@@ -623,6 +652,9 @@ def resolve_profile(config: dict | None = None, profile: str | None = None,
     if max_tokens is not None and (type(max_tokens) is not int or max_tokens < 1):
         raise ValueError("max_tokens must be a positive integer")
     fold_tokens = normalise_fold_tokens(pick("fold_tokens"))
+    timeout = normalise_positive_seconds(pick("timeout", top_level=True), "timeout")
+    idle_timeout = normalise_positive_seconds(pick("idle_timeout", top_level=True), "idle_timeout")
+    worldline_timeout = normalise_positive_seconds(pick("worldline_timeout", top_level=True), "worldline_timeout")
     commands = overrides.get("verification_commands")
     checks_configured = commands is not None or "verification_commands" in selected
     if commands is None:
@@ -638,6 +670,9 @@ def resolve_profile(config: dict | None = None, profile: str | None = None,
         "model": str(model or ""),
         "max_tokens": max_tokens,
         "fold_tokens": fold_tokens,
+        "timeout": timeout,
+        "idle_timeout": idle_timeout,
+        "worldline_timeout": worldline_timeout,
         "reasoning_effort": normalise_effort(effort),
         "verification_commands": check_commands(commands),
         "checks_configured": checks_configured,

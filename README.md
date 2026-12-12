@@ -29,15 +29,15 @@ Use Python 3.12+ and Bash with a [prebuilt release](https://github.com/herenfor/
 - **Rust Bonsai Snapshots & Sub-30ms Diskless Branching**
   Every tool batch commits an immutable Bonsai tree (32-step keyframes + deltas, nanosecond Racy-Git `stat` cache, content-addressed Zlib blobs). `fork(carry_history=False, workspace=None)` spawns diskless read-only views in `O(1)`; Rust multi-core unique-blob decompression (`grep_candidates`) searches a **1,638-file repository in `25.5 ms` over 3 pipe RPCs**.
 - **Causal Worldline Split-Fold (`depth <= 1`)**
-  Breaks out of human-org-chart subagent mimicry: after laying down shared interfaces on Trunk, a trailing line-anchored `STEWARD_SPLIT: [...]` control directive forks $K$ Byte-0-identical parallel worldlines with full warm KV-cache memory (adaptive awakening after ≥ 5 files or ≥ 8 steps, or `--split` from step 1). Sibling slices synchronize shared-file divergence via a debounce-free level-triggered WAR/RAW bus, and collapse via Rust `merge_trees` (**K-way Myers closed-footprint hunk merge + prefix-free path topology repair**) into **1 single trunk collapse node** with zero `<<<<<<<` markers on disk—evaporating `200K+` tokens of local trial-and-error while keeping `append_only_rate = 1.0`.
+  Breaks out of human-org-chart subagent mimicry: after laying down shared interfaces on Trunk, a trailing line-anchored `STEWARD_SPLIT: [...]` control directive forks $K$ parallel worldlines with the same initial prompt and tool definitions (adaptive awakening after ≥ 5 files or ≥ 8 steps, or `--split` from step 1). Sibling slices synchronize shared-file divergence via a debounce-free level-triggered WAR/RAW bus, and collapse via Rust `merge_trees` (**K-way Myers closed-footprint hunk merge + prefix-free path topology repair**) into **1 single trunk collapse node** with zero `<<<<<<<` markers on disk—evaporating `200K+` tokens of local trial-and-error while keeping `append_only_rate = 1.0`.
 - **4-Section Causal Working-Set Folding (`180K / 250K` Hysteresis) & SHA-256 Claims**
   Folds only at natural phase boundaries inside `[180K, 250K)` tokens into a zero-overlap **Markov 4-section receipt** (`:handoff` semantic summary reusing cached prefix + Bonsai workspace delta/outline index + deduplicated command receipts + SHA-256 blob-anchored `CLAIM` invariants that auto-invalidate on external edits).
 - **Zero-History Diskless Blind Review (`--review`), Speculative Race (`race --recon`), & Three-Tree Undo**
   - **Blind Review**: forks a diskless, zero-history read-only branch auditing `baseline -> head` `tree_diff`; auto-forks a repair pass on `NEEDS_FIX`.
-  - **Speculative Race**: optional shared diskless recon warms `prompt_cache_key`, then races $N$ isolated worktrees concurrently—publishing only the first candidate passing all `--check` gates (physical Occam's razor).
+  - **Speculative Race**: Optional diskless recon gives $N$ isolated candidates the same starting context. Each candidate uses a `prompt_cache_key` derived from its own `branch_id`. Proxies can use `X-Steward-Parent-Branch` for parent affinity. Steward publishes the first candidate that passes all `--check` gates.
   - **Three-Tree Separation (`B, M, P`) & Authored Undo**: distinguishes split base `B`, authored merged tree `M`, and live published tree `P`; `steward undo` inverts `M -> B` only, **never deleting unrelated concurrent saves in the user's editor**.
 - **Off-Bonsai Read-Only Mounts, Diskless Probe-Fold & Domain Pack Contract v1 (`--read-dir` / `--pack` / `--probe`)**
-  Attach multi-hundred-MB reference manuals, hardware SDKs, or static validators without adding a 7th tool or bloating `{sid}.db` snapshots: Layer 1 (`--read-dir`) exposes strict `O_NOFOLLOW` Off-Bonsai read roots across every mode, diskless branch, worldline, and race; Layer 2 (`STEWARD_PROBE: [...]`) spawns zero-disk (`workspace=None`) Byte-0-identical research branches that evaporate raw manual reads into a bounded evidence card; Layer 3 & 4 (`pack.json`, `steward.pack.v1`) expand cleanly into read roots, interpreter-isolated `<pack>/bin` `PATH` injection, and `--check` diagnostics with `[DOC] <canon>#Lstart-Lend` pointers.
+  Attach multi-hundred-MB reference manuals, hardware SDKs, or static validators without adding a 7th tool or bloating `{sid}.db` snapshots: Layer 1 (`--read-dir`) exposes strict `O_NOFOLLOW` Off-Bonsai read roots across every mode, diskless branch, worldline, and race; Layer 2 (`STEWARD_PROBE: [...]`) spawns zero-disk (`workspace=None`) research branches with the same prompt prefix and independent cache keys. They return a bounded evidence card; Layer 3 & 4 (`pack.json`, `steward.pack.v1`) expand cleanly into read roots, interpreter-isolated `<pack>/bin` `PATH` injection, and `--check` diagnostics with `[DOC] <canon>#Lstart-Lend` pointers.
 - **Peripheral MCP Client Bus & Open OAuth 2.1 Vault (`steward mcp`)**
   Connect standard `stdio` and Streamable HTTP MCP servers (via CLI `steward mcp` or ACP `mcpServers`) without polluting Byte-0 KV caches: remote tool catalogs are never expanded into top-level `tools=[...]`, exposing only two fixed meta-tools (`mcp_list`, `mcp_call`) with `reap` process fencing for `stdio` children and host approval in ACP `accept-edits`. Dynamic OAuth 2.1 credentials (RFC 9728 / RFC 8414 / RFC 7591 DCR / PKCE `S256` / RFC 8707 `resource` / RFC 8628 Device Grant / single-flight refresh) live in a `0600` locked `<state_dir>/auth.json` vault (`steward.auth.v1`) isolated from `config.json` and protected from file tools and Bonsai snapshots.
 - **Native ACP v1 Server & Stdlib Arrow-Key TUI**
@@ -84,7 +84,7 @@ crates/
 
 steward/                  Zero-dependency Python >= 3.12 microkernel
   tools.py                6 plain-text tools (symbol outline, multi-hunk/multi-file edit, diskless batch grep)
-  llm.py                  Chat Completions & Responses SSE client, cache-group routing, pinned tool prefixes
+  llm.py                  Chat Completions & Responses SSE client, per-branch cache keys, pinned tool prefixes
   loop.py / worldline.py  Segmented concurrency barrier, Worldline Split-Fold, Diskless Probe-Fold & WAR/RAW bus, CWSP fold
   packs.py / paths.py     Off-Bonsai ReadMount (S1 O_NOFOLLOW), ExecutionPolicy & steward.pack.v1 macro loader
   mcp.py / auth.py        Peripheral MCP Client bus (stdio + Streamable HTTP, fixed mcp_list/mcp_call) & OAuth 2.1 vault
@@ -130,7 +130,7 @@ steward run --cwd /path/to/repo \
   --check "pytest -q" \
   "Extend core protocol schema and update CLI, ACP server, and test suites in parallel"
 
-# Hard single-point problem: shared diskless recon to warm KV cache, then 3-way speculative race
+# Share diskless recon findings across three isolated candidates
 steward race --cwd /path/to/repo \
   --recon -n 3 \
   --check "cargo test --workspace" \

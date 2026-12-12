@@ -68,6 +68,7 @@ BASH_HEAD_BYTES = 2 * 1024
 BASH_TAIL_BYTES = 6 * 1024
 MAX_BASH_BYTES = BASH_HEAD_BYTES + BASH_TAIL_BYTES
 _SGR = re.compile(rb"\x1b\[[0-9:;]*m")
+DEFAULT_BASH_TIMEOUT_MS = 300_000
 MAX_BASH_TIMEOUT_MS = 1_800_000
 
 _CHDIR_EXEC = "import os,sys; os.chdir(sys.argv[1]); os.execvpe(sys.argv[2], sys.argv[2:], os.environ)"
@@ -424,10 +425,11 @@ class Tools:
                 "bash",
                 "Run a shell command in the workspace. Long output shows opening and closing lines; "
                 "the full output is written to a spill file. The result ends with "
-                "[exit code: N]. Use a larger timeout_ms for compilers and test suites.",
+                "[exit code: N]. Pass a larger timeout_ms for compilers, test suites, and package "
+                "installs or large dependency downloads (uv, pip, npm, pnpm, cargo).",
                 {"command": _string("Shell command to run."),
                  "timeout_ms": _integer("Timeout in milliseconds.", minimum=1,
-                                        maximum=MAX_BASH_TIMEOUT_MS, default=120_000)},
+                                        maximum=MAX_BASH_TIMEOUT_MS, default=DEFAULT_BASH_TIMEOUT_MS)},
                 ["command"]),
         }
         return [definitions[name] for name in TOOL_NAMES if name in self.allowed]
@@ -492,7 +494,7 @@ class Tools:
     def _bash_invocation(self, arguments: dict, task_id: str) -> Invocation:
         command = _req_str(arguments, "command", "bash requires a non-empty command string")
         timeout_ms = _int_arg(
-            arguments, "timeout_ms", 120_000, minimum=1, maximum=MAX_BASH_TIMEOUT_MS)
+            arguments, "timeout_ms", DEFAULT_BASH_TIMEOUT_MS, minimum=1, maximum=MAX_BASH_TIMEOUT_MS)
         if self.workspace is None:
             return self._error_invocation(task_id, "Error: bash requires a physical workspace")
 

@@ -48,7 +48,7 @@ Personal installations can use prebuilt release archives on Linux, macOS, and WS
   -p "Refactor the exporter interface in core/model.py and update the JSON, CSV, and Markdown exporters."
 ```
 
-- **Worldline Split-Fold (`--split` / `--max-worldlines <K>`)**: Enabled adaptively by default (`--max-worldlines 4`) once broad multi-file scope is observed. Pass `--split` to offer worldline slicing from Step 1 on known multi-module tasks; pass `--max-worldlines 0` to enforce strictly serial single-branch execution.
+- **Worldline Split-Fold (`--split` / `--max-worldlines <K>` / `--worldline-timeout <sec>`)**: Enabled adaptively by default (`--max-worldlines 4`) once broad multi-file scope is observed. Pass `--split` to offer worldline slicing from Step 1 on known multi-module tasks; pass `--max-worldlines 0` to enforce strictly serial single-branch execution. Stream idle/total timeouts and child worldline hard cutoffs scale automatically by active `--effort` (`<= medium`: `240s` idle / `900s` total & worldline; `high`: `360s` / `1500s`; `xhigh`/`max`/`ultra`: `600s` / `2400s`), with Soft Deadline closing turns before hard cutoff, independent cache keys for concurrent slices, probes and race candidates, and optional overrides via `--timeout`, `--idle-timeout`, and `--worldline-timeout` (or `config.json` / `STEWARD_*` env). `bash` defaults to `300_000ms` (max `1_800_000ms`).
 - **Worldline orchestration pattern (`Spine -> Disjoint Slices -> Merge Check`)**: When delegating multi-package builds with `--split`, structure `-p` so Trunk defines any shared types/interfaces spine first, then fans out `2–4` non-overlapping package/file slices across parallel worldlines (preventing conflicting edits on shared headers), merges authored hunks via `merge_trees`, and runs integration `--check` gates on Trunk.
 - **Blind review gate (`--review`)**: Appends an automatic zero-history blind review (plus one bounded repair pass on `NEEDS_FIX`) before returning.
 - **Permission modes (`--permissions read-only|workspace-write|full-access`)**:
@@ -93,7 +93,7 @@ Personal installations can use prebuilt release archives on Linux, macOS, and WS
   -p "Eliminate the intermittent deadlock when closing idle channels."
 ```
 
-- Pass `--recon` (or `--recon-steps <N>`) on unfamiliar bugs so a shared diskless exploration trunk warms the KV cache once before forking `N` isolated candidate worktrees.
+- Pass `--recon` (or `--recon-steps <N>`) on unfamiliar bugs to share diskless exploration results across isolated candidates. Each candidate derives its own `prompt_cache_key` from its `branch_id`. Local proxies can use `X-Steward-Parent-Branch` for parent affinity.
 - Pass repeatable `--strategy "<hint>"` to steer candidates explicitly (if both `-n` and `--strategy` are provided, counts must match).
 - `race` shares host `node_modules` / `.venv` read-only by default; pass **`--no-share-deps`** whenever candidates install, upgrade, or mutate dependencies.
 - Delta-only publication writes only paths modified by the winning candidate back to `--cwd`, preserving unrelated live edits.

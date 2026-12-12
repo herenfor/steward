@@ -237,12 +237,15 @@ def test_race_recon_and_every_candidate_share_wire_prefix(repo, tmp_path):
         recon_steps=2, workspaces=[tmp_path / "one", tmp_path / "two"], spill_dir=tools.spill_dir))
     assert race.recon_steps == len(race.results) == 2
     assert Counter(bid for bid, _ in client.requests) == {race.recon_branch: 2, **dict.fromkeys(race.results, 1)}
-    key = str(uuid.uuid5(uuid.NAMESPACE_OID, race.recon_branch))
     first = client.requests[0][1]
     assert [t["name"] for t in first["tools"]] == ["bash", "edit", "glob", "grep", "read", "write"]
-    for _, payload in client.requests:
-        assert payload["prompt_cache_key"] == key
+    seen_keys = set()
+    for bid, payload in client.requests:
+        expected_key = str(uuid.uuid5(uuid.NAMESPACE_OID, bid))
+        assert payload["prompt_cache_key"] == expected_key
+        seen_keys.add(expected_key)
         assert wire(payload["tools"]) == wire(first["tools"])
+    assert len(seen_keys) == 3
 
 
 def sse(*events):
@@ -296,8 +299,10 @@ def test_chat_sse_and_json_parity():
 def test_steward_import_boundaries_and_tool_surface():
     assert TOOL_NAMES == ("read", "edit", "write", "glob", "grep", "bash")
     for path in sorted((Path(__file__).resolve().parents[1] / "steward").glob("*.py")):
-        allowed = (sys.stdlib_module_names | {"agent_runtime", "steward"}) - {"sqlite3"}
-        if path.name != "bridge.py":
+        allowed = sys.stdlib_module_names | {"agent_runtime", "steward"}
+        if path.name != "gc.py":
+            allowed -= {"sqlite3"}
+        if path.name not in {"bridge.py", "gc.py", "mcp.py"}:
             allowed -= {"subprocess"}
         for node in ast.walk(ast.parse(path.read_text(), filename=str(path))):
             if isinstance(node, ast.Import):

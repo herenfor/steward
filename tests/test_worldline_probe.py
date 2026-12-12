@@ -66,15 +66,19 @@ def test_probe_wire(repo, monkeypatch, api, size, lease):
     first, *proposals, post = requests.pop(trunk)
     proposal = proposals[-1]
     (bid, (child, second)), = requests.items()
-    assert client._cache_roots[bid] == 'root'
+    assert bid not in client._cache_roots
     items = 'messages' if api == 'chat' else 'input'
     if retry:
         assert wire(proposals[0][items]) == wire(proposal[items])
-    for a, b in ((first, proposal), (proposal, child), (child, second), (proposal, post)):
+    for a, b, same_key in ((first, proposal, True), (proposal, child, False), (child, second, True), (proposal, post, True)):
         assert wire(a[items]) == wire(b[items][:len(a[items])])
         assert wire(a['tools']) == wire(b['tools']) and len(a['tools']) == size
         assert a.get('instructions') == b.get('instructions')
-        assert a.get('prompt_cache_key') == b.get('prompt_cache_key')
+        if same_key:
+            assert a.get('prompt_cache_key') == b.get('prompt_cache_key')
+        elif api != 'chat':
+            assert a.get('prompt_cache_key') != b.get('prompt_cache_key')
+            assert b['prompt_cache_key'] == llm._cache_session_id(bid)
     assert proposal['tool_choice'] == ('none' if lease else 'auto')
     assert wire(child[items][:-1]) == wire(post[items][:-1])
     if api != 'chat':
@@ -85,7 +89,8 @@ def test_probe_wire(repo, monkeypatch, api, size, lease):
         assert 'STEWARD_STATUS: PROBE' in fork['messages'][-2]['content']
     card, = collapse['messages']
     assert set(card) == {'role', 'content'} and card['role'] == 'context'
-    assert card['content'] == f'{PROBE_COLLAPSE_NOTE}\n[P1] COMPLETE: research (branch={bid}); done'
+    assert card['content'] == f'{PROBE_COLLAPSE_NOTE}\n[P1] COMPLETE: research; done'
+    assert 'branch=' not in card['content']
     assert collapse['tree_id'] == fork['tree_id'] == store.tree_id(bid)
     lens, = [m for m in store.projection(bid) if (m.get('content') or '').startswith('[P1/1]')]
     assert lens['role'] == 'context'
@@ -114,7 +119,7 @@ def test_changed_encrypted_retry_prefix_declines(repo, monkeypatch, lease):
     result = asyncio.run(loop.run_branch(store, trunk, client, tools, BatchRunner(1), turn=SplitTurn(trunk, allow_probe=True)))
     assert (result.state, result.text, len(store.branches())) == ('COMPLETE', 'serial', 1)
     _, rejected, successful, after = requests
-    assert reasoning in rejected and reasoning not in successful and reasoning in after
+    assert reasoning in rejected and reasoning not in successful and reasoning not in after
     assert 'Probe declined (transient request prefix)' in after[-1]['content'][0]['text']
     assert not any('lease checkpoint' in (m.get('content') or '') for m in store.projection(trunk))
 

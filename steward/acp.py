@@ -511,9 +511,9 @@ class _Server:
             raise ValueError("session is already open")
         cfg = config.load_config()
         resolved = config.resolve_profile(cfg, self.args.profile, {
-            key: vars(self.args)[key] for key in (
+            key: getattr(self.args, key, None) for key in (
                 "base_url", "api", "service_tier", "api_key", "model",
-                "effort", "max_tokens", "fold_tokens", "permissions")})
+                "effort", "max_tokens", "fold_tokens", "permissions", *config.TIMEOUT_FIELDS)})
         profile, mid = resolved["profile"], resolved["model"]
         pcfg = cfg["profiles"].get(profile, {})
         model_key = _model_key(profile, mid, pcfg, mid or profile)
@@ -656,8 +656,9 @@ class _Server:
         mid = resolved["model"]
         models = config.profile_models(pcfg)
         entry = models.get(mid, {})
-        if "max_tokens" not in entry and "max_tokens" not in pcfg and self.args.max_tokens is not None:
-            resolved["max_tokens"] = self.args.max_tokens
+        for key in ("max_tokens", *config.TIMEOUT_FIELDS):
+            if key not in entry and key not in pcfg and getattr(self.args, key, None) is not None:
+                resolved[key] = getattr(self.args, key)
 
         cli_effort = (self.args.effort
                       if (pool or mid in models) and "reasoning_effort" not in entry and "reasoning_effort" not in pcfg
@@ -668,15 +669,16 @@ class _Server:
             desired = entry.get("reasoning_effort", pcfg.get("reasoning_effort",
                                 self.args.effort if self.args.effort is not None else desired))
         effort = config.converge_effort(desired, allowed)
+        model_fields = ("api", "service_tier", "fold_tokens", "max_tokens", *config.TIMEOUT_FIELDS)
         if pool:
             session.cli_api = None  # A profile selection replaces the startup connection.
-            fields = ("profile", "base_url", "api_key", "oauth", "api", "service_tier", "fold_tokens", "max_tokens")
+            fields = ("profile", "base_url", "api_key", "oauth", *model_fields)
         else:
             # Raw IDs stay on the active connection. Replace only model-specific settings.
             if session.cli_api and not entry.get("api"):
                 resolved["api"] = session.cli_api
             previous = models.get(session.resolved["model"], {})
-            fields = [k for k in ("api", "service_tier", "fold_tokens", "max_tokens") if k in entry or k in previous]
+            fields = [k for k in model_fields if k in entry or k in previous]
         session.resolved.update({k: resolved[k] for k in fields}, model=mid, reasoning_effort=effort)
         session.model_key = _model_key(pool, mid, pcfg, value) if pool else value
         session.allowed_efforts = allowed
@@ -857,7 +859,7 @@ class _Server:
     def _tool_factory(self, session, tools_factory=None, *, child=False):
         factory = tools_factory or self.tools_factory or AcpTools
         accept = session.mode == "accept-edits"
-        factory = mcp.bind_tools(factory, session.mcp_bus, trunk_only_mcp=child,
+        factory = mcp.bind_tools(factory, getattr(session, "mcp_bus", None), trunk_only_mcp=child,
                                  approve_mcp=partial(self.approve_mcp, session) if accept else None)
         return partial(factory, dsbot=session.dsbot, approve_bash=partial(self.approve_bash, session) if accept else None,
                        **({"trunk_only_dsbot": True} if child else {}))
@@ -983,7 +985,8 @@ class _Server:
         else:
             session.save(base_node=branch.head_id, base_tree=tree, undo_tree=None)
         system_prompt = branch.system_prompt or DEFAULT_SYSTEM_PROMPT
-        notes = tuple(note for attached, note in ((session.dsbot, _DSBOT_NOTE), (session.mcp_bus, mcp.MCP_NOTE)) if attached)
+        sources = ((session.dsbot, _DSBOT_NOTE), (getattr(session, "mcp_bus", None), mcp.MCP_NOTE))
+        notes = tuple(note for attached, note in sources if attached)
         messages = mcp.missing_context_notes(store, branch_id, system_prompt, notes)
         if branch.state in ("COMPLETE", "FAILED"):
             store.set_state(branch_id, "READY")
@@ -994,6 +997,7 @@ class _Server:
         allow_probe = (bool(policy.read_roots) or getattr(self.args, 'probe', False)) and self.args.max_worldlines >= 1
         turn = None if read_only and not allow_probe else worldline.SplitTurn(
             branch_id, explicit_split=self.args.split, max_worldlines=self.args.max_worldlines,
+            timeout=session.resolved.get("worldline_timeout"),
             allow_split=not read_only, allow_probe=allow_probe,
             child_tools=self._tool_factory(session, child=True))
         return await loop.run_branch(store, branch_id, model, tools, runner, baseline_tree=tree,

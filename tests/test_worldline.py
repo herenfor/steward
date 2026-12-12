@@ -92,26 +92,35 @@ def test_serialized_prefix_across_graph(repo, monkeypatch, api, lease):
     def wire(obj):
         return json.dumps(obj, ensure_ascii=False, separators=(',', ':')).encode()
 
-    def prefix(a, b):
+    def prefix(a, b, *, same_key=True):
         n = len(a[items])
         assert wire(a[items]) == wire(b[items][:n])
         assert wire(a['tools']) == wire(b['tools'])
         assert a.get('instructions') == b.get('instructions')
-        assert a.get('prompt_cache_key') == b.get('prompt_cache_key')
+        if same_key:
+            assert a.get('prompt_cache_key') == b.get('prompt_cache_key')
+        elif api == 'responses':
+            assert a.get('prompt_cache_key') != b.get('prompt_cache_key')
 
     prefix(first, split)
     prefix(split, post)
     assert split['tool_choice'] == ('none' if lease else 'auto')
     assert len(requests) == 2
+    child_keys = set()
     for bid, (child, second) in requests.items():
-        assert client._cache_roots[bid] == 'root'
-        prefix(split, child)
+        assert bid not in client._cache_roots
+        prefix(split, child, same_key=False)
         prefix(child, second)
+        if api == 'responses':
+            assert child['prompt_cache_key'] == llm._cache_session_id(bid)
+            child_keys.add(child['prompt_cache_key'])
         assert wire(post[items][:-1]) == wire(child[items][:-1])
         if api == 'responses':
             assert child[items][-3:-1] == output
         else:
             assert 'active reasoning' in str(child[items][:-1])
+    if api == 'responses':
+        assert len(child_keys) == 2
     split_node, collapse = store.raw_chain(trunk)[-3:-1]
     assert split_node['messages'][-1].get('worldline_split') is True
     assert 'Worldline collapse' in collapse['messages'][0]['content']
@@ -165,7 +174,7 @@ def test_split_uses_successful_responses_retry_prefix(repo, monkeypatch, lease, 
     if encrypted_history:
         assert len(store.branches()) == 1
         assert 'Split declined' in next_step['input'][-1]['content'][0]['text']
-        assert reasoning in next_step['input']  # Serial continuation still replays the stored history.
+        assert reasoning not in next_step['input']  # Rejected items stay suppressed on the next step.
         assert not any(m['role'] == 'assistant' and m['content'] in (SPLIT, LEASE) for m in store.projection(trunk))
     else:
         assert rejected['input'] == successful['input'] and len(store.branches()) == 3
@@ -398,7 +407,8 @@ def test_partial_admission_and_local_failure_receipts(repo, admit):
     result = run(repo, respond)
     assert result.text == 'serial verification', result.error
     ledger, = ledgers
-    assert 'W2 WITHHELD (FAILED)' in ledger and "files=['withheld']" in ledger
+    assert 'W2 WITHHELD (FAILED — slice changes were NOT applied to workspace)' in ledger and "files=['withheld']" in ledger
+    assert 'branch=' not in ledger and 'tree=' not in ledger
     assert 'local failure' in ledger and 'exit=2' in ledger and 'W3 COMPLETE (no changes)' in ledger
     assert ('W1 Admitted' if admit else 'W1 COMPLETE (no changes)') in ledger
     assert not store.receipts(trunk)
@@ -454,7 +464,8 @@ def test_structured_lifetime(repo, stage, monkeypatch):
                                                      turn=turn, on_event=event))
         if stage == 'timeout':
             assert (await parent).state == 'COMPLETE'
-            assert store.projection(trunk)[-2]['content'].count('WITHHELD (INCOMPLETE)') == 2
+            assert store.projection(trunk)[-2]['content'].count(
+                'WITHHELD (INCOMPLETE — slice changes were NOT applied to workspace)') == 2
             assert 'timeout' in store.projection(trunk)[-2]['content']
         else:
             with pytest.raises(asyncio.CancelledError):

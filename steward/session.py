@@ -85,6 +85,7 @@ def make_model(resolved: dict, telemetry: Telemetry) -> OpenAIStreamClient:
         api=resolved.get("api"), service_tier=resolved.get("service_tier"),
         telemetry=telemetry, max_tokens=resolved.get("max_tokens"),
         fold_tokens=resolved.get("fold_tokens"), reasoning_effort=resolved.get("reasoning_effort"),
+        timeout=resolved.get("timeout"), idle_timeout=resolved.get("idle_timeout"),
     )
 
 
@@ -505,8 +506,9 @@ async def execute_turn(handle: SessionHandle, prompt: str, resolved: dict, telem
     turn = worldline.SplitTurn(handle.branch_id, explicit_split=resolved.get('explicit_split', False),
                                allow_split=permissions != 'read-only',
                                allow_probe=bool(policy.read_roots) or resolved.get('explicit_probe', False),
-                                max_worldlines=resolved.get('max_worldlines', 4),
-                                child_tools=mcp.bind_tools(tools_factory, bus, trunk_only_mcp=True))
+                               max_worldlines=resolved.get('max_worldlines', 4),
+                               timeout=resolved.get('worldline_timeout'),
+                               child_tools=mcp.bind_tools(tools_factory, bus, trunk_only_mcp=True))
     with (bus, llm.causal_scope(session=sid, branch=handle.branch_id, role="trunk", parent_branch=None),
           reap.TrackedBatchRunner(4, session_id=sid) as runner,
           worldline.trunk_scope(turn), _attached_model(resolved, telemetry, model_factory, attach_client) as client):

@@ -34,10 +34,10 @@
   在 `[180K, 250K)` 黄金迟滞带仅于自然相位边界折叠，生成零重叠的 **Markov 四段因果回执**（`:handoff` 语义交接 + Bonsai 实况增量/探路索引 + 去重命令收据 + Blob SHA-256 锚定 `CLAIM`），文件一旦被外部修改即刻触发失效提醒。
 - **零先验无盘盲审（`--review`）、投机竞速（`race --recon`）与三树因果回滚（`undo`）**
   - **独立无盘盲审**：作者收敛后派生零历史、零物理目录的只读审查分支审计 `tree_diff`，`NEEDS_FIX` 自动分叉修复。
-  - **共享探路 + 多路竞速**：`steward race --recon -n 3 --check "..."` 先共享读码预热 `prompt_cache_key`，再并发跑多路隔离候选，通过物理奥卡姆剃刀仅发布首个过检胜出增量。
+  - **共享探路 + 多路竞速**：`steward race --recon -n 3 --check "..."` 先无盘读码，再让三个隔离候选从相同的上下文开始并行实现。每个候选用自己的 `branch_id` 生成独立的 `prompt_cache_key`，代理通过 `X-Steward-Parent-Branch` 识别父分支并进行亲和路由。仅发布首个通过全部校验的候选增量。
   - **三树分离（`B, M, P`）与精确 `undo`**：区分分裂基线树 `B`、作者合成树 `M` 与宿主实时树 `P`；`steward undo` 仅逆转作者增量 `M -> B`，**绝不误删用户在编辑器中并发保存的无关文件**。
 - **快照外置只读参考空间、无盘查册坍缩与 Domain Pack Contract v1（`--read-dir` / `--pack` / `--probe`）**
-  不增加第 7 个模型工具、不污染 Bonsai 快照库，即可挂载百兆级外部参考手册、硬件 SDK 与零成本静态校验器：Layer 1（`--read-dir`）以严格 S1 `O_NOFOLLOW` 全模式穿透读写/只读/无盘/世界线/竞速分支；Layer 2（`STEWARD_PROBE: [...]`）在 `workspace=None` 上以 100% Byte-0 线缆同构派生无盘只读查册分支，翻阅万页手册后仅将精炼契约卡坍缩回主干；Layer 3 & 4（`pack.json` / `steward.pack.v1`）以极薄宏串联 `llms.txt` 路由、解释器隔离的 `<pack>/bin` 注入与带 `[DOC] <canon>#Lstart-Lend` 行号指针的 `--check` 校验器。
+  不增加第 7 个模型工具、不污染 Bonsai 快照库，即可挂载百兆级外部参考手册、硬件 SDK 与零成本静态校验器：Layer 1（`--read-dir`）以严格 S1 `O_NOFOLLOW` 全模式穿透读写/只读/无盘/世界线/竞速分支；Layer 2（`STEWARD_PROBE: [...]`）在 `workspace=None` 上派生共享提示词前缀、各用独立缓存键的无盘只读查册分支，翻阅万页手册后仅将精炼契约卡坍缩回主干；Layer 3 & 4（`pack.json` / `steward.pack.v1`）以极薄宏串联 `llms.txt` 路由、解释器隔离的 `<pack>/bin` 注入与带 `[DOC] <canon>#Lstart-Lend` 行号指针的 `--check` 校验器。
 - **外围标准 MCP Client 总线与开放 OAuth 2.1 金库（`steward mcp`）**
   在 CLI（`steward mcp`）与 ACP（`mcpServers`）统一接入标准 `stdio` 与 `Streamable HTTP` MCP 服务，同时死守 Byte-0 前缀缓存不变性：绝不把远端工具目录展开进顶层 `tools=[...]`，仅暴露字节恒定的 `mcp_list` / `mcp_call` 双元工具；`stdio` 子进程清洗敏感环境变量并纳入 `reap` 进程账本围栏，ACP `accept-edits` 下对非只读调用接入宿主审批流。动态 OAuth 2.1 令牌（RFC 9728 / RFC 8414 / RFC 7591 动态注册 / PKCE `S256` / RFC 8707 `resource` / RFC 8628 设备码 / 跨进程单飞刷新）独立存放于 `0600` 锁保护的 `<state_dir>/auth.json`（`steward.auth.v1`），与静态 `config.json` 物理隔离，对文件工具与 Bonsai 快照完全不可见。
 - **原生 ACP v1 服务与多凭据池方向键 TUI**
@@ -84,7 +84,7 @@ crates/
 
 steward/                  Python >= 3.12 零第三方依赖微内核
   tools.py                6 个纯文本工具（符号 outline、多处/跨文件 edit、无盘批量 grep）
-  llm.py                  Responses / Chat 双协议 SSE 客户端、缓存组路由与工具前缀钉死、Token 计量表
+  llm.py                  Responses / Chat 双协议 SSE 客户端、分支独立缓存键与工具前缀钉死、Token 计量表
   loop.py / worldline.py  分段并发屏障、因果世界线分裂坍缩、无盘查册坍缩与 WAR/RAW 总线、双水位折叠、验证收据锁
   packs.py / paths.py     快照外置 ReadMount（S1 O_NOFOLLOW）、ExecutionPolicy 与 steward.pack.v1 打包宏加载器
   mcp.py / auth.py        外围 MCP Client 总线（stdio + Streamable HTTP，固定 mcp_list/mcp_call）与 OAuth 2.1 金库
@@ -130,7 +130,7 @@ steward run --cwd /path/to/repo \
   --check "pytest -q" \
   "扩展协议核心数据结构，并同步更新 CLI、ACP 服务与测试套件"
 
-# 单点硬骨头攻坚：先无盘共享探路预热缓存，再分叉 3 路隔离工作树并行竞速
+# 单点硬骨头攻坚：先无盘探路，再由 3 路隔离工作树共享探路结果并行竞速
 steward race --cwd /path/to/repo \
   --recon -n 3 \
   --check "cargo test --workspace" \

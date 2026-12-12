@@ -695,6 +695,7 @@ async def run_branch(store: Store, branch_id: str, model, tools: Tools, runner: 
                      baseline_tree: str | None = None,
                      closing_spec: ClosingSpec = AUTHOR_CLOSING,
                      turn: worldline.SplitTurn | None = None, channel=None,
+                     soft_deadline: float | None = None,
                      default_system_prompt: str | None = DEFAULT_SYSTEM_PROMPT,
                      on_event: Callable[[dict], None] | None = None) -> RunResult:
     """Run a branch until the model stops, a failure occurs, or the budget ends."""
@@ -751,6 +752,9 @@ async def run_branch(store: Store, branch_id: str, model, tools: Tools, runner: 
                 lease_limit = min(max_steps, lease_limit + result.child_steps)
             if result.state != "RUNNING":
                 break
+            if soft_deadline is not None and time.monotonic() >= soft_deadline:
+                stop_reason = "time_limit_approaching"
+                break
             if result.resume:
                 continue
             if not result.tool_calls:
@@ -771,6 +775,9 @@ async def run_branch(store: Store, branch_id: str, model, tools: Tools, runner: 
                 steps += outcome.child_steps
                 lease_limit = outcome.lease_limit
                 pending_lease_hint = outcome.hint
+                if soft_deadline is not None and time.monotonic() >= soft_deadline:
+                    stop_reason = "time_limit_approaching"
+                    break
         else:
             stop_reason = "step_limit_reached"
         if stop_reason is not None:

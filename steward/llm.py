@@ -20,6 +20,7 @@ import base64
 from collections import deque
 from contextlib import contextmanager
 import contextvars
+import hashlib
 import http.client
 import json
 import os
@@ -56,7 +57,31 @@ _ACTIVE_PARENT_BRANCH: contextvars.ContextVar[str | None] = contextvars.ContextV
 _ACTIVE_ROLE: contextvars.ContextVar[str | None] = contextvars.ContextVar("_ACTIVE_ROLE", default=None)
 _ACTIVE_REQUEST: contextvars.ContextVar[str | None] = contextvars.ContextVar("_ACTIVE_REQUEST", default=None)
 _ACTIVE_ABORT: contextvars.ContextVar["_AbortHandle | None"] = contextvars.ContextVar("_ACTIVE_ABORT", default=None)
+_ACTIVE_TIMEOUTS: contextvars.ContextVar[tuple[float, float] | None] = contextvars.ContextVar("_ACTIVE_TIMEOUTS", default=None)
 _UNSET = object()
+HANDOFF_SUFFIX = ":handoff"
+_LONG_WAIT_STALL_SECONDS = 180.0
+_MAX_RETRY_AFTER_SECONDS = 120.0
+_QUOTA_ERROR_RE = re.compile(r"insufficient[_ -]quota|quota[_ -]exceeded", re.I)
+_RESPONSES_ACTIVITY_EVENTS = frozenset({
+    "response.created",
+    "response.in_progress",
+    "response.reasoning_summary_part.added",
+    "response.reasoning_summary_part.done",
+    "response.content_part.added",
+    "response.content_part.done",
+    "response.output_text.done",
+    "response.refusal.done",
+})
+
+
+def default_timeouts_for_effort(effort: str | None) -> tuple[float, float]:
+    """Return ``(timeout, idle_timeout)`` scaled to the active reasoning effort."""
+    if effort in {"xhigh", "max", "ultra"}:
+        return 2400.0, 600.0
+    if effort == "high":
+        return 1500.0, 360.0
+    return 900.0, 240.0
 
 
 @contextmanager
@@ -114,17 +139,23 @@ class ModelTransportError(RuntimeError):
     """A request failed before a complete reply was assembled."""
 
     def __init__(self, message: str, *, retryable: bool = True,
-                 ttft_ms: float | None = None) -> None:
+                 ttft_ms: float | None = None, timed_out: bool = False) -> None:
         super().__init__(message)
         self.retryable = retryable
         self.ttft_ms = ttft_ms
+        self.timed_out = timed_out
 
 
 class ModelHTTPError(ModelTransportError):
-    def __init__(self, message: str, *, status: int, retryable: bool, retry_after: float | None = None) -> None:
+    def __init__(self, message: str, *, status: int, retryable: bool,
+                 retry_after: float | None = None, quota_exhausted: bool | None = None) -> None:
         super().__init__(message, retryable=retryable)
         self.status = status
         self.retry_after = retry_after
+        self.quota_exhausted = (
+            status == 402 or (status in {403, 429} and bool(_QUOTA_ERROR_RE.search(message)))
+            if quota_exhausted is None else quota_exhausted
+        )
 
 
 class ModelResponseError(ValueError):
@@ -539,7 +570,11 @@ def _clean_messages(messages: list[dict], *,
     return cleaned
 
 
-def _responses_input(messages: list[dict], model: str) -> tuple[str, list[dict]]:
+def _response_fingerprint(items: list[dict]) -> str:
+    return hashlib.sha256(_wire_json(items).encode()).hexdigest()
+
+
+def _responses_input(messages: list[dict], model: str, *, rejected: set[str] | None = None) -> tuple[str, list[dict]]:
     if not isinstance(messages, list):
         raise ValueError("messages must be a list")
     instructions_parts: list[str] = []
@@ -566,7 +601,8 @@ def _responses_input(messages: list[dict], model: str) -> tuple[str, list[dict]]
             items.append({"role": "user", "content": content})
         elif role == "assistant":
             stored = message.get("response_items")
-            if message.get("response_model") == model and isinstance(stored, list) and stored:
+            if (message.get("response_model") == model and isinstance(stored, list) and stored
+                    and (not rejected or _response_fingerprint(stored) not in rejected)):
                 items.extend(stored)
                 continue
             text = message.get("content")
@@ -616,8 +652,8 @@ def _wire_json(value) -> str:
 def _build_responses_request(messages: list[dict], definitions: list[dict], *, model: str,
                              tool_choice: str, effort: str | None, max_tokens: int | None,
                              service_tier: str | None, cache_id: str | None,
-                             replay_items: bool) -> tuple[dict[str, Any], list[dict]]:
-    instructions, items = _responses_input(messages, model if replay_items else "")
+                             rejected: set[str] | None = None) -> tuple[dict[str, Any], list[dict]]:
+    instructions, items = _responses_input(messages, model, rejected=rejected)
     payload: dict[str, Any] = {
         "model": model,
         "store": False,
@@ -702,9 +738,9 @@ def _iter_sse(response, *, started: float, timeout: float, idle_timeout: float,
     for raw_line in response:
         now = time.monotonic()
         if now - started > timeout:
-            raise ModelTransportError("model stream exceeded total timeout", ttft_ms=ttft_fn())
+            raise ModelTransportError("model stream exceeded total timeout", ttft_ms=ttft_fn(), timed_out=True)
         if now - last_activity_fn() > idle_timeout:
-            raise ModelTransportError("model stream stalled: no content activity", ttft_ms=ttft_fn())
+            raise ModelTransportError("model stream stalled: no content activity", ttft_ms=ttft_fn(), timed_out=True)
         line = raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
         if not line:
             if data_lines:
@@ -1055,7 +1091,7 @@ def _parse_responses_sse(response, *, model: str, timeout: float, idle_timeout: 
         kind = chunk.get("type") if isinstance(chunk.get("type"), str) else event_name
         if first_chunk_at is None:
             first_chunk_at = time.monotonic()
-        activity = False
+        activity = kind in _RESPONSES_ACTIVITY_EVENTS
         idx = _integer(chunk.get("output_index", 0))
         if kind == "response.output_item.added":
             item = chunk.get("item") if isinstance(chunk.get("item"), dict) else {}
@@ -1394,7 +1430,7 @@ class OpenAIStreamClient:
 
     def __init__(self, base_url: str, model: str, *, api_key: str = "",
                  api: str | None = None, service_tier: str | None = None,
-                 timeout: float = 900.0, idle_timeout: float = 180.0, idle_ttl: float = 45.0,
+                 timeout: float | None = None, idle_timeout: float | None = None, idle_ttl: float = 45.0,
                  max_retries: int = 5, retry_backoff: float = 1.0, retry_max_backoff: float = 16.0,
                  max_tokens: int | None = None,
                  fold_tokens: int | None = None,
@@ -1403,12 +1439,15 @@ class OpenAIStreamClient:
                  reasoning_effort: str | None = None,
                  on_delta: _OnDelta | None = None,
                  reasoning_mode: str = "active_turn",
-                 auth_provider: Callable[[bool], str | None] | None = None) -> None:
+                 auth_provider: Callable[[bool], str | None] | None = None,
+                 quota_pool_retry: bool | None = None) -> None:
         if not isinstance(base_url, str) or not base_url.startswith(("http://", "https://")):
             raise ValueError("base_url must be an HTTP(S) URL")
         if not isinstance(model, str) or not model.strip():
             raise ValueError("model must not be empty")
-        if timeout <= 0 or idle_timeout <= 0:
+        if timeout is not None and timeout <= 0:
+            raise ValueError("timeout and idle_timeout must be positive")
+        if idle_timeout is not None and idle_timeout <= 0:
             raise ValueError("timeout and idle_timeout must be positive")
         if type(max_retries) is not int or max_retries < 0:
             raise ValueError("max_retries must be a non-negative integer")
@@ -1433,8 +1472,13 @@ class OpenAIStreamClient:
             from .auth import validate_oauth_url
 
             validate_oauth_url(self.base_url, allow_private_target=True)
-        self.timeout = float(timeout)
-        self.idle_timeout = float(idle_timeout)
+        self.reasoning_effort = _validate_effort(reasoning_effort)
+        self._explicit_timeout = float(timeout) if timeout is not None else None
+        self._explicit_idle_timeout = float(idle_timeout) if idle_timeout is not None else None
+        default_total, default_idle = default_timeouts_for_effort(self.reasoning_effort)
+        self.timeout = default_total if self._explicit_timeout is None else self._explicit_timeout
+        self.idle_timeout = default_idle if self._explicit_idle_timeout is None else self._explicit_idle_timeout
+        self._quota_pool_retry = _is_loopback_url(self.base_url) if quota_pool_retry is None else bool(quota_pool_retry)
         self._pool = _ConnectionPool(idle_ttl)
         if max_tokens is not None and (type(max_tokens) is not int or max_tokens < 1):
             raise ValueError("max_tokens must be a positive integer")
@@ -1449,12 +1493,21 @@ class OpenAIStreamClient:
         self.retry_max_backoff = retry_max_backoff
         self.telemetry = telemetry if telemetry is not None else Telemetry()
         self.user_agent = user_agent
-        self.reasoning_effort = _validate_effort(reasoning_effort)
         self.on_delta = on_delta
         self._reasoning_mode = _validate_reasoning_mode(reasoning_mode)
         self._fill_missing_reasoning = False
         self._branch_tools: dict[str, list[dict]] = {}
         self._cache_roots: dict[str, str] = {}
+        self._rejected_response_items: dict[str, set[str]] = {}
+
+    def effective_timeouts(self, effort: str | None) -> tuple[float, float]:
+        if effort == self.reasoning_effort:
+            return float(self.timeout), float(self.idle_timeout)
+        default_total, default_idle = default_timeouts_for_effort(effort)
+        return (
+            default_total if self._explicit_timeout is None else self._explicit_timeout,
+            default_idle if self._explicit_idle_timeout is None else self._explicit_idle_timeout,
+        )
 
     def close(self) -> None:
         self._pool.close()
@@ -1462,6 +1515,10 @@ class OpenAIStreamClient:
     def bind_cache_group(self, branch_id: str, group_id: str) -> None:
         if branch_id and group_id:
             self._cache_roots[branch_id] = self._cache_roots.get(group_id, group_id)
+
+    def inherit_rejections(self, parent: str, child: str) -> None:
+        if rejected := self._rejected_response_items.get(parent):
+            self._rejected_response_items.setdefault(child, set()).update(rejected)
 
     def _cache_key_for(self, branch_id: str | None) -> str | None:
         if not branch_id:
@@ -1510,7 +1567,7 @@ class OpenAIStreamClient:
     def _build_request(self, messages: list[dict], tools: list[dict] | None,
                        effort: str | None, branch_id: str | None,
                        sent_reasoning: tuple[str, bool], *,
-                       replay_items: bool = True) -> tuple[dict[str, Any], list[dict]]:
+                       rejected: set[str] | None = None) -> tuple[dict[str, Any], list[dict]]:
         if branch_id:
             if tools:
                 self.pin_tools(branch_id, tools)
@@ -1523,7 +1580,7 @@ class OpenAIStreamClient:
             return _build_responses_request(
                 messages, definitions, model=self.model, tool_choice=tool_choice, effort=effort,
                 max_tokens=self.max_tokens, service_tier=self.service_tier,
-                cache_id=self._cache_key_for(branch_id), replay_items=replay_items)
+                cache_id=self._cache_key_for(branch_id), rejected=rejected)
         return _build_chat_request(
             messages, definitions, model=self.model, tool_choice=tool_choice, effort=effort,
             max_tokens=self.max_tokens, service_tier=self.service_tier, sent_reasoning=sent_reasoning)
@@ -1535,13 +1592,23 @@ class OpenAIStreamClient:
         effort = self.reasoning_effort if reasoning_effort is _UNSET else reasoning_effort
         effort = _validate_effort(effort)  # type: ignore[arg-type]
         sent_reasoning = (self._reasoning_mode, self._fill_missing_reasoning)
-        payload, outbound = self._build_request(messages, tools, effort, branch_id, sent_reasoning)
+        if branch_id and branch_id.endswith(HANDOFF_SUFFIX):
+            self.inherit_rejections(branch_id.removesuffix(HANDOFF_SUFFIX), branch_id)
+        prior_rejected = set(self._rejected_response_items.get(branch_id) or ()) if branch_id else None
+        rejected = prior_rejected
+        payload, outbound = self._build_request(
+            messages, tools, effort, branch_id, sent_reasoning, rejected=rejected)
+        eff_timeouts = self.effective_timeouts(effort)
 
         attempts = 0
+        total_attempts = 0  # Include protocol negotiations, which refund the normal retry budget.
+        long_wait = False
+        quota_retries = 0
         negotiated_reasoning = False
-        replay_items = True
+        fell_back_replay = False
         while True:
             attempts += 1
+            total_attempts += 1
             started = time.monotonic()
             req_id = uuid.uuid4().hex
             self.telemetry.begin_attempt(req_id, branch_id, attempts)
@@ -1551,6 +1618,7 @@ class OpenAIStreamClient:
                 token = _ACTIVE_BRANCH.set(branch_id or _ACTIVE_BRANCH.get())
                 req_token = _ACTIVE_REQUEST.set(req_id)
                 abort_token = _ACTIVE_ABORT.set(abort_handle)
+                timeout_token = _ACTIVE_TIMEOUTS.set(eff_timeouts)
                 try:
                     if callback is None:
                         reply = await _to_daemon_thread(self._stream_once, payload, on_cancel=abort_handle.abort)
@@ -1558,6 +1626,7 @@ class OpenAIStreamClient:
                         reply = await _to_daemon_thread(self._stream_once, payload, callback,
                                                         on_cancel=abort_handle.abort)
                 finally:
+                    _ACTIVE_TIMEOUTS.reset(timeout_token)
                     _ACTIVE_ABORT.reset(abort_token)
                     _ACTIVE_REQUEST.reset(req_token)
                     _ACTIVE_BRANCH.reset(token)
@@ -1573,6 +1642,11 @@ class OpenAIStreamClient:
                     error_type=type(exc).__name__, error=str(exc), retryable=retryable,
                     reasoning_effort=effort, api=self.api, service_tier=self.service_tier,
                 ))
+                if (isinstance(exc, ModelTransportError) and exc.timed_out
+                        and elapsed_ms >= _LONG_WAIT_STALL_SECONDS * 1000):
+                    long_wait = True
+                if long_wait and total_attempts >= 2:
+                    raise
                 if isinstance(exc, ModelHTTPError):
                     detail = str(exc).lower()
                     if (not self._api_locked and self.api == "chat"
@@ -1581,14 +1655,19 @@ class OpenAIStreamClient:
                         self.api = "responses"
                         self._api_locked = True
                         payload, outbound = self._build_request(
-                            messages, tools, effort, branch_id, sent_reasoning)
+                            messages, tools, effort, branch_id, sent_reasoning, rejected=rejected)
                         attempts -= 1
                         continue
-                    if (self.api == "responses" and exc.status == 400 and replay_items
+                    if (self.api == "responses" and exc.status == 400 and not fell_back_replay
                             and any(tok in detail for tok in ("encrypted_content", "decrypt", "reasoning", "rs_", "fc_"))):
-                        replay_items = False
+                        rejected = (prior_rejected or set()) | {
+                            _response_fingerprint(m["response_items"]) for m in messages
+                            if m.get("role") == "assistant" and m.get("response_model") == self.model
+                            and m.get("response_items")
+                        }
+                        fell_back_replay = True
                         payload, outbound = self._build_request(
-                            messages, tools, effort, branch_id, sent_reasoning, replay_items=False)
+                            messages, tools, effort, branch_id, sent_reasoning, rejected=rejected)
                         attempts -= 1
                         continue
                     if self.api == "chat" and exc.status == 400 and not negotiated_reasoning and "reasoning_content" in detail:
@@ -1602,10 +1681,21 @@ class OpenAIStreamClient:
                             negotiated_reasoning = True
                             attempts -= 1
                             continue
+                    if exc.quota_exhausted:
+                        if not self._quota_pool_retry or quota_retries >= 2 or attempts > self.max_retries:
+                            raise
+                        quota_retries += 1
+                        delay = (min(_MAX_RETRY_AFTER_SECONDS, exc.retry_after)
+                                 if exc.retry_after is not None
+                                 else min(2.0, self.retry_backoff * quota_retries))
+                        if delay:
+                            await asyncio.sleep(delay)
+                        continue
                 if not retryable or attempts > self.max_retries:
                     raise
+                backoff = min(self.retry_max_backoff, self.retry_backoff * 2**(attempts - 1))
                 hint = exc.retry_after if isinstance(exc, ModelHTTPError) else None
-                delay = min(self.retry_max_backoff, max(hint or 0.0, self.retry_backoff * 2**(attempts - 1)))
+                delay = max(backoff, min(_MAX_RETRY_AFTER_SECONDS, hint)) if hint is not None else backoff
                 if delay:
                     await asyncio.sleep(delay)
                 continue
@@ -1643,11 +1733,11 @@ class OpenAIStreamClient:
             )
             self.telemetry.observe(branch_id, outbound, record, projection=messages,
                                    reasoning_mode=sent_reasoning[0])
-            if not replay_items:
-                # The next request resumes normal replay. Check what the successful
-                # fallback actually sent, including the key order of stored items.
-                _, normal_input = _responses_input(messages, self.model)
+            if fell_back_replay and self.api == "responses":
+                _, normal_input = _responses_input(messages, self.model, rejected=prior_rejected)
                 reply.prefix_reproducible = _wire_json(payload['input']) == _wire_json(normal_input)
+                if branch_id and rejected:
+                    self._rejected_response_items.setdefault(branch_id, set()).update(rejected)
             return reply
 
     def _headers(self, bearer_override: str | None = None) -> dict[str, str]:
@@ -1698,7 +1788,8 @@ class OpenAIStreamClient:
                 request.add_unredirected_header(key, value)
             else:
                 request.add_header(key, value)
-        socket_timeout = min(self.timeout, self.idle_timeout)
+        eff_timeout, eff_idle = _ACTIVE_TIMEOUTS.get() or (self.timeout, self.idle_timeout)
+        socket_timeout = min(eff_timeout, eff_idle)
         received_headers = False
         try:
             for redirects in range(11):
@@ -1717,11 +1808,15 @@ class OpenAIStreamClient:
                                                                  if k.lower() != 'content-type'})
                                 continue
                         message = 'unauthorized' if oauth and status == 401 else _extract_http_error(response.read(4000))
-                        if oauth and (authorization := headers.get('Authorization')):
+                        if authorization := headers.get('Authorization'):
                             message = message.replace(authorization[7:], '[redacted]')
+                        quota_exhausted = status == 402 or (status in {403, 429} and bool(_QUOTA_ERROR_RE.search(message)))
+                        retryable = (status in {408, 409, 425} or (status == 429 and not quota_exhausted)
+                                     or status >= 500 or (quota_exhausted and self._quota_pool_retry))
                         raise ModelHTTPError(f"model HTTP {status}: {message}", status=status,
-                                             retryable=status in {408, 409, 425, 429} or status >= 500,
-                                             retry_after=_retry_after(response.headers.get('Retry-After')))
+                                             retryable=retryable,
+                                             retry_after=_retry_after(response.headers.get('Retry-After')),
+                                             quota_exhausted=quota_exhausted)
                     if 'text/event-stream' in response.headers.get('Content-Type', '').lower():
                         parse = self._parse_responses_sse if self.api == 'responses' else self._parse_sse
                         return parse(response, on_delta)
@@ -1729,20 +1824,23 @@ class OpenAIStreamClient:
                     return parse(response.read(), on_delta)
         except (http.client.HTTPException, OSError, EOFError) as exc:
             where = 'stream broke' if received_headers else 'transport error'
-            raise ModelTransportError(f"model {where}: {exc}") from None
+            timed_out = isinstance(exc, (TimeoutError, socket.timeout)) or 'timed out' in str(exc).lower()
+            raise ModelTransportError(f"model {where}: {exc}", timed_out=timed_out) from None
 
     def _progress(self, phase: str, chars: int) -> None:
         self.telemetry.progress_attempt(_ACTIVE_REQUEST.get(), phase, chars)
 
     def _parse_sse(self, response, on_delta: _OnDelta | None = None) -> ModelReply:
-        return _parse_chat_sse(response, model=self.model, timeout=self.timeout, idle_timeout=self.idle_timeout,
+        eff_timeout, eff_idle = _ACTIVE_TIMEOUTS.get() or (self.timeout, self.idle_timeout)
+        return _parse_chat_sse(response, model=self.model, timeout=eff_timeout, idle_timeout=eff_idle,
                                on_delta=on_delta, on_progress=self._progress)
 
     def _parse_nonstream(self, raw: bytes, on_delta: _OnDelta | None = None) -> ModelReply:
         return _parse_chat_json(raw, model=self.model, on_delta=on_delta)
 
     def _parse_responses_sse(self, response, on_delta: _OnDelta | None = None) -> ModelReply:
-        return _parse_responses_sse(response, model=self.model, timeout=self.timeout, idle_timeout=self.idle_timeout,
+        eff_timeout, eff_idle = _ACTIVE_TIMEOUTS.get() or (self.timeout, self.idle_timeout)
+        return _parse_responses_sse(response, model=self.model, timeout=eff_timeout, idle_timeout=eff_idle,
                                     on_delta=on_delta, on_progress=self._progress)
 
     def _parse_responses_json(self, raw: bytes, on_delta: _OnDelta | None = None) -> ModelReply:
@@ -1766,6 +1864,14 @@ class _EffortView:
         return await self._client.complete(
             messages, tools=tools, branch_id=branch_id,
             reasoning_effort=reasoning_effort, on_delta=on_delta)
+
+    @property
+    def timeout(self) -> float:
+        return self._client.effective_timeouts(self.reasoning_effort)[0]
+
+    @property
+    def idle_timeout(self) -> float:
+        return self._client.effective_timeouts(self.reasoning_effort)[1]
 
     @property
     def reasoning_mode(self) -> str:
@@ -1792,6 +1898,9 @@ class _EffortView:
 
     def bind_cache_group(self, branch_id: str, group_id: str) -> None:
         self._client.bind_cache_group(branch_id, group_id)
+
+    def inherit_rejections(self, parent: str, child: str) -> None:
+        self._client.inherit_rejections(parent, child)
 
     def pin_tools(self, branch_id: str | None, tools: list[dict] | None) -> None:
         self._client.pin_tools(branch_id, tools)

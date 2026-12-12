@@ -479,8 +479,8 @@ async def _run_shared_recon(store: Store, base_node: str, task: str, model,
                              prefix_context_notes: tuple[str, ...] = ()) -> tuple[str, str, int]:
     recon_branch = store.fork(base_node, workspace=None,
                               system_prompt=default_system_prompt, source_branch=source_branch)
-    if hasattr(model, "bind_cache_group"):
-        model.bind_cache_group(recon_branch, recon_branch)
+    if hasattr(model, "inherit_rejections"):
+        model.inherit_rejections(source_branch, recon_branch)
     notes = mcp.missing_context_notes(store, recon_branch, default_system_prompt, prefix_context_notes)
     if notes:
         store.append_node(recon_branch, [*notes, {"role": "user", "content": task}], tree_id=base_tree)
@@ -617,7 +617,6 @@ async def speculative_race(store: Store, base_node: str, task: str, model,
             on_event=on_event,
             prefix_context_notes=prefix_context_notes,
         )
-    cache_group = recon_branch or f"race:{base_node}"
     fork_node_tree = store.node(fork_node)["tree_id"]
 
     tasks: dict[asyncio.Task, str] = {}
@@ -657,8 +656,10 @@ async def speculative_race(store: Store, base_node: str, task: str, model,
                 candidate_messages.append(note)
         candidate_messages.append({"role": "user", "content": text})
         store.append_node(branch, candidate_messages, tree_id=resolved_base_tree)
-        if hasattr(model, "bind_cache_group"):
-            model.bind_cache_group(branch, cache_group)
+        if hasattr(model, "inherit_rejections"):
+            model.inherit_rejections(recon_branch or source_branch, branch)
+        if hasattr(model, "pin_tools"):
+            model.pin_tools(branch, tools.definitions())
         candidate_on_event = None
         if on_event is not None:
             def _wrap_event(event: dict, _idx: int = index, _bid: str = branch) -> None:

@@ -5,6 +5,7 @@ import asyncio
 import json
 import re
 import shutil
+import time
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -178,13 +179,19 @@ class _WorldlineBus:
         return '\n'.join(notices), commit
 
 
+def default_worldline_timeout(effort: str | None) -> float:
+    from .llm import default_timeouts_for_effort
+
+    return default_timeouts_for_effort(effort)[0]
+
+
 @dataclass
 class SplitTurn:
     trunk: str
     explicit_split: bool = False
     max_worldlines: int = 4
     max_splits: int = 1
-    timeout: float = 600
+    timeout: float | None = None
     child_tools: Callable | None = None
     splits_used: int = 0
     offered: bool = False
@@ -279,6 +286,9 @@ class SplitTurn:
 
         system = store.branch(self.trunk).system_prompt
         probe = paths is None
+        hard_timeout = (float(self.timeout) if self.timeout is not None
+                        else default_worldline_timeout(getattr(model, 'reasoning_effort', None)))
+        soft_margin = min(180.0, hard_timeout * 0.2)
         children, jobs = [], []
 
         async def run(i, bid, path):
@@ -300,10 +310,12 @@ class SplitTurn:
                     protected=tools.protected, verification_commands=(),
                     **({'read_only_probe': True, 'wire_definitions': tools.definitions(),
                         'snapshot_root': tools.workspace or tools.snapshot_root} if probe else {}))
-                async with asyncio.timeout(self.timeout):
+                soft_deadline = time.monotonic() + max(0.0, hard_timeout - soft_margin)
+                async with asyncio.timeout(hard_timeout):
                     result = await loop.run_branch(store, bid, model, local, runner, max_steps=budget,
                                                    baseline_tree=tree, default_system_prompt=prompt,
                                                    closing_spec=workflows.PROBE_CLOSING if probe else loop.AUTHOR_CLOSING,
+                                                   soft_deadline=soft_deadline,
                                                    on_event=emit, channel=None if probe else (bus, i))
                 summary = result.text if probe else reason or result.text
                 return result.steps, result.error or summary
@@ -332,8 +344,10 @@ class SplitTurn:
                             f'(leave full-suite checks to trunk): {focus}')
                 children.append(bid)
                 store.append_node(bid, [{'role': 'context', 'content': lens}], tree_id=tree)
-                if hasattr(model, 'bind_cache_group'):
-                    model.bind_cache_group(bid, self.trunk)
+                if hasattr(model, 'inherit_rejections'):
+                    model.inherit_rejections(self.trunk, bid)
+                if hasattr(model, 'pin_tools'):
+                    model.pin_tools(bid, tools.definitions())
                 with llm.causal_scope(role='probe' if probe else 'slice', branch=bid, parent_branch=self.trunk):
                     jobs.append(asyncio.create_task(run(i, bid, path)))
             await asyncio.wait(jobs)
@@ -362,7 +376,7 @@ class SplitTurn:
                                                          prompt, on_event)
             lines = [PROBE_COLLAPSE_NOTE]
             for i, (focus, bid, (_, summary)) in enumerate(zip(tasks, children, results), 1):
-                lines.append(f'[P{i}] {store.branch(bid).state}: {focus} (branch={bid}); '
+                lines.append(f'[P{i}] {store.branch(bid).state}: {focus}; '
                              f'{_clip(summary, _MAX_PROBE_SLICE_BYTES)}')
             card = _clip('\n'.join(lines), _MAX_PROBE_CARD_BYTES)
             await asyncio.sleep(0)
@@ -429,17 +443,28 @@ def _merge(store, base, tasks, children, results):
         child = store.branch(bid)
         tree = child.tree_id
         changes = snapshots.changed_files(store.db, base, tree)
-        if child.state != 'COMPLETE':
-            label = f'WITHHELD ({child.state})'
+        local_receipts = [r for r in store.receipts(bid) if r['execution_branch_id'] == bid]
+        receipt = local_receipts[-1] if local_receipts else None
+        verified_timeout = False
+        if child.state == 'INCOMPLETE' and reason == 'timeout' and tree != base:
+            contract = store.verification_contract(bid)
+            if contract and contract.commands:
+                floor = context.receipt_floor(store.raw_chain(bid), local_receipts) or 0
+                checks = context.tree_checks(local_receipts, tree, contract.commands, floor)
+                verified_timeout = context.check_status(checks)[0] == 'passed'
+        if child.state != 'COMPLETE' and not verified_timeout:
+            label = f'WITHHELD ({child.state} — slice changes were NOT applied to workspace)'
         elif tree == base:
             label = 'COMPLETE (no changes)'
         else:
             admitted.append((i, tree))
-            label = 'Admitted'
-        receipt = next((r for r in store.receipts(bid, limit=1) if r['execution_branch_id'] == bid), None)
-        evidence = (f"{receipt['command']!r} exit={receipt['exit_code']} tree={receipt['tree_id']}"
-                    if receipt else 'none')
-        lines.append(f'W{i} {label}: {focus} (branch={bid}, tree={tree}); '
+            label = 'Admitted (timed out after verified local receipt)' if verified_timeout else 'Admitted'
+        if receipt:
+            freshness = 'on final snapshot' if receipt['tree_id'] == tree else 'on earlier snapshot'
+            evidence = f"{receipt['command']!r} exit={receipt['exit_code']} ({freshness})"
+        else:
+            evidence = 'none'
+        lines.append(f'W{i} {label}: {focus}; '
                      f'files={changes!r}; local receipt: {evidence}; {_clip(reason, 600)}')
     merge = snapshots.merge_trees(store.db, base, admitted)
     for conflict in merge['conflicts']:

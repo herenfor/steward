@@ -339,7 +339,7 @@ def test_http_backoff_and_retry_after(monkeypatch):
     with pytest.raises(ModelHTTPError, match='503') as caught:
         asyncio.run(client.complete([{'role': 'user', 'content': 'hi'}]))
     assert caught.value.retry_after is None
-    assert [c.args for c in sleep.await_args_list] == [(1,), (2,), (7,), (13,), (16,)]
+    assert [c.args for c in sleep.await_args_list] == [(1,), (2,), (7,), (13,), (120,)]
     assert all(a.retryable and a.http_status == 503 for a in client.telemetry.attempts)
 
 

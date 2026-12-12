@@ -875,7 +875,7 @@ steward config --show   # 安全查看配置（自动脱敏 api_key）</pre>
             <h4><span class="badge b-emerald">共享探路 + 多路投机竞速</span></h4>
             <p>
               面对棘手 Bug 或多路径优化，使用 <code>steward race --recon -n 3 --check "..."</code>：
-              先在共享只读主干读码预热 KV Cache（跨候选绑定 <code>prompt_cache_key</code>），再分叉多路隔离工作树并行实现，
+              先无盘读码，再让各候选共享探路结果，在隔离工作树中并行实现。每个候选用自己的 <code>branch_id</code> 生成独立的 <code>prompt_cache_key</code>，本地代理通过 <code>X-Steward-Parent-Branch</code> 识别父分支并进行亲和路由。
               默认只读软链宿主 <code>node_modules</code> / <code>.venv</code>（装包任务加 <code>--no-share-deps</code>），仅把首个过检胜出者的增量写回宿主目录。
             </p>
           </div>
@@ -1103,7 +1103,7 @@ steward config --show   # 安全查看配置（自动脱敏 api_key）</pre>
           <div class="card">
             <h4><span class="badge b-emerald">同文件行级合流与三态准入</span></h4>
             <p>
-              多个分片同时修改同一文件的不同行区段时，Rust <code>merge_trees</code> 自动零冲突合并；真撞上同一行则保留基线原文（零脏标记）并在账本给出精确行号交主干 1 次 <code>edit</code> 裁决。失败或超时分片标记为 <code>WITHHELD</code> 暂扣，绝不拖垮其余已完结分片。
+              多个分片同时修改同一文件的不同行区段时，Rust <code>merge_trees</code> 自动零冲突合并；真撞上同一行则保留基线原文（零脏标记）并在账本给出精确行号交主干 1 次 <code>edit</code> 裁决。到达软截止时，分片可通过无工具收尾进入 <code>COMPLETE</code> 并合入改动。硬超时后仍为 <code>INCOMPLETE</code> 的分片默认标记为 <code>WITHHELD</code>。只有分片显式配置了非空的 <code>verification_commands</code>，且所有命令均在最终快照上通过，才能例外合入。
             </p>
           </div>
           <div class="card">
@@ -1118,7 +1118,7 @@ steward config --show   # 安全查看配置（自动脱敏 api_key）</pre>
         <p>
           遵循四层渐进式契约（完整规范见 <a href="./domain-pack-contract.md">docs/domain-pack-contract.md</a>），不引入第 7 个模型工具，也不将数百 MB 外部参考资料扫入 Bonsai 快照库：
           <strong>Layer 1</strong> 通过 <code>--read-dir</code>（或 <code>config.json</code> / ACP <code>_meta.steward.readDirs</code>）挂载快照外置只读根（挂载别名仅解析一次，内部严格 S1 <code>O_NOFOLLOW</code> 禁止软链越界，<code>edit</code>/<code>write</code> 即使在 <code>full-access</code> 下也硬拒绝，全模式含 <code>read-only</code> 与无盘分支一致可见，并卸载至后台线程做 <code>dir_fd</code> 多维预算扫描）；
-          <strong>Layer 2</strong> 通过对偶指令 <code>STEWARD_PROBE: ["主题"]</code>（<code>1 ≤ K ≤ max_worldlines</code>，亦支持租约 <code>STEWARD_STATUS: PROBE</code>）在 <code>workspace=None</code> 上零拷贝派生无盘只读查册分支，原样透传主干 3/5/6/8 工具 Schema 与 <code>system_prompt</code> 保持 Byte-0 缓存同构，翻完海量手册后仅向主干坍缩 1 条带精确 <code>path#Lstart-Lend</code> 引用的有界证据卡（零磁盘改写、零 <code>undo</code> 边、<code>read-only</code> 模式同样可用）；
+          <strong>Layer 2</strong> 通过对偶指令 <code>STEWARD_PROBE: ["主题"]</code>（<code>1 ≤ K ≤ max_worldlines</code>，亦支持租约 <code>STEWARD_STATUS: PROBE</code>）在 <code>workspace=None</code> 上零拷贝派生无盘只读查册分支，原样透传主干 3/5/6/8 工具 Schema 与 <code>system_prompt</code> 保持相同的请求前缀，每个查册分支使用独立的 <code>prompt_cache_key</code>，翻完海量手册后仅向主干坍缩 1 条带精确 <code>path#Lstart-Lend</code> 引用的有界证据卡（零磁盘改写、零 <code>undo</code> 边、<code>read-only</code> 模式同样可用）；
           <strong>Layer 3 &amp; 4</strong> 约定 <code>llms.txt</code> 薄路由 + <code>##</code> 标题原子文档 + 带 <code>[DOC] &lt;canon&gt;#Lstart-Lend</code> 指针的 Unix <code>--check</code> 校验器，可选极薄 <code>pack.json</code>（<code>schema: "steward.pack.v1"</code>，<code>--pack</code>）按宏展开为只读根 + 解释器隔离的 <code>&lt;pack&gt;/bin</code> 安全 <code>PATH</code> 注入 + 最低优先级默认校验 + 单段 <code>role="context"</code> 路由提示（绝不自动加载仓库内未授权包；环境变量 <code>STEWARD_BASH_LOGIN=0</code> 支持 csh/LSF 集群保留外部 <code>PATH</code>）。
         </p>
         <div class="diagram-box" aria-label="Phase 12 四层只读参考空间与无盘查册坍缩图">
@@ -1190,7 +1190,7 @@ steward config --show   # 安全查看配置（自动脱敏 api_key）</pre>
             <h4><span class="badge b-emerald">2-Meta-Tool 隔离与世界线兼容</span></h4>
             <p>
               宿主挂载环回 HTTP MCP 服务 <code>dsbot</code> 时，仅固定追加 <code>dsbot_list_tools</code> 与 <code>dsbot_call_tool</code> 两个元工具。
-              触发世界线分裂时，子分片在线缆上原样保持 8 工具前缀同构（保满 KV Cache），执行层自动拦截外部团队调用；并发子分片 <code>bash</code> 审批通过会话级锁串行排队并以 <code>[W1]</code> / <code>[W2]</code> 标识。
+              触发世界线分裂时，子分片在线缆上原样保持 8 工具前缀，使用独立缓存键，执行层自动拦截外部团队调用；并发子分片 <code>bash</code> 审批通过会话级锁串行排队并以 <code>[W1]</code> / <code>[W2]</code> 标识。
             </p>
           </div>
           <div class="card">
@@ -1276,7 +1276,7 @@ steward config --show   # 安全查看配置（自动脱敏 api_key）</pre>
               <tr>
                 <td><code>steward race</code></td>
                 <td><code>-n</code> / <code>--candidates</code> · <code>--strategy</code> · <code>--recon</code> · <code>--recon-steps</code> · <code>--no-share-deps</code> · <code>--mcp</code> · <code>--no-mcp</code> + <code>run</code> 参数（不含 <code>--review</code> / <code>--new-turn</code>）</td>
-                <td>可选共享无盘探路预热缓存，分叉多路隔离工作树并行实现（并发候选仅允许只读 MCP 访问），仅发布胜出增量。</td>
+                <td>可选无盘探路，共享探路结果后分叉多路隔离工作树并行实现（并发候选仅允许只读 MCP 访问），仅发布胜出增量。</td>
               </tr>
               <tr>
                 <td><code>steward review</code></td>
@@ -1330,8 +1330,8 @@ steward config --show   # 安全查看配置（自动脱敏 api_key）</pre>
               </tr>
               <tr>
                 <td>共享模型与运行时参数</td>
-                <td><code>--read-dir</code> · <code>--pack</code> · <code>--split</code> · <code>--probe</code> · <code>--max-worldlines</code> · <code>--permissions</code> · <code>--base-url</code> · <code>--api</code> · <code>--service-tier</code> · <code>--api-key</code> · <code>--model</code> · <code>--profile</code> · <code>--effort</code> · <code>--max-tokens</code> · <code>--fold-tokens</code> · <code>--max-steps</code> · <code>--no-guide</code></td>
-                <td>同时适用于 <code>run</code>、<code>race</code>、<code>acp</code> 与顶层 <code>steward</code> 调用。</td>
+                <td><code>--read-dir</code> · <code>--pack</code> · <code>--split</code> · <code>--probe</code> · <code>--max-worldlines</code> · <code>--worldline-timeout</code> · <code>--permissions</code> · <code>--base-url</code> · <code>--api</code> · <code>--service-tier</code> · <code>--api-key</code> · <code>--model</code> · <code>--profile</code> · <code>--effort</code> · <code>--max-tokens</code> · <code>--fold-tokens</code> · <code>--timeout</code> · <code>--idle-timeout</code> · <code>--max-steps</code> · <code>--no-guide</code></td>
+                <td>同时适用于 <code>run</code>、<code>race</code>、<code>acp</code> 与顶层 <code>steward</code> 调用；未显式覆盖时，流式空闲/总超时与世界线硬截止按思考档位自动分级（<code>≤ medium</code>：<code>240s/900s</code>，<code>high</code>：<code>360s/1500s</code>，<code>xhigh/max/ultra</code>：<code>600s/2400s</code>），且子世界线在硬截止前自动进入 Soft Deadline 无工具收尾。</td>
               </tr>
             </tbody>
           </table>

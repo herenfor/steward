@@ -15,7 +15,7 @@ from pathlib import Path
 
 from . import snapshots
 from .dag import Store, VerificationContract
-from .llm import ToolCall, _serialized_bytes, complete_with_recovery
+from .llm import HANDOFF_SUFFIX, ToolCall, _serialized_bytes, complete_with_recovery
 from .tools import Tools, _format_outline
 
 
@@ -836,7 +836,7 @@ def preflight_fold(store, branch, model, system_prompt, messages, *, contract, t
 
 
 async def _fold_handoff(store, branch_id, tree_id, model, messages, tool_definitions: list[dict] | None = None):
-    handoff_id = f"{branch_id}:handoff"
+    handoff_id = branch_id + HANDOFF_SUFFIX
     if hasattr(model, "bind_cache_group"):
         model.bind_cache_group(handoff_id, branch_id)
     try:
