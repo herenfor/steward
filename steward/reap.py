@@ -96,6 +96,38 @@ def unregister_bridge(sid, bridge):
     update_live_state(sid, remove)
 
 
+def new_runtime_token(sid: str) -> str:
+    root = root_session_id(sid)
+    # Forks share a crash domain, but in-band cancellation targets just one fork.
+    scope = root if sid == root else f'{root}:{sid}'
+    return f'{scope}:{uuid.uuid4().hex}'
+
+
+def register_process_group(sid: str | None, task_id: str, pid: int, env_token: str) -> dict | None:
+    if sid is None:
+        return None
+    group = dict(id=task_id, pgid=pid, start_token=config.proc_start_token(pid), env_token=env_token,
+                 started_ms=int(time.time() * 1000), owner_ns=config.pid_namespace_id(), escaped=False)
+    update_live_state(sid, lambda live: live['process_groups'].append(group))
+    return group
+
+
+def unregister_process_group(sid: str | None, env_token: str, *, escaped: bool = False) -> None:
+    if sid is None:
+        return
+
+    def finish(live):
+        for group in live['process_groups']:
+            if group['env_token'] == env_token:
+                if escaped:
+                    group['escaped'] = True
+                else:
+                    live['process_groups'].remove(group)
+                break
+
+    update_live_state(sid, finish)
+
+
 class TrackedBatchRunner(BatchRunner):
     def __init__(self, max_concurrency: int, *, session_id: str | None):
         super().__init__(max_concurrency, store=None)
@@ -112,10 +144,7 @@ class TrackedBatchRunner(BatchRunner):
     async def _run_command(self, spec: CommandSpec, rec: TaskRecord) -> None:
         if self.sid is None:
             return await super()._run_command(spec, rec)
-        root = root_session_id(self.sid)
-        # A fork shares the root's crash domain, but in-band cancel targets just that fork.
-        scope = root if self.sid == root else f'{root}:{self.sid}'
-        token = f'{scope}:{uuid.uuid4().hex}'
+        token = new_runtime_token(self.sid)
         self.tokens.add(token)
         env = dict(os.environ if spec.env is None else spec.env, AGENT_RUNTIME_TOKEN=token)
         command = CommandRecord()
@@ -123,19 +152,8 @@ class TrackedBatchRunner(BatchRunner):
 
         def register(pid):
             nonlocal spawned
-            group = dict(id=spec.task_id, pgid=pid, start_token=config.proc_start_token(pid), env_token=token,
-                         started_ms=int(time.time() * 1000), owner_ns=config.pid_namespace_id(), escaped=False)
-            update_live_state(root, lambda live: live['process_groups'].append(group))
+            register_process_group(self.sid, spec.task_id, pid, token)
             spawned = True
-
-        def finish(live):
-            for group in live['process_groups']:
-                if group['env_token'] == token:
-                    if rec.cleanup is Cleanup.DONE:
-                        live['process_groups'].remove(group)
-                    else:
-                        group['escaped'] = True
-                    break
 
         try:
             async with self._sem:
@@ -159,7 +177,7 @@ class TrackedBatchRunner(BatchRunner):
             raise
         finally:
             if spawned:
-                update_live_state(root, finish)
+                unregister_process_group(self.sid, token, escaped=rec.cleanup is not Cleanup.DONE)
 
 
 def _stat(pid):

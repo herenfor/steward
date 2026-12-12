@@ -1175,8 +1175,9 @@ def _parse_responses_json(raw: bytes, *, model: str, on_delta: _OnDelta | None =
 # -- Stateful caching & transport client -------------------------------------
 
 def _is_loopback_url(url: str) -> bool:
-    host = (urlparse(url).hostname or "").lower()
-    return host in {"127.0.0.1", "localhost", "::1"}
+    from .auth import is_loopback_host
+
+    return is_loopback_host(urlparse(url).hostname or "")
 
 
 class _AbortHandle:
@@ -1401,7 +1402,8 @@ class OpenAIStreamClient:
                  user_agent: str = "steward-v2/1.0",
                  reasoning_effort: str | None = None,
                  on_delta: _OnDelta | None = None,
-                 reasoning_mode: str = "active_turn") -> None:
+                 reasoning_mode: str = "active_turn",
+                 auth_provider: Callable[[bool], str | None] | None = None) -> None:
         if not isinstance(base_url, str) or not base_url.startswith(("http://", "https://")):
             raise ValueError("base_url must be an HTTP(S) URL")
         if not isinstance(model, str) or not model.strip():
@@ -1426,6 +1428,11 @@ class OpenAIStreamClient:
         self.service_tier = normalise_service_tier(service_tier)
         self.model = model
         self.api_key = api_key
+        self.auth_provider = auth_provider
+        if auth_provider and not api_key:
+            from .auth import validate_oauth_url
+
+            validate_oauth_url(self.base_url, allow_private_target=True)
         self.timeout = float(timeout)
         self.idle_timeout = float(idle_timeout)
         self._pool = _ConnectionPool(idle_ttl)
@@ -1643,14 +1650,15 @@ class OpenAIStreamClient:
                 reply.prefix_reproducible = _wire_json(payload['input']) == _wire_json(normal_input)
             return reply
 
-    def _headers(self) -> dict[str, str]:
+    def _headers(self, bearer_override: str | None = None) -> dict[str, str]:
         headers = {
             "Content-Type": "application/json",
             "Accept": "text/event-stream",
             "User-Agent": self.user_agent,
         }
-        if self.api_key:
-            headers["Authorization"] = f"Bearer {self.api_key}"
+        bearer = self.api_key or bearer_override or (self.auth_provider(False) if self.auth_provider else None)
+        if bearer:
+            headers["Authorization"] = f"Bearer {bearer}"
         cache_id = self._cache_key_for(_ACTIVE_BRANCH.get())
         if cache_id:
             headers["session_id"] = cache_id
@@ -1670,8 +1678,21 @@ class OpenAIStreamClient:
 
     def _stream_once(self, payload: dict, on_delta: _OnDelta | None = None) -> ModelReply:
         body = _wire_json(payload).encode("utf-8")
+        headers = self._headers()
+        try:
+            return self._stream_request(body, headers, on_delta)
+        except ModelHTTPError as exc:
+            if exc.status != 401 or self.api_key or not self.auth_provider:
+                raise
+            bearer = self.auth_provider(True)
+            if not bearer:
+                raise
+        return self._stream_request(body, self._headers(bearer), on_delta)
+
+    def _stream_request(self, body: bytes, headers: dict[str, str], on_delta: _OnDelta | None) -> ModelReply:
         request = Request(self.url, body, method="POST")
-        for key, value in self._headers().items():
+        oauth = self.auth_provider is not None and not self.api_key
+        for key, value in headers.items():
             # A loopback proxy can redirect. Do not forward causal IDs or credentials.
             if key.startswith('X-Steward-') or key == 'Authorization':
                 request.add_unredirected_header(key, value)
@@ -1687,14 +1708,17 @@ class OpenAIStreamClient:
                     status = response.status
                     if not 200 <= status < 300:
                         location = response.headers.get('Location') or response.headers.get('URI')
-                        if location and redirects < 10 and (status in (301, 302, 303) or
+                        if location and redirects < 10 and not oauth and (
+                                status in (301, 302, 303) or
                                 status in (307, 308) and request.get_method() == 'GET'):
                             dest = urljoin(request.full_url, location.replace(' ', '%20'))
                             if urlsplit(dest).scheme in ('http', 'https'):
                                 request = Request(dest, headers={k: v for k, v in request.headers.items()
                                                                  if k.lower() != 'content-type'})
                                 continue
-                        message = _extract_http_error(response.read(4000))
+                        message = 'unauthorized' if oauth and status == 401 else _extract_http_error(response.read(4000))
+                        if oauth and (authorization := headers.get('Authorization')):
+                            message = message.replace(authorization[7:], '[redacted]')
                         raise ModelHTTPError(f"model HTTP {status}: {message}", status=status,
                                              retryable=status in {408, 409, 425, 429} or status >= 500,
                                              retry_after=_retry_after(response.headers.get('Retry-After')))

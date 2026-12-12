@@ -20,11 +20,11 @@ from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_ope
 
 from agent_runtime.batch import BatchReport, CommandSpec, TaskSpec
 
-from . import __version__, config, context, llm, loop, packs, reap, session as lifecycle, snapshots, workflows, worldline
+from . import __version__, config, context, llm, loop, mcp, packs, reap, session as lifecycle, snapshots, workflows, worldline
 from .dag import Store, VerificationContract
 from .llm import OpenAIStreamClient, Telemetry, _ACTIVE_BRANCH, _to_daemon_thread
 from .paths import ExecutionPolicy
-from .tools import DEFAULT_SYSTEM_PROMPT, Invocation, Tools, _definition, _opt_str, _req_str
+from .tools import DEFAULT_SYSTEM_PROMPT, Invocation, _definition, _opt_str, _req_str
 
 VERSION = __version__
 _MODES = {"read-only": "Read only", "accept-edits": "Workspace", "bypass": "Full access"}
@@ -46,7 +46,8 @@ _DSBOT_DEFINITIONS = (
                 {"name": {"type": "string"}, "arguments": {"type": "object"}}, ["name"]),
 )
 _TOOL_KINDS = {"read": "read", "glob": "search", "grep": "search", "edit": "edit",
-               "write": "edit", "bash": "execute", _DSBOT_LIST: "fetch", _DSBOT_CALL: "fetch"}
+               "write": "edit", "bash": "execute", _DSBOT_LIST: "fetch", _DSBOT_CALL: "fetch",
+               mcp.MCP_LIST: "fetch", mcp.MCP_CALL: "fetch"}
 _FAILURE_PREFIXES = ("Error:", "[command timed out", "[command cancelled", "[command failed")
 _PERMISSION_TIMEOUT = 600
 _PERMISSION_OPTIONS = [
@@ -166,7 +167,7 @@ class _AcpBatchRunner(reap.TrackedBatchRunner):
         ])
 
 
-class AcpTools(Tools):
+class AcpTools(mcp.McpTools):
     def __init__(self, *, dsbot: _Dsbot | None = None, trunk_only_dsbot=False,
                  approve_bash: Callable[[str, dict], Awaitable[bool]] | None = None, **kwargs):
         super().__init__(**kwargs)
@@ -333,6 +334,8 @@ class _Session:
     checks_cleared: bool = False
     cli_api: str | None = None
     bash_approved: bool = False
+    mcp_bus: mcp.McpBus | None = None
+    mcp_approved: set[str] = field(default_factory=set)
     permission_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     turn: asyncio.Task | None = None
     preempting: bool = False
@@ -371,7 +374,7 @@ class _Session:
     def model(self, *, main: bool) -> OpenAIStreamClient:
         telemetry = Telemetry(on_record=lifecycle.make_usage_sink(
             self.sid, self.cwd, self.resolved, main_branch_id=self.branch_id if main else None))
-        return lifecycle.make_model(self.resolved, telemetry)
+        return lifecycle.make_model(self.resolved, telemetry)  # Shares the CLI's OAuth bearer slot.
 
     def flush_live(self, active: bool) -> None:
         reap.update_live_state(self.sid, lambda state: state.update(
@@ -430,23 +433,36 @@ class _Server:
     async def _request_bash(self, session, call_id, arguments):
         if session.bash_approved:
             return True
-        try:
-            async with asyncio.timeout(_PERMISSION_TIMEOUT):
-                result = await self.request_client("session/request_permission", {
-                    "sessionId": session.sid,
-                    "toolCall": {"toolCallId": call_id, "name": "bash", "title": "bash",
-                                 "kind": "execute", "rawInput": arguments},
-                    "options": _PERMISSION_OPTIONS,
-                })
-        except TimeoutError:
-            return False
-        outcome = result.get("outcome") if isinstance(result, dict) else None
-        if session.turn_request is None or not isinstance(outcome, dict) or outcome.get("outcome") != "selected":
-            return False
-        option = outcome.get("optionId")
+        option = await self._permission_option(session, {"toolCallId": call_id, "name": "bash", "title": "bash",
+                                                         "kind": "execute", "rawInput": arguments})
         if option == "allow_always":
             session.bash_approved = True
         return option in ("allow_once", "allow_always")
+
+    async def approve_mcp(self, session: _Session, call_id: str, server: str, arguments: dict) -> bool:
+        async with session.permission_lock:
+            if server in session.mcp_approved:
+                return True
+            option = await self._permission_option(session, {
+                "toolCallId": call_id, "name": mcp.MCP_CALL, "title": f"mcp:{server}/{arguments['tool']}",
+                "kind": "fetch", "rawInput": arguments, "_meta": {"mcpServer": server},
+            })
+            if option == "allow_always":
+                session.mcp_approved.add(server)
+            return option in ("allow_once", "allow_always")
+
+    async def _permission_option(self, session, tool_call):
+        try:
+            async with asyncio.timeout(_PERMISSION_TIMEOUT):
+                result = await self.request_client("session/request_permission", {
+                    "sessionId": session.sid, "toolCall": tool_call, "options": _PERMISSION_OPTIONS,
+                })
+        except TimeoutError:
+            return None
+        outcome = result.get("outcome") if isinstance(result, dict) else None
+        if session.turn_request is None or not isinstance(outcome, dict) or outcome.get("outcome") != "selected":
+            return None
+        return outcome.get("optionId")
 
     def update(self, sid: str, update_type: str, **fields) -> None:
         self.write({"jsonrpc": "2.0", "method": "session/update", "params": {
@@ -484,7 +500,9 @@ class _Server:
                                self.policy.env, policy.context_notes + notes), checks
 
     def open_session(self, params: dict, method: str) -> tuple[_Session, dict]:
-        dsbot = _Dsbot.attached(params.get("mcpServers", []))
+        servers = params.get("mcpServers", [])
+        dsbot = _Dsbot.attached(servers)
+        mcp_specs = mcp.parse_acp_servers(servers)
         new, fork = method == "session/new", method == "session/fork"
         sid = config.new_session_id() if new else _required_str(params, "sessionId")
         path, explicit = (config.session_db_path(sid), None) if new else _session_path(sid)
@@ -524,7 +542,7 @@ class _Server:
             if new:
                 guide = config.load_workspace_guide(cwd, enabled=not self.args.no_guide)
                 prompt = "\n\n".join(part for part in (
-                    DEFAULT_SYSTEM_PROMPT, guide, _DSBOT_NOTE if dsbot else "") if part)
+                    DEFAULT_SYSTEM_PROMPT, guide, _DSBOT_NOTE if dsbot else "", mcp.MCP_NOTE if mcp_specs else "") if part)
                 store = stack.enter_context(Store(path))
                 branch = store.branch(store.create_root(cwd, prompt))
             elif fork:
@@ -552,9 +570,10 @@ class _Server:
             if new or fork:
                 entry = {"session_id": sid, "branch_id": branch.branch_id,
                          "base_node": branch.head_id, "base_tree": branch.tree_id}
+            bus = stack.enter_context(mcp.McpBus(mcp_specs, session_id=sid)) if mcp_specs else None
             session = _Session(store, cwd, entry, config.session_spill_dir(sid), resolved, model_key, allowed, dsbot,
                                policy=policy, pack_checks=pack_checks, checks_cleared=checks_cleared,
-                               cli_api=resolved["api"] if self.args.api else None)
+                               cli_api=resolved["api"] if self.args.api else None, mcp_bus=bus)
             session.save()
             stack.pop_all()
         self.sessions[sid] = session
@@ -651,7 +670,7 @@ class _Server:
         effort = config.converge_effort(desired, allowed)
         if pool:
             session.cli_api = None  # A profile selection replaces the startup connection.
-            fields = ("profile", "base_url", "api_key", "api", "service_tier", "fold_tokens", "max_tokens")
+            fields = ("profile", "base_url", "api_key", "oauth", "api", "service_tier", "fold_tokens", "max_tokens")
         else:
             # Raw IDs stay on the active connection. Replace only model-specific settings.
             if session.cli_api and not entry.get("api"):
@@ -673,6 +692,7 @@ class _Server:
                 packs.apply_pack_checks(session.resolved, session.pack_checks)
             if mode != "accept-edits":
                 session.bash_approved = False
+                session.mcp_approved.clear()
         elif key == "model":
             self._switch_model(session, value)
         elif key == "thought_level":
@@ -721,6 +741,10 @@ class _Server:
         if event["type"] == "tool.started":
             name = event["name"]
             meta = {"_meta": {"mcpServer": "dsbot"}} if name in (_DSBOT_LIST, _DSBOT_CALL) else {}
+            if name in (mcp.MCP_LIST, mcp.MCP_CALL):
+                arguments = event["arguments"]
+                server = arguments.get("server") if isinstance(arguments, dict) else None
+                meta = {"_meta": {"mcpServer": server if isinstance(server, str) and server else "*"}}
             title = prefix + name
             self.update(session.sid, "tool_call", toolCallId=call_id, name=name, title=title,
                         kind=_TOOL_KINDS.get(name, "other"), status="in_progress",
@@ -830,14 +854,21 @@ class _Server:
                 "filesChanged": result.files_changed, "candidates": result.candidates, "text": result.text,
                 "error": result.error, "usage": _usage(result.telemetry.summary())}
 
-    def tools(self, session, tree, *, policy: ExecutionPolicy | None = None, tools_factory=None):
-        approve = partial(self.approve_bash, session) if session.mode == "accept-edits" else None
+    def _tool_factory(self, session, tools_factory=None, *, child=False):
         factory = tools_factory or self.tools_factory or AcpTools
+        accept = session.mode == "accept-edits"
+        factory = mcp.bind_tools(factory, session.mcp_bus, trunk_only_mcp=child,
+                                 approve_mcp=partial(self.approve_mcp, session) if accept else None)
+        return partial(factory, dsbot=session.dsbot, approve_bash=partial(self.approve_bash, session) if accept else None,
+                       **({"trunk_only_dsbot": True} if child else {}))
+
+    def tools(self, session, tree, *, policy: ExecutionPolicy | None = None, tools_factory=None):
+        factory = self._tool_factory(session, tools_factory)
         return factory(db=session.store.db, workspace=None if session.mode == "read-only" else session.cwd,
                        snapshot_root=session.cwd if session.mode == "read-only" else None,
                        tree_id=tree, spill_dir=session.spill, permissions=session.resolved["permissions"],
-                       verification_commands=session.resolved["verification_commands"], dsbot=session.dsbot,
-                       approve_bash=approve, **(policy or session.policy).tool_options())
+                       verification_commands=session.resolved["verification_commands"],
+                       **(policy or session.policy).tool_options())
 
     async def review(self, session, params, model):
         branch = session.store.branch(session.branch_id)
@@ -952,11 +983,8 @@ class _Server:
         else:
             session.save(base_node=branch.head_id, base_tree=tree, undo_tree=None)
         system_prompt = branch.system_prompt or DEFAULT_SYSTEM_PROMPT
-        messages = []
-        if session.dsbot and _DSBOT_NOTE not in system_prompt and not any(
-                m["role"] == "context" and _DSBOT_NOTE in m["content"]
-                for m in store.projection(branch_id, default_system_prompt=system_prompt)):
-            messages.append({"role": "context", "content": _DSBOT_NOTE})
+        notes = tuple(note for attached, note in ((session.dsbot, _DSBOT_NOTE), (session.mcp_bus, mcp.MCP_NOTE)) if attached)
+        messages = mcp.missing_context_notes(store, branch_id, system_prompt, notes)
         if branch.state in ("COMPLETE", "FAILED"):
             store.set_state(branch_id, "READY")
         messages.append({"role": "user", "content": text, **({"images": images} if images else {})})
@@ -967,8 +995,7 @@ class _Server:
         turn = None if read_only and not allow_probe else worldline.SplitTurn(
             branch_id, explicit_split=self.args.split, max_worldlines=self.args.max_worldlines,
             allow_split=not read_only, allow_probe=allow_probe,
-            child_tools=partial(self.tools_factory or AcpTools, dsbot=session.dsbot, trunk_only_dsbot=True,
-                                approve_bash=tools.approve_bash))
+            child_tools=self._tool_factory(session, child=True))
         return await loop.run_branch(store, branch_id, model, tools, runner, baseline_tree=tree,
                                      max_steps=self.args.max_steps, default_system_prompt=system_prompt, turn=turn,
                                      on_event=partial(self.event, session))
@@ -1073,6 +1100,8 @@ class _Server:
             task = await self.stop_turn(session, grace)
             sweep = await _to_daemon_thread(partial(reap.sweep_session_children, session.sid, grace=grace,
                                                     extra_groups=groups, stopped=task is None or task.done()))
+            if session.mcp_bus:
+                await _to_daemon_thread(session.mcp_bus.stop_stdio)
             fenced = sweep['fenced']
             recovered = []
             if fenced:
@@ -1093,6 +1122,8 @@ class _Server:
 
     async def close(self, session: _Session) -> None:
         task = await self.stop_turn(session, 2.0)
+        if session.mcp_bus:
+            await _to_daemon_thread(session.mcp_bus.close)
         sweep = await _to_daemon_thread(partial(reap.sweep_session_children, session.sid,
                                                 stopped=task is None or task.done()))
         if not sweep['fenced']:
@@ -1170,7 +1201,11 @@ class _Server:
                     self.start_prompt(session, request, params.get("prompt"))
                     return
                 if method == "session/cancel":
-                    self.cancel(session)
+                    if session.turn is not None and session.mcp_bus:
+                        await self.stop_turn(session, 0.5)
+                        await _to_daemon_thread(session.mcp_bus.stop_stdio)
+                    else:
+                        self.cancel(session)
                 elif method == "session/close":
                     await self.close(session)
                 elif method == "session/set_config_option":

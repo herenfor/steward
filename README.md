@@ -38,6 +38,8 @@ Use Python 3.12+ and Bash with a [prebuilt release](https://github.com/herenfor/
   - **Three-Tree Separation (`B, M, P`) & Authored Undo**: distinguishes split base `B`, authored merged tree `M`, and live published tree `P`; `steward undo` inverts `M -> B` only, **never deleting unrelated concurrent saves in the user's editor**.
 - **Off-Bonsai Read-Only Mounts, Diskless Probe-Fold & Domain Pack Contract v1 (`--read-dir` / `--pack` / `--probe`)**
   Attach multi-hundred-MB reference manuals, hardware SDKs, or static validators without adding a 7th tool or bloating `{sid}.db` snapshots: Layer 1 (`--read-dir`) exposes strict `O_NOFOLLOW` Off-Bonsai read roots across every mode, diskless branch, worldline, and race; Layer 2 (`STEWARD_PROBE: [...]`) spawns zero-disk (`workspace=None`) Byte-0-identical research branches that evaporate raw manual reads into a bounded evidence card; Layer 3 & 4 (`pack.json`, `steward.pack.v1`) expand cleanly into read roots, interpreter-isolated `<pack>/bin` `PATH` injection, and `--check` diagnostics with `[DOC] <canon>#Lstart-Lend` pointers.
+- **Peripheral MCP Client Bus & Open OAuth 2.1 Vault (`steward mcp`)**
+  Connect standard `stdio` and Streamable HTTP MCP servers (via CLI `steward mcp` or ACP `mcpServers`) without polluting Byte-0 KV caches: remote tool catalogs are never expanded into top-level `tools=[...]`, exposing only two fixed meta-tools (`mcp_list`, `mcp_call`) with `reap` process fencing for `stdio` children and host approval in ACP `accept-edits`. Dynamic OAuth 2.1 credentials (RFC 9728 / RFC 8414 / RFC 7591 DCR / PKCE `S256` / RFC 8707 `resource` / RFC 8628 Device Grant / single-flight refresh) live in a `0600` locked `<state_dir>/auth.json` vault (`steward.auth.v1`) isolated from `config.json` and protected from file tools and Bonsai snapshots.
 - **Native ACP v1 Server & Stdlib Arrow-Key TUI**
   `steward config --discover` launches a pure-stdlib alternate-screen TUI to probe `/models`, auto-detect `responses` transport, synthesize 3-layer per-model `reasoning_efforts`, and curate `<profile>/<model>` whitelists. `steward acp` starts with zero network calls, driving per-model thinking sliders (`_meta.reasoningEfforts`), mid-turn `_session/steering`, and 2-meta-tool host bridge isolation.
 
@@ -85,6 +87,7 @@ steward/                  Zero-dependency Python >= 3.12 microkernel
   llm.py                  Chat Completions & Responses SSE client, cache-group routing, pinned tool prefixes
   loop.py / worldline.py  Segmented concurrency barrier, Worldline Split-Fold, Diskless Probe-Fold & WAR/RAW bus, CWSP fold
   packs.py / paths.py     Off-Bonsai ReadMount (S1 O_NOFOLLOW), ExecutionPolicy & steward.pack.v1 macro loader
+  mcp.py / auth.py        Peripheral MCP Client bus (stdio + Streamable HTTP, fixed mcp_list/mcp_call) & OAuth 2.1 vault
   workflows.py            run_probe, blind_review, solve_with_review, speculative_race (--recon)
   cli.py / acp.py / trace.py  CLI, stdlib arrow-key TUI configurator, interactive REPL, ACP v1 server, HTML trace
 
@@ -138,6 +141,12 @@ steward run --cwd /path/to/repo \
   --pack /opt/packs/sta-tcl \
   "Update timing constraints and pass sta-lint"
 
+# Attach external MCP servers (stdio or Streamable HTTP + OAuth 2.1) and control per-run mounting
+steward mcp add docs --url https://mcp.example.com/mcp
+steward mcp login docs --no-browser
+steward mcp list --output json
+steward run --cwd /path/to/repo --mcp docs "Check remote schema and update client.py"
+
 # Blind review / live status / diff / causal undo / out-of-band process reap / offline HTML trace
 steward review --cwd /path/to/repo
 steward status --cwd /path/to/repo
@@ -176,7 +185,8 @@ cargo test
 
 - [Agent / LLM Machine Contract (`llms.txt`)](llms.txt) — High-density zero-drift specification locked by introspection tests for external agents.
 - [Interactive Operations Manual (`docs/manual.html`)](docs/manual.html) — 100% offline single-file HTML workbench (instant search, live command builder, concurrency selector, and architecture diagrams).
-- [ACP v1 Protocol Contract (`docs/acp-contract.md`)](docs/acp-contract.md) — Session lifecycle, per-model `reasoningEfforts` sync, off-Bonsai `readMounts`, 2-meta-tool bridge isolation, and 6 `_steward/*` primitives.
+- [ACP v1 Protocol Contract (`docs/acp-contract.md`)](docs/acp-contract.md) — Session lifecycle, per-model `reasoningEfforts` sync, off-Bonsai `readMounts`, 2-meta-tool bridge & generic `mcpServers` isolation, and 6 `_steward/*` primitives.
+- [MCP Client & OAuth 2.1 Contract (`docs/mcp-and-auth-contract.md`)](docs/mcp-and-auth-contract.md) — `stdio` & Streamable HTTP transports, `reap` process fencing, fixed `mcp_list`/`mcp_call` Byte-0 invariance, open OAuth 2.1 vault (`<state_dir>/auth.json`), and model gateway OAuth slot.
 - [Domain Pack Contract v1 (`docs/domain-pack-contract.md`)](docs/domain-pack-contract.md) — Four-layer progressive specification for Off-Bonsai read-only mounts, diskless `STEWARD_PROBE`, `llms.txt` routers, `[DOC]` validator pointers, and `pack.json`.
 - [Engineering Notes](docs/engineering-notes.md) · [Benchmarks](docs/benchmarks.md) · [Rust Kernel Contract](docs/rust-kernel-contract.md) · [Process Runtime Semantics](docs/runtime.md).
 

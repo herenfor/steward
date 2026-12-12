@@ -548,6 +548,7 @@ tr.search-hidden { display: none; }
       <div class="nav-group-label" style="padding-left:0">同源文档</div>
       <a href="../llms.txt">llms.txt · Agent 机器契约</a>
       <a href="./acp-contract.md">acp-contract.md · ACP 协议</a>
+      <a href="./mcp-and-auth-contract.md">mcp-and-auth-contract.md · MCP 与 OAuth</a>
       <a href="./engineering-notes.md">engineering-notes.md · 开发手记</a>
       <a href="./rust-kernel-contract.md">rust-kernel-contract.md · 内核契约</a>
     </div>
@@ -1215,6 +1216,15 @@ steward config --show   # 安全查看配置（自动脱敏 api_key）</pre>
               对外网端点默认完全隐藏，仅在显式配置 <code>STEWARD_CAUSAL_HEADERS=1</code> 时透传。
             </p>
           </div>
+          <div class="card">
+            <h4><span class="badge b-emerald">外围 MCP Client 总线与 OAuth 2.1 金库</span></h4>
+            <p>
+              除保留向后兼容的 <code>dsbot</code> 宿主桥外，CLI 配置的 <code>mcp_servers</code> 与 ACP 会话传入的通用 <code>stdio</code> / Streamable <code>http</code> MCP 服务统一走外围 MCP Client 总线（完整规范见 <a href="./mcp-and-auth-contract.md">docs/mcp-and-auth-contract.md</a>），绝不把远端工具目录展开进 Byte-0 <code>tools=[...]</code>，仅固定暴露 <code>mcp_list</code> 与 <code>mcp_call</code> 两个元工具。
+            </p>
+            <p>
+              <code>stdio</code> 子进程自动清洗敏感环境变量、避免泄漏 <code>storage.lock</code> 等内部 fd，并登记进 <code>reap</code> 进程账本围栏；<code>accept-edits</code> 下非只读外部 <code>mcp_call</code> 接入宿主审批流并上报 <code>_meta.mcpServer</code>。动态 OAuth 2.1 令牌独立落盘于 <code>auth.json</code>（<code>&lt;state_dir&gt;/auth.json</code>，<code>steward.auth.v1</code>，权限 <code>0600</code>、受 <code>auth.lock</code> 跨进程单飞刷新与 <code>sensitive_paths()</code> 保护，绝不回写 <code>config.json</code>），支持 MCP 服务发现/PKCE/设备码及模型网关开放 OAuth 槽位（静态 <code>api_key</code> 始终优先）。
+            </p>
+          </div>
         </div>
 
         <div class="callout">
@@ -1254,14 +1264,19 @@ steward config --show   # 安全查看配置（自动脱敏 api_key）</pre>
                 <td>管理多凭据池 Profile、按需拉取上游模型、TUI/脚本白名单勾选与单模型覆盖。</td>
               </tr>
               <tr>
+                <td><code>steward mcp</code></td>
+                <td><code>add</code>（<code>--url</code> · <code>--header</code> · <code>--client-id</code> · <code>--scope</code> · <code>--issuer</code> · <code>--env</code> · <code>--disabled</code> · <code>-- COMMAND [ARGS...]</code>）· <code>remove</code> · <code>enable</code> · <code>disable</code> · <code>list</code>（<code>--output text|json</code>）· <code>login</code>（<code>--no-browser</code> · <code>--device</code> · <code>--client-id</code> · <code>--scope</code>）· <code>logout</code></td>
+                <td>管理外部 <code>stdio</code> / Streamable HTTP MCP 服务与开放 OAuth 2.1 金库（<code>steward.mcp.v1</code> / <code>steward.auth.v1</code>，动态令牌独立存放在 <code>&lt;state_dir&gt;/auth.json</code>，诊断输出全程脱敏）。</td>
+              </tr>
+              <tr>
                 <td><code>steward run</code></td>
-                <td><code>-p</code> / <code>--prompt</code> · <code>--cwd</code> · <code>-c</code> / <code>--continue</code> · <code>--session</code> · <code>--review</code> · <code>--new-turn</code> · <code>--check</code> · <code>--output</code> + 共享模型参数</td>
-                <td>在隔离上下文中执行单轮任务，支持验证收据锁与无盘盲审返修闭环。</td>
+                <td><code>-p</code> / <code>--prompt</code> · <code>--cwd</code> · <code>-c</code> / <code>--continue</code> · <code>--session</code> · <code>--review</code> · <code>--new-turn</code> · <code>--check</code> · <code>--mcp</code> · <code>--no-mcp</code> · <code>--output</code> + 共享模型参数</td>
+                <td>在隔离上下文中执行单轮任务，支持验证收据锁、无盘盲审返修闭环及按需 <code>--mcp</code> / <code>--no-mcp</code> 外围总线控制。</td>
               </tr>
               <tr>
                 <td><code>steward race</code></td>
-                <td><code>-n</code> / <code>--candidates</code> · <code>--strategy</code> · <code>--recon</code> · <code>--recon-steps</code> · <code>--no-share-deps</code> + <code>run</code> 参数（不含 <code>--review</code> / <code>--new-turn</code>）</td>
-                <td>可选共享无盘探路预热缓存，分叉多路隔离工作树并行实现，仅发布胜出增量。</td>
+                <td><code>-n</code> / <code>--candidates</code> · <code>--strategy</code> · <code>--recon</code> · <code>--recon-steps</code> · <code>--no-share-deps</code> · <code>--mcp</code> · <code>--no-mcp</code> + <code>run</code> 参数（不含 <code>--review</code> / <code>--new-turn</code>）</td>
+                <td>可选共享无盘探路预热缓存，分叉多路隔离工作树并行实现（并发候选仅允许只读 MCP 访问），仅发布胜出增量。</td>
               </tr>
               <tr>
                 <td><code>steward review</code></td>
@@ -1351,7 +1366,7 @@ steward config --show   # 安全查看配置（自动脱敏 api_key）</pre>
               </tr>
               <tr>
                 <td>退出码与 JSON Schema</td>
-                <td><code>0</code> 成功 · <code>1</code> 未完结/失败/需修复 · <code>2</code> 参数错误 · <code>130/143</code> 中断保留<br><code>steward.result.v1</code> · <code>steward.race.v1</code> · <code>steward.review.v1</code> · <code>steward.event.v1</code></td>
+                <td><code>0</code> 成功 · <code>1</code> 未完结/失败/需修复 · <code>2</code> 参数错误 · <code>130/143</code> 中断保留<br><code>steward.result.v1</code> · <code>steward.race.v1</code> · <code>steward.review.v1</code> · <code>steward.event.v1</code> · <code>steward.reap.v1</code> · <code>steward.mcp.v1</code> · <code>steward.auth.v1</code></td>
                 <td>所有结构化输出均为纯 UTF-8 JSON，可直接被外层 Agent 或 CI 流水线消费。</td>
               </tr>
             </tbody>

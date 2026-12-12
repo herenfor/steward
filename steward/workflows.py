@@ -22,7 +22,7 @@ from typing import Callable
 
 from agent_runtime.batch import BatchRunner
 
-from . import config, context, llm, loop, snapshots
+from . import config, context, llm, loop, mcp, snapshots
 from .context import RECON_READ_PROMPT
 from .dag import Store
 from .paths import DEFAULT_PERMISSIONS, ExecutionPolicy, normalise_permissions
@@ -252,10 +252,12 @@ async def _reviewed_turn(store, branch_id, task, model, runner, *, baseline, spi
                          permissions, verification_commands, default_system_prompt, max_steps, review,
                          review_max_steps, repair_max_steps, review_effort, repair_effort,
                          author_effort=None, repair_workspace=None, destroy_author_workspace=False,
-                         on_event=None):
+                         on_event=None, mcp_bus=None):
+    author_tools_factory = mcp.bind_tools(tools_factory, mcp_bus)
+
     async def run_stage(branch, effort, steps):
         bound = store.branch(branch)
-        tools = (tools_factory or Tools)(db=store.db, workspace=bound.workspace, tree_id=bound.tree_id, spill_dir=spill,
+        tools = (author_tools_factory or Tools)(db=store.db, workspace=bound.workspace, tree_id=bound.tree_id, spill_dir=spill,
                                          permissions=permissions, verification_commands=verification_commands,
                                          **(policy or ExecutionPolicy()).tool_options(env))
         return await loop.run_branch(store, branch, _stage_model(model, effort), tools, runner,
@@ -398,6 +400,8 @@ async def run_turn_inplace(
     on_event=None,
     verification_commands: tuple[str, ...] = (),
     new_turn: bool = False,
+    prefix_context_notes: tuple[str, ...] = (),
+    mcp_bus: mcp.McpBus | None = None,
 ) -> InplaceResult:
     """Run a turn on an already-bound physical workspace; optionally review/repair."""
     branch = store.branch(branch_id)
@@ -417,7 +421,13 @@ async def run_turn_inplace(
         )
         if new_turn:
             boundary_fold = loop.fold_before_new_turn(store, branch, model, default_system_prompt)
-        store.append_user(branch_id, prompt, tree_id=live_tree)
+        notes = mcp.missing_context_notes(store, branch_id, branch.system_prompt or default_system_prompt,
+                                          prefix_context_notes)
+        if notes:
+            store.append_node(branch_id, [*notes, {"role": "user", "content": prompt}], tree_id=live_tree)
+            store.set_state(branch_id, "READY")
+        else:
+            store.append_user(branch_id, prompt, tree_id=live_tree)
         if new_turn:
             store.clear_verification(branch_id)
 
@@ -434,7 +444,7 @@ async def run_turn_inplace(
         permissions=permissions, verification_commands=verification_commands,
         default_system_prompt=default_system_prompt, max_steps=max_steps, review=review,
         review_max_steps=review_max_steps, repair_max_steps=repair_max_steps,
-        review_effort=review_effort, repair_effort=repair_effort, on_event=on_event)
+        review_effort=review_effort, repair_effort=repair_effort, on_event=on_event, mcp_bus=mcp_bus)
     final = repair or author
     counts = Counter(author.tool_counts)
     if repair:
@@ -465,12 +475,17 @@ async def _run_shared_recon(store: Store, base_node: str, task: str, model,
                             env: dict[str, str] | None,
                             verification_commands: tuple[str, ...],
                             default_system_prompt: str,
-                            on_event: Callable[[dict], None] | None) -> tuple[str, str, int]:
+                             on_event: Callable[[dict], None] | None,
+                             prefix_context_notes: tuple[str, ...] = ()) -> tuple[str, str, int]:
     recon_branch = store.fork(base_node, workspace=None,
                               system_prompt=default_system_prompt, source_branch=source_branch)
     if hasattr(model, "bind_cache_group"):
         model.bind_cache_group(recon_branch, recon_branch)
-    store.append_user(recon_branch, task, tree_id=base_tree)
+    notes = mcp.missing_context_notes(store, recon_branch, default_system_prompt, prefix_context_notes)
+    if notes:
+        store.append_node(recon_branch, [*notes, {"role": "user", "content": task}], tree_id=base_tree)
+    else:
+        store.append_user(recon_branch, task, tree_id=base_tree)
     origin = (store.branch(source_branch).workspace if source_branch else None) or store.branch_at(base_node).workspace
     tools = (tools_factory or Tools)(
         db=store.db,
@@ -555,7 +570,8 @@ async def speculative_race(store: Store, base_node: str, task: str, model,
                            on_event: Callable[[dict], None] | None = None,
                            base_tree: str | None = None,
                            verification_commands: tuple[str, ...] = (),
-                           default_system_prompt: str = DEFAULT_SYSTEM_PROMPT) -> RaceResult:
+                           default_system_prompt: str = DEFAULT_SYSTEM_PROMPT,
+                           prefix_context_notes: tuple[str, ...] = ()) -> RaceResult:
     """Run isolated candidate workspaces concurrently; first verified non-empty diff wins."""
     permissions = normalise_permissions(permissions)
     if permissions == "full-access":
@@ -599,6 +615,7 @@ async def speculative_race(store: Store, base_node: str, task: str, model,
             policy=policy, tools_factory=tools_factory,
             default_system_prompt=default_system_prompt,
             on_event=on_event,
+            prefix_context_notes=prefix_context_notes,
         )
     cache_group = recon_branch or f"race:{base_node}"
     fork_node_tree = store.node(fork_node)["tree_id"]
@@ -631,7 +648,7 @@ async def speculative_race(store: Store, base_node: str, task: str, model,
         tools = (tools_factory or Tools)(db=store.db, workspace=bound_ws, tree_id=resolved_base_tree, spill_dir=spill,
                                          permissions=permissions, verification_commands=verification_commands,
                                          **(policy or ExecutionPolicy()).tool_options(env))
-        candidate_messages = []
+        candidate_messages = mcp.missing_context_notes(store, branch, default_system_prompt, prefix_context_notes)
         if recon_branch:
             # Recon has no verifier. Introduce candidate-only obligations before its task.
             contract = loop._turn_contract(store, branch, tools, resolved_base_tree)

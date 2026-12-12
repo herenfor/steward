@@ -27,7 +27,9 @@ _MODEL_FIELDS = {"api", "service_tier", "reasoning_effort", "max_tokens", "fold_
 _SESSION_ID = re.compile(r"[A-Za-z0-9_.-]{1,120}")
 _SECRET_KEYS = frozenset({
     "api_key", "apikey", "authorization", "password", "secret", "token",
+    "access_token", "refresh_token", "client_secret", "id_token",
 })
+_DYNAMIC_TOKEN_KEYS = {"access_token", "refresh_token", "id_token"}
 
 
 def _home_override() -> Path | None:
@@ -59,7 +61,8 @@ def _private_state_dir() -> Path:
 
 def sensitive_paths() -> tuple[Path, ...]:
     return (config_path(), *(root / name for root in (_configured_state_dir(), _private_state_dir())
-                             for name in ("sessions", "usage", "runs.jsonl", "blobs", "spill", "storage.lock")))
+                             for name in ("sessions", "usage", "runs.jsonl", "blobs", "spill",
+                                          "storage.lock", "auth.json", "auth.lock", "auth.tmp")))
 
 
 def state_dir() -> Path:
@@ -116,6 +119,18 @@ def blob_pool_path(state_dir: Path | None = None) -> Path:
 
 def storage_lock_path(state_dir: Path | None = None) -> Path:
     return (sessions_dir().parent if state_dir is None else Path(state_dir)) / "storage.lock"
+
+
+def auth_path(state_dir: Path | None = None) -> Path:
+    return _auth_file("auth.json", state_dir)
+
+
+def auth_lock_path(state_dir: Path | None = None) -> Path:
+    return _auth_file("auth.lock", state_dir)
+
+
+def _auth_file(name: str, root: Path | None) -> Path:
+    return (state_dir() if root is None else Path(root)) / name
 
 
 def storage_lock(root: Path | None = None, *, exclusive: bool = False):
@@ -250,9 +265,9 @@ def ensure_state_dir() -> None:
     state_dir()
 
 
-def _atomic_write(path: Path, data: str, mode: int = 0o600) -> None:
+def _atomic_write(path: Path, data: str, mode: int = 0o600, *, temp_dir: Path | None = None) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    fd, temporary = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+    fd, temporary = tempfile.mkstemp(prefix=f".{path.name}.", dir=temp_dir or path.parent)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as stream:
             stream.write(data)
@@ -291,9 +306,39 @@ def check_commands(commands, field="verification_commands") -> tuple[str, ...]:
     return tuple(dict.fromkeys(commands))
 
 
+def _reject_dynamic_tokens(value) -> None:
+    if isinstance(value, dict):
+        if any(str(key).lower() in _DYNAMIC_TOKEN_KEYS for key in value):
+            raise ValueError("OAuth tokens belong in auth.json, not config.json")
+        for item in value.values():
+            _reject_dynamic_tokens(item)
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            _reject_dynamic_tokens(item)
+
+
+def _profile_oauth(profile: dict) -> dict | None:
+    if "oauth" not in profile:
+        return None
+    from .auth import AuthError, _declarative_metadata
+
+    try:
+        return _declarative_metadata(profile["oauth"])
+    except AuthError as exc:
+        raise ValueError(f"profile oauth: {exc}") from None
+
+
 def _prepare_config(cfg, profiles):
+    _reject_dynamic_tokens(cfg)
+    if "mcp_servers" in cfg:
+        from .mcp import validate_servers
+
+        validate_servers(cfg["mcp_servers"])
     for profile in profiles.values():
-        if isinstance(profile, dict) and isinstance(profile.get("models"), list):
+        if not isinstance(profile, dict):
+            continue
+        _profile_oauth(profile)
+        if isinstance(profile.get("models"), list):
             profile["models"] = profile_models(profile)
     for section in (cfg, *profiles.values()):
         if isinstance(section, dict):
@@ -589,6 +634,7 @@ def resolve_profile(config: dict | None = None, profile: str | None = None,
         "api": api,
         "service_tier": service_tier,
         "api_key": str(api_key or ""),
+        "oauth": _profile_oauth(selected),
         "model": str(model or ""),
         "max_tokens": max_tokens,
         "fold_tokens": fold_tokens,

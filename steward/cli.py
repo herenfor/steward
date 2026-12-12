@@ -20,6 +20,7 @@ import time
 import unicodedata
 from collections.abc import Callable
 from pathlib import Path
+from urllib.parse import urlsplit
 
 try:
     import termios
@@ -29,7 +30,7 @@ except ImportError:  # Non-POSIX terminals use the line prompts.
 
 from agent_runtime.batch import BatchRunner
 
-from . import __version__, acp, config, gc, loop, packs, reap, session, trace
+from . import __version__, acp, auth, config, gc, loop, mcp, packs, reap, session, trace
 from .bridge import bridge_version, resolve_binary
 from .dag import Store
 from .llm import Telemetry
@@ -116,7 +117,9 @@ def _resolved_for_run(args) -> dict:
             "base_url", "api", "service_tier", "api_key", "model", "effort", "max_tokens",
             "fold_tokens", "verification_commands", "permissions",
         )},
-    ) | {'explicit_split': args.split, 'explicit_probe': args.probe, 'max_worldlines': args.max_worldlines}
+    ) | {'explicit_split': args.split, 'explicit_probe': args.probe, 'max_worldlines': args.max_worldlines,
+         'mcp_servers': mcp.select_cli_servers(cfg, include=getattr(args, 'mcp_servers', None),
+                                              no_mcp=getattr(args, 'no_mcp', False))}
 
 
 def _cwd(args) -> Path:
@@ -135,9 +138,10 @@ def _run_policy(args, resolved):
     return policy, checks
 
 
-def _open_session(args) -> session.SessionHandle:
+def _open_session(args, resolved) -> session.SessionHandle:
     return session.open_session(cwd=_cwd(args), session_id=args.session, continue_session=args.continue_,
-                                explicit_cwd=args.cwd, no_guide=args.no_guide)
+                                explicit_cwd=args.cwd, no_guide=args.no_guide,
+                                extra_system_notes=(mcp.MCP_NOTE,) if resolved.get("mcp_servers") else ())
 
 
 def _open_existing(args) -> session.SessionHandle | None:
@@ -381,7 +385,7 @@ def _run_command(args, prompt, run, **options) -> int:
     try:
         resolved = _resolved_for_run(args)
         policy, _ = _run_policy(args, resolved)
-        handle = _open_session(args)
+        handle = _open_session(args, resolved)
     except Exception as exc:
         print(f"steward: {exc}", file=sys.stderr)
         return 1
@@ -445,6 +449,100 @@ def _run_command(args, prompt, run, **options) -> int:
         return 0 if complete else 1
 
 
+def _oauth_status(key, resource=None):
+    try:
+        return auth.auth_status(key, resource=resource)
+    except (auth.AuthError, OSError):
+        return "none"  # Diagnostics must not print vault contents or parse errors.
+
+
+def _profile_oauth_status(name, profile):
+    oauth = profile.get("oauth")
+    return "none" if oauth is None else _oauth_status(oauth.get("credential_key", auth.profile_key(name)),
+                                                     oauth.get("resource") or profile.get("base_url") or None)
+
+
+def _mcp_summary(cfg):
+    rows = []
+    for name, spec in mcp.validate_servers(cfg.get("mcp_servers", {})).items():
+        http = spec["transport"] == "http"
+        target = urlsplit(spec["url"])._replace(query="").geturl() if http else spec["command"]
+        rows.append(dict(name=name, transport=spec["transport"], enabled=spec["enabled"], target=target,
+                         auth_status=_oauth_status(auth.mcp_key(name), spec["url"]) if http else "none",
+                         header_names=sorted(spec.get("headers", {})), env_keys=sorted(spec.get("env", {}))))
+    return rows
+
+
+def _print_mcp(rows):
+    for row in rows:
+        name, transport, target = (row[key] for key in ("name", "transport", "target"))
+        state = "enabled" if row["enabled"] else "disabled"
+        headers = ", ".join(row["header_names"]) or "-"
+        env = ", ".join(row["env_keys"]) or "-"
+        print(f"{name}: {transport} {target} ({state}, oauth: {row['auth_status']}, headers: {headers}, env: {env})")
+
+
+def _mcp_pairs(values, separator, option):
+    pairs = {}
+    for item in values:
+        key, sep, value = item.partition(separator)
+        if not sep or not key.strip():
+            raise ValueError(f"invalid {option} assignment")
+        pairs[key.strip()] = value.strip() if separator == ":" else value
+    return pairs
+
+
+def _cmd_mcp(args):
+    cfg = config.load_config()
+    action = args.mcp_action
+    if action == "list":
+        rows = _mcp_summary(cfg)
+        if args.output == "json":
+            print(json.dumps({"schema": mcp.MCP_SCHEMA, "servers": rows}, ensure_ascii=False))
+        elif rows:
+            _print_mcp(rows)
+        else:
+            print("No MCP servers configured.")
+        return 0
+    name = args.name
+    servers = cfg.setdefault("mcp_servers", {})
+    if action == "add":
+        if name in servers:
+            raise ValueError(f"MCP server already exists: {name}")
+        spec = dict(enabled=not args.disabled)
+        if args.url is not None:
+            oauth = {k: v for k, v in (("client_id", args.client_id), ("scopes", args.scope), ("issuer", args.issuer))
+                     if v is not None}
+            spec.update(transport="http", url=args.url, headers=_mcp_pairs(args.header, ":", "--header"))
+            if oauth:
+                spec["oauth"] = oauth
+        else:
+            spec.update(transport="stdio", command=args.mcp_argv[0], args=args.mcp_argv[1:],
+                        env=_mcp_pairs(args.env, "=", "--env"))
+        servers[name] = mcp.validate_server(name, spec)
+    elif name not in servers:
+        raise ValueError(f"unknown MCP server: {name}")
+    elif action == "login":
+        spec = mcp.validate_server(name, servers[name])
+        if spec["transport"] != "http":
+            raise ValueError("OAuth login requires an HTTP MCP server")
+        auth.login_oauth(auth.mcp_key(name), spec["url"], oauth=spec.get("oauth"), client_id=args.client_id,
+                         scopes=args.scope, no_browser=args.no_browser, device_code=args.device)
+        print(f"Authenticated MCP server {name}.")
+        return 0
+    elif action == "logout":
+        auth.logout(auth.mcp_key(name))
+        print(f"Logged out of MCP server {name}.")
+        return 0
+    elif action == "remove":
+        del servers[name]
+        auth.delete_entry(auth.mcp_key(name))
+    else:
+        servers[name]["enabled"] = action == "enable"
+    config.save_config(cfg)
+    return 0
+
+
 def _print_config(cfg: dict) -> None:
     def mounts(section, indent=""):
         for key in ("read_dirs", "packs"):
@@ -482,6 +580,11 @@ def _print_config(cfg: dict) -> None:
                     if field in entry:
                         print(f"      {field}: {entry[field]}")
         print(f"  api_key: {config.mask_api_key(profile.get('api_key'))}")
+        if profile.get("oauth") is not None:
+            print(f"  oauth: {_profile_oauth_status(name, profile)}")
+    if cfg.get("mcp_servers"):
+        print("mcp_servers:")
+        _print_mcp(_mcp_summary(cfg))
 
 
 def _model_line(mid: str, profile: dict, remote: dict, pad=0, badge_width=0) -> str:
@@ -1145,14 +1248,20 @@ def _cmd_doctor(args) -> int:
            "model": None, "api": None, "base_url": None, "api_key_configured": False, "ready": False}
     try:
         overrides = {key: getattr(args, key) for key in ("base_url", "api", "api_key", "model")}
-        resolved = config.resolve_profile(config.load_config(), args.profile, overrides)
+        loaded = config.load_config()
+        resolved = config.resolve_profile(loaded, args.profile, overrides)
     except (ValueError, TypeError):
         # Validation errors can contain raw values from config or overrides.
         cfg["hint"] = "Fix the config file or overrides, then rerun steward doctor."
     else:
         cfg.update({key: resolved[key] for key in ("profile", "model", "api", "base_url")})
         cfg["api_key_configured"] = bool(resolved["api_key"])
-        cfg["ready"] = bool(cfg["base_url"] and cfg["model"] and cfg["api_key_configured"])
+        if resolved.get("oauth") is not None:
+            cfg["oauth"] = _profile_oauth_status(resolved["profile"], resolved)
+        if "mcp_servers" in loaded:
+            cfg["mcp_servers"] = _mcp_summary(loaded)
+        cfg["ready"] = bool(cfg["base_url"] and cfg["model"] and
+                            (cfg["api_key_configured"] or cfg.get("oauth") == "authenticated"))
         if not cfg["ready"]:
             cfg["hint"] = "Run steward config to set the base URL, model, and API key."
     bash = {"path": bash_path, "ok": bool(bash_path)}
@@ -1201,7 +1310,7 @@ def _cmd_repl(args) -> int:
     try:
         resolved = _resolved_for_run(args)
         policy, pack_checks = _run_policy(args, resolved)
-        handle = _open_session(args)
+        handle = _open_session(args, resolved)
     except Exception as exc:
         print(f"steward: {exc}", file=sys.stderr)
         return 1
@@ -1351,6 +1460,9 @@ def _add_run_args(parser: argparse.ArgumentParser, *, top_level: bool,
                             help="Start an independent task in this session.")
     parser.add_argument("--check", action="append", dest="verification_commands",
                         help="Exact shell command required for verification. Repeat for multiple checks.")
+    parser.add_argument("--mcp", action="append", dest="mcp_servers", help="Attach a named MCP server. Repeatable.")
+    parser.add_argument("--no-mcp", action="store_true", default=False if top_level else argparse.SUPPRESS,
+                        help="Disable MCP for this run.")
     _add_model_args(parser)
     parser.add_argument("--output", choices=("text", "json", "jsonl"), default="text")
 
@@ -1381,10 +1493,43 @@ def _add_model_args(parser: argparse.ArgumentParser) -> None:
 class _Subcommand(argparse._SubParsersAction):
     def __call__(self, parser, namespace, values, option_string=None):
         # argparse overlays the subcommand namespace; mount lists must accumulate instead.
-        leading = {key: vars(namespace).pop(key) for key in ("packs", "read_dirs") if getattr(namespace, key)}
+        leading = {key: vars(namespace).pop(key) for key in ("packs", "read_dirs", "mcp_servers")
+                   if getattr(namespace, key, None)}
         super().__call__(parser, namespace, values, option_string)
         for key, paths in leading.items():
             setattr(namespace, key, paths + (getattr(namespace, key, None) or []))
+
+
+class _McpSubcommand(argparse._SubParsersAction):
+    def __call__(self, parser, namespace, values, option_string=None):
+        command = []
+        if values[0] == "add" and "--" in values:
+            stop = values.index("--")
+            values, command = values[:stop], values[stop + 1:]
+        super().__call__(parser, namespace, values, option_string)
+        namespace.mcp_argv = command
+
+
+def _add_mcp_commands(parser):
+    sub = parser.add_subparsers(dest="mcp_action", required=True, action=_McpSubcommand)
+    listing = sub.add_parser("list", help="List configured MCP servers without credentials.")
+    listing.add_argument("--output", choices=("text", "json"), default=argparse.SUPPRESS)
+    for action in ("add", "remove", "enable", "disable", "login", "logout"):
+        child = sub.add_parser(action)
+        child.add_argument("name")
+        if action in ("add", "login"):
+            child.add_argument("--client-id")
+            child.add_argument("--scope", action="extend", nargs="+")
+        if action == "add":
+            child.usage = "%(prog)s NAME [options] [-- COMMAND [ARGS ...]]"
+            child.add_argument("--url")
+            child.add_argument("--header", action="append", default=[], metavar="NAME: VALUE")
+            child.add_argument("--issuer")
+            child.add_argument("--env", action="append", default=[], metavar="NAME=VALUE")
+            child.add_argument("--disabled", action="store_true")
+        if action == "login":
+            child.add_argument("--no-browser", action="store_true")
+            child.add_argument("--device", action="store_true")
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -1395,6 +1540,7 @@ def _parser() -> argparse.ArgumentParser:
 
     acp_parser = sub.add_parser("acp", help="Serve the Agent Client Protocol on stdio.")
     _add_model_args(acp_parser)
+    _add_mcp_commands(sub.add_parser("mcp", help="Manage MCP servers and OAuth credentials."))
 
     config_parser = sub.add_parser("config", help="Manage OpenAI-compatible profiles.")
     config_parser.add_argument("--profile", default=None)
@@ -1502,6 +1648,8 @@ def main(argv: list[str] | None = None) -> int:
 def _main(argv: list[str] | None) -> int:
     parser = _parser()
     args = parser.parse_args(argv)
+    if args.mcp_servers and getattr(args, "no_mcp", False):
+        parser.error("--mcp and --no-mcp cannot be used together")
     if getattr(args, 'max_worldlines', 0) < 0:
         parser.error('--max-worldlines must be >= 0')
     if args.command is None:
@@ -1515,6 +1663,18 @@ def _main(argv: list[str] | None) -> int:
         return 2
     if args.command == "acp":
         return _run_async(acp.run_acp_stdio(args))
+    if args.command == "mcp":
+        if args.mcp_action == "add":
+            http = args.url is not None
+            if http == bool(args.mcp_argv):
+                parser.error("mcp add requires either --url URL or -- COMMAND [ARGS ...], not both")
+            if (http and args.env) or (not http and (args.header or args.client_id or args.scope or args.issuer)):
+                parser.error("mcp add: --env is for stdio; header and OAuth options require --url")
+        try:
+            return _cmd_mcp(args)
+        except (ValueError, OSError, auth.AuthError) as exc:
+            print(f"steward mcp: {exc}", file=sys.stderr)
+            return 1
     if args.command == "config":
         try:
             return _cmd_config(args)

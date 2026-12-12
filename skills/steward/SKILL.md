@@ -34,7 +34,7 @@ Personal installations can use prebuilt release archives on Linux, macOS, and WS
 3. **Verification gates (`--check`)**: Pass repeatable `--check "<exact_cmd>"` whenever deterministic checks exist. Steward records per-tree command receipts and blocks `COMPLETE` (or `race` winner publication) until every check passes on the final tree.
 4. **Prompt quality**: State the goal, target files/invariants, and acceptance criteria in `"..."` (or `-p "..."`). Steward opens a fresh session unless `-c` is passed.
 5. **Cluster shell environment**: In `csh` / LSF / `module load` environments where `bash -lc` login profiles overwrite `PATH`, set `STEWARD_BASH_LOGIN=0` so Steward runs `bash -c` and preserves inherited toolchains.
-6. **Credentials safety**: Never read `~/.config/steward/config.json` directly. Use `~/.local/bin/steward config --show` (masks `api_key`) or `~/.local/bin/steward config --check`.
+6. **Credentials safety**: Never read `~/.config/steward/config.json` or `auth.json` (`<state_dir>/auth.json`) directly. Use `~/.local/bin/steward config --show`, `~/.local/bin/steward mcp list --output json`, or `~/.local/bin/steward doctor --output json` (all redact API keys, OAuth tokens, and secret headers).
 
 ## Core Workflows
 
@@ -55,6 +55,7 @@ Personal installations can use prebuilt release archives on Linux, macOS, and WS
   - `read-only`: no `bash`, `edit`, or `write`; reads only the workspace snapshot plus any explicitly authorized `--read-dir` / `--pack` mounts (diskless `STEWARD_PROBE` remains available).
   - `workspace-write` (default): writes stay strictly inside `--cwd` (refusing symlinks); explicit `read`/`glob`/`grep` can inspect host files and mounted `--read-dir` / `--pack` roots.
   - `full-access`: permits explicit external host `edit`/`write` inside an outer sandbox, while **still hard-denying writes to `--read-dir` / `--pack` mounts** (`race` and worldline slice children clamp writes to their isolated worktrees).
+- **MCP Client isolation (`--mcp <name>` / `--no-mcp`)**: Manage external `stdio` or Streamable HTTP MCP servers via `steward mcp add|remove|enable|disable|list|login|logout` (`steward.mcp.v1`; dynamic OAuth 2.1 tokens stay isolated in `<state_dir>/auth.json`, schema `steward.auth.v1`). Enabled servers expose only two byte-constant meta-tools (`mcp_list` / `mcp_call`) without expanding remote schemas into Byte-0 `tools=[...]`. Pass `--mcp <name>` to attach specific server(s) or `--no-mcp` for a pure-kernel run without external MCP.
 - **Model & pool selection**: Override per call only when requested via `--profile <name>`, `--model <id>` or cross-pool `--model <profile>/<model>`, and `--effort none|minimal|low|medium|high|xhigh|max|ultra` (automatically converged to the model's supported tier). Humans can curate multi-key pools interactively via `~/.local/bin/steward config --discover`.
 
 ### 2. Off-Bonsai Reference Manuals & Domain Packs (`--read-dir`, `--pack`, `--probe`)
@@ -135,6 +136,12 @@ Personal installations can use prebuilt release archives on Linux, macOS, and WS
 
 # Export self-contained offline HTML flight recorder (branches, worldlines, folded nodes, diffs, telemetry)
 ~/.local/bin/steward trace --cwd /path/to/repo --html /tmp/steward-trace.html
+
+# Manage external MCP servers & OAuth 2.1 vault (never prints raw tokens or secret headers)
+~/.local/bin/steward mcp add docs --url https://mcp.example.com/mcp
+~/.local/bin/steward mcp login docs --no-browser
+~/.local/bin/steward mcp list --output json
+~/.local/bin/steward mcp logout docs
 
 # Start zero-network ACP v1 stdio JSON-RPC server for IDE / bot hosts
 ~/.local/bin/steward acp --read-dir /opt/vendor/docs

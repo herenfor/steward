@@ -4,12 +4,12 @@
 
 ## 1. Core Invariants
 
-- **Fixed tool surface (`TOOL_NAMES`)**: `read`, `edit`, `write`, `glob`, `grep`, `bash` (never mutate; ACP adds only 2 fixed host-bridge meta-tools when `dsbot` is attached).
+- **Fixed tool surface (`TOOL_NAMES`)**: `read`, `edit`, `write`, `glob`, `grep`, `bash` (never mutate; peripheral bridges add at most 2 fixed meta-tools `mcp_list` / `mcp_call` when generic MCP servers are enabled, and/or 2 fixed `dsbot_*` tools when ACP `dsbot` is attached—never expanding remote catalogs into Byte-0 `tools=[...]`).
 - **Immutable prefix (Byte-0)**: System prompt and serialized tool definitions stay frozen across steps, folds, `:handoff`, and review closing turns (`tool_choice: "none"`), maintaining `append_only_rate = 1.0`.
 - **Single source of truth**: Workspace snapshots, Bonsai diffs, command receipts, folds, inbox steering, and SHA-256 claims live in `~/.local/state/steward/sessions/<session_id>.db` (or `$STEWARD_HOME/state/sessions/`).
 - **Zero-network ACP startup**: `steward acp` reads only local `config.json` on session open/list/configure; upstream model discovery runs exclusively on demand via `steward config --discover`.
 - **Exit codes**: `0` COMPLETE / APPROVED; `1` INCOMPLETE / FAILED / NEEDS_FIX / NO_VERDICT / ERROR; `2` CLI usage error; `130` SIGINT; `143` SIGTERM (active branches saved as `INCOMPLETE`, resumable with `-c`).
-- **Structured JSON schemas**: `steward.result.v1` (`run --output json`), `steward.race.v1` (`race --output json`), `steward.review.v1` (`review --output json`), `steward.event.v1` (`--output jsonl`).
+- **Structured JSON schemas**: `steward.result.v1` (`run --output json`), `steward.race.v1` (`race --output json`), `steward.review.v1` (`review --output json`), `steward.event.v1` (`--output jsonl`), `steward.reap.v1` (`reap --output json`), `steward.mcp.v1` (`mcp list --output json`), `steward.auth.v1` (`<state_dir>/auth.json`).
 
 ## 2. CLI Surface (`steward`)
 
@@ -46,10 +46,15 @@ Prebuilt Steward release archives and wheels run on Linux x86_64/aarch64, macOS 
   - Flags: `--profile`, `--permissions <mode|none>`, `--base-url`, `--api <proto|none>`, `--service-tier <tier|none>`, `--api-key`, `--model` (profile default model), `--effort`, `--efforts <csv|empty|auto>`, `--max-tokens`, `--fold-tokens`, `--discover`, `--models <csv|all|clear|none>`, `--add-model <csv>` (repeatable), `--remove-model <csv>` (repeatable), `--for-model <model_id>`, `--set-default`, `--show` (masks `api_key`), `--check` (live `/models` probe).
   - Interactive TTY: `steward config` or `steward config --profile <name> --discover` opens a zero-dependency arrow-key TUI (`↑/↓/j/k`, `PgUp/PgDn`, `Space` toggle, `a` toggle visible, `/` live filter, `Esc` clear/cancel, `Enter` confirm, `q`/`Ctrl-C` abort) followed by single-select default model & default effort; falls back cleanly to numbered line input off-TTY and respects `NO_COLOR`.
   - Non-TTY `--discover` without selection flags prints discovered models, `[responses]` API clues, and default efforts without mutating `config.json`.
+- **`steward mcp`** — manage external MCP servers (`stdio` & Streamable HTTP `2025-06-18` / `2025-03-26`) and open OAuth 2.1 credentials (`docs/mcp-and-auth-contract.md`):
+  - `steward mcp add <name> --url <url> [--header "K: V"...] [--client-id <id>] [--scope <scope>...] [--issuer <url>] [--disabled]` or `steward mcp add <name> [--env K=V...] [--disabled] -- <command> [args...]`
+  - `steward mcp remove <name>`, `steward mcp enable <name>`, `steward mcp disable <name>`
+  - `steward mcp list [--output text|json]` (`steward.mcp.v1`; redacts tokens, headers, and env values)
+  - `steward mcp login <name> [--no-browser] [--device] [--client-id <id>] [--scope <scope>...]` (RFC 9728 / RFC 8414 / RFC 7591 DCR / PKCE `S256` + RFC 8707 `resource` / RFC 8628 Device Grant) and `steward mcp logout <name>` (RFC 7009 revocation + local clear).
 - **`steward run [prompt]`** — execute one agent turn:
-  - Flags: `-p|--prompt`, `--cwd`, `-c|--continue`, `--session`, `--review`, `--new-turn`, `--check <cmd>` (repeatable), `--output text|json|jsonl`, plus all shared model flags.
+  - Flags: `-p|--prompt`, `--cwd`, `-c|--continue`, `--session`, `--review`, `--new-turn`, `--check <cmd>` (repeatable), `--mcp <name>` (repeatable), `--no-mcp`, `--output text|json|jsonl`, plus all shared model flags.
 - **`steward race [prompt]`** — speculative parallel implementation with delta-only winner publication:
-  - Flags: `-p|--prompt`, `--cwd`, `-c|--continue`, `--session`, `--check <cmd>` (repeatable), `-n|--candidates <int>=2`, `--strategy <hint>` (repeatable; must match `-n` if both set), `--recon` (shared 6-step diskless read-only recon), `--recon-steps <int>=0`, `--no-share-deps` (disable read-only `node_modules`/`.venv` symlinks), `--output text|json|jsonl`, plus all shared model flags.
+  - Flags: `-p|--prompt`, `--cwd`, `-c|--continue`, `--session`, `--check <cmd>` (repeatable), `--mcp <name>` (repeatable; read-only MCP across candidates), `--no-mcp`, `-n|--candidates <int>=2`, `--strategy <hint>` (repeatable; must match `-n` if both set), `--recon` (shared 6-step diskless read-only recon), `--recon-steps <int>=0`, `--no-share-deps` (disable read-only `node_modules`/`.venv` symlinks), `--output text|json|jsonl`, plus all shared model flags.
 - **`steward review`** — zero-history diskless blind review of baseline->head diff:
   - Flags: `--cwd`, `--session`, `--output text|json`.
 - **`steward diff`** — unified snapshot diff against active turn baseline:
@@ -168,7 +173,7 @@ Prebuilt Steward release archives and wheels run on Linux x86_64/aarch64, macOS 
   - `models.availableModels[]` carries `{modelId, name, _meta: {reasoningEfforts: [{id, name}, ...]}}` (`[]` hides host slider).
   - `configOptions` exposes `mode` (`read-only | accept-edits | bypass`), `model` (matching `availableModels`), and dynamic `thought_level` (strictly aligned with active model's allowed efforts; unsupported levels return `-32602`; switching models converges effort deterministically).
 - **Mid-turn steering (`_session/steering`)**: accepts text-only `prompt` + `_meta.steering.{idleBehavior: "promptRequired"|"enqueue", supersedes?: bool}`; appends to branch inbox absorbed at next step boundary without cancelling or breaking prefix cache.
-- **Host bridge isolation (`dsbot`)**: loopback HTTP server `dsbot` exposed ONLY via 2 fixed meta-tools `dsbot_list_tools(query?, name?)` and `dsbot_call_tool(name, arguments?)` (`kind: "fetch"`, `_meta.mcpServer: "dsbot"`). Byte-0 immutability preserved on load/resume/fork via one-node `[context, user]` injection. During worldline splits, child worldlines keep the exact same 8-tool wire schema (preserving Byte-0 KV cache) while execution rejects `dsbot_*` calls as trunk-only; concurrent child `bash` approvals serialize on a session lock with branch/step-qualified UI call IDs.
+- **Host bridge & generic MCP Client isolation (`dsbot` + `mcp_list` / `mcp_call`)**: loopback HTTP server `dsbot` stays on its dedicated 2 fixed meta-tools `dsbot_list_tools(query?, name?)` and `dsbot_call_tool(name, arguments?)` (`kind: "fetch"`, `_meta.mcpServer: "dsbot"`). All other `http` (Streamable HTTP) and `stdio` entries in `mcpServers` mount onto the peripheral MCP Client bus via exactly 2 byte-constant meta-tools `mcp_list(server?, query?, tool?, kind?)` and `mcp_call(server, tool?, arguments?, uri?)` (`kind: "fetch"`, `_meta.mcpServer: "<server>"`); `type: "sse"` is rejected (`-32602`). Byte-0 immutability is preserved on `-c`/`load`/`resume`/`fork` via one-node `[context, user]` injection, and `:handoff` / `write-split` / `STEWARD_PROBE` keep identical wire tool schemas (`write-split` rejects `dsbot_*` and `mcp_call` tool invocations as trunk-only; `STEWARD_PROBE` denies all except `read`/`glob`/`grep`; `blind_review` mounts zero MCP). In `accept-edits`, non-read-only `mcp_call` tool invocations request host approval (server-scoped `allow_always`); `stdio` MCP children strip `SENSITIVE_ENV_KEYS`, close internal fds (`storage.lock`), and register in the `reap` process ledger. Dynamic OAuth 2.1 tokens live exclusively in `auth.json` (`<state_dir>/auth.json`, `0600`, `auth.lock`, `sensitive_paths()`-protected; never in `config.json`), shared by MCP HTTP servers and optional open-standard `profiles.<name>.oauth` model gateway slots (static `api_key` / env vars always take priority).
 - **6 Causal Kernel Primitives (`_steward/*`)**:
   - `_steward/status(sessionId, includeDiff?)` — mid-turn safe status, blast radius, verification, folds, receipts.
   - `_steward/contract(sessionId, commands?)` — read or replace exact verification commands (`[]` clears lock).
@@ -209,7 +214,15 @@ steward run --cwd /path/to/repo -c --new-turn --output json -p "Update docs for 
 steward run --cwd /path/to/repo --read-dir /opt/vendor/docs --probe "Check API constraints"
 steward run --cwd /path/to/repo --pack /opt/packs/sta-tcl "Update constraints and pass sta-lint"
 
-# 7. Independent review, rollback, and offline HTML flight recorder
+# 7. Manage external MCP servers & OAuth 2.1 vault, or run with selective/disabled MCP
+steward mcp add docs --url https://mcp.example.com/mcp
+steward mcp login docs --no-browser
+steward mcp add local-db -- python3 -m my_mcp_server
+steward mcp list --output json
+steward run --cwd /path/to/repo --mcp docs "Look up API schema via mcp_list and update client.py"
+steward run --cwd /path/to/repo --no-mcp "Run isolated pure-kernel edit without external MCP"
+
+# 8. Independent review, rollback, and offline HTML flight recorder
 steward review --cwd /path/to/repo --output json
 steward undo --cwd /path/to/repo
 steward trace --cwd /path/to/repo --html /tmp/steward-trace.html

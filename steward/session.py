@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from . import config, llm, loop, reap, snapshots, trace, worldline
+from . import auth, config, llm, loop, mcp, reap, snapshots, trace, worldline
 from .context import is_genuine_user_task
 from .dag import Store
 from .llm import OpenAIStreamClient, RequestRecord, Telemetry
@@ -81,6 +81,7 @@ def make_model(resolved: dict, telemetry: Telemetry) -> OpenAIStreamClient:
         raise ValueError("base_url and model are required; run `steward config` first")
     return OpenAIStreamClient(
         resolved["base_url"], resolved["model"], api_key=resolved.get("api_key", ""),
+        auth_provider=auth.profile_bearer_provider(resolved),
         api=resolved.get("api"), service_tier=resolved.get("service_tier"),
         telemetry=telemetry, max_tokens=resolved.get("max_tokens"),
         fold_tokens=resolved.get("fold_tokens"), reasoning_effort=resolved.get("reasoning_effort"),
@@ -239,7 +240,8 @@ def _indexed_handle(cwd: Path, entry: dict, *, require_exists: bool = False) -> 
 
 
 def open_session(*, cwd: Path, session_id: str | None = None, continue_session: bool = False,
-                 explicit_cwd: str | Path | None = None, no_guide: bool = False) -> SessionHandle:
+                 explicit_cwd: str | Path | None = None, no_guide: bool = False,
+                 extra_system_notes: tuple[str, ...] = ()) -> SessionHandle:
     config.ensure_state_dir()
     cwd = cwd.expanduser().resolve()
     entry = None
@@ -255,7 +257,7 @@ def open_session(*, cwd: Path, session_id: str | None = None, continue_session: 
 
     session_id = session_id or config.new_session_id()
     guide = config.load_workspace_guide(cwd, enabled=not no_guide)
-    prompt = DEFAULT_SYSTEM_PROMPT + (f"\n\n{guide}" if guide else "")
+    prompt = "\n\n".join(filter(None, (DEFAULT_SYSTEM_PROMPT, guide, *extra_system_notes)))
     with _opening_store(config.session_db_path(session_id)) as store:
         branch_id = store.create_root(cwd, prompt)
         branch = store.branch(branch_id)
@@ -498,12 +500,14 @@ async def execute_turn(handle: SessionHandle, prompt: str, resolved: dict, telem
                        on_event=None, model_factory=make_model, attach_client=None) -> InplaceResult:
     permissions = resolved.get('permissions', DEFAULT_PERMISSIONS)
     policy = policy or ExecutionPolicy()
+    sid = handle.entry.get('session_id')
+    bus = mcp.McpBus(resolved.get('mcp_servers', {}), session_id=sid)
     turn = worldline.SplitTurn(handle.branch_id, explicit_split=resolved.get('explicit_split', False),
                                allow_split=permissions != 'read-only',
                                allow_probe=bool(policy.read_roots) or resolved.get('explicit_probe', False),
-                               max_worldlines=resolved.get('max_worldlines', 4), child_tools=tools_factory)
-    sid = handle.entry.get('session_id')
-    with (llm.causal_scope(session=sid, branch=handle.branch_id, role="trunk", parent_branch=None),
+                                max_worldlines=resolved.get('max_worldlines', 4),
+                                child_tools=mcp.bind_tools(tools_factory, bus, trunk_only_mcp=True))
+    with (bus, llm.causal_scope(session=sid, branch=handle.branch_id, role="trunk", parent_branch=None),
           reap.TrackedBatchRunner(4, session_id=sid) as runner,
           worldline.trunk_scope(turn), _attached_model(resolved, telemetry, model_factory, attach_client) as client):
         return await run_turn_inplace(
@@ -513,6 +517,7 @@ async def execute_turn(handle: SessionHandle, prompt: str, resolved: dict, telem
             policy=policy, tools_factory=tools_factory,
             permissions=permissions,
             verification_commands=resolved.get("verification_commands", ()), new_turn=new_turn,
+            prefix_context_notes=(mcp.MCP_NOTE,) if bus else (), mcp_bus=bus,
         )
 
 
@@ -634,18 +639,20 @@ async def run_race(handle: SessionHandle, prompt: str, resolved: dict, *, strate
         lease.emit({"type": "session.started", "session_id": handle.session_id,
                     "branch_id": initial_branch_id, "cwd": str(cwd), "model": resolved.get("model"),
                     "mode": "race", "candidates": n, "recon_steps": recon_steps})
-        with (llm.causal_scope(session=handle.session_id, branch=initial_branch_id, role="trunk", parent_branch=None),
+        with (mcp.McpBus(resolved.get("mcp_servers", {}), session_id=handle.session_id) as bus,
+              llm.causal_scope(session=handle.session_id, branch=initial_branch_id, role="trunk", parent_branch=None),
               reap.TrackedBatchRunner(max(4, n * 2), session_id=handle.session_id) as runner,
               _attached_model(resolved, telemetry, model_factory, attach_client) as client):
             race = await speculative_race(
                 store, base.head_id, prompt, client, runner,
                 source_branch=initial_branch_id, workspaces=[race_root / f"c{i}" for i in range(n)],
                 strategies=strategies, max_steps=max_steps, recon_steps=recon_steps,
-                policy=policy, tools_factory=tools_factory,
+                policy=policy, tools_factory=mcp.bind_tools(tools_factory, bus, read_only_mcp=True),
                 spill_dir=config.session_spill_dir(handle.session_id), cleanup_losers=True,
                 setup_workspace=link_heavy_deps if share_deps else None, on_event=lease.emit,
                 base_tree=live_tree, permissions=permissions, verification_commands=checks,
                 default_system_prompt=base.system_prompt or DEFAULT_SYSTEM_PROMPT,
+                prefix_context_notes=(mcp.MCP_NOTE,) if bus else (),
             )
         # Deliver pending cancellation before publishing anything to the live workspace.
         await asyncio.sleep(0)

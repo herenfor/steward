@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from steward import acp, cli, config, paths, tools
+from steward import acp, auth, cli, config, mcp, paths, tools
 from steward import __version__
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -17,6 +17,7 @@ LLMS_TXT = ROOT / "llms.txt"
 MANUAL_HTML = ROOT / "docs" / "manual.html"
 DOMAIN_PACK_CONTRACT = ROOT / "docs" / "domain-pack-contract.md"
 ACP_CONTRACT = ROOT / "docs" / "acp-contract.md"
+MCP_AUTH_CONTRACT = ROOT / "docs" / "mcp-and-auth-contract.md"
 README_MD = ROOT / "README.md"
 README_ZH_MD = ROOT / "README_zh.md"
 SKILL_MD = ROOT / "skills" / "steward" / "SKILL.md"
@@ -96,6 +97,11 @@ def test_kernel_constants_and_acp_methods_synced_with_docs(doc_path: Path):
         *_STANDARD_ACP_METHODS,
         acp._DSBOT_LIST,
         acp._DSBOT_CALL,
+        mcp.MCP_LIST,
+        mcp.MCP_CALL,
+        mcp.MCP_SCHEMA,
+        auth.AUTH_SCHEMA,
+        "auth.json",
         *_REPL_COMMANDS,
         "reasoningEfforts",
         "STEWARD_SPLIT:",
@@ -146,8 +152,18 @@ def test_preemption_contract(path):
         assert _has_token(text, token), f'{path.name} missing {token}'
 
 
+@pytest.mark.parametrize('path', [LLMS_TXT, MANUAL_HTML, ACP_CONTRACT, MCP_AUTH_CONTRACT, SKILL_MD])
+def test_mcp_and_auth_contract_tokens(path):
+    text = path.read_text(encoding='utf-8')
+    for token in (mcp.MCP_LIST, mcp.MCP_CALL, mcp.MCP_SCHEMA, auth.AUTH_SCHEMA, 'auth.json'):
+        if path is ACP_CONTRACT and token in (mcp.MCP_SCHEMA, auth.AUTH_SCHEMA, 'auth.json'):
+            continue
+        assert _has_token(text, token), f'{path.name} missing {token}'
+
+
 def test_docs_privacy_and_readme_navigation():
-    for path in (LLMS_TXT, MANUAL_HTML, DOMAIN_PACK_CONTRACT, ACP_CONTRACT, README_MD, README_ZH_MD, SKILL_MD):
+    for path in (LLMS_TXT, MANUAL_HTML, DOMAIN_PACK_CONTRACT, ACP_CONTRACT, MCP_AUTH_CONTRACT,
+                 README_MD, README_ZH_MD, SKILL_MD):
         text = path.read_text(encoding="utf-8")
         assert not re.search(r"(?:/home/|/Users/|[A-Za-z]:\\)", text), f"local path leaked in {path.name}"
 
@@ -157,7 +173,7 @@ def test_docs_privacy_and_readme_navigation():
     assert "README.md" in readme_zh, "README_zh.md missing link to README.md"
     for name, text in (("README.md", readme_en), ("README_zh.md", readme_zh)):
         for link in ("docs/manual.html", "llms.txt", "docs/acp-contract.md",
-                     "docs/domain-pack-contract.md", "docs/engineering-notes.md"):
+                     "docs/mcp-and-auth-contract.md", "docs/domain-pack-contract.md", "docs/engineering-notes.md"):
             assert link in text, f"{name} missing link to {link}"
 
 
@@ -188,6 +204,8 @@ def test_skill_md_synced_with_cli_and_capabilities():
         "--effort",
         "--force",
         "--undo",
+        "--mcp",
+        "--no-mcp",
         "merge_trees",
         "STEWARD_PROBE",
         "STEWARD_BASH_LOGIN=0",

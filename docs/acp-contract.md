@@ -1,4 +1,4 @@
-# Steward ACP contract · Phase 13
+# Steward ACP contract · Phase 15
 
 `steward acp` serves JSON-RPC 2.0 over stdio: one UTF-8 object per line, one flushed line per response or notification. The host owns presentation, permissions and its external services. Steward owns the turn, causal graph and workspace publication. The protocol does not expose a database or a shell transport.
 
@@ -11,7 +11,7 @@
 | `loadSession` | `true` |
 | `sessionCapabilities` | `{"list":{},"resume":{},"fork":{},"close":{}}` |
 | `promptCapabilities` | `{"image":true}` |
-| `mcpCapabilities` | `{"http":true,"sse":false}` |
+| `mcpCapabilities` | `{"http":true,"sse":false}` (`stdio` is unconditional ACP baseline; `http` covers Streamable HTTP + `dsbot`; legacy `sse` disabled) |
 | `_meta.steering` | `{"supported":true}` |
 | `_meta.steward.contractVersion` | `1` |
 | `_meta.steward.methods` | `['_steward/status', '_steward/contract', '_steward/undo', '_steward/review', '_steward/race', '_steward/reap']` (ordered) |
@@ -101,19 +101,19 @@ Unknown idle behavior is invalid. Supersession consumes older *pending* entries 
 
 | Surface | Contract |
 | --- | --- |
-| Attachment | HTTP server named `dsbot`, loopback hostname only. No proxy, redirect or standalone SSE transport. HTTP replies may themselves be event streams. |
-| Discovery | `dsbot_list_tools(query?, name?)`: filter names/descriptions or inspect one schema. Discovery results are tool output. |
-| Invocation | `dsbot_call_tool(name, arguments?)`: call one remote action. Both bridge calls report `kind:"fetch", _meta:{mcpServer:"dsbot"}`. |
-| Model tool array | Kernel definitions for the mode plus exactly the two fixed bridge definitions when attached. Never expand a mutable remote catalog into model tools. |
+| `dsbot` host bridge | HTTP server named `dsbot`, loopback hostname only. No proxy, redirect or standalone SSE transport. Exposed via fixed `dsbot_list_tools(query?, name?)` and `dsbot_call_tool(name, arguments?)` (`kind:"fetch"`, `_meta:{mcpServer:"dsbot"}`). |
+| Generic `mcpServers` | Non-`dsbot` `stdio` (`command, args?, env?`) and Streamable `http` (`url, headers?`) servers mount onto the peripheral MCP Client bus (see [docs/mcp-and-auth-contract.md](mcp-and-auth-contract.md)); `type:"sse"` is rejected with `-32602`. Exposed via exactly two byte-constant meta-tools: `mcp_list(server?, query?, tool?, kind?)` and `mcp_call(server, tool?, arguments?, uri?)` (`kind:"fetch"`, `_meta:{mcpServer:"<server>"}` or `"*"`). |
+| Approval & fencing | In `accept-edits`, non-read-only `mcp_call` tool invocations request host approval via `session/request_permission` (`allow_always` scopes per server and clears on mode change); `mcp_list`, resource `uri` reads, and `annotations.readOnlyHint: true` tools skip approval. `stdio` MCP subprocesses strip `SENSITIVE_ENV_KEYS`, avoid fd leakage, register in the `reap` process ledger, and are fenced on `session/close`, `_steward/reap`, EOF watchdog, and `steward reap`. |
+| Model tool array | Kernel definitions for the mode plus only the fixed bridge (`dsbot_*`) and/or fixed generic (`mcp_list`, `mcp_call`) definitions when attached. Never expand a mutable remote catalog into model tools. |
 
-**Byte 0 is immutable.** Only a new root created with the attachment includes the bridge note in its initial system prompt. Load, resume and fork do not retrofit that prompt or rewrite prior messages.
+**Byte 0 is immutable.** Only a new root created with attachments includes the bridge and/or MCP notes in its initial system prompt. Load, resume and fork do not retrofit that prompt or rewrite prior messages.
 
-Before appending a regular user turn on an attached branch, check its system prompt and visible `context` messages for the note. If absent, append `[context(note), user(prompt)]` in **one node**; otherwise append just the user message. Preserve images. The last message is always the unanswered user turn for preflight folding. Internal context is not replayed as a user chunk or considered by task extraction. A subsequent turn restores the note if a fold removed it.
+Before appending a regular user turn on an attached branch, check its system prompt and visible `context` messages for each required note. If any is absent, append `[context(note), ..., user(prompt)]` in **one node**; otherwise append just the user message. Preserve images. The last message is always the unanswered user turn for preflight folding. Internal context is not replayed as a user chunk or considered by task extraction. A subsequent turn restores missing notes if a fold removed them.
 
-A `:handoff` request pins the main step's tool definitions and disables tool choice. Its serialized tools are identical to the main request even with the bridge attached. Review and race branches run their kernel workflows, not host-augmented tool catalogs.
+A `:handoff` request pins the main step's tool definitions and disables tool choice. Its serialized tools are identical to the main request even with bridges or generic MCP servers attached. Review and race branches run their kernel workflows, not host-augmented tool catalogs.
 
 - **Read-only mounts & Domain Packs (`_meta.steward.{readDirs, packs}`):** `session/new`, `session/load` and `session/resume` accept optional string arrays `readDirs` and `packs` (merged with server CLI `--read-dir`/`--pack` and `config.json` ambient defaults; ambient entries overlapping `cwd` are skipped to permit self-editing a pack repo, whereas explicit `_meta` overlaps fail fast before snapshot capture). `session/fork` inherits the open source policy and revalidates destination `cwd` before materialization; switching `model` or `profile` never mutates authorized mounts, and grants are never recovered from transcript text. `_steward/contract(commands=[])` clears active checks without re-injecting pack defaults. See [docs/domain-pack-contract.md](domain-pack-contract.md).
-- **Worldline split-fold & diskless probes (`depth <= 1`):** writable ACP turns support adaptive or `--split` worldline slicing (`--max-worldlines`, default `4`, `0` disables); both writable and `read-only` turns support diskless read-only `STEWARD_PROBE` whenever mounts are attached or `--probe` is set. When `dsbot` is attached, write-split children keep the identical 8-tool wire schema while rejecting `dsbot_*` as trunk-only; probe children keep Trunk's exact 3/5/6/8 wire definitions while denying all tools except `read`/`glob`/`grep` before `dsbot` dispatch or `approve_bash`. In `accept-edits`, child `bash` requests serialize through a session-level permission lock with branch-and-step-qualified UI `toolCallId`s and `[W{i}]` / `[P{i}]` titles (model call IDs stay unchanged); child text/thought deltas and child compaction events stay off the trunk stream. Collapse publishes optimistically via `B -> M -> P` and persists authored collapse metadata in `{sid}.db` so `!undo` / `_steward/undo` works across `session/fork` and multi-session `session/resume` without reverting unrelated live saves.
+- **Worldline split-fold & diskless probes (`depth <= 1`):** writable ACP turns support adaptive or `--split` worldline slicing (`--max-worldlines`, default `4`, `0` disables); both writable and `read-only` turns support diskless read-only `STEWARD_PROBE` whenever mounts are attached or `--probe` is set. When `dsbot` and/or generic MCP servers are attached, write-split children keep the identical wire tool schema while rejecting `dsbot_*` and `mcp_call` tool invocations as trunk-only; probe children keep Trunk's exact wire definitions while denying all tools except `read`/`glob`/`grep` before dispatch or host approval. In `accept-edits`, child `bash` requests serialize through a session-level permission lock with branch-and-step-qualified UI `toolCallId`s and `[W{i}]` / `[P{i}]` titles (model call IDs stay unchanged); child text/thought deltas and child compaction events stay off the trunk stream. Collapse publishes optimistically via `B -> M -> P` and persists authored collapse metadata in `{sid}.db` so `!undo` / `_steward/undo` works across `session/fork` and multi-session `session/resume` without reverting unrelated live saves.
 
 ## Causal kernel primitives · contractVersion 1
 
