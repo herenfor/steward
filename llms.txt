@@ -159,7 +159,7 @@ Prebuilt Steward release archives and wheels run on Linux x86_64/aarch64, macOS 
 ## 5. ACP v1 Server (`steward acp`)
 
 - **Transport**: JSON-RPC 2.0 over stdio (one UTF-8 JSON object per line; errors: `-32700` parse, `-32600` invalid request, `-32601` unknown method, `-32602` invalid params/mode/busy/unsupported effort).
-- **Handshake (`initialize`)**: `protocolVersion: 1`, `agentInfo: {name: "steward", version: "2.2.0"}`, `loadSession: true`, `sessionCapabilities: {list, resume, fork, close}`, `promptCapabilities: {image: true}`, `mcpCapabilities: {http: true, sse: false}`, `_meta.steering.supported: true`, `_meta.steward: {contractVersion: 1, methods: [...], hostBridge: {server: "dsbot", tools: ["dsbot_list_tools", "dsbot_call_tool"]}, readMounts: true}`.
+- **Handshake (`initialize`)**: `protocolVersion: 1`, `agentInfo: {name: "steward", version: "2.3.0"}`, `loadSession: true`, `sessionCapabilities: {list, resume, fork, close}`, `promptCapabilities: {image: true}`, `mcpCapabilities: {http: true, sse: false}`, `_meta.steering.supported: true`, `_meta.steward: {contractVersion: 1, methods: [...], hostBridge: {server: "dsbot", tools: ["dsbot_list_tools", "dsbot_call_tool"]}, readMounts: true}`.
 - **Standard session methods**:
   - `session/new(cwd, mcpServers?, _meta.steward.{readDirs?, packs?}?)` — open fresh root; returns `{sessionId, modes, models, configOptions}`.
   - `session/load(sessionId, cwd?, mcpServers?, _meta.steward.{readDirs?, packs?}?)` — open, re-authorize mounts & replay raw user/assistant history (including images).

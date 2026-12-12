@@ -5,7 +5,7 @@ backend-path = ["tools"]
 
 [project]
 name = "steward"
-version = "2.2.0"
+version = "2.3.0"
 description = "Causal-snapshot coding microkernel: 6 plain-text tools, Rust Bonsai snapshots, SQLite causal DAG, worldline split-fold, blind review, speculative race, and ACP v1"
 license = { text = "Apache-2.0" }
 authors = [{ name = "herenfor" }]

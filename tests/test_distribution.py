@@ -26,7 +26,7 @@ BIN = "steward-kernel-bridge"
 
 
 def test_versions_and_bridge():
-    assert __version__ == acp.VERSION == "2.2.0"
+    assert __version__ == acp.VERSION == "2.3.0"
     binary = bridge.resolve_binary()
     expected = f"{BIN} {__version__}"
     assert bridge.bridge_version(binary) == expected

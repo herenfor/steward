@@ -4,7 +4,7 @@
 
 > **All Context You Need; All Attention You Need.**
 > 面向长程软件工程与自举演进的**因果快照编码微内核**（Causal Snapshot Coding Microkernel）
-> `v2.2.0` · `Apache-2.0` · `Python >= 3.12（零第三方运行时依赖）` · `Rust Bonsai + SQLite` · `ACP v1`
+> `v2.3.0` · `Apache-2.0` · `Python >= 3.12（零第三方运行时依赖）` · `Rust Bonsai + SQLite` · `ACP v1`
 
 大多数编码 Agent 把状态管理堆进提示词、聊天轮询与串行 Shell，任务越长上下文越脏、重放账单越呈平方级膨胀。**Steward** 选择做极致的减法：向模型**永远只暴露 6 个纯文本物理工具**（`read`、`edit`、`write`、`glob`、`grep`、`bash`），而在水面之下由 **Rust 语义内核 + 零 PyPI 依赖 Python 调度层** 确定性维护 **Bonsai 内容寻址快照树、SQLite 因果 DAG、因果世界线分裂与坍缩（`Split-Fold`）、双水位工作集折叠、零先验无盘盲审与投机竞速（`race`）**。
 

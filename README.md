@@ -4,7 +4,7 @@
 
 > **All Context You Need; All Attention You Need.**
 > A minimal **Causal-Snapshot Coding Microkernel** for long-horizon software engineering and self-hosted evolution.
-> `v2.2.0` · `Apache-2.0` · `Python >= 3.12 (0 PyPI runtime deps)` · `Rust Bonsai + SQLite` · `ACP v1`
+> `v2.3.0` · `Apache-2.0` · `Python >= 3.12 (0 PyPI runtime deps)` · `Rust Bonsai + SQLite` · `ACP v1`
 
 Most coding agents push state management into sprawling prompts, human-style subagent polling loops, and mutable serial shells—causing quadratic token replay and severe attention dilution as sessions grow. **Steward** takes the opposite path: it exposes **permanently only 6 plain-text physical tools** (`read`, `edit`, `write`, `glob`, `grep`, `bash`) to the model, while a deterministic **Rust causal engine + zero-dependency Python stdlib scheduler** manages **Bonsai content-addressed snapshot trees, an SQLite causal DAG, Causal Worldline Split-Fold, dual-watermark working-set folding, zero-history diskless blind review, and speculative racing**.
 
