@@ -1,5 +1,6 @@
 """Process-boundary tests: the supervisor owns neither the command nor its pipes."""
 import asyncio
+import errno
 import json
 import os
 import select
@@ -17,9 +18,11 @@ from types import SimpleNamespace
 import pytest
 
 from agent_runtime.batch import CommandSpec
-from agent_runtime.task_state import Cleanup
-from steward import acp, config, llm, reap
+from agent_runtime.task_state import Cleanup, TaskState
+from steward import acp, config, context, llm, reap
 from steward.dag import Store
+from steward.llm import ToolCall
+from steward.tools import Tools
 
 CLI = [sys.executable, '-m', 'steward.cli']
 LINUX = pytest.mark.skipif(not Path('/proc/self/environ').exists(), reason='requires Linux procfs')
@@ -110,6 +113,8 @@ def steward(ws, *, rpc=False, escape=False, edit=False, wedge=False):
         cli = CLI if not wedge else [sys.executable, '-c', '''
 import time
 from steward import acp, cli
+arm_watchdog = acp._arm_eof_watchdog
+acp._arm_eof_watchdog = lambda server: arm_watchdog(server, deadline=0.1)
 async def wedged_close(server, session):
     server.sessions.pop(session.sid)
     time.sleep(30)
@@ -378,3 +383,98 @@ def test_watchdog_retains_popped_sessions_and_includes_new_ones(monkeypatch):
         until(lambda: seen == {'popped', 'new'})
     finally:
         watchdog()
+
+
+@pytest.mark.parametrize('error', [errno.ENOSYS, errno.EPERM, errno.EINVAL])
+@pytest.mark.parametrize('matches', [True, False])
+def test_pidfd_open_fallback_verifies_identity(monkeypatch, error, matches):
+    events = []
+
+    def unavailable(pid):
+        raise OSError(error, 'pidfd unavailable')
+
+    def verify(pid, token):
+        events.append(('alive', pid, token))
+        return matches
+
+    monkeypatch.setattr(os, 'pidfd_open', unavailable, raising=False)
+    monkeypatch.setattr(signal, 'pidfd_send_signal', lambda *a: pytest.fail('pidfd signal after failed open'), raising=False)
+    monkeypatch.setattr(reap, '_alive', verify)
+    monkeypatch.setattr(os, 'kill', lambda pid, sig: events.append(('kill', pid, sig)))
+    assert reap._signal_pid(12345, 'identity', signal.SIGTERM) is matches
+    assert events == [('alive', 12345, 'identity')] + ([('kill', 12345, signal.SIGTERM)] if matches else [])
+
+
+def test_pidfd_send_permission_error_is_not_swallowed(monkeypatch):
+    closed = []
+    monkeypatch.setattr(os, 'pidfd_open', lambda pid: 42, raising=False)
+    monkeypatch.setattr(os, 'close', closed.append)
+    monkeypatch.setattr(reap, '_alive', lambda *a: True)
+
+    def denied(*args):
+        raise PermissionError(errno.EPERM, 'signal denied')
+
+    monkeypatch.setattr(signal, 'pidfd_send_signal', denied, raising=False)
+    with pytest.raises(PermissionError):
+        reap._signal_pid(12345, 'identity', signal.SIGTERM)
+    assert closed == [42]
+
+
+def test_foreign_host_ledger_is_preserved_and_never_fenced(ws, monkeypatch):
+    sid = 'remote'
+    monkeypatch.setattr(config, 'host_id', lambda: 'node-a')
+    config.write_live_state(sid, dict(boot_id='remote-boot', owner_pid=12345,
+                                    bridges=[], process_groups=[dict(pgid=23456, env_token='remote:task')]))
+    path = config.session_live_path(sid)
+    original = path.read_bytes()
+    assert config.read_live_state(sid)['host_id'] == 'node-a'
+    monkeypatch.setattr(config, 'host_id', lambda: 'node-b')
+    monkeypatch.setattr(reap, '_alive', lambda *a: pytest.fail('foreign process identity probed'))
+    monkeypatch.setattr(reap._Targets, 'visit', lambda *a: pytest.fail('foreign ledger signalled'))
+    assert not reap._different_boot(config.read_live_state(sid))
+    assert not reap.session_is_quiet(sid)
+    for operation in (lambda: reap.update_live_state(sid, lambda live: live.clear()),
+                      lambda: reap.reap_session(sid, force=True, undo=True),
+                      lambda: reap.sweep_session_children(sid),
+                      lambda: reap.emergency_kill_session(sid)):
+        with pytest.raises(ValueError, match='foreign-host'):
+            operation()
+        assert path.read_bytes() == original
+    # Once the originating host exits cleanly and clears active records, another host may resume safely.
+    monkeypatch.setattr(config, 'host_id', lambda: 'node-a')
+    config.write_live_state(sid, dict(boot_id='remote-boot', owner_pid=None, bridges=[], process_groups=[]))
+    monkeypatch.setattr(config, 'host_id', lambda: 'node-b')
+    assert reap.session_is_quiet(sid)
+    reap.update_live_state(sid, lambda live: live.update(owner_pid=os.getpid()))
+    assert config.read_live_state(sid)['host_id'] == 'node-b'
+
+
+def test_host_identity_machine_id_and_hostname_fallback(monkeypatch):
+    monkeypatch.setattr(Path, 'read_text', lambda *a, **k: ' machine-id \n')
+    assert config.host_id() == 'machine-id'
+    monkeypatch.setattr(Path, 'read_text', lambda *a, **k: ' \n')
+    monkeypatch.setattr(config.socket, 'gethostname', lambda: 'node-name')
+    assert config.host_id() == 'node-name'
+
+    def unreadable(*args, **kwargs):
+        raise PermissionError('unreadable')
+
+    monkeypatch.setattr(Path, 'read_text', unreadable)
+    assert config.host_id() == 'node-name'
+
+
+def test_incomplete_cleanup_zero_exit_invalidates_previous_pass(ws):
+    with Store(ws.parent / 'receipts.db') as store:
+        branch = store.create_root(ws)
+        tree = store.tree_id(branch)
+        tools = Tools(db=store.db, workspace=ws, spill_dir=ws.parent / 'spill', verification_commands=('true',))
+        node = store.branch(branch).head_id
+        store.record_receipt(branch, node, 'true', 0, tree)
+        assert context.check_status(context.tree_checks(store.receipts(branch), tree, ('true',))) == ('passed', 0)
+        record = SimpleNamespace(result=SimpleNamespace(returncode=0), state=TaskState.SUCCEEDED,
+                                 cleanup=Cleanup.INCOMPLETE)
+        text = tools._finish_bash(record, 'direct child exited successfully')
+        assert text.endswith('[exit code: -1]')
+        command, rc = tools.extract_receipt(ToolCall('check', 'bash', {'command': 'true'}), text)
+        store.record_receipt(branch, node, command, rc, tree, text)
+        assert context.check_status(context.tree_checks(store.receipts(branch), tree, ('true',))) == ('failed', -1)

@@ -14,12 +14,12 @@ import asyncio
 import json
 import re
 import time
+import uuid
 from collections import Counter
 from dataclasses import dataclass, field
-from pathlib import Path
 from typing import Callable
 
-from agent_runtime.batch import BatchRunner, TaskSpec
+from agent_runtime.batch import BatchRunner
 from agent_runtime.task_state import TaskRecord
 
 from . import context, snapshots, worldline
@@ -29,9 +29,9 @@ from .context import (
     build_step_messages as _step_messages,
     fold_receipt as _fold_receipt,
 )
-from .dag import Store, VerificationContract
+from .dag import EFFECT_INTENT, CausalState, Store, VerificationContract, effect_history
 from .llm import ToolCall, _ACTIVE_ROLE, _serialized_bytes, complete_with_recovery, request_with_recovery
-from .tools import DEFAULT_SYSTEM_PROMPT, Invocation, Tools
+from .tools import DEFAULT_SYSTEM_PROMPT, Effect, Invocation, Tools, Write
 
 FOLD_HIGH_WATER_BYTES = context.DEFAULT_FOLD_LIMITS.high_water_bytes
 FOLD_MIN_RECLAIM_BYTES = context.DEFAULT_FOLD_LIMITS.min_reclaim_bytes
@@ -117,6 +117,7 @@ class StepResult:
     folded: bool = False
     resume: bool = False
     child_steps: int = 0
+    writes: Write = Write(0)
 
 
 @dataclass
@@ -185,13 +186,6 @@ def _assistant_message(reply, content: str | None = None) -> dict:
         message["response_items"] = reply.response_items
         message["response_model"] = reply.model
     return message
-
-
-def _error_invocation(task_id: str, message: str) -> Invocation:
-    async def run() -> str:
-        return message
-
-    return Invocation(TaskSpec(task_id, run, 1.0), lambda _record: message)
 
 
 def _start_heartbeat(model, branch_id: str, step_index: int | None,
@@ -273,8 +267,12 @@ def _turn_contract(store: Store, branch_id: str, tools: Tools,
     contract = store.verification_contract(branch_id)
     if contract is None:
         contract = VerificationContract(baseline, ())
-    else:
-        contract.min_receipt_id = context.receipt_floor(store.raw_chain(branch_id), store.receipts(branch_id))
+    chain = store.raw_chain(branch_id)
+    history = effect_history(chain)
+    contract.effect_id = history.effect_id
+    contract.pending = bool(history.pending)
+    if history.operations:
+        contract.min_receipt_id = context.receipt_floor(chain, store.receipts(branch_id))
     if not contract.commands and tools.verification_commands:
         contract.commands = tools.verification_commands
         store.require_verification(branch_id, contract.baseline, contract.commands, warned=contract.warned)
@@ -286,28 +284,61 @@ def _warn_verification(store: Store, branch_id: str, contract: VerificationContr
     contract.warned = True
 
 
-_Segment = list[tuple[ToolCall, Invocation]]
+@dataclass
+class _Dispatch:
+    call: ToolCall
+    effect: Effect = Effect()
+    error: str | None = None
+    invocation: Invocation | None = None
+    audit: dict = field(default_factory=dict)
 
-
-def _segment_invocations(branch_id: str, tool_calls: list[ToolCall], tools: Tools) -> list[_Segment]:
-    segments: list[_Segment] = []
-    parallel: _Segment = []
-    for call in tool_calls:
-        task_id = f"{branch_id}:{call.call_id}"
+    async def prepare(self, tools, task_id):
+        if self.error:
+            return
+        request = self.effect.approval
+        if request and tools.authorizer and not await tools.authorizer(task_id, self.call, request):
+            label = 'bash command' if self.call.name == 'bash' else request.title
+            self.error = f'Error: permission denied by user for {label}'
+            return
         try:
-            invocation = tools.invocation(call.name, call.arguments, task_id)
-        except Exception as exc:  # noqa: BLE001 - unknown/disallowed tools are plain text
-            invocation = _error_invocation(task_id, f"Error: {exc}")
-        if tools.is_exclusive(call.name):
-            if parallel:
-                segments.append(parallel)
-                parallel = []
-            segments.append([(call, invocation)])
-        else:
-            parallel.append((call, invocation))
+            self.invocation = tools.invocation(self.call.name, self.call.arguments, task_id)
+        except Exception as exc:
+            self.error = f'Error: {exc}'
+
+    def finish(self, records, batch_error):
+        if self.error:
+            return self.error
+        record = next(records, None)
+        if record is None:
+            return batch_error or 'Error: tool batch produced no record'
+        try:
+            return self.invocation.finish(record)
+        except Exception as exc:
+            return f'Error: {exc}'
+
+
+async def _segments(tool_calls: list[ToolCall], tools: Tools):
+    """Resolve lazily: an earlier exclusive segment can change path resolution."""
+    parallel = []
+    for call in tool_calls:
+        try:
+            if tools.read_only_probe and call.name not in ('read', 'glob', 'grep'):
+                raise ValueError('read-only probe worldline; only read, glob, and grep are allowed.')
+            effect = await tools.resolve_effect(call.name, call.arguments)
+            if effect.writes & ~tools.writable:
+                raise ValueError(tools.write_denied(call.name))
+            if not (effect.writes or effect.check is not None or effect.approval or tools.is_exclusive(call.name)):
+                parallel.append(_Dispatch(call, effect))
+                continue
+            single = _Dispatch(call, effect)
+        except Exception as exc:  # Unknown/disallowed tools are plain text, never dispatched.
+            single = _Dispatch(call, error=f'Error: {exc}')
+        if parallel:
+            yield parallel
+            parallel = []
+        yield [single]
     if parallel:
-        segments.append(parallel)
-    return segments
+        yield parallel
 
 
 @dataclass
@@ -316,61 +347,78 @@ class _ExecutedTools:
     messages: list[dict]
     receipts: list[tuple[ToolCall, str, str, int, str | None]]
     edited_paths: set[str]
+    writes: Write = Write(0)
+    effect_id: str | None = None
 
 
 async def _execute_segments(store: Store, branch_id: str, base_tree: str | None, tools: Tools,
-                            runner: BatchRunner, segments: list[_Segment], on_event) -> _ExecutedTools:
+                            runner: BatchRunner, calls: list[ToolCall], task_prefix: str, on_event) -> _ExecutedTools:
     needs_reads = any(
         call.name == "read" and not (isinstance(call.arguments, dict) and call.arguments.get("outline"))
-        for segment in segments for call, _ in segment)
+        for call in calls)
     prior_reads = context.collect_context_reads(store, branch_id, tools) if needs_reads else {}
     tree = base_tree
     needs_capture = True
     tool_messages = []
     receipts = []
     edited_paths = set()
-    for segment in segments:
-        for call, _invocation in segment:
+    writes = Write(0)
+    effect_id = None
+    async for segment in _segments(calls, tools):
+        specs = []
+        for item in segment:
+            call, effect = item.call, item.effect
             _emit(on_event, {"type": "tool.started", "branch_id": branch_id,
                              "call_id": call.call_id, "name": call.name,
                              "arguments": call.arguments})
+            await item.prepare(tools, f'{task_prefix}:{call.call_id}')
+            if item.invocation is None:
+                continue
+            specs.append(item.invocation.spec)
+            if effect.writes & Write.EXTERNAL:
+                if needs_capture and writes & Write.TREE:
+                    # Keep earlier edits undoable if preemption leaves just this intent.
+                    tree = await _capture_workspace(store, tools, tree)
+                # The operation itself names the new causal state, even without any receipts.
+                effect_id = uuid.uuid4().hex
+                title = effect.approval.title if effect.approval else call.name
+                item.audit.update(operation_id=effect_id, effect_id=effect_id, tool=call.name,
+                                  title=title[:240], call_id=call.call_id, writes=int(effect.writes))
+                store.append_node(branch_id, [{'role': EFFECT_INTENT, **item.audit}], tree_id=tree)
+            writes |= effect.writes
         records: list[TaskRecord] | None
         batch_error: str | None = None
         try:
-            report = await runner.run([invocation.spec for _call, invocation in segment])
-            records = report.records
+            records = (await runner.run(specs)).records if specs else []
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001 - a broken batch must not kill the loop
             records = None
             batch_error = f"Error: tool batch failed: {exc}"
         segment_receipts = []
-        for index, (call, invocation) in enumerate(segment):
-            if records is not None and index < len(records):
-                try:
-                    text = invocation.finish(records[index])
-                except Exception as exc:  # noqa: BLE001
-                    text = f"Error: {exc}"
-            else:
-                text = batch_error or "Error: tool batch produced no record"
+        results = iter(records or ())
+        for item in segment:
+            call, effect = item.call, item.effect
+            text = item.finish(results, batch_error)
             text = context.dedup_read_output(call, text, tools, prior_reads, min_bytes=READ_DEDUP_MIN_BYTES)
             tool_messages.append({"role": "tool", "tool_call_id": call.call_id, "content": text})
             _emit(on_event, {"type": "tool.finished", "branch_id": branch_id,
                              "call_id": call.call_id, "name": call.name,
                              "preview": text[:500]})
-            if tools.mutates_state(call.name):
+            if item.invocation is None:
+                continue
+            if effect.writes:
                 needs_capture = True
-                if isinstance(call.arguments, dict):
-                    failed = context.tool_result_failed(text)
-                    is_patch = call.name == "edit" and isinstance(call.arguments.get("patch"), str)
-                    for touched in context.touched_paths_in_call(call.name, call.arguments, tools):
-                        prior_reads.pop(touched, None)
-                        if not failed:
-                            edited_paths.add(touched)
-                        if (not failed or is_patch) and Path(touched).is_absolute():
-                            # Receipts are published after this batch's immutable node.
-                            tool_messages[-1]["external_write_after"] = len(receipts)
+                failed = context.tool_result_failed(text)
+                tool_messages[-1]['_steward_effect'] = dict(item.audit, writes=int(effect.writes), failed=failed)
+                if effect.writes & Write.EXTERNAL:
+                    tool_messages[-1]['external_write_after'] = len(receipts)
+                touched = context.invalidate_reads(prior_reads, effect.writes, call.name, call.arguments, tools)
+                if not failed:
+                    edited_paths.update(touched)
             receipt = tools.extract_receipt(call, text)
+            if receipt is None and effect.check is not None and (rc := context.exit_code(text)) is not None:
+                receipt = effect.check, rc
             if receipt is not None:
                 key, rc = receipt
                 segment_receipts.append((call, key, text, rc))
@@ -381,7 +429,7 @@ async def _execute_segments(store: Store, branch_id: str, base_tree: str | None,
 
     if needs_capture:
         tree = await _capture_workspace(store, tools, tree)
-    return _ExecutedTools(tree, tool_messages, receipts, edited_paths)
+    return _ExecutedTools(tree, tool_messages, receipts, edited_paths, writes, effect_id)
 
 
 async def step(store: Store, branch_id: str, model, tools: Tools, runner: BatchRunner, *,
@@ -475,11 +523,12 @@ async def step(store: Store, branch_id: str, model, tools: Tools, runner: BatchR
         return StepResult(branch_id, node_id, tree, state, terminal.text, folded=folded)
 
     task_prefix = f'{branch_id}:{step_index}' if channel else branch_id
-    segments = _segment_invocations(task_prefix, reply.tool_calls, tools)
-    batch = await _execute_segments(store, branch_id, branch.tree_id, tools, runner, segments, on_event)
+    batch = await _execute_segments(store, branch_id, branch.tree_id, tools, runner, reply.tool_calls, task_prefix, on_event)
+    before = CausalState(branch.tree_id, contract.effect_id)
+    contract.effect_id = batch.effect_id or contract.effect_id
     context.annotate_step_observations(
-        reply.tool_calls, batch.messages, batch.receipts, prev_tree=branch.tree_id,
-        new_tree=batch.tree_id, step_index=step_index,
+        reply.tool_calls, batch.messages, batch.receipts, prev_state=before,
+        new_state=CausalState(batch.tree_id, contract.effect_id), step_index=step_index,
         max_steps=max_steps, progress=_progress, commands=contract.commands)
 
     if channel:
@@ -510,19 +559,17 @@ async def step(store: Store, branch_id: str, model, tools: Tools, runner: BatchR
     _emit(on_event, {"type": "step.committed", "branch_id": branch_id,
                      "node_id": node_id, "tree_id": batch.tree_id, "folded": folded})
     return StepResult(branch_id, node_id, batch.tree_id, "RUNNING", reply.text,
-                      [call.name for call in reply.tool_calls], folded)
+                      [call.name for call in reply.tool_calls], folded, writes=batch.writes)
 
 
-def _tree_checks(store: Store, branch_id: str, tree: str | None,
-                 commands: tuple[str, ...], min_receipt_id: int = 0) -> dict[str, int | None]:
-    return context.tree_checks(store.receipts(branch_id), tree, commands, min_receipt_id)
+_tree_checks = context.branch_checks
 
 
 def _tree_verification_state(store: Store, branch_id: str, tree_id: str | None,
-                             commands: tuple[str, ...] = ()) -> tuple[str, int | None]:
+                             commands: tuple[str, ...] = (), *, local=False) -> tuple[str, int | None]:
     if not commands:
         return "unknown", None
-    return context.check_status(_tree_checks(store, branch_id, tree_id, commands))
+    return context.check_status(_tree_checks(store, branch_id, tree_id, commands, local=local))
 
 
 @dataclass
@@ -541,7 +588,8 @@ class _ClosingLedger:
 def _closing_ledger(store: Store, branch_id: str, tools: Tools, wrote_workspace: bool,
                     contract: VerificationContract, tree: str | None) -> _ClosingLedger:
     changed = tree != contract.baseline or contract.min_receipt_id is not None
-    checks = _tree_checks(store, branch_id, tree, contract.commands, contract.min_receipt_id or 0)
+    checks = _tree_checks(store, branch_id, tree, contract.commands, contract.min_receipt_id or 0,
+                          local=tools.writable == Write.TREE)
     status, code = context.check_status(checks)
     verified = changed and status == "passed"
     if changed:
@@ -713,7 +761,7 @@ async def run_branch(store: Store, branch_id: str, model, tools: Tools, runner: 
     progress = _ProgressTracker()
     contract = _turn_contract(store, branch_id, tools, baseline_tree or branch.tree_id)
     turn_base_tree = contract.baseline
-    wrote_workspace = contract.warned or turn_base_tree != branch.tree_id
+    wrote_workspace = contract.warned or turn_base_tree != branch.tree_id or contract.effect_id is not None
     stop_reason: str | None = None
     lease_limit = min(max_steps, EDIT_INITIAL_LEASE_STEPS if wrote_workspace else EXPLORE_LEASE_STEPS)
     lease_renewals = 0
@@ -744,8 +792,7 @@ async def run_branch(store: Store, branch_id: str, model, tools: Tools, runner: 
             folded += int(result.folded)
             counts.update(result.tool_calls)
             was_wrote = wrote_workspace
-            wrote_workspace |= (result.tree_id != turn_base_tree or
-                                any(tools.mutates_state(name) for name in result.tool_calls))
+            wrote_workspace |= result.tree_id != turn_base_tree or bool(result.writes)
             if wrote_workspace and not was_wrote and not lease_renewals:
                 lease_limit = min(max_steps, lease_limit + EDIT_INITIAL_LEASE_STEPS - EXPLORE_LEASE_STEPS)
             if result.child_steps:

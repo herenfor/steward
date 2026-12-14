@@ -7,7 +7,7 @@ causal node graph, anchored claims, receipts, folding and diskless forks.
 __version__ = "2.3.0"
 
 from . import snapshots
-from .dag import Branch, Store
+from .dag import Branch, CausalState, Store
 from .llm import (
     ModelHTTPError,
     ModelReply,
@@ -29,7 +29,7 @@ from .snapshots import (
     tree_diff,
     tree_stats,
 )
-from .tools import DEFAULT_SYSTEM_PROMPT, Invocation, Tools
+from .tools import DEFAULT_SYSTEM_PROMPT, ApprovalRequest, Effect, Invocation, Tools, Write
 from .workflows import (
     InplaceResult,
     ProbeResult,
@@ -48,7 +48,7 @@ __all__ = [
     "Branch", "Store", "snapshots",
     "capture", "read_text", "list_files", "tree_diff", "changed_files",
     "materialize", "tree_stats",
-    "DEFAULT_SYSTEM_PROMPT", "Tools", "Invocation",
+    "DEFAULT_SYSTEM_PROMPT", "Tools", "Invocation", "Write", "ApprovalRequest", "Effect", "CausalState",
     "OpenAIStreamClient", "ModelReply", "ToolCall", "Usage", "Telemetry",
     "RequestRecord", "ModelTransportError", "ModelHTTPError", "ModelResponseError",
     "step", "run_branch", "StepResult", "RunResult",

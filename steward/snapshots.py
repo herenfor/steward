@@ -57,12 +57,13 @@ def database_files(db: KernelBridge) -> set[Path]:
     return {Path(path) for path in db.request("database_files")["files"]}
 
 
-def sensitive_in_workspace(workspace: Path) -> set[Path]:
+def sensitive_in_workspace(workspace: Path, *, protected: Iterable[str | os.PathLike[str]] = ()) -> set[Path]:
+    """Combine sensitive paths and caller exclusions for delta preflight and capture."""
     root = workspace.resolve()
     sensitive = {path.resolve() for path in sensitive_paths()}
     if root in sensitive or not sensitive.isdisjoint(root.parents):
         raise ValueError(f"refusing to access a protected workspace: {root}")
-    return {path for path in sensitive if path.is_relative_to(root)}
+    return {path for path in sensitive if path.is_relative_to(root)} | {root / path for path in protected}
 
 
 def workspace_files(workspace: str | os.PathLike[str], *,
@@ -87,12 +88,12 @@ def workspace_files(workspace: str | os.PathLike[str], *,
 def capture(db: KernelBridge, workspace: str | os.PathLike[str], *,
             base_tree_id: str | None = None,
             protected: Iterable[str | os.PathLike[str]] = ()) -> str:
-    """Capture the workspace as an immutable tree, reusing the Rust stat cache."""
+    """Capture an immutable tree. The kernel also excludes the DB, sidecars and pool."""
     result = db.request(
         "capture",
         workspace_dir=str(Path(workspace)),
         base_tree_id=base_tree_id,
-        protected=[str(path) for path in (*protected, *sensitive_in_workspace(Path(workspace)))],
+        protected=[str(path) for path in sensitive_in_workspace(Path(workspace), protected=protected)],
     )
     return result["tree_id"]
 

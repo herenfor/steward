@@ -1203,10 +1203,10 @@ steward config --show   # 安全查看配置（自动脱敏 api_key）</pre>
           <div class="card">
             <h4><span class="badge b-violet">6 个因果微内核扩展原语</span></h4>
             <p>
-              <code>_steward/status</code>（支持回合中查询）、<code>_steward/contract</code>（读写验证契约锁）、
-              <code>_steward/undo</code>（三路回滚）、<code>_steward/review</code>（无盘盲审）、
-              <code>_steward/race</code>（多路竞速，<code>accept-edits</code> 下受宿主审批门控）与
-              <code>_steward/reap</code>（强抢占并围栏清剿指定会话的命令进程组，同时保持桥接库在线）。
+              <code>_steward/status</code>（支持回合中查询，含 <code>effectId</code> / <code>externalEffects</code> / <code>pendingEffects</code>）、<code>_steward/contract</code>（读写验证契约锁）、
+              <code>_steward/undo</code>（三路回滚，存在不可逆外部操作时默认拒绝，支持 <code>workspaceOnly: true</code> 写残余屏障）、<code>_steward/review</code>（无盘盲审，零文件 diff 但有外部效果时明确提示）、
+              <code>_steward/race</code>（多路竞速，统一禁止外部写并按策略审批）与
+              <code>_steward/reap</code>（强抢占并围栏清剿本地受管进程组，同时保持桥接库在线，显式区分 <code>workspaceUndone</code> / <code>externalEffects</code> / <code>pendingEffects</code> / <code>fullyUndone</code>）。
               取消模型请求时会立刻关断底层流式 Socket；宿主关闭 <code>stdin</code> 管道即触发有界清理并武装独立的 3.5 秒强杀看门狗。
             </p>
             <p>
@@ -1222,14 +1222,15 @@ steward config --show   # 安全查看配置（自动脱敏 api_key）</pre>
               除保留向后兼容的 <code>dsbot</code> 宿主桥外，CLI 配置的 <code>mcp_servers</code> 与 ACP 会话传入的通用 <code>stdio</code> / Streamable <code>http</code> MCP 服务统一走外围 MCP Client 总线（完整规范见 <a href="./mcp-and-auth-contract.md">docs/mcp-and-auth-contract.md</a>），绝不把远端工具目录展开进 Byte-0 <code>tools=[...]</code>，仅固定暴露 <code>mcp_list</code> 与 <code>mcp_call</code> 两个元工具。
             </p>
             <p>
-              <code>stdio</code> 子进程自动清洗敏感环境变量、避免泄漏 <code>storage.lock</code> 等内部 fd，并登记进 <code>reap</code> 进程账本围栏；<code>accept-edits</code> 下非只读外部 <code>mcp_call</code> 接入宿主审批流并上报 <code>_meta.mcpServer</code>。动态 OAuth 2.1 令牌独立落盘于 <code>auth.json</code>（<code>&lt;state_dir&gt;/auth.json</code>，<code>steward.auth.v1</code>，权限 <code>0600</code>、受 <code>auth.lock</code> 跨进程单飞刷新与 <code>sensitive_paths()</code> 保护，绝不回写 <code>config.json</code>），支持 MCP 服务发现/PKCE/设备码及模型网关开放 OAuth 槽位（静态 <code>api_key</code> 始终优先）。
+              <code>stdio</code> 子进程自动清洗敏感环境变量、避免泄漏 <code>storage.lock</code> 等内部 fd，并登记进 <code>reap</code> 进程账本围栏；超大返回经 <code>spill_output</code> 原子落盘防爆窗，非幂等 HTTP <code>tools/call</code> 禁止断连与 <code>404</code> 自动重放；<code>accept-edits</code> 下外部 <code>mcp_call</code> 与 <code>dsbot_call_tool</code> 接入宿主审批流并按 <code>(authority, operation, scope)</code> 精准缓存（<code>scope: null</code> 单次强审不提供 <code>allow_always</code>）。动态 OAuth 2.1 令牌独立落盘于 <code>auth.json</code>（<code>&lt;state_dir&gt;/auth.json</code>，<code>steward.auth.v1</code>，权限 <code>0600</code>、受 <code>auth.lock</code> 跨进程单飞刷新与 <code>sensitive_paths()</code> 保护，绝不回写 <code>config.json</code>），支持 MCP 服务发现/PKCE/设备码及模型网关开放 OAuth 槽位（静态 <code>api_key</code> 始终优先）。
             </p>
           </div>
         </div>
 
         <div class="callout">
-          <strong>推荐接入流：</strong>先在终端为每个 API Key 池跑一次 <code>steward config --profile &lt;pool&gt; --discover</code> 勾选白名单 →
+          <strong>推荐接入流 &amp; 远端 SSH 净化：</strong>先在终端为每个 API Key 池跑一次 <code>steward config --profile &lt;pool&gt; --discover</code> 勾选白名单 →
           重启或新建 ACP 会话 → 前端顶栏即刻出现 <code>gpt-5.4 (work)</code>、<code>deepseek-reasoner (fast)</code> 等多池模型，且各自滑块点数互不串味。
+          若经 <code>ssh -T</code> 跨机拉起远端 <code>steward acp</code>，请用包装脚本先保存原始 <code>stdout</code> 并将 shell profile 噪音重定向至 <code>stderr</code>，确保 <code>stdout</code>/<code>stdin</code> 仅传输纯净 JSON-RPC 帧；若 <code>$HOME</code> 位于 NFS 等网络文件系统，SQLite 会自动降级 <code>DELETE</code> 模式，可按 <code>steward doctor</code> 提示将 <code>STEWARD_HOME</code> 指向节点本地盘。
         </div>
       </section>
 
@@ -1305,8 +1306,8 @@ steward config --show   # 安全查看配置（自动脱敏 api_key）</pre>
               </tr>
               <tr>
                 <td><code>steward undo</code></td>
-                <td><code>--cwd</code> · <code>--session</code> · <code>--to</code></td>
-                <td>三路因果回滚到上一轮基线或指定祖先节点 <code>--to &lt;node_id&gt;</code>（原地分叉）。</td>
+                <td><code>--cwd</code> · <code>--session</code> · <code>--to</code> · <code>--workspace-only</code></td>
+                <td>三路因果回滚到上一轮基线或指定祖先节点 <code>--to &lt;node_id&gt;</code>（原地分叉）。若存在不可逆或结果未明的外部操作，默认拒绝回滚；<code>--workspace-only</code> 仅恢复工作区文件，并使旧验证结果失效。</td>
               </tr>
               <tr>
                 <td><code>steward trace</code></td>

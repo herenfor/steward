@@ -1,4 +1,5 @@
 mod blobs;
+mod journal;
 pub mod maintenance;
 mod snapshot;
 
@@ -85,6 +86,9 @@ impl SqliteStore {
         path: impl AsRef<Path>,
         pool: Option<&Path>,
     ) -> Result<Self, SqliteStoreError> {
+        if let Some(pool) = pool {
+            journal::distinct_files(path.as_ref(), pool)?;
+        }
         Self::initialize(Connection::open(path)?, pool)
     }
     pub fn in_memory() -> Result<Self, SqliteStoreError> {
@@ -108,24 +112,12 @@ impl SqliteStore {
         pool_path: Option<&Path>,
     ) -> Result<Self, SqliteStoreError> {
         connection.set_transaction_behavior(rusqlite::TransactionBehavior::Immediate);
-        connection.execute_batch("PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;")?;
-        match std::env::var("STEWARD_SQLITE_JOURNAL")
-            .unwrap_or_default()
-            .to_ascii_uppercase()
-            .as_str()
-        {
-            mode @ ("DELETE" | "TRUNCATE" | "MEMORY") => {
-                connection.pragma_update(None, "journal_mode", mode)?;
-            }
-            _ => {
-                if connection
-                    .execute_batch("PRAGMA journal_mode=WAL;")
-                    .is_err()
-                {
-                    connection.execute_batch("PRAGMA journal_mode=DELETE;")?;
-                }
-            }
+        if let (Some(path), Some(pool)) = (connection.path().filter(|p| !p.is_empty()), pool_path) {
+            journal::distinct_files(Path::new(path), pool)?;
         }
+        journal::busy_timeout(&connection)?;
+        connection.execute_batch("PRAGMA foreign_keys=ON;")?;
+        journal::configure_journal_mode(&connection)?;
         let on_disk = connection.path().is_some_and(|path| !path.is_empty());
         let migration = connection.transaction()?;
         let new_db: bool = migration.query_row(
@@ -987,5 +979,24 @@ impl From<rusqlite::Error> for SqliteStoreError {
 impl From<StoreError> for SqliteStoreError {
     fn from(error: StoreError) -> Self {
         Self::Core(error)
+    }
+}
+
+#[cfg(test)]
+mod test_support {
+    use super::*;
+
+    pub(crate) struct Temp(pub PathBuf);
+    impl Temp {
+        pub(crate) fn new() -> Self {
+            let path = std::env::temp_dir().join(steward_kernel::new_id("platform-test-"));
+            fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+    }
+    impl Drop for Temp {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
     }
 }

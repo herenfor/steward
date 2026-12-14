@@ -24,9 +24,9 @@ from agent_runtime.batch import BatchRunner
 
 from . import config, context, llm, loop, mcp, snapshots
 from .context import RECON_READ_PROMPT
-from .dag import Store
+from .dag import Store, effect_history
 from .paths import DEFAULT_PERMISSIONS, ExecutionPolicy, normalise_permissions
-from .tools import DEFAULT_SYSTEM_PROMPT, Tools
+from .tools import DEFAULT_SYSTEM_PROMPT, Tools, Write
 
 PROBE_SYSTEM_PROMPT = """You are a read-only investigator. Explore the repository snapshot and answer the investigation goal concisely. Do not modify files. Use `read`, `glob`, and `grep` only."""
 
@@ -170,7 +170,7 @@ async def run_probe(store: Store, node_id: str, goal: str, model, runner: BatchR
     origin = source.workspace or store.branch_at(node_id).workspace
     tools = (tools_factory or Tools)(db=store.db, tree_id=store.tree_id(branch_id), snapshot_root=origin,
                                      permissions="read-only", read_only_probe=True, spill_dir=_spill_dir(spill_dir, store),
-                                     **(policy or ExecutionPolicy()).tool_options(env))
+                                     policy=(policy or ExecutionPolicy()).with_env(env))
     with llm.causal_scope(role="probe", branch=branch_id, parent_branch=source.branch_id):
         result = await loop.run_branch(store, branch_id, model, tools, runner,
                                        max_steps=max_steps, closing_spec=PROBE_CLOSING,
@@ -190,16 +190,20 @@ async def blind_review(store: Store, candidate_head: str, task: str, model,
     model = _stage_model(model, reasoning_effort)
     candidate = store.node(candidate_head)
     candidate_tree = candidate["tree_id"]
-    if candidate_tree is None:
-        return ReviewResult(None, "NO_DIFF", "candidate has no file snapshot", "",
-                            0, "SKIPPED", None, True)
     candidate_branch = store.branch_at(candidate_head)
     if baseline_tree is None:
         baseline_tree = store.root_tree(candidate_branch.branch_id)
     changed = (snapshots.changed_files(store.db, baseline_tree, candidate_tree)
-               if baseline_tree else [])
+               if baseline_tree and candidate_tree else [])
     if not changed:
-        return ReviewResult(None, "NO_DIFF", "no file changes", "", 0,
+        reason = 'no file changes' if candidate_tree else 'candidate has no file snapshot'
+        chain = store.raw_chain(candidate_branch.branch_id)
+        end = next(i for i, node in enumerate(chain, 1) if node['id'] == candidate_head)
+        history = effect_history(chain[:end])
+        if history.operations:
+            reason += (f'; external effects occurred ({len(history.operations)}, pending={len(history.pending)})'
+                       ' and are not covered by file-only diff review')
+        return ReviewResult(None, "NO_DIFF", reason, "", 0,
                             "SKIPPED", None, True)
 
     chunks: list[str] = []
@@ -234,7 +238,7 @@ async def blind_review(store: Store, candidate_head: str, task: str, model,
     tools = (tools_factory or Tools)(db=store.db, tree_id=candidate_tree,
                                      snapshot_root=snapshot_root or candidate_branch.workspace,
                                      permissions="read-only", read_only_probe=True, spill_dir=_spill_dir(spill_dir, store),
-                                     **(policy or ExecutionPolicy()).tool_options(env))
+                                     policy=(policy or ExecutionPolicy()).with_env(env))
     with llm.causal_scope(role="review", branch=branch_id, parent_branch=candidate_branch.branch_id):
         result = await loop.run_branch(store, branch_id, model, tools, runner,
                                        max_steps=max_steps, closing_spec=REVIEW_CLOSING,
@@ -254,12 +258,13 @@ async def _reviewed_turn(store, branch_id, task, model, runner, *, baseline, spi
                          author_effort=None, repair_workspace=None, destroy_author_workspace=False,
                          on_event=None, mcp_bus=None):
     author_tools_factory = mcp.bind_tools(tools_factory, mcp_bus)
+    policy = (policy or ExecutionPolicy()).with_env(env)
 
     async def run_stage(branch, effort, steps):
         bound = store.branch(branch)
-        tools = (author_tools_factory or Tools)(db=store.db, workspace=bound.workspace, tree_id=bound.tree_id, spill_dir=spill,
-                                         permissions=permissions, verification_commands=verification_commands,
-                                         **(policy or ExecutionPolicy()).tool_options(env))
+        tools = (author_tools_factory or Tools)(
+            db=store.db, workspace=bound.workspace, tree_id=bound.tree_id, spill_dir=spill, policy=policy,
+            permissions=permissions, verification_commands=verification_commands)
         return await loop.run_branch(store, branch, _stage_model(model, effort), tools, runner,
                                      baseline_tree=baseline, max_steps=steps,
                                      default_system_prompt=default_system_prompt, on_event=on_event)
@@ -271,7 +276,7 @@ async def _reviewed_turn(store, branch_id, task, model, runner, *, baseline, spi
     if not review or author.state != "COMPLETE" or author.error is not None:
         return author, None, None
     verdict = await blind_review(store, head.head_id, task, model, runner, baseline_tree=baseline,
-                                 max_steps=review_max_steps, spill_dir=spill, env=env,
+                                 max_steps=review_max_steps, spill_dir=spill,
                                  policy=policy, tools_factory=tools_factory,
                                  reasoning_effort=review_effort)
     if verdict.verdict != "NEEDS_FIX":
@@ -408,6 +413,8 @@ async def run_turn_inplace(
     if branch.workspace is None:
         raise ValueError("run_turn_inplace requires a physical workspace branch")
     workspace = branch.workspace
+    policy = policy or ExecutionPolicy()
+    policy.validate_workspace(workspace)
     task = prompt or "Review the current workspace changes."
     spill = _spill_dir(spill_dir, store)
 
@@ -417,7 +424,7 @@ async def run_turn_inplace(
             raise ValueError("prompt must be non-empty text")
         live_tree = snapshots.capture(
             store.db, workspace, base_tree_id=branch.tree_id,
-            protected=snapshots.database_files(store.db),
+            protected=policy.protected_for(workspace) | {spill.absolute()},
         )
         if new_turn:
             boundary_fold = loop.fold_before_new_turn(store, branch, model, default_system_prompt)
@@ -472,7 +479,7 @@ async def _run_shared_recon(store: Store, base_node: str, task: str, model,
                             source_branch: str | None = None,
                             max_steps: int, spill: Path,
                             permissions: str = DEFAULT_PERMISSIONS,
-                            env: dict[str, str] | None,
+                            env: dict[str, str] | None = None,
                             verification_commands: tuple[str, ...],
                             default_system_prompt: str,
                              on_event: Callable[[dict], None] | None,
@@ -496,7 +503,7 @@ async def _run_shared_recon(store: Store, base_node: str, task: str, model,
         read_only_probe=True,
         permissions=permissions,
         verification_commands=verification_commands,
-        **(policy or ExecutionPolicy()).tool_options(env),
+        policy=(policy or ExecutionPolicy()).with_env(env),
     )
     loop._emit(on_event, {"type": "recon.started", "branch_id": recon_branch, "max_steps": max_steps})
 
@@ -583,9 +590,9 @@ async def speculative_race(store: Store, base_node: str, task: str, model,
         raise ValueError("speculative_race needs at least two workspaces")
     if len({str(path) for path in paths}) != len(paths):
         raise ValueError("race workspaces must be distinct")
-    if policy is not None:
-        for path in paths:
-            policy.validate_workspace(path)
+    policy = (policy or ExecutionPolicy()).with_env(env)
+    for path in paths:
+        policy.validate_workspace(path)
     if strategies is not None:
         if len(strategies) != len(paths):
             raise ValueError("strategies must match the workspace count")
@@ -611,7 +618,7 @@ async def speculative_race(store: Store, base_node: str, task: str, model,
             store, base_node, task, model, runner,
             source_branch=source_branch,
             base_tree=resolved_base_tree, max_steps=recon_steps,
-            spill=spill, env=env, permissions=permissions, verification_commands=verification_commands,
+            spill=spill, permissions=permissions, verification_commands=verification_commands,
             policy=policy, tools_factory=tools_factory,
             default_system_prompt=default_system_prompt,
             on_event=on_event,
@@ -644,9 +651,10 @@ async def speculative_race(store: Store, base_node: str, task: str, model,
         bound_ws = store.branch(branch).workspace or path.resolve()
         if setup_workspace is not None:
             setup_workspace(bound_ws)
-        tools = (tools_factory or Tools)(db=store.db, workspace=bound_ws, tree_id=resolved_base_tree, spill_dir=spill,
-                                         permissions=permissions, verification_commands=verification_commands,
-                                         **(policy or ExecutionPolicy()).tool_options(env))
+        tools = (tools_factory or Tools)(db=store.db, workspace=bound_ws, tree_id=resolved_base_tree,
+                                         spill_dir=spill, policy=policy, permissions=permissions,
+                                         verification_commands=verification_commands)
+        tools.writable &= Write.TREE
         candidate_messages = mcp.missing_context_notes(store, branch, default_system_prompt, prefix_context_notes)
         if recon_branch:
             # Recon has no verifier. Introduce candidate-only obligations before its task.
@@ -694,7 +702,7 @@ async def speculative_race(store: Store, base_node: str, task: str, model,
                     store.set_state(branch, "FAILED")
                 results[branch] = result
                 ver_status, _ = loop._tree_verification_state(
-                    store, branch, result.tree_id, verification_commands)
+                    store, branch, result.tree_id, verification_commands, local=True)
                 verification[branch] = ver_status
                 if result.state == "COMPLETE" and result.tree_id:
                     changed = (

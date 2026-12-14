@@ -35,11 +35,11 @@ Use Python 3.12+ and Bash with a [prebuilt release](https://github.com/herenfor/
 - **Zero-History Diskless Blind Review (`--review`), Speculative Race (`race --recon`), & Three-Tree Undo**
   - **Blind Review**: forks a diskless, zero-history read-only branch auditing `baseline -> head` `tree_diff`; auto-forks a repair pass on `NEEDS_FIX`.
   - **Speculative Race**: Optional diskless recon gives $N$ isolated candidates the same starting context. Each candidate uses a `prompt_cache_key` derived from its own `branch_id`. Proxies can use `X-Steward-Parent-Branch` for parent affinity. Steward publishes the first candidate that passes all `--check` gates.
-  - **Three-Tree Separation (`B, M, P`) & Authored Undo**: distinguishes split base `B`, authored merged tree `M`, and live published tree `P`; `steward undo` inverts `M -> B` only, **never deleting unrelated concurrent saves in the user's editor**.
+  - **Three-Tree Separation (`B, M, P`), External Causal Axis `S = (T, E)`, & Honest Undo**: distinguishes split base `B`, authored merged tree `M`, and live published tree `P`; `steward undo` inverts `M -> B` only, **never deleting unrelated concurrent saves in the user's editor**. When irreversible or unsettled external effects (`Write.EXTERNAL` via MCP, host bridges, or `full-access` off-workspace edits) occurred, write-ahead intents (`steward.effect.intent`) track pending state, advance the `(tree_id, effect_id)` causal barrier, and refuse silent partial rollback unless `--workspace-only` (ACP `workspaceOnly: true`) is explicitly passed—appending a residual barrier so pre-undo `PASS` receipts can never resurrect.
 - **Off-Bonsai Read-Only Mounts, Diskless Probe-Fold & Domain Pack Contract v1 (`--read-dir` / `--pack` / `--probe`)**
   Attach multi-hundred-MB reference manuals, hardware SDKs, or static validators without adding a 7th tool or bloating `{sid}.db` snapshots: Layer 1 (`--read-dir`) exposes strict `O_NOFOLLOW` Off-Bonsai read roots across every mode, diskless branch, worldline, and race; Layer 2 (`STEWARD_PROBE: [...]`) spawns zero-disk (`workspace=None`) research branches with the same prompt prefix and independent cache keys. They return a bounded evidence card; Layer 3 & 4 (`pack.json`, `steward.pack.v1`) expand cleanly into read roots, interpreter-isolated `<pack>/bin` `PATH` injection, and `--check` diagnostics with `[DOC] <canon>#Lstart-Lend` pointers.
-- **Peripheral MCP Client Bus & Open OAuth 2.1 Vault (`steward mcp`)**
-  Connect standard `stdio` and Streamable HTTP MCP servers (via CLI `steward mcp` or ACP `mcpServers`) without polluting Byte-0 KV caches: remote tool catalogs are never expanded into top-level `tools=[...]`, exposing only two fixed meta-tools (`mcp_list`, `mcp_call`) with `reap` process fencing for `stdio` children and host approval in ACP `accept-edits`. Dynamic OAuth 2.1 credentials (RFC 9728 / RFC 8414 / RFC 7591 DCR / PKCE `S256` / RFC 8707 `resource` / RFC 8628 Device Grant / single-flight refresh) live in a `0600` locked `<state_dir>/auth.json` vault (`steward.auth.v1`) isolated from `config.json` and protected from file tools and Bonsai snapshots.
+- **Peripheral MCP Client Bus, Capability-Scoped Approval & Open OAuth 2.1 Vault (`steward mcp`)**
+  Connect standard `stdio` and Streamable HTTP MCP servers (via CLI `steward mcp` or ACP `mcpServers`) without polluting Byte-0 KV caches: remote tool catalogs are never expanded into top-level `tools=[...]`, exposing only two fixed meta-tools (`mcp_list`, `mcp_call`) with `spill_output` bounding, non-replayable HTTP dispatch for `tools/call`, and `reap` process fencing for `stdio` children. In ACP `accept-edits`, host approval caches strictly by `(authority, operation, scope)` (and omits `allow_always` for single-shot `scope: null` requests), while `STEWARD_SPLIT` and `race` views uniformly block `Write.EXTERNAL` across all tools. Dynamic OAuth 2.1 credentials (RFC 9728 / RFC 8414 / RFC 7591 DCR / PKCE `S256` / RFC 8707 `resource` / RFC 8628 Device Grant / single-flight refresh) live in a `0600` locked `<state_dir>/auth.json` vault (`steward.auth.v1`) isolated from `config.json` and protected from file tools and Bonsai snapshots.
 - **Native ACP v1 Server & Stdlib Arrow-Key TUI**
   `steward config --discover` launches a pure-stdlib alternate-screen TUI to probe `/models`, auto-detect `responses` transport, synthesize 3-layer per-model `reasoning_efforts`, and curate `<profile>/<model>` whitelists. `steward acp` starts with zero network calls, driving per-model thinking sliders (`_meta.reasoningEfforts`), mid-turn `_session/steering`, and 2-meta-tool host bridge isolation.
 
@@ -67,7 +67,7 @@ All runs below use the **same frontier Responses API model**; **Effective Billin
 
 | Metric | Measured Value |
 | :--- | :--- |
-| **Binary & Dependencies** | Stripped Rust `steward-kernel-bridge` **`3.25 MB`** (`libc/libm` only) + Python stdlib **`~580 KB`** — **0 PyPI / NPM dependencies** |
+| **Binary & Dependencies** | Stripped Rust `steward-kernel-bridge` **`3.25 MB`** (Linux release statically linked with `musl`, zero dynamic library dependencies) + Python stdlib **`~580 KB`** — **0 PyPI / NPM dependencies** |
 | **Physical Memory (PSS)** | Idle `steward acp`: **`20.5 MB`**; 1 active session: **`24.8 MB`**; **10 concurrent sessions: `35.3 MB` total (`3.53 MB/session` amortized)** |
 | **Kernel Latencies** | Cold `initialize` handshake: `80.6 ms`; `session/new` snapshot + DB init: `16.9 ms`; 1,638-file diskless `grep`: **`25.5 ms`**; 30 MB DB projection: `2.3 ms` |
 | **Prefix Immutability** | **`append_only_rate = 1.0`** across both exposed CoT (DeepSeek Chat) and opaque reasoning items (Responses API) through worldline splits and folds |
@@ -165,6 +165,8 @@ Connect Steward to **Zed**, **`ds-bot`**, or any **Agent Client Protocol (ACP v1
   "args": ["acp"]
 }
 ```
+
+> **Remote / cross-platform ACP over SSH (`ssh -T`)**: Keep `stdout` strictly clean for JSON-RPC frames—disable TTY allocation (`-T`), silence remote login banners/shell rc output (`exec 3>&1; ... >&2; exec steward acp <&0 >&3`), and avoid interactive shell prompts on `stdin`. On network-mounted `$HOME` (NFS/Lustre/GPFS/CIFS), SQLite automatically falls back to `DELETE` journal mode and `live.json` records `host_id` to prevent cross-host reaping; point `STEWARD_HOME` to node-local disk (or inspect `steward doctor`) for full `WAL` concurrency.
 
 ### 3. Hard Preemption, Process Fencing & Loopback Causal Headers
 

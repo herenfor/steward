@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from . import config, snapshots, workflows
-from .dag import Branch, Store
+from .dag import EFFECT_INTENT, Branch, Store
 
 TRACE_SCHEMA = "steward.trace.v1"
 MAX_NODE_DIFF_BYTES = 48_000
@@ -163,6 +163,8 @@ def _parse_node_messages(raw_messages: list[dict]) -> dict[str, Any]:
                     "saved" in text.lower() or "path" in text.lower() or "output" in text.lower()
                 )),
             }
+            if '_steward_effect' in message:
+                res['_steward_effect'] = message['_steward_effect']
             tool_results_list.append(res)
             if call_id:
                 tool_results_by_id[call_id] = res
@@ -173,8 +175,12 @@ def _parse_node_messages(raw_messages: list[dict]) -> dict[str, Any]:
                 "preview": res["preview"],
                 "length": res["length"],
             })
+        elif role == EFFECT_INTENT:
+            normalized_messages.append({**message, 'content': f"External intent: {message.get('title', '')}"})
         else:
             normalized_messages.append({"role": role, "content": text})
+        if '_steward_effect' in message:
+            normalized_messages[-1]['_steward_effect'] = message['_steward_effect']
 
     for call in tool_calls_list:
         if call["id"] and call["id"] in tool_results_by_id:
@@ -182,6 +188,8 @@ def _parse_node_messages(raw_messages: list[dict]) -> dict[str, Any]:
 
     if not raw_messages:
         kind = "root"
+    elif normalized_messages and normalized_messages[0]['role'] == EFFECT_INTENT:
+        kind = EFFECT_INTENT
     elif tool_calls_list:
         kind = "tool_step"
     elif user_parts and not assistant_parts:
@@ -1812,6 +1820,7 @@ details.drawer[open] > summary { border-bottom: 1px solid var(--border); }
   }
 
   function nodeSummaryText(node) {
+    if (node.kind === "steward.effect.intent") return node.messages[0].content;
     if (node.kind === "root") {
       return node.attached_to_node ? "blind review root" : "snapshot root";
     }
@@ -2153,6 +2162,16 @@ details.drawer[open] > summary { border-bottom: 1px solid var(--border); }
       metaItems.push(h("span", { className: "role-tag role-" + role, text: bid + " (" + role + ")" }));
     });
     stack.appendChild(h("div", { className: "meta-bar" }, metaItems));
+
+    (node.messages || []).forEach(function (message) {
+      var intent = message.role === "steward.effect.intent";
+      var effect = intent ? message : message._steward_effect;
+      if (!effect || !effect.effect_id) return;
+      var label = intent ? "External intent" : effect.residual ? "Residual external effects" :
+                  effect.failed ? "External call failed" : "External call settled";
+      stack.appendChild(h("p", { className: "prose mono", text: label + ": " +
+        (effect.title || "") + " (" + effect.effect_id + ")" }));
+    });
 
     // Kernel Receipts & Folds Strip
     var hasReceipts = node.receipts && node.receipts.length > 0;

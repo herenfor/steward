@@ -11,7 +11,7 @@ import tempfile
 import threading
 from contextlib import contextmanager
 from pathlib import Path, PurePosixPath
-from typing import Callable
+from typing import Callable, Iterable
 
 from . import snapshots
 from .bridge import KernelBridge
@@ -213,7 +213,7 @@ def _restore(root: int, journal: int, installed: dict, created: dict,
 
 
 def apply_tree_delta(db: KernelBridge, workspace: Path, base_tree: str, target_tree: str,
-                 publish: Callable[[str], None]) -> str:
+                     publish: Callable[[str], None], *, protected: Iterable[str | Path] = ()) -> str:
     """Apply base → target and publish the merged snapshot inside the rollback boundary."""
     if os.name != "posix":
         raise OSError("workspace publication requires POSIX file operations")
@@ -222,9 +222,10 @@ def apply_tree_delta(db: KernelBridge, workspace: Path, base_tree: str, target_t
     changed = set(snapshots.changed_files(db, base_tree, target_tree))
     removed = changed & base.keys()
     added = changed & target.keys()
-    protected = snapshots.database_files(db) | snapshots.sensitive_in_workspace(workspace)
+    protected = snapshots.sensitive_in_workspace(workspace, protected=protected) | snapshots.database_files(db)
+    root_path = workspace.resolve()
     for path in changed:
-        location = workspace / path
+        location = root_path / path
         if (location in protected or not protected.isdisjoint(location.parents) or ".venv" in PurePosixPath(path).parts
                 or path.startswith(".steward-race-apply-")):
             raise _conflict(path)

@@ -23,7 +23,8 @@ import time
 import uuid
 from collections import deque
 from contextlib import contextmanager, suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from enum import IntFlag
 from pathlib import Path, PurePosixPath
 from re import _parser
 from typing import Callable, Iterable
@@ -32,8 +33,8 @@ from agent_runtime.batch import CommandSpec, TaskSpec
 from agent_runtime.task_state import Cleanup, TaskRecord, TaskState
 
 from . import config, snapshots
-from .paths import (DEFAULT_PERMISSIONS, READ_FLAGS, ReadMount, absolute_parent, file_parent, mount_read_roots,
-                    normalise_permissions, open_directory, validate_path_prepend, workspace_relative)
+from .paths import (DEFAULT_PERMISSIONS, READ_FLAGS, ExecutionPolicy, ReadMount, absolute_parent, file_parent,
+                    mount_read_roots, normalise_permissions, open_directory, validate_path_prepend, workspace_relative)
 
 DEFAULT_SYSTEM_PROMPT = """You are a pragmatic software engineer working in the repository at the current working directory.
 - Use `read`, `glob`, and `grep` for file inspection and search. During unknown-code investigation, follow the trail with parallel `read`/`glob`/`grep` calls in a single turn; on large files, use `read(..., outline=true)` to map symbol line numbers before reading target `offset`/`limit` slices.
@@ -67,6 +68,8 @@ SOFT_SCAN_DEADLINE_S = 15.0
 BASH_HEAD_BYTES = 2 * 1024
 BASH_TAIL_BYTES = 6 * 1024
 MAX_BASH_BYTES = BASH_HEAD_BYTES + BASH_TAIL_BYTES
+_DEFAULT_SPILL = object()
+_SPILL_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,31}-[0-9a-f]{32}\.log")
 _SGR = re.compile(rb"\x1b\[[0-9:;]*m")
 DEFAULT_BASH_TIMEOUT_MS = 300_000
 MAX_BASH_TIMEOUT_MS = 1_800_000
@@ -183,6 +186,26 @@ def _edit_preview(file_path: str, updated: str, start_offset: int, inserted: str
     return f"Updated {file_path} (lines {start_line}-{end_line}):\n" + "\n".join(body)
 
 
+class Write(IntFlag):
+    TREE = 1
+    EXTERNAL = 2
+
+
+@dataclass(frozen=True)
+class ApprovalRequest:
+    title: str
+    kind: str = 'execute'
+    scope: str | None = None
+    meta: dict | None = None
+
+
+@dataclass(frozen=True)
+class Effect:
+    writes: Write = Write(0)
+    check: str | None = None
+    approval: ApprovalRequest | None = None
+
+
 @dataclass
 class Invocation:
     """A prepared BatchRunner spec plus its plain-text formatter."""
@@ -270,18 +293,31 @@ def _required_literals(pattern: str) -> list[str]:
     return sorted(dict.fromkeys(runs(parsed, parsed.state.flags)), key=len, reverse=True)[:3]
 
 
+def write_targets(name: str, arguments: dict) -> Iterable[str]:
+    patch = arguments.get('patch')
+    if name == 'edit' and isinstance(patch, str) and patch.strip():
+        for op in _parse_codex_patch(patch):
+            yield op['path']
+            if op.get('move_to') is not None:
+                yield op['move_to']
+    elif isinstance(arguments.get('file_path'), str):
+        yield arguments['file_path']
+
+
 class Tools:
     """Tool definitions and executions bound to one branch view."""
 
     def __init__(self, *, db, workspace: str | Path | None = None, tree_id: str | None = None,
                  snapshot_root: str | Path | None = None,
-                 spill_dir: str | Path | None = None, env: dict[str, str] | None = None,
+                 spill_dir: str | Path | None = _DEFAULT_SPILL, policy: ExecutionPolicy | None = None,
+                 env: dict[str, str] | None = None,
                  protected: Iterable[str | Path] = (), allowed: Iterable[str] | None = None,
-                 read_roots: Iterable[ReadMount | str | Path] = (), path_prepend: Iterable[str | Path] = (),
-                 context_notes: tuple[str, ...] = (),
+                 read_roots: Iterable[ReadMount | str | Path] | None = None,
+                 path_prepend: Iterable[str | Path] | None = None, context_notes: tuple[str, ...] | None = None,
                  read_only_probe: bool = False, wire_definitions: list[dict] | None = None,
                  permissions: str = DEFAULT_PERMISSIONS,
-                 verification_commands: Iterable[str] = ()) -> None:
+                 verification_commands: Iterable[str] = (),
+                 writable: Write = Write.TREE | Write.EXTERNAL, authorizer=None) -> None:
         self.db = db
         self.permissions = normalise_permissions(permissions)
         self.tree_id = tree_id
@@ -298,23 +334,32 @@ class Tools:
             if not root.is_dir():
                 raise ValueError("tool workspace must be a directory")
             self.workspace = root
-        self.spill_dir = Path(spill_dir).absolute() if spill_dir is not None else Path(
-            tempfile.mkdtemp(prefix="steward-spill-"))
-        self.env = dict(env or {})
+        policy = (policy or ExecutionPolicy()).with_env(env)
+        # Omitted keeps the standalone Tools scratch space; explicit None is diskless.
+        if spill_dir is _DEFAULT_SPILL:
+            spill_dir = tempfile.mkdtemp(prefix="steward-spill-")
+        self.spill_dir = Path(spill_dir).absolute() if spill_dir is not None else None
         sensitive = {Path(path).absolute() for path in config.sensitive_paths()}
-        managed_parent = self.spill_dir.parent
-        if managed_parent.name == 'spill' and managed_parent in sensitive and self.spill_dir.name.startswith('s-'):
-            config.validate_session_id(self.spill_dir.name[2:])
-        else:
-            managed_parent = None
         self.protected = sensitive | snapshots.database_files(db)
         self.protected.update((self.workspace or Path()) / path for path in protected)
-        self._log_exclusions = self.protected - {managed_parent, self.spill_dir}
-        if any(self.spill_dir.is_relative_to(p) for p in self._log_exclusions):
-            raise ValueError(f'protected spill directory: {self.spill_dir}')
-        self.protected.add(self.spill_dir)
+        self.protected |= {p.resolve() for p in self.protected if p.is_absolute()}
+        # A published log can live inside a snapshot exclusion, never inside
+        # private Steward state or a caller's explicit sensitive paths.
+        self._log_exclusions = self.protected.copy()
+        if self.spill_dir is not None:
+            parent = self.spill_dir.parent
+            if parent.name == 'spill' and parent in sensitive and self.spill_dir.name.startswith('s-'):
+                config.validate_session_id(self.spill_dir.name[2:])
+                self._log_exclusions.discard(parent)
+            if '..' in self.spill_dir.parts or any(self.spill_dir.is_relative_to(p) for p in self._log_exclusions):
+                raise ValueError(f'protected spill directory: {self.spill_dir}')
+            self.protected.add(self.spill_dir)
+        for root in policy.published_log_roots:
+            if self._is_protected(root) or any(p.is_relative_to(root) for p in self.protected):
+                raise ValueError(f'protected published log root: {root}')
+        self.protected.update(policy.published_log_roots)
+        self.protected.update(policy.protected_for(self.workspace))
         if self.workspace is not None:
-            self.protected |= {path.resolve() for path in self.protected}
             self._checked(self.workspace)
         else:
             # Snapshot names are rooted at a virtual '/', not the process cwd.
@@ -324,15 +369,20 @@ class Tools:
                     path.relative_to(self.snapshot_root) for path in self.protected
                     if path.is_absolute() and path != self.snapshot_root and path.is_relative_to(self.snapshot_root)
                 }
-        self.read_roots = mount_read_roots(read_roots, workspace=self.workspace, spill_dir=self.spill_dir,
-                                          protected=(p for p in self.protected if p.is_absolute()))
-        self.path_prepend = validate_path_prepend(path_prepend)
-        self.context_notes = context_notes
-        if self.spill_dir in sensitive or '..' in self.spill_dir.parts:
-            raise ValueError(f'protected spill directory: {self.spill_dir}')
-        with absolute_parent(self.spill_dir / 'logs' / 'entry', create=True, mode=0o700):
-            pass  # Pin each component with O_NOFOLLOW, including the session namespace.
+        roots = mount_read_roots(policy.read_roots if read_roots is None else read_roots,
+                                 workspace=self.workspace or self.snapshot_root,
+                                 protected=(p for p in self.protected if p.is_absolute()))
+        prepend = validate_path_prepend(policy.path_prepend if path_prepend is None else path_prepend)
+        notes = policy.context_notes if context_notes is None else tuple(context_notes)
+        if (roots, prepend, notes) != (policy.read_roots, policy.path_prepend, policy.context_notes):
+            policy = replace(policy, read_roots=roots, path_prepend=prepend, context_notes=notes)
+        self.policy: ExecutionPolicy = policy
+        if self.spill_dir is not None:
+            with absolute_parent(self.spill_dir / 'logs' / 'entry', create=True, mode=0o700):
+                pass  # Pin each component with O_NOFOLLOW, including the session namespace.
         self.read_only_probe = read_only_probe
+        self.writable = Write(0) if read_only_probe or self.permissions == 'read-only' else writable
+        self.authorizer = authorizer
         self._wire_definitions = wire_definitions
         self.allowed = frozenset(allowed) if allowed is not None else frozenset(TOOL_NAMES)
         self.verification_commands = tuple(dict.fromkeys(verification_commands))
@@ -347,6 +397,32 @@ class Tools:
         if self.permissions == "read-only":
             self.allowed -= EXCLUSIVE_TOOLS
             self.verification_commands = ()
+
+    @property
+    def env(self) -> dict[str, str]:
+        return self.policy.env_dict()
+
+    @property
+    def read_roots(self) -> tuple[ReadMount, ...]:
+        return self.policy.read_roots
+
+    @property
+    def path_prepend(self) -> tuple[Path, ...]:
+        return self.policy.path_prepend
+
+    @property
+    def context_notes(self) -> tuple[str, ...]:
+        return self.policy.context_notes
+
+    def subprocess_env(self, *, overrides: dict[str, str] | None = None, prepend_path: bool = True) -> dict[str, str]:
+        """Build a fresh domain subprocess environment without exporting it process-wide."""
+        env = {k: v for k, v in os.environ.items() if k not in SENSITIVE_ENV_KEYS}
+        env.update(self.policy.env)
+        env.update(overrides or {})
+        if prepend_path and self.path_prepend:
+            prefix = os.pathsep.join(map(str, self.path_prepend))
+            env['PATH'] = prefix + (os.pathsep + env['PATH'] if env.get('PATH') else '')
+        return env
 
     # -- declarations ------------------------------------------------------
 
@@ -440,6 +516,26 @@ class Tools:
     def mutates_state(self, name: str) -> bool:
         return False if self.read_only_probe else name in ("edit", "write")
 
+    def effect(self, name: str, arguments: dict) -> Effect:
+        if name == 'bash' and name in self.allowed and not self.read_only_probe:
+            return Effect(check=arguments.get('command'), approval=ApprovalRequest('bash', scope='bash'))
+        if not self.mutates_state(name):
+            return Effect()
+        if name in ('edit', 'write') and self.permissions == 'full-access':
+            writes = Write(0)
+            for path in write_targets(name, arguments):
+                writes |= Write.EXTERNAL if Path(self.write_cache_key(path)).is_absolute() else Write.TREE
+            return Effect(writes)
+        return Effect(Write.TREE)
+
+    async def resolve_effect(self, name: str, arguments: dict) -> Effect:
+        return self.effect(name, arguments)
+
+    def write_denied(self, name: str) -> str:
+        if name in TOOL_NAMES and name not in self.allowed:
+            return f'tool is not available in this view: {name}'
+        return 'read-only mode forbids this write; external actions are trunk-only'
+
     def has_verifier(self) -> bool:
         return False if self.read_only_probe else "bash" in self.allowed
 
@@ -491,12 +587,61 @@ class Tools:
 
         return Invocation(TaskSpec(task_id, run, 1.0), lambda _record: message)
 
+    def spill_output(self, text: str | bytes, *, source: str = 'tool', max_bytes: int = MAX_BASH_BYTES) -> str:
+        """Bound UTF-8 output, retaining the original bytes for published logs.
+
+        Count the marker in the budget whenever it fits. For a budget smaller
+        than the absolute locator itself, only the locator is extra.
+        """
+        if type(max_bytes) is not int or max_bytes < 1:
+            raise ValueError('max_bytes must be a positive integer')
+        data = text if isinstance(text, bytes) else text.encode()
+        preview = data
+        if isinstance(text, bytes) and len(data) <= max_bytes:
+            text = data.decode(errors='replace')
+            preview = text.encode()
+        if len(preview) <= max_bytes:
+            return text
+
+        marker = '\n...[truncated]...\n'
+        if self.spill_dir is not None:
+            log = self._publish_output(data, source)
+            marker = f'\n...[truncated; full output at {log}]...\n'
+        elif len(marker) + 8 > max_bytes:  # Leave room for two full UTF-8 codepoints.
+            marker = '...' if max_bytes >= 11 else ''
+
+        # Never cut a codepoint or a locator, even for a budget shorter than the path.
+        budget = max_bytes - len(marker.encode())
+        if budget < 0:
+            budget = max_bytes
+        head = budget // 2
+        tail = len(preview) - (budget - head)
+        return preview[:head].decode(errors='ignore') + marker + preview[tail:].decode(errors='ignore')
+
+    def _publish_output(self, data: bytes, source: str) -> Path:
+        label = re.sub(r'[^A-Za-z0-9_-]', '-', source).strip('-_')[:32] or 'tool'
+        log = self.spill_dir / 'logs' / f'{label}-{uuid.uuid4().hex}.log'
+        part = self.spill_dir / 'work' / f'{log.stem}.part'
+        with absolute_parent(part, create=True, mode=0o700) as (src, name), absolute_parent(log) as (dst, target):
+            fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=src)
+            try:
+                with os.fdopen(fd, 'wb') as stream:
+                    stream.write(data)
+                os.replace(name, target, src_dir_fd=src, dst_dir_fd=dst)
+            except BaseException:
+                with suppress(FileNotFoundError):
+                    os.unlink(name, dir_fd=src)
+                raise
+        return log
+
     def _bash_invocation(self, arguments: dict, task_id: str) -> Invocation:
         command = _req_str(arguments, "command", "bash requires a non-empty command string")
         timeout_ms = _int_arg(
             arguments, "timeout_ms", DEFAULT_BASH_TIMEOUT_MS, minimum=1, maximum=MAX_BASH_TIMEOUT_MS)
         if self.workspace is None:
             return self._error_invocation(task_id, "Error: bash requires a physical workspace")
+        if self.spill_dir is None:
+            return self._error_invocation(task_id, "Error: bash requires a spill directory")
 
         token = uuid.uuid4().hex
         work = self.spill_dir / 'work' / token
@@ -513,7 +658,7 @@ class Tools:
             with absolute_parent(part, create=True, mode=0o700) as (fd, name):
                 try:
                     self._atomic_write(script_path, command.encode(), 0o600)
-                    os.close(os.open(name, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600, dir_fd=fd))
+                    os.close(os.open(name, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600, dir_fd=fd))
                     yield
                     if record.cleanup is Cleanup.INCOMPLETE:
                         text = '[command children not fenced; output not published]\n'
@@ -539,15 +684,12 @@ class Tools:
             return self._finish_bash(record, text)
 
         script = 'exec </dev/null >"$1" 2>&1; BASH_BIN="$BASH"; [ -n "$3" ] && export PATH="$3${PATH:+:$PATH}"; exec "$BASH_BIN" "$2"'
-        no_login = self.env.get("STEWARD_BASH_LOGIN", os.environ.get("STEWARD_BASH_LOGIN")) == "0"
+        # The wrapper prepends PATH after login initialization, not before /etc/profile.
+        env = self.subprocess_env(prepend_path=False)
+        no_login = env.get("STEWARD_BASH_LOGIN") == "0"
         argv = [sys.executable, "-c", _CHDIR_EXEC, str(self.workspace),
                 "bash", "-c" if no_login else "-lc", script, "steward-bash", str(part), str(script_path),
                 os.pathsep.join(str(p) for p in self.path_prepend)]
-        env = dict(os.environ)
-        for key in SENSITIVE_ENV_KEYS:
-            if key not in self.env:
-                env.pop(key, None)
-        env.update(self.env)
         if self.read_roots:
             env["STEWARD_READ_ROOTS_JSON"] = json.dumps([str(m.canon) for m in self.read_roots], ensure_ascii=False)
         else:
@@ -573,6 +715,9 @@ class Tools:
             rc = -1
         elif record.state is TaskState.FAILED and result is None:
             note = f"[command failed: {record.error}]\n"
+            rc = -1
+
+        if record.cleanup is Cleanup.INCOMPLETE:
             rc = -1
 
         return self._with_exit_code(note + text, rc)
@@ -609,15 +754,45 @@ class Tools:
 
     # -- path safety -------------------------------------------------------
 
+    def _is_allowed_spill_file(self, path: Path) -> bool:
+        return bool(_SPILL_NAME.fullmatch(path.name)
+                    and ((self.spill_dir is not None and path.parent == self.spill_dir / 'logs')
+                         or path.parent in self.policy.published_log_roots)
+                    and not any(path.is_relative_to(p) for p in self._log_exclusions))
+
     def _spill_path(self, raw: str) -> Path | None:
         raw = raw.strip().replace("\\", "/")
         path = Path(raw).expanduser() if raw.startswith("~/") else Path(raw)
-        if path.is_absolute() and path.is_relative_to(self.spill_dir):
-            if (path.parent != self.spill_dir / 'logs' or not re.fullmatch(r'bash-[0-9a-f]{32}\.log', path.name)
-                    or any(path.is_relative_to(p) for p in self._log_exclusions)):
+        if not path.is_absolute() and (self.workspace or self.snapshot_root):
+            path = (self.workspace or self.snapshot_root) / path
+        if ((self.spill_dir is not None and path.is_relative_to(self.spill_dir))
+                or any(path.is_relative_to(root) for root in self.policy.published_log_roots)):
+            if not self._is_allowed_spill_file(path):
                 raise ValueError(f'protected spill path: {path}; expected a published session log file')
             return path  # _open_binary verifies regular file and refuses symlinks in every component.
         return None
+
+    def resolve_read_path(self, raw: str, *, mounts_only: bool = False) -> Path:
+        """Resolve a scoped physical read, never falling back to unrestricted host I/O."""
+        path = None if mounts_only else self._spill_path(raw)
+        if path is None:
+            mount, rel = self._mount_target(raw)
+            if mount:
+                path = self._checked(mount.canon / rel)
+            elif mounts_only or self.workspace is None:
+                raise ValueError(f'not under an authorized read-only mount: {raw}')
+            else:
+                path = self._checked(self.workspace / workspace_relative(raw, self.workspace))
+        if path.resolve(strict=True) != path:
+            raise ValueError(f'refusing to follow a symlink: {raw}')
+        return path
+
+    @contextmanager
+    def open_readable(self, raw: str, *, mounts_only: bool = False):
+        """Pin each ancestor, then check and read the same regular file descriptor."""
+        path = self.resolve_read_path(raw, mounts_only=mounts_only)
+        with self._open_binary(path, raw) as stream:
+            yield stream
 
     def _classify_mount(self, raw: str) -> tuple[str, ReadMount | None, str]:
         if not self.read_roots:
@@ -836,14 +1011,16 @@ class Tools:
                 fd = os.open(name, READ_FLAGS, dir_fd=parent)
         except (FileNotFoundError, NotADirectoryError) as exc:
             raise FileNotFoundError(f"file not found: {shown}") from exc
-        mode = os.fstat(fd).st_mode
-        if stat.S_ISDIR(mode):
+        try:
+            mode = os.fstat(fd).st_mode
+            if stat.S_ISDIR(mode):
+                raise ValueError(f"not a file: {shown}")
+            if not stat.S_ISREG(mode):
+                raise ValueError(f"not a regular file: {shown}")
+            return os.fdopen(fd, "rb")
+        except BaseException:
             os.close(fd)
-            raise ValueError(f"not a file: {shown}")
-        if not stat.S_ISREG(mode):
-            os.close(fd)
-            raise ValueError(f"not a regular file: {shown}")
-        return os.fdopen(fd, "rb")
+            raise
 
     @staticmethod
     def _iter_lines(stream, is_spill: bool):
@@ -1072,11 +1249,14 @@ class Tools:
     def _grep(self, arguments: dict) -> str:
         regex, include, context = _grep_options(arguments)
         base = _opt_str(arguments, "path")
-
+        chunks: list[str] = []
+        used = match_count = 0
+        truncated = False
         spill = self._spill_path(base) if base else None
         if spill is not None:
-            stream = self._open_binary(spill, str(base))
-            targets = [(str(spill), "\n".join(self._iter_lines(stream, True)))]
+            with self._open_binary(spill, base) as stream:
+                match_count, used, truncated = self._grep_block(
+                    str(spill), self._iter_lines(stream, True), regex, context, chunks, used, match_count)
         else:
             search_prefix, files = self._search_files(base or ".")
             if include:
@@ -1089,16 +1269,13 @@ class Tools:
             else:
                 targets = ((relative, self._grep_text(relative, explicit=relative == search_prefix)) for relative in files)
 
-        chunks: list[str] = []
-        used = match_count = 0
-        truncated = False
-        for display, text in targets:
-            if text is None:
-                continue
-            match_count, used, truncated = self._grep_block(
-                display, text, regex, context, chunks, used, match_count)
-            if truncated:
-                break
+            for display, text in targets:
+                if text is None:
+                    continue
+                match_count, used, truncated = self._grep_block(
+                    display, text.splitlines(), regex, context, chunks, used, match_count)
+                if truncated:
+                    break
         if not chunks:
             return "(no matches)"
         result = "\n".join(chunks)
@@ -1107,34 +1284,43 @@ class Tools:
         return result
 
     @staticmethod
-    def _grep_block(display: str, text: str, regex, context: int,
+    def _grep_block(display: str, lines: Iterable[str], regex, context: tuple[int, int],
                     chunks: list[str], used: int, match_count: int) -> tuple[int, int, bool]:
-        lines = text.splitlines()
-        selected: dict[int, bool] = {}
-        truncated = False
-        for index, line in enumerate(lines):
-            if not regex.search(line):
-                continue
-            match_count += 1
-            selected[index + 1] = True
-            for offset in range(max(1, index + 1 - context),
-                                min(len(lines), index + 1 + context) + 1):
-                selected.setdefault(offset, False)
-            if match_count >= MAX_GREP_MATCHES:
-                truncated = True
-                break
-        for number in sorted(selected):
-            line = lines[number - 1]
-            if len(line) > 500:
-                line = line[:500] + " ... [line truncated]"
-            marker = ":" if selected[number] else "-"
+        before, after = context
+        pending = deque(maxlen=before)
+        through = 0
+
+        def emit(number, line, marker='-'):
+            nonlocal used
             chunk = f"{display}{marker}{number}{marker} {line}"
             size = len(chunk.encode("utf-8"))
             if used + size > MAX_GREP_BYTES:
-                return match_count, used, True
+                return False
             chunks.append(chunk)
             used += size
-        return match_count, used, truncated
+            return True
+
+        for number, line in enumerate(lines, 1):
+            hit = match_count < MAX_GREP_MATCHES and regex.search(line)
+            if not hit and number > through and not before:
+                continue
+            if len(line) > 500:
+                line = line[:500] + " ... [line truncated]"
+            if hit:
+                match_count += 1
+                through = number + after
+                # Only unprinted lines enter pending, so overlapping windows coalesce.
+                while pending:
+                    if not emit(*pending.popleft()):
+                        return match_count, used, True
+            elif number > through:
+                pending.append((number, line))
+                continue
+            if not emit(number, line, ':' if hit else '-'):
+                return match_count, used, True
+            if match_count >= MAX_GREP_MATCHES and number >= through:
+                break
+        return match_count, used, match_count >= MAX_GREP_MATCHES
 
     def _grep_snapshot(self, files: list[str], literals: list[str]) -> Iterable[tuple[str, str]]:
         chunk_size = 1024 if literals else 64
@@ -1361,8 +1547,11 @@ def _grep_options(arguments):
     except re.error as exc:
         raise ValueError(f"invalid regular expression: {exc}") from exc
     include = _opt_str(arguments, "include")
-    context = min(_int_arg(arguments, "context", 0, minimum=0), MAX_GREP_CONTEXT)
-    return regex, _compile_glob(include) if include else None, context
+    context = _int_arg(arguments, "context", 0, minimum=0)
+    context = _int_arg(arguments, "-C", context, minimum=0)
+    before = min(_int_arg(arguments, "-B", context, minimum=0), MAX_GREP_CONTEXT)
+    after = min(_int_arg(arguments, "-A", context, minimum=0), MAX_GREP_CONTEXT)
+    return regex, _compile_glob(include) if include else None, (before, after)
 
 
 class _PartialScan(Exception):
@@ -1473,7 +1662,7 @@ def _scan_mount_grep(mount, rel, arguments, protected):
             text = data.decode("utf-8")
         except UnicodeDecodeError:
             return
-        matches, used, truncated = Tools._grep_block(str(path), text, regex, context, chunks, used, matches)
+        matches, used, truncated = Tools._grep_block(str(path), text.splitlines(), regex, context, chunks, used, matches)
         if truncated:
             raise _PartialScan("grep output limit")
 

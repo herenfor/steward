@@ -9,8 +9,7 @@ import os
 import sys
 import threading
 import time
-from collections.abc import Awaitable, Callable
-from contextlib import ExitStack, closing
+from contextlib import ExitStack, closing, nullcontext
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from functools import partial
@@ -18,13 +17,13 @@ from pathlib import Path
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
-from agent_runtime.batch import BatchReport, CommandSpec, TaskSpec
+from agent_runtime.batch import TaskSpec
 
 from . import __version__, config, context, llm, loop, mcp, packs, reap, session as lifecycle, snapshots, workflows, worldline
 from .dag import Store, VerificationContract
 from .llm import OpenAIStreamClient, Telemetry, _ACTIVE_BRANCH, _to_daemon_thread
 from .paths import ExecutionPolicy
-from .tools import DEFAULT_SYSTEM_PROMPT, Invocation, _definition, _opt_str, _req_str
+from .tools import DEFAULT_SYSTEM_PROMPT, ApprovalRequest, Effect, Invocation, Tools, Write, _definition, _opt_str, _req_str
 
 VERSION = __version__
 _MODES = {"read-only": "Read only", "accept-edits": "Workspace", "bypass": "Full access"}
@@ -139,57 +138,27 @@ class _Dsbot:
         return f"Error: {text}" if result.get("isError") else text
 
 
-@dataclass(kw_only=True)
-class _PermissionCommand(CommandSpec):
-    approve: Callable[[], Awaitable[bool]]
-
-    async def authorize(self) -> CommandSpec | TaskSpec:
-        try:
-            if await self.approve():
-                return self
-        except Exception as exc:  # noqa: BLE001 - client RPC errors are tool results
-            message = f"Error: {exc}"
-        else:
-            message = "Error: permission denied by user for bash command"
-
-        async def denied() -> str:
-            return message
-
-        return TaskSpec(self.task_id, denied, 1)
-
-
-class _AcpBatchRunner(reap.TrackedBatchRunner):
-    async def run(self, specs: list[TaskSpec | CommandSpec]) -> BatchReport:
-        # The loop emits tool.started before handing off each exclusive bash call.
-        # Authorize before dispatch so BatchRunner owns the command through cleanup.
-        return await super().run([
-            await spec.authorize() if isinstance(spec, _PermissionCommand) else spec for spec in specs
-        ])
-
-
 class AcpTools(mcp.McpTools):
-    def __init__(self, *, dsbot: _Dsbot | None = None, trunk_only_dsbot=False,
-                 approve_bash: Callable[[str, dict], Awaitable[bool]] | None = None, **kwargs):
+    _peripherals = (*mcp.McpTools._peripherals, _DSBOT_LIST, _DSBOT_CALL)
+
+    def __init__(self, *, dsbot: _Dsbot | None = None, authorizer=None, **kwargs):
         super().__init__(**kwargs)
         self.dsbot = dsbot
-        self.trunk_only_dsbot = trunk_only_dsbot
-        self.approve_bash = approve_bash
+        self.authorizer = authorizer
 
-    def _bash_invocation(self, arguments: dict, task_id: str) -> Invocation:
-        inner = super()._bash_invocation(arguments, task_id)
-        spec = inner.spec
-        if self.approve_bash is None or not isinstance(spec, CommandSpec):
-            return inner
+    async def resolve_effect(self, name, arguments):
+        if self.dsbot and name == _DSBOT_CALL:
+            tool = _req_str(arguments, 'name', 'name is required')
+            request = ApprovalRequest(f'dsbot:{tool}', 'fetch', tool, {'mcpServer': 'dsbot'})
+            return Effect(Write.EXTERNAL, approval=request)
+        if self.dsbot and name == _DSBOT_LIST:
+            return Effect()
+        return await super().resolve_effect(name, arguments)
 
-        call_id = task_id if self.trunk_only_dsbot else task_id.split(":", 1)[-1]
-        gated = _PermissionCommand(task_id, spec.argv, spec.timeout, env=spec.env, grace=spec.grace,
-                                   resources=spec.resources,
-                                   approve=partial(self.approve_bash, call_id, arguments))
-
-        def finish(record) -> str:
-            return record.result if isinstance(record.result, str) else inner.finish(record)
-
-        return Invocation(gated, finish)
+    def write_denied(self, name):
+        if name == _DSBOT_CALL and self.writable:
+            return ('dsbot team tools are trunk-only; complete workspace changes here and defer team actions to trunk.')
+        return self._base.write_denied(name)
 
     def definitions(self) -> list[dict]:
         definitions = super().definitions()
@@ -200,9 +169,6 @@ class AcpTools(mcp.McpTools):
     def invocation(self, name: str, arguments: dict, task_id: str) -> Invocation:
         if self.read_only_probe or self.dsbot is None or name not in (_DSBOT_LIST, _DSBOT_CALL):
             return super().invocation(name, arguments, task_id)
-        if self.trunk_only_dsbot:
-            return self._error_invocation(task_id, 'Error: dsbot team tools are trunk-only; complete workspace '
-                                          'changes here and defer team actions to trunk.')
         if not isinstance(arguments, dict):
             raise ValueError("tool arguments must be an object")
         if name == _DSBOT_LIST:
@@ -333,9 +299,9 @@ class _Session:
     pack_checks: tuple[str, ...] = ()
     checks_cleared: bool = False
     cli_api: str | None = None
-    bash_approved: bool = False
     mcp_bus: mcp.McpBus | None = None
-    mcp_approved: set[str] = field(default_factory=set)
+    approvals: set[tuple[str, str, str]] = field(default_factory=set)
+    approval_binding: tuple = ()
     permission_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     turn: asyncio.Task | None = None
     preempting: bool = False
@@ -426,43 +392,43 @@ class _Server:
         finally:
             self.pending.pop(request_id, None)
 
-    async def approve_bash(self, session: _Session, call_id: str, arguments: dict) -> bool:
-        async with session.permission_lock:
-            return await self._request_bash(session, call_id, arguments)
-
-    async def _request_bash(self, session, call_id, arguments):
-        if session.bash_approved:
-            return True
-        option = await self._permission_option(session, {"toolCallId": call_id, "name": "bash", "title": "bash",
-                                                         "kind": "execute", "rawInput": arguments})
-        if option == "allow_always":
-            session.bash_approved = True
-        return option in ("allow_once", "allow_always")
-
-    async def approve_mcp(self, session: _Session, call_id: str, server: str, arguments: dict) -> bool:
-        async with session.permission_lock:
-            if server in session.mcp_approved:
+    async def authorize(self, session, task_id, call, request: ApprovalRequest, *, child=False, race=False):
+        authority, operation = 'tool', call.name
+        if call.name == mcp.MCP_CALL:
+            authority, operation = 'mcp', f"{call.arguments['server']}/{call.arguments['tool']}"
+        elif call.name == _DSBOT_CALL:
+            authority, operation = 'dsbot', call.arguments['name']
+        key = ((authority, operation, request.scope)
+               if isinstance(request.scope, str) and request.scope.strip() else None)
+        # Independent candidates must be able to request permission concurrently.
+        async with nullcontext() if race else session.permission_lock:
+            if key and key in session.approvals:
                 return True
-            option = await self._permission_option(session, {
-                "toolCallId": call_id, "name": mcp.MCP_CALL, "title": f"mcp:{server}/{arguments['tool']}",
-                "kind": "fetch", "rawInput": arguments, "_meta": {"mcpServer": server},
-            })
-            if option == "allow_always":
-                session.mcp_approved.add(server)
-            return option in ("allow_once", "allow_always")
+            tool = dict(toolCallId=task_id if child or race else call.call_id, name=call.name,
+                        title=request.title, kind=request.kind, rawInput=call.arguments)
+            if request.meta:
+                tool['_meta'] = request.meta
+            options = [o for o in _PERMISSION_OPTIONS if key or o['optionId'] != 'allow_always']
+            option = await self._permission_option(session, tool, options)
+            if key and option == "allow_always":
+                session.approvals.add(key)
+            allowed = option in ('allow_once', 'allow_always')
+            if race and not allowed:
+                raise PermissionError(f'permission denied by user for candidate {request.title}')
+            return allowed
 
-    async def _permission_option(self, session, tool_call):
+    async def _permission_option(self, session, tool_call, options):
         try:
             async with asyncio.timeout(_PERMISSION_TIMEOUT):
                 result = await self.request_client("session/request_permission", {
-                    "sessionId": session.sid, "toolCall": tool_call, "options": _PERMISSION_OPTIONS,
+                    "sessionId": session.sid, "toolCall": tool_call, "options": options,
                 })
-        except TimeoutError:
+        except (TimeoutError, ValueError):
             return None
         outcome = result.get("outcome") if isinstance(result, dict) else None
         if session.turn_request is None or not isinstance(outcome, dict) or outcome.get("outcome") != "selected":
             return None
-        return outcome.get("optionId")
+        return next((o['optionId'] for o in options if o['optionId'] == outcome.get('optionId')), None)
 
     def update(self, sid: str, update_type: str, **fields) -> None:
         self.write({"jsonrpc": "2.0", "method": "session/update", "params": {
@@ -489,15 +455,11 @@ class _Server:
         self.reply(request, error={"code": code, "message": str(exc)})
 
     def _resolve_policy(self, resolved, cwd, spill_dir, read_dirs, pack_dirs):
-        policy, checks = packs.resolve_execution_policy(
-            explicit_read_dirs=(*self.policy.read_roots, *read_dirs), explicit_packs=pack_dirs,
+        return packs.resolve_execution_policy(
+            base_policy=self.policy, explicit_read_dirs=read_dirs, explicit_packs=pack_dirs,
             workspace=cwd, spill_dir=spill_dir,
             ambient_read_dirs=(*resolved["read_dirs"], *(self.args.read_dirs or ())),
             ambient_packs=(*resolved["packs"], *(self.args.packs or ())))
-        # The aggregate mount paragraph replaces any server-only mount list.
-        notes = tuple(n for n in self.policy.context_notes if not n.startswith(packs.MOUNT_NOTE_PREFIX))
-        return ExecutionPolicy(policy.read_roots, tuple(dict.fromkeys(self.policy.path_prepend + policy.path_prepend)),
-                               self.policy.env, policy.context_notes + notes), checks
 
     def open_session(self, params: dict, method: str) -> tuple[_Session, dict]:
         servers = params.get("mcpServers", [])
@@ -532,6 +494,7 @@ class _Server:
                 cwd = Path(_required_str(params, "cwd")).expanduser().absolute() if "cwd" in params else branch.workspace
             checks_cleared = False
             if fork and source:
+                source.approvals.clear()
                 policy, pack_checks, checks_cleared = source.policy, source.pack_checks, source.checks_cleared
                 if source.resolved["checks_configured"]:
                     resolved.update(checks_configured=True, verification_commands=source.resolved["verification_commands"])
@@ -539,14 +502,16 @@ class _Server:
                 policy, pack_checks = self._resolve_policy(resolved, branch.workspace if fork else cwd, config.session_spill_dir(sid),
                                                            () if fork else dirs, () if fork else pack_dirs)
             packs.apply_pack_checks(resolved, pack_checks)
+            policy.validate_workspace(cwd)
+            if not new:
+                policy = lifecycle.session_policy(entry, policy)
             if new:
                 guide = config.load_workspace_guide(cwd, enabled=not self.args.no_guide)
                 prompt = "\n\n".join(part for part in (
                     DEFAULT_SYSTEM_PROMPT, guide, _DSBOT_NOTE if dsbot else "", mcp.MCP_NOTE if mcp_specs else "") if part)
                 store = stack.enter_context(Store(path))
-                branch = store.branch(store.create_root(cwd, prompt))
+                branch = store.branch(store.create_root(cwd, prompt, protected=policy.protected_for(cwd)))
             elif fork:
-                policy.validate_workspace(cwd)
                 target = _ancestor(store, branch.branch_id, meta)["id"] if "nodeId" in meta else branch.head_id
                 if cwd.is_symlink() or (cwd.exists() and not cwd.is_dir()):
                     raise ValueError("fork cwd must be a non-symlink directory")
@@ -570,6 +535,7 @@ class _Server:
             if new or fork:
                 entry = {"session_id": sid, "branch_id": branch.branch_id,
                          "base_node": branch.head_id, "base_tree": branch.tree_id}
+                lifecycle.session_policy(entry, policy)
             bus = stack.enter_context(mcp.McpBus(mcp_specs, session_id=sid)) if mcp_specs else None
             session = _Session(store, cwd, entry, config.session_spill_dir(sid), resolved, model_key, allowed, dsbot,
                                policy=policy, pack_checks=pack_checks, checks_cleared=checks_cleared,
@@ -692,9 +658,7 @@ class _Server:
             session.resolved["permissions"] = _PERMISSIONS[mode]
             if not session.checks_cleared:
                 packs.apply_pack_checks(session.resolved, session.pack_checks)
-            if mode != "accept-edits":
-                session.bash_approved = False
-                session.mcp_approved.clear()
+            session.approvals.clear()
         elif key == "model":
             self._switch_model(session, value)
         elif key == "thought_level":
@@ -768,10 +732,11 @@ class _Server:
         branch = store.branch(branch_id)
 
         changed = target != branch.head_id
+        workspace_only = _flag(params, 'workspaceOnly', False)
         if changed:
             lifecycle.undo_in_store(store, branch_id, session.entry, target, session.cwd,
                                     current_tree=session.entry.get('undo_tree'), target_tree=target_tree,
-                                    reset_base=True)
+                                    reset_base=True, policy=session.policy or self.policy, workspace_only=workspace_only)
             branch = store.branch(session.branch_id)
         return {"changed": changed, "undoneToNodeId": target, "branchId": branch.branch_id,
                 "headId": branch.head_id, "treeId": branch.tree_id}
@@ -795,30 +760,16 @@ class _Server:
         base, tree = session.entry["base_tree"], branch.tree_id
         contract = self.contract(session, {})
         receipts = store.receipts(branch_id)
-        floor = context.receipt_floor(store.raw_chain(branch_id), receipts)
-        status, code = context.check_status(context.tree_checks(receipts, tree, contract["commands"], floor or 0))
+        history = store.effects(branch_id)
+        status, code = context.check_status(context.branch_checks(store, branch_id, tree, contract['commands']))
         return {"sessionId": session.sid, "branchId": branch_id, "headId": branch.head_id, "treeId": tree,
+                "effectId": history.effect_id, "externalEffects": len(history.operations), "pendingEffects": len(history.pending),
                 "baseNode": session.entry["base_node"], "baseTree": base, "state": branch.state, "mode": session.mode,
                 "blastRadius": context.tree_blast_radius(store, base, tree),
                 "filesChanged": snapshots.changed_files(store.db, base, tree),
                 "verification": {"commands": contract["commands"], "status": status, "exitCode": code,
                                  "locked": contract["locked"]}, "folds": store.folds(branch_id), "receipts": receipts,
                 **({"diff": snapshots.tree_diff(store.db, base, tree)} if _flag(params, "includeDiff", False) else {})}
-
-    def gate_race_bash(self, session, client):
-        # run_race owns its runners. Gate model-issued commands before handing a reply to a candidate.
-        complete = client.complete
-
-        async def gated(messages, tools=None, *, branch_id, **kwargs):
-            reply = await complete(messages, tools=tools, branch_id=branch_id, **kwargs)
-            for call in reply.tool_calls:
-                if tools and call.name == "bash" and session.store.branch(branch_id).workspace is not None:
-                    if not await self._request_bash(session, f"{branch_id}:{call.call_id}", call.arguments):
-                        raise ValueError("permission denied by user for candidate bash command")
-            return reply
-
-        client.complete = gated
-        return lambda: delattr(client, "complete")
 
     async def race(self, session, params):
         session.writable()
@@ -834,14 +785,12 @@ class _Server:
         store = session.store
         base = store.branch(session.branch_id)
         live = snapshots.capture(store.db, session.cwd, base_tree_id=base.tree_id,
-                                 protected=snapshots.database_files(store.db))
+                                 protected=policy.protected_for(session.cwd))
         entry = {**session.entry, "base_tree": live, "base_node": base.head_id, "undo_tree": None}
-        handle = lifecycle.SessionHandle(store, base.branch_id, entry, session.cwd)
+        handle = lifecycle.SessionHandle(store, base.branch_id, entry, session.cwd, policy)
         try:
             result = await lifecycle.run_race(handle, task, session.resolved, strategies=strategies,
-                                              policy=policy, tools_factory=self.tools_factory,
-                                              attach_client=partial(self.gate_race_bash, session)
-                                              if session.mode == "accept-edits" else None,
+                                              policy=policy, tools_factory=self._tool_factory(session, race=True),
                                               recon_steps=_integer(params, "reconSteps", 0, 0),
                                               max_steps=_integer(params, "maxSteps", self.args.max_steps, 1),
                                               share_deps=_flag(params, "shareDeps", True))
@@ -856,13 +805,18 @@ class _Server:
                 "filesChanged": result.files_changed, "candidates": result.candidates, "text": result.text,
                 "error": result.error, "usage": _usage(result.telemetry.summary())}
 
-    def _tool_factory(self, session, tools_factory=None, *, child=False):
-        factory = tools_factory or self.tools_factory or AcpTools
-        accept = session.mode == "accept-edits"
-        factory = mcp.bind_tools(factory, getattr(session, "mcp_bus", None), trunk_only_mcp=child,
-                                 approve_mcp=partial(self.approve_mcp, session) if accept else None)
-        return partial(factory, dsbot=session.dsbot, approve_bash=partial(self.approve_bash, session) if accept else None,
-                       **({"trunk_only_dsbot": True} if child else {}))
+    def _tool_factory(self, session, tools_factory=None, *, child=False, race=False):
+        factory = tools_factory or self.tools_factory or Tools
+        bus = getattr(session, 'mcp_bus', None)
+        authorizer = None
+        if session.mode != 'bypass':
+            binding = (bus, session.dsbot, tuple(bus.clients.items()) if bus else ())
+            if getattr(session, 'approval_binding', binding) != binding:
+                session.approvals.clear()
+            session.approval_binding = binding
+            authorizer = partial(self.authorize, session, child=child, race=race)
+        return lambda **kwargs: AcpTools(base=factory(**kwargs), dsbot=session.dsbot, mcp_bus=bus,
+                                         authorizer=authorizer)
 
     def tools(self, session, tree, *, policy: ExecutionPolicy | None = None, tools_factory=None):
         factory = self._tool_factory(session, tools_factory)
@@ -870,7 +824,7 @@ class _Server:
                        snapshot_root=session.cwd if session.mode == "read-only" else None,
                        tree_id=tree, spill_dir=session.spill, permissions=session.resolved["permissions"],
                        verification_commands=session.resolved["verification_commands"],
-                       **(policy or session.policy).tool_options())
+                       policy=policy or session.policy or self.policy)
 
     async def review(self, session, params, model):
         branch = session.store.branch(session.branch_id)
@@ -879,7 +833,7 @@ class _Server:
         baseline = _required_str(params, "baseTree") if "baseTree" in params else session.entry["base_tree"]
         steps = _integer(params, "maxSteps", min(self.args.max_steps, workflows.DEFAULT_REVIEW_MAX_STEPS), 1)
         return await workflows.blind_review(session.store, branch.head_id, task, model,
-                                            _AcpBatchRunner(4, session_id=session.sid),
+                                            reap.TrackedBatchRunner(4, session_id=session.sid),
                                             policy=session.policy, tools_factory=self.tools_factory,
                                             snapshot_root=session.cwd,
                                             baseline_tree=baseline, spill_dir=session.spill, max_steps=steps)
@@ -950,7 +904,7 @@ class _Server:
                     message = f"{result.verdict}: {result.reason}"
                 else:
                     result = await self.run_turn(session, text, images, branch, model,
-                                                 _AcpBatchRunner(4, session_id=session.sid))
+                                                 reap.TrackedBatchRunner(4, session_id=session.sid))
                     message = result.text
                     for index, parts in streamed.items():
                         streamed_text = "".join(parts).strip()
@@ -976,8 +930,9 @@ class _Server:
     async def run_turn(self, session: _Session, text: str, images: list[dict[str, str]], branch, model, runner):
         store, branch_id = session.store, session.branch_id
         read_only = session.mode == "read-only"
+        policy = getattr(session, 'policy', None) or self.policy
         tree = snapshots.capture(store.db, session.cwd, base_tree_id=branch.tree_id,
-                                 protected=snapshots.database_files(store.db))
+                                 protected=policy.protected_for(session.cwd))
         if read_only:
             # Observing a user's dirty files must not make them eligible for undo.
             if tree != branch.tree_id and not session.entry.get("undo_tree"):
@@ -992,7 +947,6 @@ class _Server:
             store.set_state(branch_id, "READY")
         messages.append({"role": "user", "content": text, **({"images": images} if images else {})})
         store.append_node(branch_id, messages, tree_id=tree)
-        policy = getattr(session, 'policy', None) or self.policy
         tools = self.tools(session, tree, policy=policy)
         allow_probe = (bool(policy.read_roots) or getattr(self.args, 'probe', False)) and self.args.max_worldlines >= 1
         turn = None if read_only and not allow_probe else worldline.SplitTurn(
@@ -1106,6 +1060,7 @@ class _Server:
                                                     extra_groups=groups, stopped=task is None or task.done()))
             if session.mcp_bus:
                 await _to_daemon_thread(session.mcp_bus.stop_stdio)
+                session.approvals.clear()
             fenced = sweep['fenced']
             recovered = []
             if fenced:
@@ -1116,16 +1071,28 @@ class _Server:
                     if state == 'RUNNING' or (bid in running and state == 'INCOMPLETE'):
                         recovered.append(bid)
                 session.store.running_here.clear()
-            changed = self.undo(session, {})['changed'] if undo and fenced else False
+            history = session.store.effects(session.branch_id)
+            workspace_undone = changed = False
+            error = {}
+            if undo and fenced:
+                try:
+                    changed = self.undo(session, {'workspaceOnly': True})['changed']
+                    workspace_undone = True
+                except (OSError, RuntimeError, ValueError) as exc:
+                    error = {'error': str(exc)}  # Workspace conflicts do not undo a local process fence.
+            fully_undone = workspace_undone and not history.operations
             return dict(sessionId=session.sid, cancelled=task is not None, fenced=fenced,
-                        recoveredBranches=sorted(recovered), changed=changed, undone=undo and fenced,
+                        recoveredBranches=sorted(recovered), changed=changed, undone=fully_undone,
+                        workspaceUndone=workspace_undone, fullyUndone=fully_undone,
+                        externalEffects=len(history.operations), pendingEffects=len(history.pending),
                         killedPgids=sorted(set(sweep['killed_pgids']) | (present if fenced else set())),
-                        killedEscapedPids=sweep['killed_escaped_pids'])
+                        killedEscapedPids=sweep['killed_escaped_pids'], **error)
         finally:
             session.preempting = False
 
     async def close(self, session: _Session) -> None:
         task = await self.stop_turn(session, 2.0)
+        session.approvals.clear()
         if session.mcp_bus:
             await _to_daemon_thread(session.mcp_bus.close)
         sweep = await _to_daemon_thread(partial(reap.sweep_session_children, session.sid,
@@ -1208,6 +1175,7 @@ class _Server:
                     if session.turn is not None and session.mcp_bus:
                         await self.stop_turn(session, 0.5)
                         await _to_daemon_thread(session.mcp_bus.stop_stdio)
+                        session.approvals.clear()
                     else:
                         self.cancel(session)
                 elif method == "session/close":

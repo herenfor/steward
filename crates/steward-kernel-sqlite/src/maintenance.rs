@@ -5,13 +5,15 @@ use std::{collections::HashSet, fs, path::Path};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 use steward_kernel::StoreError;
 
-use crate::blobs::{copy_blob, load_blob, open_pool, referenced};
-use crate::{SqliteStoreError, io_error};
+use crate::blobs::{copy_blob, load_blob, open_pool, referenced, validate_pool};
+use crate::{SqliteStoreError, io_error, journal};
 
 type Result<T> = std::result::Result<T, SqliteStoreError>;
 
 fn read_only(path: &Path) -> Result<Connection> {
-    Ok(Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?)
+    let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    journal::busy_timeout(&db)?;
+    Ok(db)
 }
 
 fn mode(db: &Connection) -> Result<Option<String>> {
@@ -29,7 +31,11 @@ fn bytes(db: &Connection) -> Result<u64> {
 }
 
 fn compact(db: &Connection) -> Result<()> {
-    db.execute_batch("VACUUM; PRAGMA wal_checkpoint(TRUNCATE)")?;
+    db.execute_batch("VACUUM")?;
+    let mode: String = db.query_row("PRAGMA journal_mode", [], |r| r.get(0))?;
+    if mode.eq_ignore_ascii_case("wal") {
+        db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")?;
+    }
     Ok(())
 }
 
@@ -41,7 +47,10 @@ pub struct Migration {
 }
 
 pub fn migrate_session(path: &Path, pool_path: &Path) -> Result<Migration> {
+    journal::distinct_files(path, pool_path)?;
     let mut session = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    journal::busy_timeout(&session)?;
+    journal::configure_journal_mode(&session)?;
     let tx = session.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let before = bytes(&tx)?;
     match mode(&tx)?.as_deref() {
@@ -82,6 +91,7 @@ pub fn sweep_pool(path: &Path, sessions: &Path, dry_run: bool) -> Result<Sweep> 
         }
     }
     let mut pool = if dry_run { read_only(path)? } else { open_pool(path, false)? };
+    validate_pool(&pool, false)?;
     let tx = pool.transaction()?;
     let before = bytes(&tx)?;
     let all = hashes(&tx)?;
@@ -107,6 +117,9 @@ pub fn export_inline(path: &Path, pool_path: &Path, out: &Path) -> Result<usize>
     let result = (|| {
         source.execute("VACUUM INTO ?", [filename])?;
         let mut copy = Connection::open(out)?;
+        journal::busy_timeout(&copy)?;
+        journal::configure_journal_mode(&copy)?;
+        copy.set_transaction_behavior(TransactionBehavior::Immediate);
         let tx = copy.transaction()?;
         let refs = referenced(&tx)?;
         for hash in &refs {
@@ -119,4 +132,41 @@ pub fn export_inline(path: &Path, pool_path: &Path, out: &Path) -> Result<usize>
     })();
     if result.is_err() { let _ = fs::remove_file(out); }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::Temp;
+
+    #[test]
+    fn dry_sweep_is_read_only_and_preserves_rollback_journals() {
+        let dir = Temp::new();
+        let path = dir.0.join("pool.db");
+        let sessions = dir.0.join("sessions");
+        fs::create_dir(&sessions).unwrap();
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch(crate::blobs::SCHEMA).unwrap();
+        db.execute_batch("INSERT INTO artifact_blobs VALUES ('orphan', 1, 0, X'78')").unwrap();
+        let before = fs::read(&path).unwrap();
+        let stats = sweep_pool(&path, &sessions, true).unwrap();
+        assert_eq!(stats.removed_blobs, 1);
+        assert_eq!(fs::read(&path).unwrap(), before);
+        let ro = read_only(&path).unwrap();
+        assert!(ro.execute_batch("DELETE FROM artifact_blobs").is_err());
+        assert_eq!(ro.query_row("PRAGMA journal_mode", [], |r| r.get::<_, String>(0)).unwrap(), "delete");
+        assert_eq!(ro.query_row("PRAGMA busy_timeout", [], |r| r.get::<_, u32>(0)).unwrap(), 15_000);
+    }
+
+    #[test]
+    fn compact_supports_all_journal_modes() {
+        let dir = Temp::new();
+        let db = Connection::open(dir.0.join("db")).unwrap();
+        for mode in ["DELETE", "TRUNCATE", "MEMORY", "WAL"] {
+            let effective: String = db.query_row(&format!("PRAGMA journal_mode={mode}"), [], |r| r.get(0)).unwrap();
+            assert_eq!(effective, mode.to_ascii_lowercase());
+            compact(&db).unwrap();
+            assert_eq!(db.query_row("PRAGMA journal_mode", [], |r| r.get::<_, String>(0)).unwrap(), effective);
+        }
+    }
 }

@@ -10,6 +10,7 @@ import json
 import math
 import os
 import platform
+import re
 import select
 import shutil
 import signal
@@ -139,8 +140,8 @@ def _run_policy(args, resolved):
     return policy, checks
 
 
-def _open_session(args, resolved) -> session.SessionHandle:
-    return session.open_session(cwd=_cwd(args), session_id=args.session, continue_session=args.continue_,
+def _open_session(args, resolved, policy) -> session.SessionHandle:
+    return session.open_session(cwd=_cwd(args), session_id=args.session, continue_session=args.continue_, policy=policy,
                                 explicit_cwd=args.cwd, no_guide=args.no_guide,
                                 extra_system_notes=(mcp.MCP_NOTE,) if resolved.get("mcp_servers") else ())
 
@@ -386,7 +387,7 @@ def _run_command(args, prompt, run, **options) -> int:
     try:
         resolved = _resolved_for_run(args)
         policy, _ = _run_policy(args, resolved)
-        handle = _open_session(args, resolved)
+        handle = _open_session(args, resolved, policy)
     except Exception as exc:
         print(f"steward: {exc}", file=sys.stderr)
         return 1
@@ -405,7 +406,7 @@ def _run_command(args, prompt, run, **options) -> int:
         try:
             try:
                 outcome = _run_async(run(
-                    handle, prompt, resolved, **options, policy=policy, max_steps=args.max_steps,
+                    handle, prompt, resolved, **options, policy=handle.policy, max_steps=args.max_steps,
                     on_event=_make_sink(args, progress), model_factory=_make_model,
                     attach_client=lambda client: _attach_progress(client, progress),
                     interrupted_reason=interrupted_reason,
@@ -1144,7 +1145,11 @@ def _format_reap_line(result: dict) -> str:
     if result["skipped_alive"]:
         return f"{sid}: skipped (live owner; pass --force to terminate)"
     status = "fenced" if result["fenced"] else "UNFENCED"
-    return f"{sid}: {status}; {len(result['recovered_branches'])} branches recovered"
+    line = f"{sid}: {status}; {len(result['recovered_branches'])} branches recovered"
+    if result.get('external_effects'):
+        line += (f"; external effects={result['external_effects']}, pending={result['pending_effects']}"
+                 + ('; only workspace files undone' if result['workspace_undone'] else ''))
+    return line
 
 
 def _cmd_reap(args) -> int:
@@ -1192,8 +1197,10 @@ def _cmd_undo(args) -> int:
         return 1
     with handle:
         try:
-            new_branch, target = _undo_in_store(handle.store, handle.branch_id, handle.entry, args.to, handle.cwd)
-            print(f"undid to {target}; active branch {new_branch}")
+            new_branch, target = _undo_in_store(handle.store, handle.branch_id, handle.entry, args.to, handle.cwd,
+                                                policy=handle.policy, workspace_only=args.workspace_only)
+            prefix = 'workspace only: ' if args.workspace_only else ''
+            print(f"{prefix}undid to {target}; active branch {new_branch}")
             return 0
         except (Exception, KeyboardInterrupt) as exc:
             print(f"steward: undo {type(exc).__name__}: {exc}", file=sys.stderr)
@@ -1222,6 +1229,48 @@ def _cmd_stats(args) -> int:
     return 0
 
 
+def _mount_filesystem(raw: bytes, path: Path, *, mountinfo=True) -> str | None:
+    """Find the deepest mount after splitting raw fields, then decoding escapes."""
+    best, depth = None, -1
+    escapes = {b'040': b' ', b'011': b'\t', b'012': b'\n', b'134': b'\\'}
+    for line in raw.split(b'\n'):
+        fields = line.split()
+        if mountinfo:
+            try:
+                separator = fields.index(b'-')
+            except ValueError:
+                continue
+            if separator < 6 or len(fields) < separator + 4:
+                continue
+            mount, kind = fields[4], fields[separator + 1]
+        else:
+            if len(fields) < 6:
+                continue
+            mount, kind = fields[1:3]
+        mount = re.sub(rb'\\([0-7]{3})', lambda m: escapes.get(m[1], m[0]), mount)
+        mount = Path(os.fsdecode(mount))
+        if mount.is_absolute() and path.is_relative_to(mount) and len(mount.parts) >= depth:
+            best, depth = os.fsdecode(kind), len(mount.parts)
+    return best
+
+
+def _state_filesystem(path: Path) -> str | None:
+    if not sys.platform.startswith('linux'):
+        return None
+    try:
+        path = path.resolve(strict=True) if path.exists() else path.parent.resolve(strict=True) / path.name
+    except OSError:
+        return None
+    for table, mountinfo in (('/proc/self/mountinfo', True), ('/proc/self/mounts', False)):
+        try:
+            kind = _mount_filesystem(Path(table).read_bytes(), path, mountinfo=mountinfo)
+        except OSError:
+            continue
+        if kind is not None:
+            return kind
+    return None
+
+
 def _cmd_doctor(args) -> int:
     bash_path = shutil.which("bash")
     python = {"executable": sys.executable, "version": platform.python_version(),
@@ -1245,6 +1294,12 @@ def _cmd_doctor(args) -> int:
     try:
         state_path = config.state_dir()
         state["path"] = str(state_path)
+        kind = _state_filesystem(state_path)
+        if kind in {'nfs', 'nfs4', 'lustre', 'gpfs', 'cifs', 'smb3', 'ceph', '9p',
+                    'beegfs', 'glusterfs', 'fuse.glusterfs', 'fuse.sshfs', 'afs', 'ocfs2', 'gfs2'}:
+            state['filesystem'] = kind
+            state['hint'] = (f"State directory is on a network filesystem ({kind}). "
+                             "Point STEWARD_HOME to node-local storage for full WAL concurrency.")
         with tempfile.TemporaryDirectory(prefix=".doctor-", dir=state_path) as tmp:
             with Store(Path(tmp) / "probe.db") as store:
                 store.create_root(None)
@@ -1288,8 +1343,9 @@ def _cmd_doctor(args) -> int:
             fields = ", ".join(f"{key}={value}" for key, value in check.items()
                                if key not in {"ok", "ready", "hint"} and value is not None)
             print(f"{name}: {status} ({fields})")
-        if hint := cfg.get("hint"):
-            print(hint)
+        for check in (state, cfg):
+            if hint := check.get("hint"):
+                print(hint)
     return 0 if all(check["ok"] for check in (python, bash, kernel, state)) else 1
 
 
@@ -1318,7 +1374,7 @@ def _cmd_repl(args) -> int:
     try:
         resolved = _resolved_for_run(args)
         policy, pack_checks = _run_policy(args, resolved)
-        handle = _open_session(args, resolved)
+        handle = _open_session(args, resolved, policy)
     except Exception as exc:
         print(f"steward: {exc}", file=sys.stderr)
         return 1
@@ -1363,7 +1419,7 @@ def _cmd_repl(args) -> int:
                     store.running_here.clear()
                     try:
                         review = _run_async(session.review_in_store(
-                            store, handle.branch_id, entry, resolved, policy=policy, model_factory=_make_model))
+                            store, handle.branch_id, entry, resolved, policy=handle.policy, model_factory=_make_model))
                         _review_notice(review, standalone=True)
                         print(f"{review.verdict}: {review.reason}")
                     except _SigtermInterrupt:
@@ -1376,7 +1432,7 @@ def _cmd_repl(args) -> int:
                 elif command == "/undo":
                     try:
                         handle.branch_id, target = _undo_in_store(
-                            store, handle.branch_id, entry, rest.strip() or None, handle.cwd)
+                            store, handle.branch_id, entry, rest.strip() or None, handle.cwd, policy=handle.policy)
                         print(f"undid to {target}; active branch {handle.branch_id}")
                     except Exception as exc:
                         print(f"undo failed: {exc}", file=sys.stderr)
@@ -1410,7 +1466,7 @@ def _cmd_repl(args) -> int:
             try:
                 result = _run_async(session.execute_turn(
                     handle, text, resolved, telemetry, review=args.review, max_steps=args.max_steps,
-                    on_event=sink, new_turn=new_turn, model_factory=_make_model, policy=policy,
+                    on_event=sink, new_turn=new_turn, model_factory=_make_model, policy=handle.policy,
                     attach_client=lambda client: _attach_progress(client, progress)))
                 progress.clear()
             except _SigtermInterrupt:
@@ -1658,6 +1714,8 @@ def _parser() -> argparse.ArgumentParser:
             child.add_argument("--output", choices=("text", "json"), default=argparse.SUPPRESS)
         if name == "undo":
             child.add_argument("--to", default=None)
+            child.add_argument('--workspace-only', action='store_true',
+                               help='Restore workspace files even when irreversible external effects remain.')
     return parser
 
 

@@ -138,6 +138,7 @@ class KernelBridge:
         self.timeout = float(timeout)
         self._lock = threading.Lock()
         self._closed = False
+        self._initializing = True
         args = [str(resolve_binary()), self.db_path]
         if blob_pool is not None:
             args.extend(["--blob-pool", str(blob_pool)])
@@ -210,7 +211,10 @@ class KernelBridge:
 
     def request(self, op: str, *, timeout: float | None = None, **payload: Any) -> Any:
         """Send one request and return its ``result`` object."""
-        wait_seconds = self.timeout if timeout is None else float(timeout)
+        heavy = self._initializing or op in {
+            "create_root", "capture", "fork", "fork_in_place", "materialize", "merge_trees",
+        }
+        wait_seconds = (max(self.timeout, 60.0) if heavy else self.timeout) if timeout is None else float(timeout)
         if wait_seconds <= 0:
             raise ValueError("bridge request timeout must be positive")
         with self._lock:
@@ -259,6 +263,7 @@ class KernelBridge:
                 ) from exc
             if response.get("ok") is not True:
                 raise _mapped_error(str(response.get("error", "kernel bridge error")))
+            self._initializing = False
             return response.get("result")
 
     def ping(self) -> dict:

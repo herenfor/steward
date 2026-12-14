@@ -35,11 +35,11 @@
 - **零先验无盘盲审（`--review`）、投机竞速（`race --recon`）与三树因果回滚（`undo`）**
   - **独立无盘盲审**：作者收敛后派生零历史、零物理目录的只读审查分支审计 `tree_diff`，`NEEDS_FIX` 自动分叉修复。
   - **共享探路 + 多路竞速**：`steward race --recon -n 3 --check "..."` 先无盘读码，再让三个隔离候选从相同的上下文开始并行实现。每个候选用自己的 `branch_id` 生成独立的 `prompt_cache_key`，代理通过 `X-Steward-Parent-Branch` 识别父分支并进行亲和路由。仅发布首个通过全部校验的候选增量。
-  - **三树分离（`B, M, P`）与精确 `undo`**：区分分裂基线树 `B`、作者合成树 `M` 与宿主实时树 `P`；`steward undo` 仅逆转作者增量 `M -> B`，**绝不误删用户在编辑器中并发保存的无关文件**。
+  - **三树分离（`B, M, P`）、外部不可逆因果轴 `S = (T, E)` 与诚实 `undo`**：区分分裂基线树 `B`、作者合成树 `M` 与宿主实时树 `P`；`steward undo` 仅逆转作者增量 `M -> B`，**绝不误删用户在编辑器中并发保存的无关文件**。一旦发生不可逆外部副作用（MCP、`dsbot` 或 `full-access` 工作区外写入），内核先落盘写前意图（`steward.effect.intent`）并推进 `(tree_id, effect_id)` 因果屏障；`undo` 默认拒绝静默部分回滚，仅在显式指定 `--workspace-only`（ACP `workspaceOnly: true`）时恢复文件并写入残余屏障，彻底阻断旧 `PASS` 回执复活。
 - **快照外置只读参考空间、无盘查册坍缩与 Domain Pack Contract v1（`--read-dir` / `--pack` / `--probe`）**
   不增加第 7 个模型工具、不污染 Bonsai 快照库，即可挂载百兆级外部参考手册、硬件 SDK 与零成本静态校验器：Layer 1（`--read-dir`）以严格 S1 `O_NOFOLLOW` 全模式穿透读写/只读/无盘/世界线/竞速分支；Layer 2（`STEWARD_PROBE: [...]`）在 `workspace=None` 上派生共享提示词前缀、各用独立缓存键的无盘只读查册分支，翻阅万页手册后仅将精炼契约卡坍缩回主干；Layer 3 & 4（`pack.json` / `steward.pack.v1`）以极薄宏串联 `llms.txt` 路由、解释器隔离的 `<pack>/bin` 注入与带 `[DOC] <canon>#Lstart-Lend` 行号指针的 `--check` 校验器。
-- **外围标准 MCP Client 总线与开放 OAuth 2.1 金库（`steward mcp`）**
-  在 CLI（`steward mcp`）与 ACP（`mcpServers`）统一接入标准 `stdio` 与 `Streamable HTTP` MCP 服务，同时死守 Byte-0 前缀缓存不变性：绝不把远端工具目录展开进顶层 `tools=[...]`，仅暴露字节恒定的 `mcp_list` / `mcp_call` 双元工具；`stdio` 子进程清洗敏感环境变量并纳入 `reap` 进程账本围栏，ACP `accept-edits` 下对非只读调用接入宿主审批流。动态 OAuth 2.1 令牌（RFC 9728 / RFC 8414 / RFC 7591 动态注册 / PKCE `S256` / RFC 8707 `resource` / RFC 8628 设备码 / 跨进程单飞刷新）独立存放于 `0600` 锁保护的 `<state_dir>/auth.json`（`steward.auth.v1`），与静态 `config.json` 物理隔离，对文件工具与 Bonsai 快照完全不可见。
+- **外围标准 MCP Client 总线、能力作用域审批与开放 OAuth 2.1 金库（`steward mcp`）**
+  在 CLI（`steward mcp`）与 ACP（`mcpServers`）统一接入标准 `stdio` 与 `Streamable HTTP` MCP 服务，同时死守 Byte-0 前缀缓存不变性：绝不把远端工具目录展开进顶层 `tools=[...]`，仅暴露字节恒定的 `mcp_list` / `mcp_call` 双元工具，超大返回自动走 `spill_output` 落盘防爆窗，非幂等 HTTP `tools/call` 禁止断连与 `404` 自动重放，`stdio` 子进程清洗敏感环境变量并纳入 `reap` 进程账本围栏。ACP `accept-edits` 下审批按 `(authority, operation, scope)` 三元组精准缓存（`scope: null` 单次强审移除 `allow_always`），`STEWARD_SPLIT` 与 `race` 分支统一拦截全部 `Write.EXTERNAL` 副作用。动态 OAuth 2.1 令牌（RFC 9728 / RFC 8414 / RFC 7591 动态注册 / PKCE `S256` / RFC 8707 `resource` / RFC 8628 设备码 / 跨进程单飞刷新）独立存放于 `0600` 锁保护的 `<state_dir>/auth.json`（`steward.auth.v1`），与静态 `config.json` 物理隔离，对文件工具与 Bonsai 快照完全不可见。
 - **原生 ACP v1 服务与多凭据池方向键 TUI**
   `steward config --discover` 提供纯标准库备选屏方向键 TUI，按需嗅探 `/models` 协议与三层思考档位并写入本地白名单；`steward acp` 零网络阻塞启动，支持 `<profile>/<model>` 多池切换、`_meta.reasoningEfforts` 每模型独立思考滑块联动、`_session/steering` 中途转向及 `ds-bot` 2-Meta-Tool 隔离桥接。
 
@@ -67,7 +67,7 @@
 
 | 维度 | 实测数据 |
 | :--- | :--- |
-| **体积与运行时依赖** | Rust `steward-kernel-bridge` strip 后 **`3.25 MB`**（仅依赖系统 `libc/libm`）+ Python 标准库层 **`~580 KB`**，**零 PyPI / NPM 依赖** |
+| **体积与运行时依赖** | Rust `steward-kernel-bridge` strip 后 **`3.25 MB`**（Linux 发行版采用纯静态 `musl` 链接，零动态库依赖）+ Python 标准库层 **`~580 KB`**，**零 PyPI / NPM 依赖** |
 | **物理内存（PSS）** | 空载 `steward acp` **`20.5 MB`**；单活跃会话 **`24.8 MB`**；**10 并发会话总计仅 `35.3 MB`（摊薄 `3.53 MB/会话`）** |
 | **核心操作延迟** | ACP 冷启动握手 `80.6 ms`；`session/new` 快照建库 `16.9 ms`；1,638 文件无盘 `grep` **`25.5 ms`**；30 MB 会话库投影 `2.3 ms` |
 | **前缀不可变性** | 明文 CoT（DeepSeek Chat）与不透明推理项（Responses API）跨世界线分裂坍缩全程保持 **`append_only_rate = 1.0`** |
@@ -165,6 +165,8 @@ steward trace  --cwd /path/to/repo --html /tmp/steward-trace.html
   "args": ["acp"]
 }
 ```
+
+> **跨平台 / 远端 `ssh -T` 接入要点**：ACP 协议直接复用 `stdout`/`stdin` 传输单行 JSON-RPC 帧——远端启动时务必禁用伪终端（`ssh -T`），并在包装脚本中将登录初始化噪音重定向至 `stderr`（如先 `exec 3>&1`，初始化输出 `>&2`，最后 `exec steward acp <&0 >&3`），防止 shell profile 横幅或交互提示污染 `stdout`/`stdin`。若 `$HOME` 位于 NFS/Lustre/GPFS/CIFS 等网络文件系统，SQLite 会自动降级为 `DELETE` 回滚日志且 `live.json` 写入 `host_id` 防止跨宿主机误清账本；建议按 `steward doctor` 提示将 `STEWARD_HOME` 指向节点本地盘以获得完整 `WAL` 并发性能。
 
 ### 3. 硬抢占、带外进程收割与本地因果头
 

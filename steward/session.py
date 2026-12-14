@@ -9,17 +9,17 @@ import threading
 import time
 from collections.abc import Callable
 from contextlib import ExitStack, contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
 from . import auth, config, llm, loop, mcp, reap, snapshots, trace, worldline
 from .context import is_genuine_user_task
-from .dag import Store
+from .dag import Store, effect_history
 from .llm import OpenAIStreamClient, RequestRecord, Telemetry
 from .paths import DEFAULT_PERMISSIONS, ExecutionPolicy
 from .race_apply import apply_tree_delta
-from .tools import DEFAULT_SYSTEM_PROMPT
+from .tools import DEFAULT_SYSTEM_PROMPT, Write
 from .workflows import (
     DEFAULT_REVIEW_MAX_STEPS, InplaceResult, ReviewResult, blind_review, run_turn_inplace, speculative_race,
 )
@@ -31,6 +31,7 @@ class SessionHandle:
     branch_id: str
     entry: dict[str, Any]
     cwd: Path
+    policy: ExecutionPolicy = ExecutionPolicy()
 
     @property
     def session_id(self) -> str:
@@ -166,6 +167,8 @@ def reconcile_session_liveness(store: Store, entry: dict, cwd: Path | None, *,
                                persist: bool = True) -> None:
     sid = entry.get("session_id")
     entry.update(config.read_live_state(sid))
+    if reap._foreign_host(entry) and reap._has_live_processes(entry):
+        return
     owner_pid = entry.get("owner_pid")
     if owner_pid is not None:
         owner_ns = entry.get("owner_ns")
@@ -221,7 +224,19 @@ def _opening_store(path: Path):
         stack.pop_all()  # The newly constructed SessionHandle now owns the store.
 
 
-def _indexed_handle(cwd: Path, entry: dict, *, require_exists: bool = False) -> SessionHandle:
+def session_policy(entry: dict, policy: ExecutionPolicy | None = None) -> ExecutionPolicy:
+    """Retain exclusions across resume/offline undo, never persist grants or env."""
+    policy = policy or ExecutionPolicy()
+    saved = tuple(entry.get('workspace_exclusions', ()))
+    if saved and saved != policy.workspace_exclusions:
+        policy = replace(policy, workspace_exclusions=saved + policy.workspace_exclusions)
+    if policy.workspace_exclusions:
+        entry['workspace_exclusions'] = list(policy.workspace_exclusions)
+    return policy
+
+
+def _indexed_handle(cwd: Path, entry: dict, *, require_exists: bool = False,
+                    policy: ExecutionPolicy | None = None) -> SessionHandle:
     sid = entry.get("session_id")
     if not isinstance(sid, str):
         raise ValueError("session index has no session_id")
@@ -237,12 +252,12 @@ def _indexed_handle(cwd: Path, entry: dict, *, require_exists: bool = False) -> 
         except (KeyError, ValueError):
             raise ValueError("session branch no longer exists") from None
         reconcile_session_liveness(store, entry, cwd)
-        return SessionHandle(store, branch_id, entry, cwd)
+        return SessionHandle(store, branch_id, entry, cwd, session_policy(entry, policy))
 
 
 def open_session(*, cwd: Path, session_id: str | None = None, continue_session: bool = False,
                  explicit_cwd: str | Path | None = None, no_guide: bool = False,
-                 extra_system_notes: tuple[str, ...] = ()) -> SessionHandle:
+                 extra_system_notes: tuple[str, ...] = (), policy: ExecutionPolicy | None = None) -> SessionHandle:
     config.ensure_state_dir()
     cwd = cwd.expanduser().resolve()
     entry = None
@@ -253,19 +268,22 @@ def open_session(*, cwd: Path, session_id: str | None = None, continue_session: 
             _check_workspace(session_id, cwd, explicit_cwd)
     elif continue_session:
         entry = config.lookup_session(cwd)
+    policy = policy or ExecutionPolicy()
+    policy.validate_workspace(cwd)
     if entry is not None:
-        return _indexed_handle(cwd, entry, require_exists=True)
+        return _indexed_handle(cwd, entry, require_exists=True, policy=policy)
 
     session_id = session_id or config.new_session_id()
     guide = config.load_workspace_guide(cwd, enabled=not no_guide)
     prompt = "\n\n".join(filter(None, (DEFAULT_SYSTEM_PROMPT, guide, *extra_system_notes)))
     with _opening_store(config.session_db_path(session_id)) as store:
-        branch_id = store.create_root(cwd, prompt)
+        branch_id = store.create_root(cwd, prompt, protected=policy.protected_for(cwd))
         branch = store.branch(branch_id)
         entry = {"session_id": session_id, "branch_id": branch_id, "base_node": branch.head_id,
                  "base_tree": branch.tree_id, "workspace": str(cwd), "updated_ms": int(time.time() * 1000)}
+        session_policy(entry, policy)
         config.update_session_index(cwd, entry)
-        return SessionHandle(store, branch_id, entry, cwd)
+        return SessionHandle(store, branch_id, entry, cwd, policy)
 
 
 def open_existing(*, cwd: Path, session_id: str | None = None,
@@ -500,7 +518,7 @@ async def execute_turn(handle: SessionHandle, prompt: str, resolved: dict, telem
                        review: bool = False, max_steps: int = 120, new_turn: bool = False,
                        on_event=None, model_factory=make_model, attach_client=None) -> InplaceResult:
     permissions = resolved.get('permissions', DEFAULT_PERMISSIONS)
-    policy = policy or ExecutionPolicy()
+    policy = session_policy(handle.entry, policy or handle.policy)
     sid = handle.entry.get('session_id')
     bus = mcp.McpBus(resolved.get('mcp_servers', {}), session_id=sid)
     turn = worldline.SplitTurn(handle.branch_id, explicit_split=resolved.get('explicit_split', False),
@@ -508,7 +526,7 @@ async def execute_turn(handle: SessionHandle, prompt: str, resolved: dict, telem
                                allow_probe=bool(policy.read_roots) or resolved.get('explicit_probe', False),
                                max_worldlines=resolved.get('max_worldlines', 4),
                                timeout=resolved.get('worldline_timeout'),
-                               child_tools=mcp.bind_tools(tools_factory, bus, trunk_only_mcp=True))
+                               child_tools=mcp.bind_tools(tools_factory, bus))
     with (bus, llm.causal_scope(session=sid, branch=handle.branch_id, role="trunk", parent_branch=None),
           reap.TrackedBatchRunner(4, session_id=sid) as runner,
           worldline.trunk_scope(turn), _attached_model(resolved, telemetry, model_factory, attach_client) as client):
@@ -606,8 +624,9 @@ async def run_race(handle: SessionHandle, prompt: str, resolved: dict, *, strate
                    recon_steps: int = 0, max_steps: int = 120, share_deps: bool = True, on_event=None,
                    model_factory=make_model, attach_client=None, interrupted_reason=None) -> RaceOutcome:
     store, initial_branch_id, entry, cwd = handle.store, handle.branch_id, handle.entry, handle.cwd
-    if policy is not None:
-        policy.validate_workspace(cwd)
+    policy = session_policy(entry, policy or handle.policy)
+    policy.validate_workspace(cwd)
+    protected = policy.protected_for(cwd)
     n = len(strategies)
     lease = SessionLease(handle, on_event, on_record=make_usage_sink(handle.session_id, cwd, resolved))
     telemetry = lease.telemetry
@@ -629,8 +648,7 @@ async def run_race(handle: SessionHandle, prompt: str, resolved: dict, *, strate
             if not checks:
                 raise ValueError("the pending task requires verification; supply --check for the race "
                                  "or start an independent session")
-        live_tree = snapshots.capture(store.db, cwd, base_tree_id=base.tree_id,
-                                      protected=snapshots.database_files(store.db))
+        live_tree = snapshots.capture(store.db, cwd, base_tree_id=base.tree_id, protected=protected)
 
         def link_heavy_deps(candidate_ws: Path) -> None:
             for name in ("node_modules", ".venv"):
@@ -649,7 +667,7 @@ async def run_race(handle: SessionHandle, prompt: str, resolved: dict, *, strate
                 store, base.head_id, prompt, client, runner,
                 source_branch=initial_branch_id, workspaces=[race_root / f"c{i}" for i in range(n)],
                 strategies=strategies, max_steps=max_steps, recon_steps=recon_steps,
-                policy=policy, tools_factory=mcp.bind_tools(tools_factory, bus, read_only_mcp=True),
+                policy=policy, tools_factory=mcp.bind_tools(tools_factory, bus),
                 spill_dir=config.session_spill_dir(handle.session_id), cleanup_losers=True,
                 setup_workspace=link_heavy_deps if share_deps else None, on_event=lease.emit,
                 base_tree=live_tree, permissions=permissions, verification_commands=checks,
@@ -681,7 +699,7 @@ async def run_race(handle: SessionHandle, prompt: str, resolved: dict, *, strate
                 entry.update(updated)
                 handle.branch_id = merged_branch
 
-            final_tree = apply_tree_delta(store.db, cwd, live_tree, race.winner_tree, publish)
+            final_tree = apply_tree_delta(store.db, cwd, live_tree, race.winner_tree, publish, protected=protected)
             await asyncio.sleep(0)  # Cancellation during atomic publication is post-publish.
             state = store.branch(handle.branch_id).state
         else:
@@ -792,8 +810,10 @@ def status_payload(store: Store, branch_id: str, entry: dict) -> dict:
             "steps": cand_steps, "head_id": item.head_id, "tree_id": item.tree_id, "last_ts_ms": last_ts,
         })
     running = recon_running or any(c["state"] == "RUNNING" for c in candidates)
+    history = store.effects(branch_id)
     payload = {
         "session_id": entry.get("session_id"), "branch_id": branch_id, "head_id": branch.head_id,
+        "effect_id": history.effect_id, "external_effects": len(history.operations), "pending_effects": len(history.pending),
         "tree_id": branch.tree_id, "workspace": str(branch.workspace) if branch.workspace else None,
         "state": "RUNNING" if running else branch.state, "owner_pid": entry.get("owner_pid"),
         "verification_required": verification_required, "base_tree": baseline, "files_changed": files,
@@ -812,7 +832,9 @@ def diff_text(store: Store, branch_id: str, entry: dict) -> str:
 
 
 def undo_in_store(store: Store, branch_id: str, entry: dict, target: str | None,
-                  cwd: Path, *, current_tree=None, target_tree=None, reset_base=False) -> tuple[str, str]:
+                  cwd: Path, *, current_tree=None, target_tree=None, reset_base=False,
+                  policy: ExecutionPolicy | None = None, workspace_only: bool = False) -> tuple[str, str]:
+    protected = session_policy(entry, policy).protected_for(cwd)
     branch = store.branch(branch_id)
     chain = store.raw_chain(branch_id)
     by_id = {node["id"]: node for node in chain}
@@ -828,6 +850,13 @@ def undo_in_store(store: Store, branch_id: str, entry: dict, target: str | None,
             raise ValueError("the first user turn has no parent node")
     if target not in by_id:
         raise ValueError(f"node is not an ancestor of the current branch: {target}")
+    start = next(i for i, node in enumerate(chain, 1) if node['id'] == target)
+    history = effect_history(chain[start:])
+    if history.operations and not workspace_only:
+        labels = ', '.join(op.get('title') or op.get('tool', 'edit') for op in history.operations[:5])
+        raise ValueError(f'Cannot undo {len(history.operations)} irreversible external effects '
+                         f'({labels}; pending={len(history.pending)}). To restore only workspace files, '
+                         'use --workspace-only or workspaceOnly: true.')
     target_tree = target_tree or by_id[target]["tree_id"]
     if target_tree is None:
         raise ValueError("target node has no snapshot")
@@ -837,6 +866,15 @@ def undo_in_store(store: Store, branch_id: str, entry: dict, target: str | None,
     def publish(merged: str) -> None:
         new_branch = store.fork_in_place(target, cwd, source_branch=branch_id, tree_id=merged,
                                          system_prompt=branch.system_prompt)
+        if history.operations:
+            # A fork copies receipts through the target. Fence them before publishing the branch.
+            residual = dict(residual=True, writes=int(Write.EXTERNAL), effect_id=history.effect_id,
+                            operations=history.operations, pending=[op['operation_id'] for op in history.pending])
+            store.append_node(new_branch, [{
+                'role': 'context', 'external_write_after': 0, '_steward_effect': residual,
+                'content': (f'Workspace-only undo: {len(history.operations)} external effects remain '
+                            f'(pending={len(history.pending)}). Earlier verification is stale.'),
+            }], tree_id=merged)
         updated = {**entry, "branch_id": new_branch, "updated_ms": int(time.time() * 1000)}
         if reset_base:
             updated.update(base_node=store.branch(new_branch).head_id, base_tree=merged, undo_tree=None)
@@ -865,9 +903,9 @@ def undo_in_store(store: Store, branch_id: str, entry: dict, target: str | None,
     def reverse(live):
         pair = next(actions, None)
         if pair:
-            apply_tree_delta(store.db, cwd, *pair, reverse)
+            apply_tree_delta(store.db, cwd, *pair, reverse, protected=protected)
         else:
-            publish(live or snapshots.capture(store.db, cwd, base_tree_id=branch.tree_id))
+            publish(live or snapshots.capture(store.db, cwd, base_tree_id=branch.tree_id, protected=protected))
 
     reverse(None)
     return entry["branch_id"], target
@@ -886,5 +924,6 @@ async def review_in_store(store: Store, branch_id: str, entry: dict, resolved: d
             store, branch.head_id, last_user_task(store, branch_id),
             client, runner,
             baseline_tree=entry.get("base_tree"), max_steps=max_steps, spill_dir=config.session_spill_dir(sid) if sid else None,
-            policy=policy, tools_factory=tools_factory, snapshot_root=entry.get("workspace") or branch.workspace,
+            policy=session_policy(entry, policy), tools_factory=tools_factory,
+            snapshot_root=entry.get("workspace") or branch.workspace,
         )

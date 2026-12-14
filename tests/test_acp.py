@@ -428,7 +428,12 @@ def test_loopback_dsbot_fixed_tools(workspace, monkeypatch, mode):
                  "headers": [{"name": "Authorization", "value": "Bearer example"}]},
             ])
             await wire.call("session/set_mode", sessionId=sid, modeId=mode)
-            await wire.prompt(sid, "Check on ops")
+            prompt = wire.send('session/prompt', {'sessionId': sid, 'prompt': blocks('Check on ops')})
+            if mode == 'accept-edits':
+                permission = await wire.permission()
+                assert permission['params']['toolCall']['name'] == 'dsbot_call_tool'
+                wire.select(permission, 'allow_once')
+            assert (await wire.reply(prompt))['result']['stopReason'] == 'end_turn'
             names = {"read", "glob", "grep", "dsbot_list_tools", "dsbot_call_tool"}
             if mode != "read-only":
                 names.update(("edit", "write", "bash"))
@@ -437,7 +442,11 @@ def test_loopback_dsbot_fixed_tools(workspace, monkeypatch, mode):
             assert config.read_runs()[-1]["telemetry"]["append_only_rate"] == 1.0
             assert "dsbot_list_tools" in requests[0][1]["messages"][0]["content"]
             tool_messages = [m["content"] for m in requests[-1][1]["messages"] if m["role"] == "tool"]
-            assert tool_messages == ["team_status: Read team status", json.dumps(schema), "Error: no such team"]
+            assert tool_messages[:2] == ["team_status: Read team status", json.dumps(schema)]
+            if mode == 'read-only':
+                assert 'read-only mode forbids' in tool_messages[2]
+            else:
+                assert tool_messages[2] == 'Error: no such team'
             updates = [u for u in wire.updates if u["sessionUpdate"] == "tool_call"]
             assert len(updates) == 3
             assert all(u["_meta"] == {"mcpServer": "dsbot"} and u["kind"] == "fetch" for u in updates)
@@ -451,9 +460,11 @@ def test_loopback_dsbot_fixed_tools(workspace, monkeypatch, mode):
         finally:
             http.shutdown()
             thread.join()
-    assert [rpc["method"] for rpc, _, _ in calls] == ["tools/list", "tools/list", "tools/call"]
+    expected = ['tools/list', 'tools/list'] + (['tools/call'] if mode == 'accept-edits' else [])
+    assert [rpc["method"] for rpc, _, _ in calls] == expected
     assert all(header == "Bearer example" and path == "/mcp" for _, header, path in calls)
-    assert calls[-1][0]["params"] == {"name": "team_status", "arguments": {"team": "ops"}}
+    if mode == 'accept-edits':
+        assert calls[-1][0]["params"] == {"name": "team_status", "arguments": {"team": "ops"}}
 
 
 def bash_call(name):
@@ -697,7 +708,7 @@ def test_review_and_undo(workspace, monkeypatch):
                        r["cwd"] == str(workspace) and r["context_window"] is None for r in rows)
             assert config.read_live_state(sid).keys() == {
                 "owner_pid", "owner_ns", "owner_token", "updated_ms", "live_unrecorded",
-                "boot_id", "bridges", "process_groups"}
+                "host_id", "boot_id", "bridges", "process_groups"}
             await wire.call("session/set_mode", sessionId=sid, modeId="accept-edits")
             conflict = await wire.reply(wire.send("session/prompt", {"sessionId": sid, "prompt": blocks("!undo")}))
             assert "workspace conflict" in conflict["error"]["message"]

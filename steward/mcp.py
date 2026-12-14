@@ -11,7 +11,6 @@ import subprocess
 import threading
 import time
 from collections import deque
-from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from functools import partial
 from urllib.request import Request
@@ -20,7 +19,7 @@ from agent_runtime.batch import TaskSpec
 
 from . import __version__, auth, reap
 from .llm import _ACTIVE_ABORT, _AbortHandle, _ConnectionPool, _to_daemon_thread, ModelTransportError
-from .tools import Invocation, SENSITIVE_ENV_KEYS, Tools, _definition, _opt_str, _req_str
+from .tools import ApprovalRequest, Effect, Invocation, SENSITIVE_ENV_KEYS, Tools, Write, _definition, _opt_str, _req_str
 
 MCP_SCHEMA = "steward.mcp.v1"
 MCP_PROTOCOL_VERSION = "2025-06-18"
@@ -224,11 +223,13 @@ class StdioMcpClient(_Client):
         super().__init__(name, timeout)
         self.spec, self.session_id = spec, session_id
         self._proc = None
+        self._drain = None
         self._buffer = bytearray()
         self._stderr = deque(maxlen=4)
 
     def _spawn(self):
         sid = self.session_id
+        self._stderr = deque(maxlen=4)
         self._env_token = reap.new_runtime_token(sid) if sid is not None else ""
         env = {k: v for k, v in os.environ.items() if k not in SENSITIVE_ENV_KEYS and k != "AGENT_RUNTIME_TOKEN"}
         env.update(self.spec.get("env", {}))
@@ -243,18 +244,29 @@ class StdioMcpClient(_Client):
         self._drain = None
         reap.register_process_group(sid, f"mcp:{self.name}", proc.pid, self._env_token)
         self._buffer.clear()
-        self._stderr.clear()
-        self._stop_drain = threading.Event()
-        self._drain = threading.Thread(target=self._drain_stderr, args=(proc.stderr,), daemon=True)
+        self._drain = threading.Thread(target=self._drain_stderr, args=(proc.stderr, self._stderr), daemon=True)
         self._drain.start()
         os.set_blocking(proc.stdin.fileno(), False)
 
-    def _drain_stderr(self, stream):
-        while not self._stop_drain.is_set():
-            if select.select([stream], [], [], 0.1)[0]:
-                if not (chunk := stream.read(1024)):
-                    break
-                self._stderr.append(chunk)
+    @staticmethod
+    def _drain_stderr(stream, tail):
+        try:
+            while chunk := stream.read(1024):
+                tail.append(chunk)
+        except (OSError, ValueError):
+            pass  # Shutdown may close a pipe held open by a descendant.
+        finally:
+            stream.close()
+
+    def _stderr_hint(self):
+        text = b"".join(list(self._stderr)).decode("utf-8", errors="replace")
+        text = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", text)
+        for secret in (*self.spec.get("env", {}).values(), *(os.environ.get(k, "") for k in SENSITIVE_ENV_KEYS)):
+            if secret:
+                text = text.replace(secret, "[redacted]")
+        text = re.sub(r"(?i)(bearer\s+|(?:token|secret|password|api[_-]?key)\s*[=:]\s*)\S+", r"\1[redacted]", text)
+        text = " ".join("".join(c if c.isprintable() else " " for c in text).split())[-240:]
+        return f" (server stderr: {text})" if text else ""
 
     def _wait_fd(self, fd, deadline, *, write=False):
         while True:
@@ -305,14 +317,19 @@ class StdioMcpClient(_Client):
                     self._spawn()
                 self._initialize()
                 return self._rpc(method, params)
-            except _RpcError:
+            except _RpcError as exc:
                 if not self._initialized:
                     self._stop()
+                    if hint := self._stderr_hint():
+                        raise McpError(str(exc) + hint) from None
                 raise
             except BaseException as exc:
                 self._stop()
+                hint = self._stderr_hint()
                 if isinstance(exc, (OSError, ValueError)) and not isinstance(exc, TimeoutError):
-                    raise McpError(f"MCP stdio exchange failed for {self.name}") from None
+                    raise McpError(f"MCP stdio exchange failed for {self.name}" + hint) from None
+                if isinstance(exc, (McpError, TimeoutError)) and hint:
+                    raise type(exc)(str(exc) + hint) from None
                 raise
 
     def _stop(self):
@@ -339,9 +356,10 @@ class StdioMcpClient(_Client):
                                                      stopped=exited)["fenced"]
         finally:
             if self._drain is not None:
-                self._stop_drain.set()
-                self._drain.join()
+                self._drain.join(timeout=0.2)
             proc.stdout.close()
+            # Popen uses unbuffered pipes, so closing stderr cannot wait on a
+            # buffered-reader lock if a descendant still holds the write end.
             proc.stderr.close()
             reap.unregister_process_group(self.session_id, self._env_token, escaped=not exited)
 
@@ -406,7 +424,8 @@ class HttpMcpClient(_Client):
         if authorization is not None:
             req.add_unredirected_header("Authorization", authorization)
         try:
-            with self._pool.response(req, self.timeout if timeout is None else timeout) as response:
+            replayable = not message or message['method'] != 'tools/call'
+            with self._pool.response(req, self.timeout if timeout is None else timeout, replayable=replayable) as response:
                 status = response.status
                 if 300 <= status < 400:
                     raise McpError("MCP HTTP redirect refused")
@@ -488,7 +507,7 @@ class HttpMcpClient(_Client):
                             raise
                         self._session = None
                         self._initialized = False
-                        if attempt:
+                        if attempt or method == 'tools/call':
                             raise
             finally:
                 self._active = None
@@ -602,20 +621,42 @@ class McpBus:
                 lines.append(f"{name}:\n" + ("\n".join(matches) or f"No {kind} available."))
         return "\n".join(lines) or f"No matching MCP {kind}."
 
-    def is_read_only_tool(self, server: str, tool: str) -> bool:
+    def tool_effect(self, server: str, tool: str) -> Effect:
         if server not in self._tools:
             self._entries(server, "tools")
-        meta = self._tools[server].get(tool, {})
-        return (meta.get("annotations") or {}).get("readOnlyHint") is True
+        row = self._tools[server].get(tool, {})
+        read_only = (row.get('annotations') or {}).get('readOnlyHint') is True
+        meta = row.get('_meta') or {}
+        approval = meta.get('steward/approval', (meta.get('steward') or {}).get('approval'))
+        if approval is None:
+            if read_only:
+                return Effect()
+            approval = {}
+        if not isinstance(approval, dict):
+            raise ValueError('invalid MCP approval metadata')
+        operation = f'{server}/{tool}'
+        scope = approval.get('scope', operation)
+        title = approval.get('title') or f'mcp:{operation}'
+        if not isinstance(title, str) or scope is not None and not isinstance(scope, str):
+            raise ValueError('invalid MCP approval metadata')
+        request = ApprovalRequest(title, 'fetch', scope, {'mcpServer': server})
+        return Effect(Write(0) if read_only else Write.EXTERNAL, approval=request)
 
-    def call(self, server: str, *, tool: str | None = None, arguments: dict | None = None,
-             uri: str | None = None) -> str:
+    def is_read_only_tool(self, server: str, tool: str) -> bool:
+        return not self.tool_effect(server, tool).writes
+
+    def call_raw(self, server: str, *, tool: str | None = None, arguments: dict | None = None,
+                 uri: str | None = None) -> dict:
+        """Keep the complete structured reply available to internal adapters."""
         _call_fields(tool, arguments, uri)
         client = self._client(server)
         if tool is not None:
-            result = client.request("tools/call", {"name": tool, "arguments": arguments or {}})
-        else:
-            result = client.request("resources/read", {"uri": uri})
+            return client.request("tools/call", {"name": tool, "arguments": arguments or {}})
+        return client.request("resources/read", {"uri": uri})
+
+    def call(self, server: str, *, tool: str | None = None, arguments: dict | None = None,
+             uri: str | None = None) -> str:
+        result = self.call_raw(server, tool=tool, arguments=arguments, uri=uri)
         text = "\n".join(filter(None, map(_format_content, result.get("content", result.get("contents", [])))))
         return f"Error: {text}" if result.get("isError") is True else text
 
@@ -631,59 +672,18 @@ class McpBus:
                     client.stop()
 
 
-class _McpDispatch:
-    def __init__(self, *, mcp_bus: McpBus | None = None, trunk_only_mcp: bool = False, read_only_mcp: bool = False,
-                 approve_mcp: Callable[[str, str, dict], Awaitable[bool]] | None = None, **kwargs):
-        super().__init__(**kwargs)
+class McpTools:
+    """Compose peripherals around an ordinary tool view, without changing its constructor."""
+
+    _peripherals = (MCP_LIST, MCP_CALL)
+
+    def __init__(self, *, base=None, mcp_bus: McpBus | None = None, **kwargs):
+        self._base = base if base is not None else Tools(**kwargs)
         self.mcp_bus = mcp_bus
-        self.trunk_only_mcp = trunk_only_mcp
-        self.read_only_mcp = read_only_mcp
-        self.approve_mcp = approve_mcp
-
-    def definitions(self) -> list[dict]:
-        definitions = super().definitions()
-        if self.mcp_bus and self._wire_definitions is None:
-            definitions.extend(MCP_DEFINITIONS)
-        return definitions
-
-    def invocation(self, name: str, arguments: dict, task_id: str) -> Invocation:
-        bus = self.mcp_bus
-        if self.read_only_probe or not bus or name not in (MCP_LIST, MCP_CALL):
-            return super().invocation(name, arguments, task_id)
-        if not isinstance(arguments, dict):
-            raise ValueError("tool arguments must be an object")
-        tool = _opt_str(arguments, "tool")
-        if name == MCP_LIST:
-            run = partial(_blocking, bus.list_entries, _opt_str(arguments, "server"), _opt_str(arguments, "query"),
-                          tool, _opt_str(arguments, "kind", "tools"))
-            return Invocation(TaskSpec(task_id, run, 30), self._finish_task)
-        server = _req_str(arguments, "server", "MCP server is required")
-        uri, payload = _opt_str(arguments, "uri"), arguments.get("arguments")
-        _call_fields(tool, payload, uri)
-        if self.trunk_only_mcp and tool is not None:
-            return self._error_invocation(task_id, "Error: mcp_call is trunk-only during parallel worldline slices; "
-                                          "complete workspace changes here and defer external MCP actions to trunk.")
-
-        async def run() -> str:
-            read_only = self.read_only_mcp or self.permissions == "read-only"
-            if tool is not None and (read_only or self.approve_mcp is not None):
-                if not await _blocking(bus.is_read_only_tool, server, tool):
-                    if read_only:
-                        return f"Error: read-only mode forbids non-read-only MCP tool {server}/{tool}"
-                    if not await self.approve_mcp(task_id.split(":", 1)[-1], server, arguments):
-                        return f"Error: permission denied by user for MCP tool {server}/{tool}"
-            return await _blocking(bus.call, server, tool=tool, arguments=payload, uri=uri)
-
-        return Invocation(TaskSpec(task_id, run, 120), self._finish_task)
-
-
-class McpTools(_McpDispatch, Tools):
-    pass
-
-
-class _ToolDelegate:
-    def __init__(self, *, base):
-        self._base = base
+        if mcp_bus and not (self.read_only_probe and self._wire_definitions is not None):
+            reserved = {d['function']['name'] for d in self._base.definitions()} & {MCP_LIST, MCP_CALL}
+            if reserved:
+                raise ValueError(f"custom tools define reserved MCP names {sorted(reserved)}")
 
     def __getattr__(self, name):
         return getattr(self._base, name)
@@ -696,23 +696,75 @@ class _ToolDelegate:
     def tree_id(self, value):
         self._base.tree_id = value
 
-    def definitions(self):
-        return self._base.definitions()
+    @property
+    def writable(self):
+        return self._base.writable
 
-    def invocation(self, name, arguments, task_id):
-        return self._base.invocation(name, arguments, task_id)
+    @writable.setter
+    def writable(self, value):
+        self._base.writable = value
+
+    async def resolve_effect(self, name, arguments):
+        if not self.mcp_bus or name not in (MCP_LIST, MCP_CALL):
+            return await self._base.resolve_effect(name, arguments)
+        if name == MCP_LIST or self.read_only_probe:
+            return Effect()
+        server = _req_str(arguments, 'server', 'MCP server is required')
+        tool = _opt_str(arguments, 'tool')
+        _call_fields(tool, arguments.get('arguments'), _opt_str(arguments, 'uri'))
+        return await _blocking(self.mcp_bus.tool_effect, server, tool) if tool else Effect()
+
+    def definitions(self) -> list[dict]:
+        definitions = list(self._base.definitions())
+        if self.mcp_bus and self._wire_definitions is None:
+            definitions.extend(MCP_DEFINITIONS)
+        return definitions
+
+    def extract_receipt(self, call, text):
+        if call.name in self._peripherals:
+            return None
+        return self._base.extract_receipt(call, text)
+
+    def mutates_state(self, name):
+        if name in self._peripherals:
+            return False
+        return self._base.mutates_state(name)
+
+    def is_exclusive(self, name):
+        if name in self._peripherals:
+            return False
+        return self._base.is_exclusive(name)
+
+    def _model_output(self, source, request, *args, **kwargs):
+        try:
+            text = request(*args, **kwargs)
+        except McpError as exc:
+            text = f"Error: {exc}"
+        return self.spill_output(text, source=source)
+
+    def invocation(self, name: str, arguments: dict, task_id: str) -> Invocation:
+        bus = self.mcp_bus
+        if self.read_only_probe or not bus or name not in (MCP_LIST, MCP_CALL):
+            return self._base.invocation(name, arguments, task_id)
+        if not isinstance(arguments, dict):
+            raise ValueError("tool arguments must be an object")
+        tool = _opt_str(arguments, "tool")
+        if name == MCP_LIST:
+            run = partial(_blocking, self._model_output, name, bus.list_entries,
+                          _opt_str(arguments, "server"), _opt_str(arguments, "query"),
+                          tool, _opt_str(arguments, "kind", "tools"))
+            return Invocation(TaskSpec(task_id, run, 30), self._finish_task)
+        server = _req_str(arguments, "server", "MCP server is required")
+        uri, payload = _opt_str(arguments, "uri"), arguments.get("arguments")
+        _call_fields(tool, payload, uri)
+        run = partial(_blocking, self._model_output, name, bus.call, server, tool=tool, arguments=payload, uri=uri)
+        return Invocation(TaskSpec(task_id, run, 120), self._finish_task)
 
 
-class _McpOverlay(_McpDispatch, _ToolDelegate):
-    """Preserve custom factory behavior while adding only MCP dispatch."""
-
-
-def bind_tools(factory, bus: McpBus | None, **options):
+def bind_tools(factory, bus: McpBus | None):
     if not bus:
         return factory
-    if factory is None or factory is Tools or (isinstance(factory, type) and issubclass(factory, McpTools)):
-        return partial(factory if factory not in (None, Tools) else McpTools, mcp_bus=bus, **options)
-    return lambda **kwargs: _McpOverlay(base=factory(**kwargs), mcp_bus=bus, **options)
+    return lambda **kwargs: McpTools(base=(factory or Tools)(**kwargs), mcp_bus=bus)
 
 
 def missing_context_notes(store, branch_id, system_prompt, notes) -> list[dict]:

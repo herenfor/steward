@@ -60,7 +60,7 @@ def _vault():
         fd = os.open(config.auth_lock_path(root), os.O_CREAT | os.O_RDWR | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600)
         try:
             fcntl.flock(fd, fcntl.LOCK_EX)
-            _private_file(fd)
+            _private_file(fd, repair=True)
             yield path, _read_vault(path)
         finally:
             os.close(fd)
@@ -68,12 +68,14 @@ def _vault():
         raise AuthError("cannot access OAuth vault or lock") from None
 
 
-def _private_file(fd):
+def _private_file(fd, *, repair=False):
     mode = os.fstat(fd).st_mode
     if not stat.S_ISREG(mode):
         raise AuthError("OAuth vault and lock must be regular files")
-    if stat.S_IMODE(mode) != 0o600:
+    if repair and stat.S_IMODE(mode) != 0o600:
         os.fchmod(fd, 0o600)
+    elif stat.S_IMODE(mode) & ~0o600:
+        raise AuthError("OAuth vault permissions must be private (0600 or 0400)")
 
 
 def _read_vault(path) -> dict:
@@ -81,8 +83,12 @@ def _read_vault(path) -> dict:
         fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK)
     except FileNotFoundError:
         return {}
-    with os.fdopen(fd, encoding="utf-8") as stream:
+    try:
         _private_file(fd)
+    except BaseException:
+        os.close(fd)
+        raise
+    with os.fdopen(fd, encoding="utf-8") as stream:
         try:
             data = json.load(stream)
         except ValueError:

@@ -94,9 +94,12 @@ def format_mount_note(read_roots: Sequence[ReadMount], packs_by_canon: dict[Path
 
 
 def resolve_execution_policy(*, explicit_read_dirs=(), explicit_packs=(), ambient_read_dirs=(), ambient_packs=(),
-                             workspace=None, spill_dir=None, protected=()
+                             workspace=None, spill_dir=None, protected=(), base_policy: ExecutionPolicy | None = None
                              ) -> tuple[ExecutionPolicy, tuple[str, ...]]:
-    options = dict(workspace=workspace, spill_dir=spill_dir, protected=(*protected, *config.sensitive_paths()))
+    base = base_policy or ExecutionPolicy()
+    explicit_read_dirs = (*base.read_roots, *explicit_read_dirs)
+    options = dict(workspace=workspace, spill_dir=spill_dir,
+                   protected=(*protected, *config.sensitive_paths(), *base.published_log_roots))
     roots, pack_mounts = [], {}
     for dirs, packs, skip in ((explicit_read_dirs, explicit_packs, False), (ambient_read_dirs, ambient_packs, True)):
         for m in mount_read_roots(map(ReadMount.directory, packs), **options, skip_overlapping_workspace=skip):
@@ -108,8 +111,11 @@ def resolve_execution_policy(*, explicit_read_dirs=(), explicit_packs=(), ambien
     by_canon = {canon: _load_manifest(m) for canon, m in pack_mounts.items()}
     roots = tuple(by_canon[m.canon].mount if m.canon in by_canon else m for m in roots)
     note = format_mount_note(roots, by_canon)
-    policy = ExecutionPolicy(read_roots=roots, path_prepend=tuple(p.bin_dir for p in by_canon.values() if p.bin_dir),
-                             context_notes=(note,) if note else ())
+    # The aggregate mount paragraph replaces any server-only mount list.
+    notes = tuple(n for n in base.context_notes if not n.startswith(MOUNT_NOTE_PREFIX))
+    bins = tuple(p.bin_dir for p in by_canon.values() if p.bin_dir)
+    policy = replace(base, read_roots=roots, path_prepend=tuple(dict.fromkeys(base.path_prepend + bins)),
+                     context_notes=(note, *notes) if note else notes)
     return policy, tuple(dict.fromkeys(c for p in by_canon.values() for c in p.checks))
 
 

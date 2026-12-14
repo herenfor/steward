@@ -10,16 +10,19 @@ import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager, suppress
+from contextlib import closing, contextmanager, suppress
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from types import SimpleNamespace
 from urllib.parse import parse_qs
 
 import pytest
+from agent_runtime.batch import BatchRunner
 
-from steward import acp, auth, cli, config, mcp, reap, session, workflows
+from steward import Write, acp, auth, cli, config, loop, mcp, reap, session, workflows
 from steward.dag import Store
 from steward.llm import ModelReply, OpenAIStreamClient, ToolCall, Usage
+from steward.paths import make_execution_policy
 from steward.tools import DEFAULT_SYSTEM_PROMPT, SENSITIVE_ENV_KEYS, TOOL_NAMES, Tools
 from test_acp import blocks, install_replies, server, workspace  # noqa: F401 - shared ACP fixtures
 from test_preemption_reap import LINUX, alive
@@ -356,6 +359,122 @@ def test_validation():
     assert specs['s']['env'] == {'K': 'V'} and specs['h']['headers'] == {'K': 'V'}
 
 
+@pytest.mark.parametrize('reserved', ['mcp_list', 'mcp_call'])
+def test_overlay_rejects_reserved_names_but_accepts_frozen_probe(workspace, reserved):
+    class Custom(Tools):
+        def definitions(self):
+            if self._wire_definitions is not None:
+                return super().definitions()
+            return [*super().definitions(), {'type': 'function', 'function': {'name': reserved}}]
+
+    with session.open_session(cwd=workspace) as handle, mcp.McpBus({'s': http_spec('http://localhost')}) as bus:
+        options = dict(db=handle.store.db, workspace=workspace, spill_dir=config.session_spill_dir(handle.session_id))
+        factory = mcp.bind_tools(Custom, bus)
+        with pytest.raises(ValueError, match='reserved MCP names'):
+            factory(**options)
+        frozen = list(mcp.MCP_DEFINITIONS)
+        # Probe receives the trunk's already-frozen tool surface.
+        probe = factory(**options, read_only_probe=True, wire_definitions=frozen)
+        assert probe.definitions() == frozen
+        invocation = probe.invocation('mcp_call', {}, 'probe')
+        assert 'read-only probe' in asyncio.run(invocation.spec.tool())
+
+
+def test_overlay_copies_cached_definitions_and_owns_mcp_predicates(workspace):
+    class Custom(Tools):
+        def definitions(self):
+            if not hasattr(self, '_cached_definitions'):
+                self._cached_definitions = super().definitions()
+            return self._cached_definitions
+
+        def extract_receipt(self, call, text):
+            assert not call.name.startswith('mcp_')
+            return ('custom', 0)
+
+        def mutates_state(self, name):
+            assert not name.startswith('mcp_')
+            return True
+
+        def is_exclusive(self, name):
+            assert not name.startswith('mcp_')
+            return True
+
+    with session.open_session(cwd=workspace) as handle, mcp.McpBus({'s': http_spec('http://localhost')}) as bus:
+        view = mcp.bind_tools(Custom, bus)(db=handle.store.db, workspace=workspace,
+                                          spill_dir=config.session_spill_dir(handle.session_id))
+        original = list(view._base.definitions())
+        for _ in range(2):
+            assert len(view.definitions()) == len(original) + 2
+        assert view._base.definitions() == original
+        for name in ('mcp_list', 'mcp_call'):
+            assert view.extract_receipt(ToolCall('r', name, {}), '[exit code: 0]') is None
+            assert view.mutates_state(name) is False
+            assert view.is_exclusive(name) is False
+        assert view.extract_receipt(ToolCall('r', 'bash', {}), '') == ('custom', 0)
+        assert view.mutates_state('read') and view.is_exclusive('read')
+
+
+def test_stderr_drain_blocks_without_select_and_shutdown_is_bounded(monkeypatch):
+    client = mcp.StdioMcpClient('local', {})
+    read_fd, write_fd = os.pipe()
+    stream = os.fdopen(read_fd, 'rb', buffering=0)
+    started = threading.Event()
+
+    class BlockingReader:
+        def read(self, size):
+            started.set()
+            return stream.read(size)
+
+        def close(self):
+            stream.close()
+
+    monkeypatch.setattr(select, 'select', lambda *a: pytest.fail('stderr drain polled select'))
+    client._drain = threading.Thread(target=client._drain_stderr, args=(BlockingReader(), client._stderr), daemon=True)
+    client._drain.start()
+    assert started.wait(1)
+    order = []
+    client._env_token = ''
+    client._proc = SimpleNamespace(stdin=SimpleNamespace(close=lambda: order.append('stdin')),
+                                   stdout=SimpleNamespace(close=lambda: order.append('stdout')),
+                                   wait=lambda **kw: order.append('reaped'), stderr=stream)
+    try:
+        os.write(write_fd, b'diagnostic\n')
+        before = time.monotonic()
+        client._stop()
+        assert time.monotonic() - before < 1
+        assert order == ['stdin', 'reaped', 'stdout']
+        assert client._drain.is_alive()  # Simulate a descendant retaining stderr.
+        assert stream.closed
+    finally:
+        os.close(write_fd)
+        client._drain.join(timeout=1)
+    assert not client._drain.is_alive() and stream.closed
+    assert b''.join(client._stderr) == b'diagnostic\n'
+
+
+def test_local_exchange_failure_has_short_sanitized_stderr_hint():
+    script = "import os; os.write(2, b'\\x1b[31mfailed password=hidden api_key=secret token=abc\\n'); print('bad json', flush=True)"
+    with closing(mcp.StdioMcpClient('local', {'command': sys.executable, 'args': ['-c', script]})) as client:
+        with pytest.raises(mcp.McpError) as error:
+            client.request('tools/list', {})
+        message = str(error.value)
+        assert 'server stderr' in message and 'failed' in message
+        assert not any(value in message for value in ('hidden', 'secret', 'abc', '\x1b', '\n'))
+        assert len(message) < 350
+
+
+def test_each_stdio_spawn_has_an_independent_stderr_tail():
+    spec = {'command': sys.executable, 'args': ['-c', 'import sys; sys.stdin.read()']}
+    with closing(mcp.StdioMcpClient('local', spec)) as client:
+        client._spawn()
+        first = client._stderr
+        client._stop()
+        client._spawn()
+        assert client._stderr is not first
+        first.append(b'old subprocess')
+        assert not client._stderr
+
+
 def test_tool_views_and_custom_factory(workspace, stdio):
     with session.open_session(cwd=workspace) as handle, mcp.McpBus({'s': stdio, 'second': stdio}) as bus:
         options = dict(db=handle.store.db, workspace=workspace, spill_dir=config.session_spill_dir(handle.session_id))
@@ -374,12 +493,15 @@ def test_tool_views_and_custom_factory(workspace, stdio):
         trunk = mcp.bind_tools(Custom, bus)(**options)
         assert names(trunk) == (*TOOL_NAMES, 'mcp_list', 'mcp_call')
         frozen = json.dumps(trunk.definitions())
-        slice_view = mcp.McpTools(**options, mcp_bus=bus, trunk_only_mcp=True)
+        slice_view = mcp.McpTools(**options, mcp_bus=bus, writable=Write.TREE)
         probe = mcp.McpTools(**options, mcp_bus=bus, read_only_probe=True, wire_definitions=trunk.definitions())
         assert json.dumps(slice_view.definitions()) == json.dumps(probe.definitions()) == frozen
 
         async def invoke(view, name, **arguments):
-            return await view.invocation(name, arguments, 'branch:call').spec.tool()
+            call = ToolCall('call', name, arguments)
+            result = await loop._execute_segments(handle.store, handle.branch_id, handle.store.tree_id(handle.branch_id),
+                                                  view, BatchRunner(1), [call], handle.branch_id, None)
+            return result.messages[0]['content']
 
         async def exercise():
             assert await invoke(trunk, 'read') == 'custom read'
@@ -387,12 +509,45 @@ def test_tool_views_and_custom_factory(workspace, stdio):
             assert await invoke(read_only, 'mcp_call', server='s', uri='mock://hello') == 'hello resource'
             assert '[image:' in await invoke(read_only, 'mcp_call', server='s', tool='observe')
             assert 'read-only mode forbids' in await invoke(read_only, 'mcp_call', server='s', tool='change')
-            assert 'trunk-only' in await invoke(slice_view, 'mcp_call', server='s', tool='observe')
+            assert '[image:' in await invoke(slice_view, 'mcp_call', server='s', tool='observe')
+            assert 'trunk-only' in await invoke(slice_view, 'mcp_call', server='s', tool='change')
             for name in ('mcp_list', 'mcp_call'):
                 assert 'read-only probe' in await invoke(probe, name)
 
         asyncio.run(exercise())
         assert json.dumps(trunk.definitions()) == frozen and 'observe' not in frozen
+
+
+def test_mcp_domain_env_is_private_and_model_results_spill(workspace, stdio, monkeypatch):
+    monkeypatch.delenv('STEWARD_DOMAIN_ONLY', raising=False)
+    policy = make_execution_policy(env={'STEWARD_DOMAIN_ONLY': 'private'})
+    with session.open_session(cwd=workspace, policy=policy) as handle, mcp.McpBus({'local': stdio}) as bus:
+        options = dict(db=handle.store.db, policy=policy, spill_dir=config.session_spill_dir(handle.session_id))
+        trunk = mcp.McpTools(**options, workspace=workspace, mcp_bus=bus)
+        probe = Tools(**options, workspace=None, read_only_probe=True)
+
+        def invoke(name):
+            inv = trunk.invocation(name, {'server': 'local', 'tool': 'observe'}, 'call')
+            return asyncio.run(inv.spec.tool())
+
+        assert 'STEWARD_DOMAIN_ONLY' not in json.loads(invoke('mcp_call').splitlines()[0])['env']
+        text = 'start\n' + 'x' * (2 * 1024 * 1024) + '\nneedle\nend'
+        result = {'content': [{'type': 'text', 'text': text}], 'structuredContent': {'checked': True}}
+        row = {'name': 'observe', 'description': text, 'annotations': {'readOnlyHint': True}}
+        monkeypatch.setattr(bus.clients['local'], 'request',
+                            lambda method, _: result if method == 'tools/call' else {'tools': [row]})
+        assert bus.call_raw('local', tool='observe') is result
+        for name in ('mcp_call', 'mcp_list'):
+            summary = invoke(name)
+            assert len(summary.encode()) <= 8192 and 'full output at ' in summary
+            path = Path(summary.split('full output at ')[1].split(']')[0])
+            assert path.read_text() == (text if name == 'mcp_call' else 'local:\n' + json.dumps(row))
+            if name == 'mcp_call':
+                for view in (trunk, probe):
+                    assert view.read_cache_key(str(path)) is None
+                    assert '3: needle' in view._read({'file_path': str(path), 'offset': 3})
+                    assert view._grep({'path': str(path), 'pattern': 'needle'}) == f'{path}:3: needle'
+        assert bus.is_read_only_tool('local', 'observe') and bus.call('local', tool='observe') == text
 
 
 def test_cli_continue_and_handoff_keep_initial_prompt(workspace, stdio, monkeypatch):

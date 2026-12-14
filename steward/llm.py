@@ -1323,7 +1323,7 @@ class _ConnectionPool:
             return queue.pop()[1] if queue else None
 
     @contextmanager
-    def response(self, request: Request, timeout: float):
+    def response(self, request: Request, timeout: float, *, replayable: bool = True):
         route = _Route.for_url(request.full_url)
         target = request.selector or '/'
         headers = dict(request.header_items())
@@ -1349,7 +1349,7 @@ class _ConnectionPool:
                     conn.request(request.get_method(), target, request.data, headers)
                     response = conn.getresponse()
                 except _STALE_SOCKET:
-                    if not reused:
+                    if not reused or not replayable:
                         raise
                     reused = False
                     continue  # Retry only before headers, always on a fresh connection.

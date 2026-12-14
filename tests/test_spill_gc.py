@@ -5,6 +5,7 @@ import os
 import re
 import sqlite3
 import stat
+import tracemalloc
 from contextlib import closing
 from pathlib import Path
 
@@ -12,6 +13,7 @@ import pytest
 
 from agent_runtime.batch import BatchRunner
 from steward import Store, cli, config, snapshots
+from steward.paths import ExecutionPolicy
 from steward.tools import Tools
 
 
@@ -93,6 +95,98 @@ def test_cancel_removes_scratch_even_without_finish(workspace):
                 await future
         asyncio.run(cancel())
     assert not files(ns) and not list((ns / 'work').iterdir())
+
+
+def test_spill_output_atomic_utf8_and_diskless_budget(workspace, monkeypatch):
+    ns = config.session_spill_dir('generic')
+    with Store(':memory:') as store:
+        tools = Tools(db=store.db, workspace=workspace, spill_dir=ns)
+        diskless = Tools(db=store.db, spill_dir=None)
+        assert tools.spill_output('猫' * 4, max_bytes=12) == '猫' * 4
+        raw = ('START' + '猫🚀' * 100 + 'TAIL').encode()
+        output = diskless.spill_output(raw, max_bytes=51)
+        assert output.startswith('START') and output.endswith('TAIL') and '�' not in output
+        assert len(output.encode()) <= 51 and 'full output' not in output and not files(ns)
+        opened, renamed = [], []
+        real_open, real_replace = os.open, os.replace
+
+        def watch_open(path, flags, *args, **kwargs):
+            if flags & os.O_CREAT:
+                opened.append(flags)
+            return real_open(path, flags, *args, **kwargs)
+
+        def watch_rename(src, dst, **kwargs):
+            assert src.endswith('.part') and not (ns / 'logs' / dst).exists()
+            assert (ns / 'work' / src).read_bytes() == raw
+            renamed.append(dst)
+            return real_replace(src, dst, **kwargs)
+
+        with monkeypatch.context() as m:
+            m.setattr(os, 'open', watch_open)
+            m.setattr(os, 'replace', watch_rename)
+            output = tools.spill_output(raw, max_bytes=512, source='../evidence')
+        assert output.startswith('START') and output.endswith('TAIL') and '�' not in output
+        assert len(output.encode()) <= 512
+        path = Path(re.search(r'full output at (.*?)\]', output)[1])
+        assert path.parent == ns / 'logs' and path.read_bytes() == raw
+        assert renamed == [path.name] and len(opened) == 1 and opened[0] & os.O_NOFOLLOW
+        assert not list((ns / 'work').iterdir()) and tools.read_cache_key(str(path)) is None
+        assert stat.S_IMODE(path.stat().st_mode) == 0o600
+        (ns / 'work').rmdir()
+        (ns / 'work').symlink_to(workspace)
+        with pytest.raises(OSError):
+            tools.spill_output(raw, max_bytes=512)
+        assert not list(workspace.glob('*.part'))
+
+
+def test_published_evidence_scoped_and_streamed(workspace, tmp_path):
+    published = workspace / 'tmp_steward/published'
+    published.mkdir(parents=True)
+    ns = config.session_spill_dir('evidence')
+    log = published / ('evidence-' + 'a' * 32 + '.log')
+    log.write_bytes((b'.' * 1023 + b'\n') * 3000 + b'before\n\x1b[32mhit\x1b[0m\nmiddle\nhit\nafter\n')
+    policy = ExecutionPolicy(workspace_exclusions=('tmp_steward',), published_log_roots=(published,))
+    with Store(tmp_path / 'store.db') as store:
+        tree = store.tree_id(store.create_root(workspace, protected=policy.protected_for(workspace)))
+        assert snapshots.list_files(store.db, tree) == ['note']
+        options = dict(db=store.db, tree_id=tree, policy=policy, spill_dir=ns)
+        trunk = Tools(**options, workspace=workspace, permissions='full-access')
+        probe = Tools(**options, snapshot_root=workspace, read_only_probe=True)
+        (ns / 'work').mkdir()
+        (ns / 'work/output.part').write_text('hit')
+        (published / 'unpublished.log').write_text('hit')
+        alias = published / ('evidence-' + 'b' * 32 + '.log')
+        alias.symlink_to(ns / 'work/output.part')
+        for view in (trunk, probe):
+            assert view.read_cache_key(str(log)) is None
+            assert view.read_cache_key('tmp_steward/published/' + log.name) is None
+            assert '3002: hit' in view._read({'file_path': str(log), 'offset': 3002})
+            with view.open_readable(str(log)) as stream:
+                assert stream.read(1) == b'.'
+            with pytest.raises(ValueError), view.open_readable(str(log), mounts_only=True):
+                pytest.fail('published log is not a mount')
+            for bad in (alias, ns / 'work/output.part', published / 'unpublished.log', store.path, config.auth_path()):
+                assert call(view, 'read', file_path=str(bad)).startswith('Error:')
+                assert call(view, 'grep', path=str(bad), pattern='hit').startswith('Error:')
+        assert call(trunk, 'write', file_path=str(log), content='overwritten').startswith('Error:')
+        args = {'path': str(log), 'pattern': '^hit$'}
+        expected = [f'{log}-3001- before', f'{log}:3002: hit', f'{log}-3003- middle',
+                    f'{log}:3004: hit', f'{log}-3005- after']
+        tracemalloc.start()
+        try:
+            assert probe._grep({**args, '-C': 1}).splitlines() == expected
+            assert tracemalloc.get_traced_memory()[1] < 512 * 1024
+        finally:
+            tracemalloc.stop()
+        assert trunk._grep({**args, '-B': 1}).splitlines() == expected[:-1]
+        assert trunk._grep({**args, '-A': 1}).splitlines() == expected[1:]
+        linked_root = tmp_path / 'linked-root'
+        linked_root.symlink_to(published)
+        for bad in ('relative', linked_root, log, tmp_path / 'missing'):
+            with pytest.raises(ValueError):
+                ExecutionPolicy(published_log_roots=(bad,))
+        with pytest.raises(ValueError, match='protected'):
+            Tools(db=store.db, policy=ExecutionPolicy(published_log_roots=(ns / 'work',)))
 
 
 def test_storage_flock_and_cloexec(workspace, capsys):

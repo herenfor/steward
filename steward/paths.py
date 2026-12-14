@@ -2,7 +2,7 @@
 import os
 import stat
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 DIRECTORY_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
@@ -177,19 +177,57 @@ class ExecutionPolicy:
     path_prepend: tuple[Path, ...] = ()
     env: tuple[tuple[str, str], ...] = ()
     context_notes: tuple[str, ...] = ()
+    workspace_exclusions: tuple[str, ...] = ()
+    published_log_roots: tuple[Path, ...] = ()
+
+    def __post_init__(self):
+        if isinstance(self.workspace_exclusions, str) or isinstance(self.published_log_roots, str):
+            raise ValueError('expected a sequence of paths, not a single string')
+        relative = []
+        for raw in self.workspace_exclusions:
+            if not isinstance(raw, str) or not raw.strip() or "\\" in raw:
+                raise ValueError(f"invalid workspace exclusion: {raw!r}")
+            path = Path(raw).as_posix()
+            validate_relative_parts(path)
+            relative.append(path)
+        roots = tuple(dict.fromkeys(Path(p) for p in self.published_log_roots))
+        for root in roots:
+            if not root.is_absolute() or root != root.resolve() or not root.is_dir():
+                raise ValueError(f"published_log_roots requires canonical absolute directories: {root}")
+        object.__setattr__(self, 'workspace_exclusions', tuple(dict.fromkeys(relative)))
+        object.__setattr__(self, 'published_log_roots', roots)
+
+    def protected_for(self, workspace: Path | None) -> set[Path]:
+        """Bind exclusions to this workspace, or to virtual snapshot-relative names."""
+        if workspace is None:
+            return set(map(Path, self.workspace_exclusions))
+        root = Path(workspace).resolve()
+        return {root / name for name in self.workspace_exclusions} | {
+            path for path in self.published_log_roots if path.is_relative_to(root)
+        }
 
     def env_dict(self) -> dict[str, str]:
         return dict(self.env)
 
+    def with_env(self, overrides=None) -> 'ExecutionPolicy':
+        if not overrides:
+            return self
+        return replace(self, env=tuple({**self.env_dict(), **overrides}.items()))
+
     def validate_workspace(self, workspace: Path) -> None:
-        mount_read_roots(self.read_roots, workspace=workspace)
+        root = Path(workspace).resolve()
+        if any(root.is_relative_to(p) for p in self.published_log_roots):
+            raise ValueError("workspace inside published log root")
+        mount_read_roots(self.read_roots, workspace=root, protected=self.published_log_roots)
 
     def tool_options(self, env=None):
-        return dict(read_roots=self.read_roots, path_prepend=self.path_prepend, context_notes=self.context_notes,
-                    env={**self.env_dict(), **(env or {})})
+        """Compatibility for callers that still construct Tools via **options."""
+        return dict(policy=self.with_env(env))
 
 
 def make_execution_policy(*, read_roots=(), path_prepend=(), env=None, context_notes=(),
-                          **mount_options) -> ExecutionPolicy:
-    return ExecutionPolicy(mount_read_roots(read_roots, **mount_options), validate_path_prepend(path_prepend),
-                           tuple((env or {}).items()), tuple(context_notes))
+                          workspace_exclusions=(), published_log_roots=(), **mount_options) -> ExecutionPolicy:
+    return ExecutionPolicy(read_roots=mount_read_roots(read_roots, **mount_options),
+                           path_prepend=validate_path_prepend(path_prepend),
+                           env=tuple((env or {}).items()), context_notes=tuple(context_notes),
+                           workspace_exclusions=workspace_exclusions, published_log_roots=published_log_roots)

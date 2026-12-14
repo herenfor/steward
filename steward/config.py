@@ -6,6 +6,7 @@ import json
 import math
 import os
 import re
+import socket
 import stat
 import tempfile
 import time
@@ -203,11 +204,23 @@ def read_live_state(session_id: str | None) -> dict:
 
 def write_live_state(session_id: str, state: dict) -> None:
     path = session_live_path(session_id)
+    state = {**state, "host_id": state.get("host_id") or host_id()}
     _atomic_write(path, json.dumps(_sanitize(state), ensure_ascii=False) + "\n", 0o600)
 
 
 def new_session_id() -> str:
     return time.strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:8]
+
+
+def host_id() -> str:
+    """Stable host identity, independent of reboot and shared home directories."""
+    try:
+        value = Path("/etc/machine-id").read_text(encoding="utf-8").strip()
+        if value:
+            return value
+    except (OSError, UnicodeError):
+        pass
+    return socket.gethostname()
 
 
 def boot_id() -> str | None:

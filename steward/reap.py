@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import fcntl
 import json
 import math
@@ -60,7 +61,22 @@ def _read(root):
     return live
 
 
+def _foreign_host(live):
+    return live.get('host_id') not in (None, config.host_id())
+
+
+def _has_live_processes(live):
+    return live.get('owner_pid') is not None or bool(live.get('bridges') or live.get('process_groups'))
+
+
+def _require_local_host(live):
+    if _foreign_host(live) and _has_live_processes(live):
+        raise ValueError('cannot reap or fence a foreign-host session ledger')
+
+
 def _different_boot(live):
+    if _foreign_host(live):
+        return False
     current = config.boot_id()
     if current is not None and live.get('boot_id') not in (None, current):
         return True
@@ -74,8 +90,10 @@ def update_live_state(sid, mutate):
     root = root_session_id(sid)
     with _locked(root):
         live = dict(owner_pid=None, owner_ns=None, owner_token=None, live_unrecorded=False) | _read(root)
+        _require_local_host(live)
         if _different_boot(live):
             live.update(owner_pid=None, owner_ns=None, owner_token=None, bridges=[], process_groups=[])
+        live['host_id'] = config.host_id()
         live['boot_id'] = config.boot_id()
         live.setdefault('updated_ms', int(time.time() * 1000))  # An observer is not a heartbeat.
         mutate(live)
@@ -211,9 +229,15 @@ def _alive(pid, token):
 def _signal_pid(pid, token, sig):
     if pid in (1, os.getpid()):
         return False
+    fd = None
     try:
         if hasattr(os, 'pidfd_open') and hasattr(signal, 'pidfd_send_signal'):
-            fd = os.pidfd_open(pid)
+            try:
+                fd = os.pidfd_open(pid)
+            except OSError as exc:
+                if exc.errno not in (errno.ENOSYS, errno.EINVAL, errno.EPERM):
+                    raise
+        if fd is not None:
             try:
                 if not _alive(pid, token):
                     return False
@@ -224,7 +248,7 @@ def _signal_pid(pid, token, sig):
             os.kill(pid, sig)
         else:
             return False
-    except (ProcessLookupError, PermissionError):
+    except ProcessLookupError:
         return False
     return True
 
@@ -336,8 +360,12 @@ class _Targets:
         for pid, token in self.seen.items():
             if _alive(pid, token):
                 members = True
-                if sig and _signal_pid(pid, token, sig):
-                    self.killed['killed_escaped_pids'].add(pid)
+                if sig:
+                    try:
+                        if _signal_pid(pid, token, sig):
+                            self.killed['killed_escaped_pids'].add(pid)
+                    except PermissionError:
+                        uncertain = True
         return not (members or uncertain)
 
     def sweep(self, grace):
@@ -353,6 +381,7 @@ def sweep_session_children(sid, *, grace=0.2, extra_groups=(), tokens=None, stop
     """In-band: target this session only. Never touch a sibling fork or store bridge."""
     root = root_session_id(sid)
     live = _read(root)
+    _require_local_host(live)
     if _different_boot(live):
         raise ValueError('stale ledger for open session')
     groups = session_groups(live, root, sid) + list(extra_groups)
@@ -372,6 +401,7 @@ def emergency_kill_session(sid, *, bridges=()):
     """Watchdog: no registry, bridge or event-loop locks on the emergency path."""
     root = root_session_id(sid)
     live = _read(root)
+    _require_local_host(live)
     if not _different_boot(live):
         _Targets(root, live['process_groups'], [*live['bridges'], *bridges]).visit(signal.SIGKILL)
 
@@ -381,6 +411,7 @@ def discover_reap_sessions():
 
 
 def _owners(live):
+    _require_local_host(live)
     ns = config.pid_namespace_id()
     for record in (live, *live['bridges']):
         if record.get('owner_ns') not in (None, ns):
@@ -402,13 +433,24 @@ def _recover(root, sid, result, undo):
             raise FileNotFoundError(f'no workspace baseline for {sid}')
         return
     with Store(db, track=False) as store:  # The exclusive ledger lock covers this temporary bridge.
-        for branch in store.branches():
+        branches = store.branches()
+        for branch in branches:
             if branch.state == 'RUNNING':
                 store.set_state(branch.branch_id, 'INCOMPLETE')
                 result['recovered_branches'].append(branch.branch_id)
-        if undo:
+        if not branches and not undo:
+            return
+        try:
             entry = session.resume_entry(store, sid, sid[len(root) + 1:] or None)
+        except ValueError:
+            if undo:
+                raise
+            branch = branches[-1]
+        else:
             branch = store.branch(entry['branch_id'])
+        history = store.effects(branch.branch_id)
+        result.update(external_effects=len(history.operations), pending_effects=len(history.pending))
+        if undo:
             target = entry['base_node']
             if target != branch.head_id:
                 # CLI turns carry their observed baseline on the user node. ACP saves
@@ -416,15 +458,18 @@ def _recover(root, sid, result, undo):
                 _, target = session.undo_in_store(store, branch.branch_id, entry,
                                                   target if 'undo_tree' in entry else None, branch.workspace,
                                                   current_tree=entry.get('undo_tree'), target_tree=entry['base_tree'],
-                                                  reset_base=True)
+                                                  reset_base=True, workspace_only=True)
                 result['changed'] = True
-            result.update(undone=True, undone_to_node_id=target)
+            result.update(undone=not history.operations, undone_to_node_id=target,
+                          workspace_undone=True, fully_undone=not history.operations)
 
 
 def session_is_quiet(root):
     """Observe the same fence as reap without signalling, opening a Store or writing a ledger."""
     try:
         live = _read(root)
+        if _foreign_host(live):
+            return not _has_live_processes(live)
         return _different_boot(live) or (not any(_owners(live)) and
                 _Targets(root, live['process_groups'], live['bridges']).visit())
     except (ValueError, OSError):
@@ -447,10 +492,12 @@ def _reap_session(session_id, force, grace, undo):
             root != session_id and not session.find_session_entry(session_id)):
         raise FileNotFoundError(f'unknown session: {session_id}')
     before = _read(root)
+    _require_local_host(before)
     mismatch = _different_boot(before)
     targets = _Targets(root, [], [])
     result = dict(schema=REAP_SCHEMA, session_id=root, skipped_alive=False, fenced=False, boot_mismatch=mismatch,
                   killed_owner_pid=None, recovered_branches=[], undone=False, changed=False, undone_to_node_id=None,
+                  workspace_undone=False, fully_undone=False, external_effects=0, pending_effects=0,
                   **{k: [] for k in targets.killed})
     owners = set() if mismatch else set(_owners(before))
     if owners:
@@ -472,6 +519,7 @@ def _reap_session(session_id, force, grace, undo):
     with _locked(root):
         # No new owner may publish work between this observation and recovery.
         live = _read(root)
+        _require_local_host(live)
         if not _different_boot(live):
             if any(_owners(live)):
                 return {**result, 'skipped_alive': not force}
@@ -484,7 +532,8 @@ def _reap_session(session_id, force, grace, undo):
         if not result['fenced']:
             return result
         live.update(owner_pid=None, owner_token=None, owner_ns=None, process_groups=[], bridges=[],
-                    boot_id=config.boot_id(), updated_ms=int(time.time() * 1000), live_unrecorded=False)
+                    host_id=config.host_id(), boot_id=config.boot_id(), updated_ms=int(time.time() * 1000),
+                    live_unrecorded=False)
         if live.get('live_telemetry'):
             live['live_telemetry']['in_flight'] = None
         config.write_live_state(root, live)

@@ -14,9 +14,9 @@ from itertools import groupby
 from pathlib import Path
 
 from . import snapshots
-from .dag import Store, VerificationContract
+from .dag import EFFECT_INTENT, CausalState, Store, VerificationContract, effect_history
 from .llm import HANDOFF_SUFFIX, ToolCall, _serialized_bytes, complete_with_recovery
-from .tools import Tools, _format_outline
+from .tools import Tools, Write, _format_outline, write_targets
 
 
 @dataclass(frozen=True)
@@ -237,16 +237,16 @@ def tool_result_failed(text: str) -> bool:
 class ProgressTracker:
     """Zero-marginal-progress detector owned by one ``run_branch`` call."""
 
-    seen_steps: set[tuple[str | None, tuple[tuple[str, str], ...]]] = field(
+    seen_steps: set[tuple[CausalState, tuple[tuple[str, str], ...]]] = field(
         default_factory=set)
-    seen_trees: set[str] = field(default_factory=set)
-    tree_revisits: int = 0
+    seen_states: set[CausalState] = field(default_factory=set)
+    state_revisits: int = 0
     error_streak: int = 0
     stall_warned: bool = False
     stalls_after_warning: int = 0
     stop_requested: bool = False
 
-    def observe(self, *, prev_tree: str | None, new_tree: str | None,
+    def observe(self, *, prev_state: CausalState, new_state: CausalState,
                 signatures: tuple[tuple[str, str], ...],
                 tool_messages: list[dict]) -> None:
         if self.stop_requested:
@@ -254,24 +254,23 @@ class ProgressTracker:
 
         duplicate = False
         if signatures:
-            key = (prev_tree, signatures)
+            key = (prev_state, signatures)
             duplicate = key in self.seen_steps
             self.seen_steps.add(key)
 
-        if prev_tree is not None:
-            self.seen_trees.add(prev_tree)
+        self.seen_states.add(prev_state)
         cycle = False
-        if new_tree is not None and new_tree != prev_tree:
-            if new_tree in self.seen_trees:
-                self.tree_revisits += 1
-                cycle = self.tree_revisits >= 2
+        unchanged = new_state == prev_state
+        if not unchanged:
+            if new_state in self.seen_states:
+                self.state_revisits += 1
+                cycle = self.state_revisits >= 2
             else:
-                self.tree_revisits = 0
-                self.seen_trees.add(new_tree)
+                self.state_revisits = 0
+                self.seen_states.add(new_state)
 
         results = [str(message.get("content", "")) for message in tool_messages]
         all_failed = bool(results) and all(tool_result_failed(text) for text in results)
-        unchanged = new_tree == prev_tree
         if unchanged and all_failed:
             self.error_streak += 1
         else:
@@ -292,14 +291,14 @@ class ProgressTracker:
 
 
 def annotate_step_observations(tool_calls, tool_messages, receipts, *,
-                               prev_tree, new_tree, step_index, max_steps,
+                               prev_state, new_state, step_index, max_steps,
                                progress: ProgressTracker | None, commands) -> None:
     """Annotate the transcript, without changing the raw command receipts."""
     if (step_index is not None and max_steps is not None
             and max_steps >= 4 and max_steps - step_index == 1):
         append_tool_hint(tool_messages, ONE_STEP_HINT)
     if progress is not None:
-        progress.observe(prev_tree=prev_tree, new_tree=new_tree, tool_messages=tool_messages,
+        progress.observe(prev_state=prev_state, new_state=new_state, tool_messages=tool_messages,
                          signatures=tuple((call.name, _canonical_arguments(call.arguments))
                                           for call in tool_calls))
 
@@ -345,18 +344,25 @@ def _parse_read_result(text: str) -> _ReadRange | None:
 
 
 def touched_paths_in_call(name: str, args: dict, tools: Tools):
-    paths = [args["file_path"]] if isinstance(args.get("file_path"), str) else []
-    if name == "edit" and isinstance(args.get("patch"), str):
-        for raw_ln in args["patch"].splitlines():
-            ln = raw_ln.strip()
-            for prefix in ("*** Update File: ", "*** Add File: ", "*** Delete File: ", "*** Move to: "):
-                if ln.startswith(prefix):
-                    paths.append(ln[len(prefix):])
+    try:
+        paths = list(write_targets(name, args))
+    except ValueError:
+        return
     for path in paths:
         try:
             yield tools.write_cache_key(path)
         except (ValueError, OSError, RuntimeError):
             continue  # Invalid tool paths do not identify a cache entry.
+
+
+def invalidate_reads(prior, writes, name, args, tools):
+    touched = set(touched_paths_in_call(name, args, tools))
+    if writes & Write.EXTERNAL or not touched:
+        prior.clear()
+    else:
+        for path in touched:
+            prior.pop(path, None)
+    return touched
 
 
 def _message_calls(message: dict):
@@ -389,21 +395,22 @@ def _context_read_path(args, tools) -> str | None:
 
 def collect_context_reads(store: Store, branch_id: str, tools: Tools) -> dict[str, list[_ReadRange]]:
     prior: dict[str, list[_ReadRange]] = {}
-    pending_reads: dict[str, str] = {}
-    for _nid, msg in store.young_messages(branch_id):
+    calls = {}
+    for _nid, msg in store._young(branch_id, audit=True):
         role = msg.get("role")
         if role == "assistant":
-            for cid, name, args in _message_calls(msg):
-                if name == "read":
-                    path = _context_read_path(args, tools)
-                    if path is not None:
-                        pending_reads[cid] = path
-                elif tools.mutates_state(name):
-                    for touched in touched_paths_in_call(name, args, tools):
-                        prior.pop(touched, None)
+            calls = {cid: (name, args) for cid, name, args in _message_calls(msg)}
+        elif role == EFFECT_INTENT or msg.get('_steward_effect', {}).get('residual'):
+            prior.clear()
         elif role == "tool":
             cid = str(msg.get("tool_call_id") or "")
-            norm_path = pending_reads.pop(cid, None)
+            name, args = calls.get(cid, ('', {}))
+            audit = msg.get('_steward_effect')
+            if audit:
+                invalidate_reads(prior, audit['writes'], name, args, tools)
+            elif name in ('edit', 'write'):
+                invalidate_reads(prior, Write.TREE, name, args, tools)
+            norm_path = _context_read_path(args, tools) if name == 'read' else None
             if norm_path is None:
                 continue
             parsed = _parse_read_result(str(msg.get("content") or ""))
@@ -446,8 +453,10 @@ def estimated_tokens(model, branch_id: str, messages: list[dict]) -> int:
     return max(0, prompt_tokens + (size - prompt_bytes) // 4)
 
 
-def tree_checks(receipts, tree, commands, min_receipt_id=0):
+def tree_checks(receipts, tree, commands, min_receipt_id=0, *, pending=False):
     checks = dict.fromkeys(commands)
+    if pending:
+        return checks
     for r in receipts:
         if tree is not None and r['tree_id'] == tree and r['id'] > min_receipt_id:
             command = r['command']
@@ -464,7 +473,10 @@ def check_status(checks):
 
 
 def external_write_after(messages):
-    return next((m['external_write_after'] for m in reversed(messages) if 'external_write_after' in m), None)
+    for message in reversed(messages):
+        if 'external_write_after' in message or message['role'] == EFFECT_INTENT:
+            return message.get('external_write_after', 0)
+    return None
 
 
 def receipt_floor(chain, receipts):
@@ -477,6 +489,15 @@ def receipt_floor(chain, receipts):
             stale = [r for r in receipts if r['node_id'] not in later]
             return max((r['id'] for r in stale + batch[:boundary]), default=0)
     return None
+
+
+def branch_checks(store, branch_id, tree, commands, min_receipt_id=0, *, local=False):
+    chain = store.raw_chain(branch_id)
+    receipts = store.receipts(branch_id)
+    floor = max(min_receipt_id, receipt_floor(chain, receipts) or 0)
+    if local:
+        receipts = [r for r in receipts if r['execution_branch_id'] == branch_id]
+    return tree_checks(receipts, tree, commands, floor, pending=effect_history(chain).pending)
 
 
 def _diffs(store, base_tree, tree_id):
@@ -664,10 +685,11 @@ def _prepare_receipt(store, branch_id, checkpoint_node_id, young, kept_task, *, 
     ids = {node['id'] for node in prefix}
     receipts = [r for r in store.receipts(branch_id) if r['node_id'] in ids]
     contract = contract or store.verification_contract(branch_id) or VerificationContract(store.root_tree(branch_id), ())
-    floor = contract.min_receipt_id
-    if floor is None or any(external_write_after(n['messages']) is not None for n in chain[end:]):
-        floor = receipt_floor(prefix, receipts)
-    status, code = check_status(tree_checks(receipts, tree_id, contract.commands, floor or 0))
+    # Intents have no visible message and may lie beyond the cut, even with an empty tail.
+    # Never fold a stale PASS into the ledger while an external operation is outstanding.
+    history = effect_history(chain)
+    floor = receipt_floor(chain, receipts) or 0
+    status, code = check_status(tree_checks(receipts, tree_id, contract.commands, floor, pending=history.pending))
     verification = f'failed({code})' if status == 'failed' else 'missing' if status == 'unknown' else status
     tasks = [m['content'] for n in prefix for m in n['messages'] if m['role'] == 'user']
     active = next((t for t in reversed(tasks) if is_genuine_user_task(t)), '')
@@ -678,8 +700,19 @@ def _prepare_receipt(store, branch_id, checkpoint_node_id, young, kept_task, *, 
     mission = f'[Earlier work folded: {count} messages | epoch #{len(folds)+1}]\n## Mission & Ledger'
     if active and active != tasks[0]:
         mission += '\nActive task:\n' + active.encode()[:4000].decode(errors='ignore')
-    mission += f'\nverification={verification}; {aggregate}'
-    sections = [mission, '## Cognitive Handoff', '## Command Receipts']
+    mission += f'\nverification={verification}; '
+    commands = '## Command Receipts'
+    if history.operations:
+        mission += f'external_effects={len(history.operations)}; '
+        if history.pending:
+            mission += f'pending={len(history.pending)}; '
+        for op in history.pending:
+            title = ' '.join((op.get('title') or op.get('tool', '')).split())[:120]
+            commands += f"\n[pending] {title} ({op['operation_id']})"
+    for r in receipts:
+        if r['id'] <= floor or r['tree_id'] != tree_id:
+            r['stale'] = True
+    sections = [mission + aggregate, '## Cognitive Handoff', commands]
     if include_live_diff:
         sections.append(_LIVE_DIFF_HEADER if diffs else _RECON_INDEX_HEADER)
     skeleton = _serialized_bytes({'role': 'user', 'content': '\n'.join(sections)})
@@ -709,7 +742,8 @@ def _render_receipt(store, branch_id, young, prepared, handoff='', claim_paths=(
     if cognitive:
         append(1, '\n' + cognitive)
     for r in receipts[-6:]:
-        append(2, f"\n{r['command'][:120]} -> {r['exit_code']}")
+        stale = ' [stale]' if r.get('stale') else ''
+        append(2, f"\n{r['command'][:120]} -> {r['exit_code']}{stale}")
     failure = next((r for r in reversed(receipts) if r['exit_code']), None)
     if failure and failure['output']:
         tail = failure['output'].encode()[-3000:].decode(errors='ignore')
@@ -874,7 +908,7 @@ def _phase_cut(store, branch_id, tree_id, contract):
         return True
     receipts = store.receipts(branch_id)
     floor = contract.min_receipt_id or 0
-    if check_status(tree_checks(receipts, tree_id, contract.commands, floor))[0] == 'passed':
+    if check_status(tree_checks(receipts, tree_id, contract.commands, floor, pending=contract.pending))[0] == 'passed':
         return False
     failures = {r['node_id'] for r in receipts if r['tree_id'] == tree_id and r['id'] > floor and r['exit_code']}
     if failures:

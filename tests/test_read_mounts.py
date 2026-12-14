@@ -11,9 +11,10 @@ from pathlib import Path
 import pytest
 
 from agent_runtime.batch import BatchRunner
-from steward import Store, Tools, acp, context, loop, session, snapshots, tools as mod, workflows, worldline
+from steward import Store, Tools, acp, cli, context, loop, session, snapshots, tools as mod, workflows, worldline
 from steward.llm import ModelReply, ToolCall
-from steward.paths import ReadMount, file_parent, make_execution_policy, mount_read_roots, validate_relative_parts
+from steward.paths import (ExecutionPolicy, ReadMount, file_parent, make_execution_policy, mount_read_roots,
+                           validate_relative_parts)
 
 
 @pytest.fixture
@@ -254,10 +255,140 @@ def test_execution_policy_and_bash_wrapper(repo, monkeypatch):
     assert inv.spec.argv[5] == '-lc' and 'STEWARD_READ_ROOTS_JSON' not in inv.spec.env
 
 
+def test_policy_overrides_login_path_and_scoped_reads(repo, monkeypatch):
+    store, ws, alias, canon = repo
+    monkeypatch.delenv('PACK', raising=False)
+    monkeypatch.setenv('OPENAI_API_KEY', 'parent-only')
+    monkeypatch.setenv('STEWARD_BASH_LOGIN', '1')
+    script = canon / 'pack-check'
+    script.write_text('#!/bin/sh\necho "$PACK"\n')
+    script.chmod(0o755)
+    policy = make_execution_policy(read_roots=[alias], path_prepend=[canon], env={'PACK': 'base', 'KEEP': 'yes'})
+    tools = Tools(db=store.db, workspace=ws, policy=policy, env={'PACK': 'merged'}, context_notes=('note',))
+    assert tools.policy.env_dict() == tools.env == {'PACK': 'merged', 'KEEP': 'yes'}
+    assert tools.policy.context_notes == tools.context_notes == ('note',)
+    env = tools.subprocess_env(overrides={'PACK': 'child', 'PATH': '/usr/bin'})
+    assert (env['PACK'], env['PATH']) == ('child', f'{canon}:/usr/bin')
+    assert 'OPENAI_API_KEY' not in env and 'PACK' not in os.environ
+    assert tools.subprocess_env(prepend_path=False)['PATH'] == os.environ['PATH']
+    assert call(tools, 'bash', command='pack-check') == 'merged\n[exit code: 0]'
+
+    page = str(alias / 'guide/page.md')
+    assert tools.resolve_read_path(page, mounts_only=True) == canon / 'guide/page.md'
+    with tools.open_readable(page, mounts_only=True) as stream:
+        assert stream.readline() == b'before\n'
+    with tools.open_readable('local') as stream:
+        assert stream.read() == b'workspace\n'
+    with pytest.raises(ValueError), tools.open_readable('local', mounts_only=True):
+        pytest.fail('workspace is not a mount')
+    (ws / 'link').symlink_to(script)
+    (canon / 'link').symlink_to(ws / 'local')
+    for raw in ('link', str(alias / 'link'), str(store.path), '../unmounted'):
+        with pytest.raises(ValueError):
+            tools.resolve_read_path(raw)
+    os.mkfifo(canon / 'fifo')
+    with pytest.raises(ValueError, match='regular file'), tools.open_readable(str(alias / 'fifo')):
+        pytest.fail('not a regular file')
+
+    # Swap the leaf *after* resolution: only the descriptor open can reject this.
+    target = canon / 'guide/page.md'
+    target.unlink()
+    target.symlink_to(ws / 'local')
+    monkeypatch.setattr(tools, 'resolve_read_path', lambda *a, **kw: target)
+    with pytest.raises(OSError), tools.open_readable(page, mounts_only=True):
+        pytest.fail('followed symlink')
+
+
+def test_exclusions_follow_root_turn_split_race_and_offline_undo(repo):
+    _, ws, alias, _ = repo
+    for bad in ('', '.', '..', 'x/../y', '/absolute', 'a\0b', r'..\bad'):
+        with pytest.raises(ValueError):
+            ExecutionPolicy(workspace_exclusions=(bad,))
+    policy = make_execution_policy(read_roots=[alias], workspace_exclusions=['./tmp_steward/', 'work/queue'])
+    assert policy.workspace_exclusions == ('tmp_steward', 'work/queue')
+    views = []
+
+    def scratch(root):
+        for directory in policy.protected_for(root):
+            directory.mkdir(parents=True, exist_ok=True)
+            (directory / 'private').write_text('not an artifact')
+
+    def factory(**kwargs):
+        assert kwargs['policy'] is policy and 'protected' not in kwargs
+        tools = Tools(**kwargs)
+        assert policy.protected_for(tools.workspace) <= tools.protected
+        if tools.workspace != ws:
+            assert policy.protected_for(ws).isdisjoint(tools.protected)
+            assert not (tools.workspace / 'tmp_steward').exists()
+            scratch(tools.workspace)
+        views.append(tools.workspace)
+        return tools
+
+    class Model:
+        turns = 0
+
+        async def complete(self, messages, tools, branch_id):
+            if branch_id == trunk:
+                self.turns += 1
+                if self.turns == 2:
+                    return ModelReply(text='STEWARD_SPLIT: ["first", "second"]')
+                if self.turns > 2:
+                    return ModelReply(text='done')
+            elif messages[-1]['role'] == 'tool':
+                return ModelReply(text='done')
+            return ModelReply(tool_calls=[ToolCall('w', 'write', {'file_path': branch_id, 'content': 'ok'})])
+
+    scratch(ws)
+    with session.open_session(cwd=ws, policy=policy) as handle:
+        store, trunk = handle.store, handle.branch_id
+        assert snapshots.list_files(store.db, handle.entry['base_tree']) == ['local']
+        options = dict(tools_factory=factory, model_factory=lambda *_: Model())
+        result = asyncio.run(session.execute_turn(handle, 'split', {'explicit_split': True}, None, **options))
+        assert result.state == 'COMPLETE' and len(result.files_changed) == 3
+        race = asyncio.run(session.run_race(handle, 'race', {}, strategies=['a', 'b'], **options))
+        assert race.materialized and len(views) == 5
+        assert len(set(views)) == 5
+        # Include intermediate user/step trees, not just the final merged head.
+        trees = {n['tree_id'] for b in store.branches() for n in store.raw_chain(b.branch_id)}
+        for tree in trees:
+            assert not any('private' in name for name in snapshots.list_files(store.db, tree))
+
+    with session.open_existing(cwd=ws) as handle:
+        store = handle.store
+        assert handle.policy.workspace_exclusions == policy.workspace_exclusions and not handle.policy.read_roots
+        for _ in range(2):
+            branch, _ = session.undo_in_store(store, handle.branch_id, handle.entry, None, ws)
+            handle.branch_id = branch
+            assert not any('private' in name for name in snapshots.list_files(store.db, store.tree_id(branch)))
+        assert snapshots.list_files(store.db, store.tree_id(branch)) == ['local']
+        assert (ws / 'tmp_steward/private').read_text() == 'not an artifact'
+
+
+def test_acp_policy_survives_pack_resolution_and_no_delta_undo(repo):
+    _, ws, _, _ = repo
+    (ws / 'scratch').write_text('excluded')
+    policy = ExecutionPolicy(workspace_exclusions=('scratch',))
+    server = acp._Server(cli._parser().parse_args(['acp', '--model', 'test']), lambda _: None, policy=policy)
+    live, _ = server.open_session({'cwd': str(ws)}, 'session/new')
+
+    class Model:
+        async def complete(self, messages, tools, branch_id):
+            return ModelReply(text='done')
+
+    try:
+        branch = live.store.branch(live.branch_id)
+        assert live.policy == policy and snapshots.list_files(live.store.db, branch.tree_id) == ['local']
+        result = asyncio.run(server.run_turn(live, 'inspect', [], branch, Model(), BatchRunner(1)))
+        assert result.tree_id == branch.tree_id
+        assert server.undo(live, {})['treeId'] == branch.tree_id
+    finally:
+        asyncio.run(server.close(live))
+
+
 def test_read_only_probe_precedes_acp_dispatch(repo):
     store, ws, _, _ = repo
     tools = acp.AcpTools(db=store.db, workspace=ws, dsbot=object(), read_only_probe=True,
-                         approve_bash=lambda *_: pytest.fail('requested approval'))
+                         authorizer=lambda *_: pytest.fail('requested approval'))
     for name in ('dsbot_list_tools', 'dsbot_call_tool', 'bash', 'edit', 'write', 'custom'):
         assert call(tools, name) == 'Error: read-only probe worldline; only read, glob, and grep are allowed.'
     assert not tools.has_verifier() and not tools.mutates_state('write')

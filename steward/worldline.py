@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Callable
 
 from . import context, race_apply, snapshots
-from .tools import Tools
+from .tools import Tools, Write
 
 SPLIT_CONTEXT_NOTE = (
     "For independent workspace slices you may reply with only STEWARD_SPLIT: and a JSON array of distinct tasks:\n"
@@ -93,7 +93,7 @@ def read_paths(calls, tools):
             path = tools.read_cache_key(raw)
         except (ValueError, OSError, RuntimeError):
             continue
-        if path and not Path(path).is_absolute() and not (tools.workspace / path).is_relative_to(tools.spill_dir):
+        if path and not Path(path).is_absolute():
             yield path
 
 
@@ -303,13 +303,13 @@ class SplitTurn:
                     on_event({**event, ('probe' if probe else 'slice'): i, 'step': step})
 
             try:
+                frozen = tools.definitions() if probe else tools._wire_definitions
                 local = (self.child_tools or Tools)(
                     db=store.db, workspace=path, tree_id=tree, permissions=tools.permissions if probe else 'workspace-write',
-                    allowed=tools.allowed, spill_dir=tools.spill_dir, env=tools.env,
-                    read_roots=tools.read_roots, path_prepend=tools.path_prepend, context_notes=tools.context_notes,
-                    protected=tools.protected, verification_commands=(),
-                    **({'read_only_probe': True, 'wire_definitions': tools.definitions(),
-                        'snapshot_root': tools.workspace or tools.snapshot_root} if probe else {}))
+                    allowed=tools.allowed, spill_dir=tools.spill_dir, policy=tools.policy, verification_commands=(),
+                    **({'wire_definitions': frozen} if frozen is not None else {}),
+                    **({'read_only_probe': True, 'snapshot_root': tools.workspace or tools.snapshot_root} if probe else {}))
+                local.writable &= Write.TREE
                 soft_deadline = time.monotonic() + max(0.0, hard_timeout - soft_margin)
                 async with asyncio.timeout(hard_timeout):
                     result = await loop.run_branch(store, bid, model, local, runner, max_steps=budget,
@@ -425,7 +425,7 @@ class SplitTurn:
 
             await asyncio.sleep(0)  # Last cancellable boundary before atomic publication.
             if merged != child_base:
-                race_apply.apply_tree_delta(store.db, cwd, child_base, merged, publish)
+                race_apply.apply_tree_delta(store.db, cwd, child_base, merged, publish, protected=tools.protected)
             else:
                 publish(await loop._capture_workspace(store, tools, base))
             await asyncio.sleep(0)
@@ -449,8 +449,7 @@ def _merge(store, base, tasks, children, results):
         if child.state == 'INCOMPLETE' and reason == 'timeout' and tree != base:
             contract = store.verification_contract(bid)
             if contract and contract.commands:
-                floor = context.receipt_floor(store.raw_chain(bid), local_receipts) or 0
-                checks = context.tree_checks(local_receipts, tree, contract.commands, floor)
+                checks = context.branch_checks(store, bid, tree, contract.commands, local=True)
                 verified_timeout = context.check_status(checks)[0] == 'passed'
         if child.state != 'COMPLETE' and not verified_timeout:
             label = f'WITHHELD ({child.state} — slice changes were NOT applied to workspace)'

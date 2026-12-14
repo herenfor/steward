@@ -33,7 +33,7 @@ Personal installations can use prebuilt release archives on Linux, macOS, and WS
 2. **Explicit workspace & structured output**: Always pass `--cwd <repo_dir>` and `--output json` when invoking from an outer agent.
 3. **Verification gates (`--check`)**: Pass repeatable `--check "<exact_cmd>"` whenever deterministic checks exist. Steward records per-tree command receipts and blocks `COMPLETE` (or `race` winner publication) until every check passes on the final tree.
 4. **Prompt quality**: State the goal, target files/invariants, and acceptance criteria in `"..."` (or `-p "..."`). Steward opens a fresh session unless `-c` is passed.
-5. **Cluster shell environment**: In `csh` / LSF / `module load` environments where `bash -lc` login profiles overwrite `PATH`, set `STEWARD_BASH_LOGIN=0` so Steward runs `bash -c` and preserves inherited toolchains.
+5. **Cluster shell & shared-NFS environment**: In `csh` / LSF / `module load` environments where `bash -lc` login profiles overwrite `PATH`, set `STEWARD_BASH_LOGIN=0` so Steward runs `bash -c` and preserves inherited toolchains. On network filesystems (NFS/Lustre/GPFS/CIFS), SQLite auto-falls back to `DELETE` rollback journals (explicitly override with `STEWARD_SQLITE_JOURNAL=WAL|DELETE|TRUNCATE|MEMORY`) and `live.json` records `host_id` to prevent cross-host reaping; point `STEWARD_HOME` to node-local disk for full `WAL` concurrency.
 6. **Credentials safety**: Never read `~/.config/steward/config.json` or `auth.json` (`<state_dir>/auth.json`) directly. Use `~/.local/bin/steward config --show`, `~/.local/bin/steward mcp list --output json`, or `~/.local/bin/steward doctor --output json` (all redact API keys, OAuth tokens, and secret headers).
 
 ## Core Workflows
@@ -125,8 +125,10 @@ Personal installations can use prebuilt release archives on Linux, macOS, and WS
 # View unified snapshot diff against session baseline
 ~/.local/bin/steward diff --cwd /path/to/repo
 
-# Invert authored turn/worldline deltas (M -> B) without deleting unrelated concurrent saves (or --to <node_id>)
+# Invert authored turn/worldline deltas (M -> B) without deleting unrelated concurrent saves (or --to <node_id>).
+# Refuses silently crossing irreversible external effects unless --workspace-only is passed (which adds a residual barrier).
 ~/.local/bin/steward undo --cwd /path/to/repo
+~/.local/bin/steward undo --cwd /path/to/repo --workspace-only
 
 # Hard-preempt a live runaway/wedged session (--force) or sweep dead-owner orphans, verifying fenced: true
 ~/.local/bin/steward reap --session <id> --force --undo --output json
@@ -159,4 +161,4 @@ Personal installations can use prebuilt release archives on Linux, macOS, and WS
 - **`run --output json` (`steward.result.v1`)**: `session_id`, `branch_id`, `head_id`, `tree_id`, `state`, `steps`, `files_changed`, `text`, `error`, `review`, `telemetry`, `elapsed_ms`.
 - **`race --output json` (`steward.race.v1`)**: `session_id`, `branch_id`, `recon_branch`, `recon_steps`, `winner_branch`, `tree_id`, `state`, `verification` (`passed` | `failed` | `unverified` | `unknown`), `winner_verification`, `files_changed`, `candidates`, `text`, `error`.
 - **`review --output json` (`steward.review.v1`)**: `verdict` (`APPROVED` | `NEEDS_FIX` | `NO_DIFF` | `NO_VERDICT` | `ERROR`), `reason`, `steps`, `state`, `error`, `skipped`.
-- **`reap --output json|jsonl` (`steward.reap.v1`)**: `session_id`, `fenced`, `skipped_alive`, `boot_mismatch`, `killed_owner_pid`, `killed_pgids`, `skipped_reused_pgids`, `killed_escaped_pids`, `killed_bridge_pids`, `recovered_branches`, `undone`, `changed`, `undone_to_node_id`. For an open ACP session, prefer `_steward/reap` so the server and store bridge stay alive; cancelling any model request immediately aborts its HTTP socket, and loopback proxies receive `X-Steward-Session` / `X-Steward-Branch` / `X-Steward-Parent-Branch` / `X-Steward-Role` headers (external endpoints require `STEWARD_CAUSAL_HEADERS=1`).
+- **`reap --output json|jsonl` (`steward.reap.v1`)**: `session_id`, `fenced`, `skipped_alive`, `boot_mismatch`, `killed_owner_pid`, `killed_pgids`, `skipped_reused_pgids`, `killed_escaped_pids`, `killed_bridge_pids`, `recovered_branches`, `undone`, `changed`, `undone_to_node_id`, `workspace_undone`, `external_effects`, `pending_effects`, `fully_undone`. For an open ACP session, prefer `_steward/reap` so the server and store bridge stay alive; cancelling any model request immediately aborts its HTTP socket, and loopback proxies receive `X-Steward-Session` / `X-Steward-Branch` / `X-Steward-Parent-Branch` / `X-Steward-Role` headers (external endpoints require `STEWARD_CAUSAL_HEADERS=1`).

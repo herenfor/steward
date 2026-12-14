@@ -141,7 +141,7 @@ def test_diskless_child_reads_snapshot_and_mount_without_observing_editor_save(r
         pytest.fail('probe entered a live-disk, staging, or approval path')
 
     def factory(**kwargs):
-        local = acp.AcpTools(**kwargs, dsbot=object(), approve_bash=unexpected)
+        local = acp.AcpTools(**kwargs, dsbot=object(), authorizer=unexpected)
         assert local.workspace is None and local.tree_id == tree and local.read_only_probe
         assert local.permissions == tools.permissions and local.verification_commands == ()
         assert local.read_roots == policy.read_roots and local.path_prepend == (pack,) and local.env == {'PACK': 'yes'}

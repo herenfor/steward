@@ -2,21 +2,20 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::{Read, Write};
 use std::path::Path;
-use std::time::{Duration, Instant};
 
 use flate2::{Compression, read::ZlibDecoder, write::ZlibEncoder};
-use rusqlite::{CachedStatement, Connection, ErrorCode, OpenFlags, OptionalExtension, Transaction, params};
+use rusqlite::{CachedStatement, Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params};
 use steward_kernel::{StoreError, sha256_hex};
 
 use crate::snapshot::{io_error, sql_error};
-use crate::{COMPRESS_THRESHOLD, SqliteStoreError};
+use crate::{COMPRESS_THRESHOLD, SqliteStoreError, journal};
 
 pub(crate) const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS artifact_blobs (
     sha256 TEXT PRIMARY KEY, size INTEGER NOT NULL,
     compressed INTEGER NOT NULL DEFAULT 0, content BLOB NOT NULL)";
 
 pub(crate) fn open_pool(path: &Path, create: bool) -> Result<Connection, SqliteStoreError> {
-    let pool = if create {
+    let mut pool = if create {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).map_err(io_error)?;
         }
@@ -24,30 +23,39 @@ pub(crate) fn open_pool(path: &Path, create: bool) -> Result<Connection, SqliteS
     } else {
         Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?
     };
-    pool.execute_batch("PRAGMA busy_timeout=5000; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON")?;
-    // Concurrent first opens can race the lock upgrade to WAL. SQLite's
-    // busy handler is not called for that upgrade; retry just this pragma.
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        match pool.query_row("PRAGMA journal_mode=WAL", [], |r| r.get::<_, String>(0)) {
-            Ok(mode) if mode == "wal" => break,
-            Ok(_) => return Err(StoreError::Backend("blob pool requires WAL mode".into()).into()),
-            Err(e) if e.sqlite_error_code() == Some(ErrorCode::DatabaseBusy) && Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            Err(e) => return Err(e.into()),
-        }
+    journal::busy_timeout(&pool)?;
+    validate_pool(&pool, create)?;
+    pool.set_transaction_behavior(TransactionBehavior::Immediate);
+    pool.execute_batch("PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON")?;
+    journal::configure_journal_mode(&pool)?;
+    if create {
+        pool.execute_batch(SCHEMA)?;
     }
+    Ok(pool)
+}
+
+pub(crate) fn validate_pool(pool: &Connection, create: bool) -> Result<(), SqliteStoreError> {
     let session: bool = pool.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='artifact_trees')", [], |r| r.get(0),
     )?;
     if session {
         return Err(StoreError::Backend("blob pool path points to a session database".into()).into());
     }
-    if create {
-        pool.execute_batch(SCHEMA)?;
+    let table: Option<String> = pool.query_row(
+        "SELECT type FROM sqlite_schema WHERE name='artifact_blobs'", [], |r| r.get(0),
+    ).optional()?;
+    let columns = pool.prepare("PRAGMA table_info(artifact_blobs)")?
+        .query_map([], |r| Ok((r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, bool>(3)?, r.get::<_, u32>(5)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let expected = [("sha256", "TEXT", 1), ("size", "INTEGER", 0),
+        ("compressed", "INTEGER", 0), ("content", "BLOB", 0)];
+    let valid = table.as_deref() == Some("table") && columns.len() == expected.len()
+        && columns.iter().zip(expected).all(|((name, kind, not_null, pk), (n, k, p))|
+            name == n && kind.eq_ignore_ascii_case(k) && *pk == p && (p == 1 || *not_null));
+    if !(valid || (create && table.is_none())) {
+        return Err(StoreError::Backend("blob pool requires a valid artifact_blobs schema".into()).into());
     }
-    Ok(pool)
+    Ok(())
 }
 
 pub(crate) fn blob_exists(db: &Connection, hash: &str) -> Result<bool, StoreError> {
@@ -167,4 +175,65 @@ pub(crate) fn referenced(db: &Connection) -> rusqlite::Result<Vec<String>> {
         WHERE NOT coalesce(e.value->>'$.external', 0)")?
         .query_map([], |r| r.get(0))?
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{SqliteStore, maintenance, test_support::Temp};
+
+    #[test]
+    fn rejected_pool_identity_never_changes_journal_or_schema() {
+        let dir = Temp::new();
+        let path = dir.0.join("session.db");
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch("PRAGMA journal_mode=DELETE; CREATE TABLE artifact_trees(id TEXT)").unwrap();
+        for create in [true, false] {
+            assert!(open_pool(&path, create).err().unwrap().to_string().contains("session database"));
+            assert_eq!(db.query_row("PRAGMA journal_mode", [], |r| r.get::<_, String>(0)).unwrap(), "delete");
+            assert_eq!(db.query_row("SELECT count(*) FROM sqlite_schema WHERE name='artifact_blobs'", [], |r| r.get::<_, u32>(0)).unwrap(), 0);
+        }
+        db.execute_batch("DROP TABLE artifact_trees").unwrap();
+        assert!(open_pool(&path, false).err().unwrap().to_string().contains("valid artifact_blobs schema"));
+        db.execute_batch("CREATE TABLE artifact_blobs(sha256 TEXT)").unwrap();
+        for create in [true, false] {
+            assert!(open_pool(&path, create).is_err());
+        }
+        db.execute_batch("DROP TABLE artifact_blobs; CREATE VIEW artifact_blobs AS SELECT 'x' AS sha256, 1 AS size, 0 AS compressed, X'78' AS content").unwrap();
+        for create in [true, false] {
+            assert!(open_pool(&path, create).is_err());
+        }
+        assert_eq!(db.query_row("PRAGMA journal_mode", [], |r| r.get::<_, String>(0)).unwrap(), "delete");
+    }
+
+    #[test]
+    fn session_pool_aliases_are_rejected_before_writes() {
+        let dir = Temp::new();
+        let path = dir.0.join("session.db");
+        assert!(SqliteStore::open_with_pool(&path, Some(&path)).is_err());
+        assert!(!path.exists());
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch("CREATE TABLE artifact_trees(id TEXT)").unwrap();
+        for link in ["hard.db", "sym.db"] {
+            let alias = dir.0.join(link);
+            if link == "hard.db" { fs::hard_link(&path, &alias).unwrap(); }
+            else { std::os::unix::fs::symlink(&path, &alias).unwrap(); }
+            assert!(SqliteStore::open_with_pool(&path, Some(&alias)).is_err());
+            assert!(maintenance::migrate_session(&path, &alias).is_err());
+        }
+        assert_eq!(db.query_row("PRAGMA journal_mode", [], |r| r.get::<_, String>(0)).unwrap(), "delete");
+    }
+
+    #[test]
+    fn writable_pool_uses_immediate_transactions_and_shared_timeout() {
+        let dir = Temp::new();
+        let path = dir.0.join("pool.db");
+        let mut pool = open_pool(&path, true).unwrap();
+        assert_eq!(pool.query_row("PRAGMA busy_timeout", [], |r| r.get::<_, u32>(0)).unwrap(), 15_000);
+        let tx = pool.transaction().unwrap();
+        let other = Connection::open(&path).unwrap();
+        other.busy_timeout(std::time::Duration::ZERO).unwrap();
+        assert_eq!(other.execute_batch("BEGIN IMMEDIATE").unwrap_err().sqlite_error_code(), Some(rusqlite::ErrorCode::DatabaseBusy));
+        tx.rollback().unwrap();
+    }
 }

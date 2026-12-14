@@ -4,6 +4,7 @@ import base64
 import hashlib
 import json
 import multiprocessing
+import os
 import socket
 import stat
 import threading
@@ -35,6 +36,34 @@ def home(tmp_path, monkeypatch):
 
 def query(url):
     return {k: v[0] for k, v in parse_qs(urlsplit(url).query).items()}
+
+
+@pytest.mark.parametrize('mode', [0o600, 0o400, 0o640, 0o644, 0o700])
+def test_vault_read_verifies_without_repairing_permissions(tmp_path, monkeypatch, mode):
+    path = tmp_path / 'vault.json'
+    path.write_text(json.dumps({'schema': auth.AUTH_SCHEMA, 'entries': {}}))
+    path.chmod(mode)
+    flags_seen = []
+    open_file = os.open
+
+    def open_read_only(path, flags, *args):
+        flags_seen.append(flags)
+        return open_file(path, flags, *args)
+
+    monkeypatch.setattr(os, 'open', open_read_only)
+    monkeypatch.setattr(os, 'fchmod', lambda *a: pytest.fail('vault read attempted permission repair'))
+    if mode in (0o600, 0o400):
+        assert auth._read_vault(path) == {}
+    else:
+        with pytest.raises(auth.AuthError, match='permissions must be private'):
+            auth._read_vault(path)
+    assert flags_seen and all(flags & os.O_ACCMODE == os.O_RDONLY for flags in flags_seen)
+    assert stat.S_IMODE(path.stat().st_mode) == mode
+
+
+def test_vault_read_rejects_non_regular_file(tmp_path):
+    with pytest.raises(auth.AuthError, match='regular files'):
+        auth._read_vault(tmp_path)
 
 
 class OAuthServer(ThreadingHTTPServer):
