@@ -9,8 +9,9 @@ from pathlib import Path
 
 import pytest
 
-from steward import acp, auth, cli, config, mcp, paths, tools
-from steward import __version__
+import steward
+from steward import __version__, acp, auth, cli, config, mcp, paths, tools
+from tools import build_dist, release
 
 ROOT = Path(__file__).resolve().parent.parent
 LLMS_TXT = ROOT / "llms.txt"
@@ -212,3 +213,33 @@ def test_skill_md_synced_with_cli_and_capabilities():
     )
     missing = [tok for tok in required_tokens if not _has_token(text, tok)]
     assert not missing, f"SKILL.md missing capability tokens: {missing}"
+
+
+
+@pytest.mark.parametrize("doc_path", [LLMS_TXT, MANUAL_HTML], ids=["llms.txt", "docs/manual.html"])
+def test_runtime_env_vars_and_schemas_synced_with_docs(doc_path: Path):
+    text = doc_path.read_text(encoding="utf-8")
+    missing_env = sorted(var for var in release.discover_runtime_env_vars() if not _has_token(text, var))
+    missing_schemas = sorted(schema for schema in release.discover_schemas() if not _has_token(text, schema))
+    assert not missing_env, f"{doc_path.name} missing STEWARD_* env vars: {missing_env}"
+    assert not missing_schemas, f"{doc_path.name} missing JSON schemas: {missing_schemas}"
+
+
+def test_public_extension_exports_and_packaged_doc_closure():
+    llms = LLMS_TXT.read_text(encoding="utf-8")
+    for symbol in ("Tools", "Invocation", "Write", "ApprovalRequest", "Effect", "CausalState", "ExecutionPolicy"):
+        assert symbol in steward.__all__
+        assert _has_token(llms, symbol), f"llms.txt missing public export {symbol}"
+
+    packaged = set(build_dist.DOCS)
+    for rel in build_dist.DOCS:
+        assert (ROOT / rel).is_file(), f"missing packaged doc {rel}"
+    for rel, base in (("README.md", ROOT), ("README_zh.md", ROOT), ("docs/manual.html", ROOT / "docs")):
+        text = (ROOT / rel).read_text(encoding="utf-8")
+        links = re.findall(r"\]\(([^)#\s]+\.md|llms\.txt|docs/manual\.html)\)", text) + re.findall(
+            r'href="([^"#\s]+(?:\.md|llms\.txt))"', text)
+        for link in links:
+            if link.startswith(("http://", "https://")):
+                continue
+            resolved = (base / link).resolve().relative_to(ROOT.resolve()).as_posix()
+            assert resolved in packaged, f"{rel} links to {resolved}, missing from tools/build_dist.py DOCS"

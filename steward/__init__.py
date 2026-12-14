@@ -20,6 +20,7 @@ from .llm import (
     Usage,
 )
 from .loop import RunResult, StepResult, run_branch, step
+from .paths import ExecutionPolicy, ReadMount
 from .snapshots import (
     capture,
     changed_files,
@@ -49,6 +50,7 @@ __all__ = [
     "capture", "read_text", "list_files", "tree_diff", "changed_files",
     "materialize", "tree_stats",
     "DEFAULT_SYSTEM_PROMPT", "Tools", "Invocation", "Write", "ApprovalRequest", "Effect", "CausalState",
+    "ExecutionPolicy", "ReadMount",
     "OpenAIStreamClient", "ModelReply", "ToolCall", "Usage", "Telemetry",
     "RequestRecord", "ModelTransportError", "ModelHTTPError", "ModelResponseError",
     "step", "run_branch", "StepResult", "RunResult",

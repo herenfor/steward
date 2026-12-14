@@ -11,6 +11,7 @@ import sqlite3
 import subprocess
 import sys
 import tarfile
+import tomllib
 import zipfile
 from contextlib import closing
 from pathlib import Path
@@ -26,7 +27,8 @@ BIN = "steward-kernel-bridge"
 
 
 def test_versions_and_bridge():
-    assert __version__ == acp.VERSION == "2.4.0"
+    pyproject_version = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]["version"]
+    assert __version__ == acp.VERSION == pyproject_version
     binary = bridge.resolve_binary()
     expected = f"{BIN} {__version__}"
     assert bridge.bridge_version(binary) == expected

@@ -72,6 +72,13 @@ All runs below use the **same frontier Responses API model**; **Effective Billin
 | **Kernel Latencies** | Cold `initialize` handshake: `80.6 ms`; `session/new` snapshot + DB init: `16.9 ms`; 1,638-file diskless `grep`: **`25.5 ms`**; 30 MB DB projection: `2.3 ms` |
 | **Prefix Immutability** | **`append_only_rate = 1.0`** across both exposed CoT (DeepSeek Chat) and opaque reasoning items (Responses API) through worldline splits and folds |
 
+### 3. Independent Community A/B Benchmarks (Contributed via [GitHub Issue #2](https://github.com/herenfor/steward/issues/2) by [`@Gu995`](https://github.com/Gu995))
+
+| Controlled Same-Model Benchmark (`deepseek-flash` `high`) | Steward Result | Baseline Agent Result | Measured Delta |
+| :--- | :--- | :--- | :--- |
+| **Pure Kernel 3-Repo Blind Suite** (`steward run` fixed 6 tools vs `DSH`, 17 post-exit hidden adversarial tests) | **`3/3` (`17/17` hidden)** · `2,338` step-1 prompt · `54` steps / `76` calls · **`1.14M` total tokens** · `append_only_rate = 1.000` · **`1.27%–1.31%` Rust bridge + tool overhead** | `3/3` (`17/17` hidden) · `4,549` step-1 prompt · `56` steps / `88` calls · `1.45M` total tokens | **`-48.6%` static prefix · `-21.7%` total tokens** *(2.9× more unit/fuzz tests authored)* |
+| **65nm CMOS Silicon Loop (6 Milestones, RHEL 7.9 + NFS + LSF)** (controlled `steward` MCP vs free-shell scripting; 53–86 step production runs hit **`95.7%–97.5%` KV cache**) | **`6/6` signoff (`450.3s`)** · `51` steps / `75` calls (`94.7%` 1st-try success) · **`4.40M` total tokens** | Hard timeout at `1,200.8s` (`rc=1`, 9 leaked background procs) · `197` steps / `211` calls · `31.24M` total tokens | **`>= 2.67×` faster · `-85.9%` (`7.10×` lower) token throughput** · [Full breakdown](docs/benchmarks.md) |
+
 ---
 
 ## Three-Layer Architecture
