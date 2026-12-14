@@ -241,6 +241,36 @@ def test_gc_migrate_rebuild_sweep_export(workspace, tmp_path, capsys):
         assert snapshots.read_text(store.db, tree, 'note') == 'shared content'
 
 
+def test_gc_prunes_scratch_and_exports_index_metadata_atomically(workspace, tmp_path, capsys, monkeypatch):
+    monkeypatch.setenv('STEWARD_STAT_CACHE', 'on')
+    monkeypatch.setenv('STEWARD_BLOB_STORAGE', 'pool')
+    db = config.session_db_path('root')
+    scratch = tmp_path / 'steward-race-old'
+    scratch.mkdir()
+    with Store(db) as store:
+        parent = store.create_root(workspace)
+        active = store.fork(store.branch(parent).head_id, workspace=scratch)
+        snapshots.capture(store.db, scratch)
+        store.create_root(None)  # The last-created branch is not the active one.
+    (scratch / 'note').unlink()
+    scratch.rmdir()
+    sid = f'root.{active}'
+    config.update_session_index(workspace, {'session_id': sid, 'branch_id': active, 'workspace_exclusions': ['private']})
+    assert gc(capsys, '--apply', '--prune-older-than', '0')['pruned_stat_cache_rows'] == 1
+    assert gc(capsys, '--apply')['pruned_stat_cache_rows'] == 0
+    out = tmp_path / 'copy.db'
+    gc(capsys, '--export-inline', sid, '--out', out)
+    assert not list(tmp_path.glob('.steward-export-*'))
+    assert not list(tmp_path.glob('copy.db-*'))
+    original = out.read_bytes()
+    gc(capsys, '--export-inline', sid, '--out', out, code=1)
+    assert out.read_bytes() == original and not list(tmp_path.glob('.steward-export-*'))
+    with closing(sqlite3.connect(out)) as conn:
+        meta = dict(conn.execute('SELECT key,value FROM store_meta'))
+        assert meta['blob_storage'] == 'inline' and meta['exported_active_branch'] == active
+        assert json.loads(meta['workspace_exclusions']) == ['private']
+
+
 def test_gc_prunes_only_expired_fenced_unindexed_sessions(workspace, capsys, monkeypatch):
     monkeypatch.setattr(config, 'boot_time_ms', lambda: 120_000)
     for sid in ('indexed', 'prune', 'owner', 'recent'):

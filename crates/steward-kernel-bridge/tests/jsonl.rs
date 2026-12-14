@@ -1,4 +1,6 @@
 use serde_json::{Value, json};
+use steward_kernel::{Event, EventKind, EventStore, WorkspaceRef};
+use steward_kernel_sqlite::{SqliteStore, WorkspaceInput};
 use std::{
     fs,
     io::{BufRead, BufReader, Write},
@@ -23,6 +25,137 @@ impl Client {
         res["result"].clone()
     }
 }
+
+fn requests(command: &mut Command, requests: &[Value]) -> Vec<Value> {
+    let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    let mut client = Client {
+        input: child.stdin.take().unwrap(),
+        output: BufReader::new(child.stdout.take().unwrap()),
+    };
+    let results = requests.iter().map(|q| client.line(q.to_string().as_bytes())).collect();
+    drop(client);
+    assert!(child.wait().unwrap().success());
+    results
+}
+
+#[test]
+fn doctor_and_stat_cache_overrides_are_process_local() {
+    let bridge = env!("CARGO_BIN_EXE_steward-kernel-bridge");
+    let doctor = requests(Command::new(bridge).arg(":memory:").env("STEWARD_SQLITE_JOURNAL", "WAL"),
+        &[json!({"op":"ping"}), json!({"op":"create_root"})]);
+    assert!(doctor.iter().all(|r| r["ok"] == true));
+
+    let dir = std::env::temp_dir().join(steward_kernel::new_id("cache-"));
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("a"), "original").unwrap();
+    fs::write(dir.join("b"), "poisoned").unwrap();
+    let path = dir.join("session.db");
+    let mut store = SqliteStore::open(&path).unwrap();
+    let base = store.capture(&dir, None, &[]).unwrap();
+    store.connection().execute_batch("UPDATE workspace_stat_cache SET
+        sha256=(SELECT sha256 FROM workspace_stat_cache WHERE path='b'),
+        captured_ns=mtime_ns+1000000001 WHERE path='a'").unwrap();
+    drop(store);
+    let capture = |mode| requests(Command::new(bridge).arg(&path).env("STEWARD_STAT_CACHE", mode),
+        &[json!({"op":"capture","workspace_dir":dir})]).remove(0);
+    let invalid = capture("bad");
+    assert!(invalid["error"].as_str().unwrap().contains("invalid STEWARD_STAT_CACHE"));
+    let cached = capture("oN");
+    assert_eq!(cached["ok"], true);
+    assert_ne!(cached["result"]["tree_id"], base);
+    assert_eq!(capture("OFF")["result"]["tree_id"], base);
+    assert_eq!(capture("auto")["result"]["tree_id"], base);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn read_only_protocol_and_atomic_boundary_append() {
+    let bridge = env!("CARGO_BIN_EXE_steward-kernel-bridge");
+    let dir = std::env::temp_dir().join(steward_kernel::new_id("read-only-"));
+    let ws = dir.join("work");
+    let path = dir.join("session.db");
+    let pool = dir.join("pool.db");
+    let out = dir.join("forbidden");
+    fs::create_dir_all(&ws).unwrap();
+    fs::write(ws.join("note"), "before").unwrap();
+    let mut store = SqliteStore::open_with_pool(&path, Some(&pool)).unwrap();
+    let b = store.create_root_input(WorkspaceInput::Path(ws.clone()), None).unwrap();
+    let claim = store.record_claim(&b, "original", &["note".into()]).unwrap();
+    let numeric = store.record_claim(&b, "legacy", &["note".into()]).unwrap();
+    store.connection().execute("UPDATE claims SET id='42' WHERE id=?", [numeric]).unwrap();
+    fs::write(ws.join("note"), "after").unwrap();
+    let tree = store.capture(&ws, None, &[]).unwrap();
+    let n = store.append(&b, vec![Event::new(EventKind::UserMessage, "changed", 1)],
+        Some(WorkspaceRef::new(&tree)), None).unwrap();
+    let msg = store.enqueue_inbox(&b, "pending", false).unwrap();
+    drop(store);
+    let before = (fs::read(&path).unwrap(), fs::read(&pool).unwrap());
+    let mut reads = vec![
+        json!({"op":"pending_inbox","branch":b}),
+        json!({"op":"stale_claims","branch":b,"mark_reported":false}),
+        json!({"op":"read_text","tree_id":tree,"path":"note"}),
+        json!({"op":"node","node":n}), json!({"op":"branch_at","node":n}),
+        json!({"op":"workspace_files","workspace_dir":ws}),
+        json!({"op":"ignore_patterns","workspace_dir":ws}),
+        json!({"op":"is_ignored","relative":"note","patterns":[],"is_dir":false}),
+        json!({"op":"changed_files","head_tree":tree}),
+        json!({"op":"file_diff","head_tree":tree,"path":"note"}),
+        json!({"op":"tree_diff","head_tree":tree}),
+    ];
+    for op in ["ping", "branches", "tree_stats", "database_files"] {
+        reads.push(json!({"op":op}));
+    }
+    for op in ["branch", "raw_chain", "root_workspace", "projection", "young_events", "verification_lock", "folds", "receipts"] {
+        reads.push(json!({"op":op,"branch":b}));
+    }
+    for op in ["list_files", "entries", "grep_candidates"] {
+        reads.push(json!({"op":op,"tree_id":tree}));
+    }
+    let append = json!({"op":"append","branch":b,"events":[{"kind":"boundary","payload":"pending","created_ms":2}],
+        "receipts":[{"command":"test","exit_code":0,"output":"ok"}],"consume_inbox_ids":[msg],"report_claim_ids":[claim,42]});
+    let writes = [
+        json!({"op":"create_root"}), append.clone(),
+        json!({"op":"fork","node":n,"carry_history":true,"workspace_dir":out}),
+        json!({"op":"fork_in_place","node":n,"carry_history":true,"workspace_root":ws}),
+        json!({"op":"require_verification","branch":b}), json!({"op":"clear_verification","branch":b}),
+        json!({"op":"set_state","branch":b,"state":"RUNNING"}),
+        json!({"op":"record_fold","branch":b,"checkpoint_node":n,"receipt":"ok"}),
+        json!({"op":"record_claim","branch":b,"text":"text","paths":["note"]}),
+        json!({"op":"stale_claims","branch":b}),
+        json!({"op":"record_receipt","branch":b,"node":n,"command":"test","exit_code":0,"output":"ok"}),
+        json!({"op":"enqueue_inbox","branch":b,"content":"queue","supersedes":false}),
+        json!({"op":"consume_inbox","branch":b}), json!({"op":"capture","workspace_dir":ws}),
+        json!({"op":"merge_trees","base_tree":tree,"slices":[]}), json!({"op":"race_base","tree_id":tree}),
+        json!({"op":"materialize","tree_id":tree,"target":out}),
+    ];
+    let count = reads.len();
+    reads.extend(writes);
+    let response = requests(Command::new(bridge).arg(&path).arg("--blob-pool").arg(&pool)
+        .arg("--read-only").env("STEWARD_SQLITE_JOURNAL", "invalid"), &reads);
+    for (i, r) in response.iter().enumerate() {
+        if i < count {
+            assert_eq!(r["ok"], true, "{} => {r}", reads[i]);
+        } else {
+            assert!(r["error"].as_str().unwrap().contains("store is opened read-only"), "{} => {r}", reads[i]);
+        }
+    }
+    assert_eq!(response[0]["result"]["messages"][0]["consumed"], false);
+    assert_eq!(response[1]["result"]["claims"][0]["reported"], false);
+    assert_eq!(response[2]["result"]["text"], "after");
+    assert!(!out.exists());
+    assert_eq!(before, (fs::read(&path).unwrap(), fs::read(&pool).unwrap()));
+
+    let results = requests(Command::new(bridge).arg(&path).arg("--blob-pool").arg(&pool), &[
+        append, json!({"op":"receipts","branch":b}), reads[0].clone(), reads[1].clone(),
+    ]);
+    let receipt = &results[1]["result"]["receipts"][0];
+    assert_eq!(results[0]["ok"], true);
+    assert_eq!(results[0]["result"]["receipt_ids"], json!([receipt["id"]]));
+    assert_eq!(results[0]["result"]["node"], receipt["node_id"]);
+    assert_eq!(results[2]["result"]["messages"], json!([]));
+    assert_eq!(results[3]["result"]["claims"], json!([]));
+    fs::remove_dir_all(dir).unwrap();
+}
 #[test]
 fn pooled_session_requires_pool_argument() {
     let temp = std::env::temp_dir().join(steward_kernel::new_id("steward-pool-"));
@@ -34,6 +167,28 @@ fn pooled_session_requires_pool_argument() {
     let missing = Command::new(bridge).arg(&session).output().unwrap();
     assert!(!missing.status.success());
     assert!(String::from_utf8_lossy(&missing.stderr).contains("requires --blob-pool"));
+    let maintenance = |op: &str| {
+        let result = Command::new(bridge).arg(op).arg(&session).output().unwrap();
+        assert!(result.status.success(), "{result:?}");
+        serde_json::from_slice::<Value>(&result.stdout).unwrap()
+    };
+    assert_eq!(maintenance("--inspect-session"),
+        json!({"blob_storage":"pool.v1","inline_bytes":null,"legacy_logs":[]}));
+    assert_eq!(maintenance("--prune-stat-cache"), json!({"removed_rows":0}));
+    let out = temp.join("standalone.db");
+    let export = Command::new(bridge).arg("--export-inline").arg(&session)
+        .arg("--blob-pool").arg(temp.join("blobs.db")).arg("--out").arg(&out)
+        .args(["--workspace-exclusions", "[\"private\"]", "--active-branch", "branch"])
+        .output().unwrap();
+    assert!(export.status.success(), "{export:?}");
+    let standalone = SqliteStore::open_read_only(&out, None).unwrap();
+    let meta = |key| standalone.connection().query_row(
+        "SELECT value FROM store_meta WHERE key=?", [key], |r| r.get::<_, String>(0),
+    ).unwrap();
+    assert_eq!(meta("exported_active_branch"), "branch");
+    assert_eq!(meta("workspace_exclusions"), "[\"private\"]");
+    let response = requests(Command::new(bridge).arg(&out).arg("--read-only"), &[json!({"op":"create_root"})]);
+    assert!(response[0]["error"].as_str().unwrap().contains("read-only"));
     fs::remove_dir_all(temp).unwrap();
 }
 

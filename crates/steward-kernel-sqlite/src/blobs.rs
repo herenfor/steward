@@ -14,6 +14,26 @@ pub(crate) const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS artifact_blobs (
     sha256 TEXT PRIMARY KEY, size INTEGER NOT NULL,
     compressed INTEGER NOT NULL DEFAULT 0, content BLOB NOT NULL)";
 
+pub(crate) fn storage_mode(db: &Connection) -> Result<&'static str, SqliteStoreError> {
+    if !crate::has_table(db, "store_meta")? {
+        return Ok("inline");
+    }
+    let mode: Option<String> = db.query_row(
+        "SELECT value FROM store_meta WHERE key='blob_storage'", [], |r| r.get(0),
+    ).optional()?;
+    match mode.as_deref() {
+        None | Some("inline") => Ok("inline"),
+        Some("pool.v1") => Ok("pool.v1"),
+        Some(other) => Err(StoreError::Backend(format!("unknown blob_storage: {other}")).into()),
+    }
+}
+
+pub(crate) fn read_pool(path: &Path) -> Result<Connection, SqliteStoreError> {
+    let pool = journal::read_view(path)?;
+    validate_pool(&pool, false)?;
+    Ok(pool)
+}
+
 pub(crate) fn open_pool(path: &Path, create: bool) -> Result<Connection, SqliteStoreError> {
     let mut pool = if create {
         if let Some(parent) = path.parent() {

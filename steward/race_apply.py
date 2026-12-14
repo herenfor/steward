@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import shutil
 import signal
@@ -215,8 +216,6 @@ def _restore(root: int, journal: int, installed: dict, created: dict,
 def apply_tree_delta(db: KernelBridge, workspace: Path, base_tree: str, target_tree: str,
                      publish: Callable[[str], None], *, protected: Iterable[str | Path] = ()) -> str:
     """Apply base → target and publish the merged snapshot inside the rollback boundary."""
-    if os.name != "posix":
-        raise OSError("workspace publication requires POSIX file operations")
     base = {entry["path"]: entry for entry in snapshots.entries(db, base_tree)}
     target = {entry["path"]: entry for entry in snapshots.entries(db, target_tree)}
     changed = set(snapshots.changed_files(db, base_tree, target_tree))
@@ -251,14 +250,19 @@ def apply_tree_delta(db: KernelBridge, workspace: Path, base_tree: str, target_t
         staged = os.open(payload, DIRECTORY_FLAGS)
         to_retire, to_create = _preflight(root, base, removed, added)
 
+        backups = {path: f'original-{i}' for i, path in enumerate(sorted(removed))}
+        with (staging / 'manifest.json').open('x', encoding='utf-8') as manifest:
+            json.dump(dict(base_tree=base_tree, target_tree=target_tree, moved=backups), manifest)
+            manifest.flush()
+            os.fsync(manifest.fileno())
+        os.fsync(journal)
         moved: dict[str, str] = {}
         retired: dict[str, int] = {}
         created: dict[str, os.stat_result] = {}
         installed: dict[str, tuple[os.stat_result, dict]] = {}
         committed = False
         try:
-            for index, path in enumerate(sorted(removed)):
-                backup = f"original-{index}"
+            for path, backup in backups.items():
                 _placeholder(journal, backup)
                 with file_parent(root, path) as (parent, name):
                     # An existing regular destination makes rename reject a
@@ -331,4 +335,7 @@ def apply_tree_delta(db: KernelBridge, workspace: Path, base_tree: str, target_t
             if fd is not None:
                 os.close(fd)
         if not keep_journal:
-            shutil.rmtree(staging, ignore_errors=True)
+            try:
+                shutil.rmtree(staging)
+            except OSError as exc:
+                logging.warning('Could not remove race staging directory %s (%s)', staging, exc)

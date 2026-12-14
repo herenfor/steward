@@ -10,6 +10,7 @@ import heapq
 import json
 import time
 from collections import Counter
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -320,6 +321,8 @@ def build_session_trace(
     """Build a complete, JSON-serializable causal trace for a Steward session."""
     entry_dict = entry if isinstance(entry, dict) else {}
     all_branches = store.branches()
+    if entry_dict.get('_expired'):
+        all_branches = [replace(b, state='INCOMPLETE') if b.state == 'RUNNING' else b for b in all_branches]
     if active_branch_id is None:
         active_branch_id = entry_dict.get("branch_id")
     if active_branch_id is None and all_branches:
@@ -629,8 +632,8 @@ def build_session_trace(
     }
 
     session_id = entry_dict.get("session_id")
-    if isinstance(session_id, str) and session_id:
-        live_extra = config.read_live_state(session_id)
+    if isinstance(session_id, str) and session_id and not store.read_only:
+        live_extra = config.read_live_state(session_id, store.store_root)
         if live_extra:
             entry_dict = {**entry_dict, **live_extra}
     workspace = (

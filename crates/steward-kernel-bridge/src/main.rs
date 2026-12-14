@@ -2,7 +2,16 @@ use std::io::{self, BufRead, Write};
 use std::path::Path;
 
 use steward_kernel_bridge::Bridge;
-use steward_kernel_sqlite::maintenance::{migrate_session, sweep_pool, export_inline};
+use steward_kernel_sqlite::maintenance::{
+    export_inline_with_meta, inspect_session, migrate_session, prune_stat_cache, sweep_pool,
+};
+
+const USAGE: &str = "usage: steward-kernel-bridge <sqlite-path> [--blob-pool <path>] [--read-only]
+  --inspect-session <session>
+  --prune-stat-cache <session>
+  --migrate-session <session> --blob-pool <pool>
+  --sweep-pool <pool> --sessions-dir <dir> [--dry-run]
+  --export-inline <session> --blob-pool <pool> --out <out> [--active-branch <id>] [--workspace-exclusions <json>]";
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
@@ -11,6 +20,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
     let mut bridge = match args.as_slice() {
+        [op, session] if op == "--inspect-session" => {
+            let s = inspect_session(Path::new(session))?;
+            println!("{}", serde_json::json!({"blob_storage":s.blob_storage,"inline_bytes":s.inline_bytes,"legacy_logs":s.legacy_logs}));
+            return Ok(());
+        }
+        [op, session] if op == "--prune-stat-cache" => {
+            let removed = prune_stat_cache(Path::new(session))?;
+            println!("{}", serde_json::json!({"removed_rows":removed}));
+            return Ok(());
+        }
         [op, session, flag, pool] if op == "--migrate-session" && flag == "--blob-pool" => {
             let s = migrate_session(Path::new(session), Path::new(pool))?;
             println!("{}", serde_json::json!({"skipped":s.skipped,"migrated":!s.skipped,"blobs_copied":s.blobs_copied,"bytes_before":s.bytes_before,"bytes_after":s.bytes_after}));
@@ -21,14 +40,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("{}", serde_json::json!({"kept_blobs":s.kept_blobs,"removed_blobs":s.removed_blobs,"bytes_before":s.bytes_before,"bytes_after":s.bytes_after}));
             return Ok(());
         }
-        [op, session, flag, pool, dest, out] if op == "--export-inline" && flag == "--blob-pool" && dest == "--out" => {
-            let count = export_inline(Path::new(session), Path::new(pool), Path::new(out))?;
+        [op, session, flag, pool, dest, out, rest @ ..] if op == "--export-inline" && flag == "--blob-pool" && dest == "--out" => {
+            let (mut branch, mut exclusions) = (None, None);
+            for pair in rest.chunks(2) {
+                let [key, value] = pair else { return Err(USAGE.into()) };
+                let value = value.to_str().ok_or("expected a UTF-8 export option")?;
+                match key.to_str() {
+                    Some("--active-branch") if branch.is_none() => branch = Some(value),
+                    Some("--workspace-exclusions") if exclusions.is_none() => exclusions = Some(value),
+                    _ => return Err(USAGE.into()),
+                }
+            }
+            let count = export_inline_with_meta(Path::new(session), Path::new(pool), Path::new(out), branch, exclusions)?;
             println!("{}", serde_json::json!({"blobs_copied":count}));
             return Ok(());
         }
-        [path] => Bridge::open(path)?,
+        [path] if !path.as_encoded_bytes().starts_with(b"--") => Bridge::open(path)?,
+        [path, flag] if flag == "--read-only" => Bridge::open_read_only(path, None)?,
         [path, flag, pool] if flag == "--blob-pool" => Bridge::open_with_pool(path, Some(Path::new(pool)))?,
-        _ => return Err("usage: steward-kernel-bridge <sqlite-path> [--blob-pool <path>] | --migrate-session <session> --blob-pool <pool> | --sweep-pool <pool> --sessions-dir <dir> [--dry-run] | --export-inline <session> --blob-pool <pool> --out <out>".into()),
+        [path, flag, pool, ro] | [path, ro, flag, pool] if flag == "--blob-pool" && ro == "--read-only" => {
+            Bridge::open_read_only(path, Some(Path::new(pool)))?
+        }
+        _ => return Err(USAGE.into()),
     };
     let mut stdout = io::BufWriter::new(io::stdout().lock());
     for line in io::stdin().lock().split(b'\n') {

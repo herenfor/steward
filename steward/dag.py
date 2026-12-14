@@ -6,8 +6,12 @@ snapshots all live in the Rust process.
 """
 from __future__ import annotations
 
+import fcntl
 import json
+import os
+import threading
 import time
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable
@@ -19,7 +23,8 @@ from .tools import Write
 FINAL_STATES = frozenset({"COMPLETE", "FAILED", "INCOMPLETE"})
 VALID_STATES = frozenset({"READY", "RUNNING", *FINAL_STATES})
 EFFECT_INTENT = 'steward.effect.intent'
-_AUDIT_KEYS = ('_steward_effect', 'external_write_after', 'worldline_split', 'collapse_base', 'collapse_merged')
+_AUDIT_KEYS = ('_steward_effect', 'external_write_after', 'worldline_split', 'workspace_observation',
+               'collapse_base', 'collapse_merged', 'collapse_parent')
 
 
 @dataclass(frozen=True)
@@ -148,27 +153,78 @@ def _branch(branch: dict) -> Branch:
     )
 
 
+_writers = {}
+_writers_lock = threading.Lock()
+
+
+@contextmanager
+def _writer_lock(db: Path):
+    # ACP forks can close in any order. Keep the same open file description
+    # until the last local writer closes, and never reuse it in a forked process.
+    with _writers_lock:
+        lock = config._lock_file(db.with_suffix('.writer.lock'))
+        try:
+            info = os.fstat(lock.fileno())
+            key = os.getpid(), info.st_dev, info.st_ino
+            if key in _writers:
+                lock.close()
+                lock, count = _writers[key]
+            else:
+                count = 0
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            lock.close()
+            raise ValueError(f'session {db.stem} already has a writer in another process') from None
+        except BaseException:
+            lock.close()
+            raise
+        _writers[key] = lock, count + 1
+    try:
+        yield
+    finally:
+        with _writers_lock:
+            _, count = _writers[key]
+            if count == 1:
+                del _writers[key]
+                lock.close()
+            else:
+                _writers[key] = lock, count - 1
+
+
 class Store:
     """Causal graph backed by one ``steward-kernel-bridge`` process."""
 
-    def __init__(self, path: str | Path, *, track: bool = True, blob_pool: str | Path | None = None) -> None:
-        self.path = str(path)
+    def __init__(self, path: str | Path, *, track: bool = True, blob_pool: str | Path | None = None,
+                 read_only: bool = False, store_root: Path | None = None) -> None:
+        self.read_only = read_only
         self.db: KernelBridge | None = None
         self.running_here: set[str] = set()
         self._registration: dict | None = None
-        sid = reap.session_id_for_db(path)
+        sid = reap.session_id_for_db(path, store_root)
         self.session_id = sid
+        self.store_root = Path(path).parent.resolve().parent if sid else None
+        self.path = str(config.session_db_path(sid, self.store_root)) if sid else str(path)
+        self._locks = ExitStack()
         self._storage_lock = None
-        self._live_sid = sid if track else None
-        self.blob_pool = config.blob_pool_path() if sid and blob_pool is None else blob_pool
+        self._live_sid = sid if track and not read_only else None
+        self.blob_pool = blob_pool
 
     def _open_bridge(self) -> None:
-        if self.session_id and self._storage_lock is None:
-            self._storage_lock = config.storage_lock(Path(self.path).absolute().parent.parent)
         try:
-            self.db = KernelBridge(self.path, blob_pool=self.blob_pool)
+            if self.session_id and self._storage_lock is None:
+                self._storage_lock = self._locks.enter_context(config.storage_lock(self.store_root))
+                path = Path(self.path)
+                if not self.read_only:
+                    self._locks.enter_context(_writer_lock(path))
+                # Existing databases select their own mode. The kernel ignores
+                # the pool argument for an existing inline session.
+                if self.blob_pool is None and (config.blob_storage(self.store_root) == 'pool'
+                                               or (path.is_file() and path.stat().st_size)):
+                    self.blob_pool = config.blob_pool_path(self.store_root)
+            fds = (self._storage_lock.fileno(),) if self._storage_lock else ()
+            self.db = KernelBridge(self.path, blob_pool=self.blob_pool, read_only=self.read_only, pass_fds=fds)
             if self._live_sid is not None and (pid := self.db.pid) is not None:
-                self._registration = reap.register_bridge(self._live_sid, pid)
+                self._registration = reap.register_bridge(self._live_sid, pid, self.store_root)
         except BaseException:
             self.close()
             raise
@@ -184,16 +240,15 @@ class Store:
         try:
             self._close_bridge()
         finally:
-            if self._storage_lock is not None:
-                self._storage_lock.close()
-                self._storage_lock = None
+            self._locks.close()
+            self._storage_lock = None
 
     def _close_bridge(self) -> None:
         if self.db is not None:
             self.db.close()
             self.db = None
         if self._registration is not None:
-            reap.unregister_bridge(self._live_sid, self._registration)
+            reap.unregister_bridge(self._live_sid, self._registration, self.store_root)
             self._registration = None
 
     def is_alive(self) -> bool:
@@ -208,6 +263,11 @@ class Store:
         if self.db is None:
             raise RuntimeError("Store is not open; use it as a context manager")
         return self.db
+
+    def _writer(self) -> KernelBridge:
+        if self.read_only:
+            raise ValueError('store is read-only')
+        return self._kernel()
 
     # -- nodes and branches -------------------------------------------------
 
@@ -236,11 +296,12 @@ class Store:
     def set_state(self, branch_id: str, state: str) -> None:
         if state not in VALID_STATES:
             raise ValueError(f"invalid branch state: {state}")
-        self._kernel().request("set_state", branch=branch_id, state=state)
+        self._writer().request("set_state", branch=branch_id, state=state)
 
     def start_running(self, branch_id: str) -> None:
         # Register the target before the state RPC. An interrupt can arrive
         # after SQLite commits the change but before its reply is received.
+        self._writer()
         self.running_here.add(branch_id)
         self.set_state(branch_id, "RUNNING")
 
@@ -252,15 +313,16 @@ class Store:
 
     def require_verification(self, branch_id: str, baseline: str | None,
                              commands: tuple[str, ...], *, warned: bool = True) -> None:
-        self._kernel().request("require_verification", branch=branch_id, baseline=baseline,
+        self._writer().request("require_verification", branch=branch_id, baseline=baseline,
                                commands=commands, warned=warned)
 
     def clear_verification(self, branch_id: str) -> None:
-        self._kernel().request("clear_verification", branch=branch_id)
+        self._writer().request("clear_verification", branch=branch_id)
 
     def create_root(self, workspace: str | Path | None,
                     system_prompt: str | None = None, *, protected: Iterable[str | Path] = ()) -> str:
         """Create a root from a physical directory, a WorkspaceRef, or None."""
+        db = self._writer()
         payload: dict = {"system_prompt": system_prompt}
         if workspace is not None:
             if isinstance(workspace, Path):
@@ -279,7 +341,7 @@ class Store:
             root = self.create_root(tree, system_prompt)
             return self.fork_in_place(self.branch(root).head_id, workspace, source_branch=root,
                                       system_prompt=system_prompt)
-        return self._kernel().request("create_root", **payload)["branch"]
+        return db.request("create_root", **payload)["branch"]
 
     def fork(self, node_id: str | None, workspace: str | Path | None = None, *,
              system_prompt: str | None = None, carry_history: bool = True,
@@ -290,7 +352,7 @@ class Store:
                 raise ValueError("a root fork requires a workspace")
             return self.create_root(workspace, system_prompt)
         workspace_dir = str(Path(workspace).absolute()) if workspace is not None else None
-        return self._kernel().request(
+        return self._writer().request(
             "fork",
             node=node_id,
             source_branch=source_branch,
@@ -304,7 +366,7 @@ class Store:
                       carry_history: bool = True,
                       tree_id: str | None = None, source_branch: str | None = None) -> str:
         """Fork a historical node while binding the existing non-empty workspace."""
-        return self._kernel().request(
+        return self._writer().request(
             "fork_in_place",
             node=node_id,
             source_branch=source_branch,
@@ -314,20 +376,28 @@ class Store:
             workspace=tree_id,
         )["branch"]
 
-    def append_node(self, branch_id: str, messages: list[dict], *,
-                    tree_id: str | None = None, supersedes: str | None = None) -> str:
-        """Append one immutable node and move the branch head in one transaction."""
+    def append_node(self, branch_id: str, messages: list[dict], **kwargs) -> str:
+        return self.append_step(branch_id, messages, **kwargs)[0]
+
+    def append_step(self, branch_id: str, messages: list[dict], *, tree_id: str | None = None,
+                    supersedes: str | None = None, receipts=(), consume_inbox_ids=(),
+                    report_claim_ids=()) -> tuple[str, list[int]]:
+        """Commit the head, its receipts and any acknowledged inputs together."""
         if not isinstance(messages, list) or not messages:
             raise ValueError("append_node requires a non-empty message list")
         created_ms = int(time.time() * 1000)
         events = [_event(message, created_ms) for message in messages]
-        return self._kernel().request(
+        result = self._writer().request(
             "append",
             branch=branch_id,
             events=events,
             workspace=tree_id,
             supersedes=supersedes,
-        )["node"]
+            receipts=list(receipts),
+            consume_inbox_ids=list(consume_inbox_ids),
+            report_claim_ids=list(report_claim_ids),
+        )
+        return result['node'], result.get('receipt_ids', [])
 
     def append_user(self, branch_id: str, content: str, *, tree_id: str | None = None,
                     images: list[dict[str, str]] | None = None) -> str:
@@ -385,7 +455,7 @@ class Store:
                     receipt: str) -> int:
         if not isinstance(receipt, str) or not receipt.strip():
             raise ValueError("fold receipt must be non-empty text")
-        return self._kernel().request(
+        return self._writer().request(
             "record_fold",
             branch=branch_id,
             checkpoint_node=checkpoint_node_id,
@@ -402,17 +472,16 @@ class Store:
         path_list = list(paths)
         if not path_list:
             raise ValueError("a claim needs at least one file anchor")
-        return self._kernel().request(
+        return self._writer().request(
             "record_claim", branch=branch_id, text=text, paths=path_list)["claim_id"]
 
-    def stale_claims(self, branch_id: str) -> list[dict]:
+    def stale_claims(self, branch_id: str, *, mark_reported: bool = True) -> list[dict]:
         """Return newly stale claims once, with the paths that actually changed."""
-        branch = self.branch(branch_id)
-        if branch.tree_id is None:
+        db = self._writer() if mark_reported else self._kernel()
+        claims = db.request('stale_claims', branch=branch_id, mark_reported=mark_reported)['claims']
+        if not claims:
             return []
-        claims = self._kernel().request("stale_claims", branch=branch_id)["claims"]
-        current = {entry["path"]: entry for entry in
-                   snapshots.entries(self._kernel(), branch.tree_id)}
+        current = {entry['path']: entry for entry in snapshots.entries(db, self.tree_id(branch_id))}
         stale: list[dict] = []
         for claim in claims:
             changed = []
@@ -431,7 +500,7 @@ class Store:
 
     def record_receipt(self, branch_id: str, node_id: str, command: str, exit_code: int,
                        tree_id: str | None, output: str = "") -> int:
-        return self._kernel().request(
+        return self._writer().request(
             "record_receipt",
             branch=branch_id,
             node=node_id,
@@ -460,11 +529,14 @@ class Store:
     def enqueue_inbox(self, branch_id: str, content: str, *, supersedes: bool = False) -> int:
         if not isinstance(content, str) or not content.strip():
             raise ValueError("inbox content must be non-empty text")
-        return self._kernel().request(
+        return self._writer().request(
             "enqueue_inbox", branch=branch_id, content=content,
             supersedes=bool(supersedes))["inbox_id"]
 
+    def pending_inbox(self, branch_id: str) -> list[dict]:
+        return self._kernel().request('pending_inbox', branch=branch_id)['messages']
+
     def consume_inbox(self, branch_id: str) -> list[dict]:
-        messages = self._kernel().request("consume_inbox", branch=branch_id)["messages"]
+        messages = self._writer().request("consume_inbox", branch=branch_id)["messages"]
         return [{"id": message["id"], "content": message["content"],
                  "supersedes": bool(message["supersedes"])} for message in messages]

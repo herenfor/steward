@@ -247,18 +247,6 @@ def _integer(params, key, default, minimum):
     return value
 
 
-def _session_path(sid: str) -> tuple[Path, str | None]:
-    path = config.session_db_path(sid)
-    if not all(sid.split(".")):
-        raise ValueError("invalid session id")
-    if path.is_file():
-        return path, None
-    root, _, branch = sid.partition(".")
-    if branch and (path := config.session_db_path(root)).is_file():
-        return path, branch
-    raise FileNotFoundError(f"session database is missing: {sid}")
-
-
 def _ancestor(store, branch_id, params):
     target = _required_str(params, "nodeId")
     for node in store.raw_chain(branch_id):
@@ -326,7 +314,7 @@ class _Session:
                  "updated_ms": int(time.time() * 1000)}
         if not entry.get("title") or "branch_id" in updates:
             entry["title"] = _title(self.store, entry["branch_id"])
-        config.update_session_index(self.cwd, entry)
+        config.update_session_index(self.cwd, entry, self.store.store_root)
         self.entry = entry
 
     def idle(self) -> None:
@@ -339,14 +327,15 @@ class _Session:
 
     def model(self, *, main: bool) -> OpenAIStreamClient:
         telemetry = Telemetry(on_record=lifecycle.make_usage_sink(
-            self.sid, self.cwd, self.resolved, main_branch_id=self.branch_id if main else None))
+            self.sid, self.cwd, self.resolved, main_branch_id=self.branch_id if main else None,
+            store_root=self.store.store_root if self.store is not None else None))
         return lifecycle.make_model(self.resolved, telemetry)  # Shares the CLI's OAuth bearer slot.
 
     def flush_live(self, active: bool) -> None:
         reap.update_live_state(self.sid, lambda state: state.update(
             owner_pid=os.getpid() if active else None, owner_ns=config.pid_namespace_id() if active else None,
             owner_token=config.proc_start_token(os.getpid()) if active else None,
-            updated_ms=int(time.time() * 1000), live_unrecorded=active))
+            updated_ms=int(time.time() * 1000), live_unrecorded=active), self.store.store_root)
         if active:
             self.heartbeat = asyncio.get_running_loop().call_later(
                 loop.HEARTBEAT_INTERVAL_SECONDS, self.flush_live, True)
@@ -379,6 +368,7 @@ class _Server:
         self.tools_factory = tools_factory
         self.write = write
         self.sessions: dict[str, _Session] = {}
+        self.store_root = config.store_dir()
         self.pending: dict[str | int, asyncio.Future] = {}
         self.next_permission_id = 0
 
@@ -467,7 +457,8 @@ class _Server:
         mcp_specs = mcp.parse_acp_servers(servers)
         new, fork = method == "session/new", method == "session/fork"
         sid = config.new_session_id() if new else _required_str(params, "sessionId")
-        path, explicit = (config.session_db_path(sid), None) if new else _session_path(sid)
+        root = self.store_root
+        path, explicit = config.resolve_session(sid, root, existing=not new)
         source = self.sessions.get(sid)
         if source and not fork:
             raise ValueError("session is already open")
@@ -488,7 +479,7 @@ class _Server:
             if new:
                 cwd = _workspace(_required_str(params, "cwd"))
             else:
-                store = stack.enter_context(Store(path))
+                store = stack.enter_context(Store(path, store_root=root))
                 entry = source.entry if source else lifecycle.resume_entry(store, sid, explicit)
                 branch = store.branch(entry["branch_id"])
                 cwd = Path(_required_str(params, "cwd")).expanduser().absolute() if "cwd" in params else branch.workspace
@@ -499,8 +490,9 @@ class _Server:
                 if source.resolved["checks_configured"]:
                     resolved.update(checks_configured=True, verification_commands=source.resolved["verification_commands"])
             else:
-                policy, pack_checks = self._resolve_policy(resolved, branch.workspace if fork else cwd, config.session_spill_dir(sid),
-                                                           () if fork else dirs, () if fork else pack_dirs)
+                policy, pack_checks = self._resolve_policy(
+                    resolved, branch.workspace if fork else cwd, config.session_spill_dir(sid, root),
+                    () if fork else dirs, () if fork else pack_dirs)
             packs.apply_pack_checks(resolved, pack_checks)
             policy.validate_workspace(cwd)
             if not new:
@@ -509,7 +501,7 @@ class _Server:
                 guide = config.load_workspace_guide(cwd, enabled=not self.args.no_guide)
                 prompt = "\n\n".join(part for part in (
                     DEFAULT_SYSTEM_PROMPT, guide, _DSBOT_NOTE if dsbot else "", mcp.MCP_NOTE if mcp_specs else "") if part)
-                store = stack.enter_context(Store(path))
+                store = stack.enter_context(Store(path, store_root=root))
                 branch = store.branch(store.create_root(cwd, prompt, protected=policy.protected_for(cwd)))
             elif fork:
                 target = _ancestor(store, branch.branch_id, meta)["id"] if "nodeId" in meta else branch.head_id
@@ -519,7 +511,7 @@ class _Server:
                 fork_id = create(target, cwd, source_branch=branch.branch_id, system_prompt=branch.system_prompt,
                                  carry_history=_flag(meta, "carryHistory", True))
                 extra = {"_meta": {"steward": {"branchId": fork_id, "parentSessionId": sid, "fromNodeId": target}}}
-                sid = f"{sid.partition('.')[0]}.{fork_id}"
+                sid = f"{path.stem}.{fork_id}"
                 branch = store.branch(fork_id)
                 cwd = branch.workspace
             else:
@@ -536,8 +528,8 @@ class _Server:
                 entry = {"session_id": sid, "branch_id": branch.branch_id,
                          "base_node": branch.head_id, "base_tree": branch.tree_id}
                 lifecycle.session_policy(entry, policy)
-            bus = stack.enter_context(mcp.McpBus(mcp_specs, session_id=sid)) if mcp_specs else None
-            session = _Session(store, cwd, entry, config.session_spill_dir(sid), resolved, model_key, allowed, dsbot,
+            bus = stack.enter_context(mcp.McpBus(mcp_specs, session_id=sid, store_root=root)) if mcp_specs else None
+            session = _Session(store, cwd, entry, config.session_spill_dir(sid, root), resolved, model_key, allowed, dsbot,
                                policy=policy, pack_checks=pack_checks, checks_cleared=checks_cleared,
                                cli_api=resolved["api"] if self.args.api else None, mcp_bus=bus)
             session.save()
@@ -552,21 +544,21 @@ class _Server:
                 (isinstance(cursor, str) and cursor.isascii() and cursor.isdecimal())):
             raise ValueError("cursor must be a non-negative offset")
         offset = int(cursor)
-        index = config.load_index()
+        index = config.load_index(self.store_root)
         ids = set(self.sessions) | {e["session_id"] for e in index.values() if isinstance(e, dict) and "session_id" in e}
-        ids.update(path.stem for path in config.sessions_dir().glob("*.db"))
+        ids.update(path.stem for path in config.sessions_dir(self.store_root).glob("*.db"))
         rows = []
         for sid in ids:
-            with ExitStack() as stack:
-                if session := self.sessions.get(sid):
-                    store, entry = session.store, session.entry
-                else:
-                    try:
-                        path, explicit = _session_path(sid)
-                        store = stack.enter_context(Store(path))
-                        entry = lifecycle.resume_entry(store, sid, explicit, index)
-                    except FileNotFoundError:
-                        continue
+            try:
+                path, explicit = config.resolve_session(sid, self.store_root)
+            except FileNotFoundError:
+                continue
+            with Store(path, read_only=True, store_root=self.store_root) as store:
+                try:
+                    entry = (self.sessions[sid].entry if sid in self.sessions else
+                             lifecycle.resume_entry(store, sid, explicit, index))
+                except FileNotFoundError:
+                    continue
                 branch = store.branch(entry["branch_id"])
                 if cwd is not None and branch.workspace != cwd:
                     continue
@@ -725,17 +717,18 @@ class _Server:
     def undo(self, session: _Session, params: dict) -> dict:
         session.writable()
         store, branch_id = session.store, session.branch_id
-        target, target_tree = session.entry["base_node"], session.entry["base_tree"]
+        branch = store.branch(branch_id)
         if "nodeId" in params:
             node = _ancestor(store, branch_id, params)
             target, target_tree = node["id"], node["tree_id"]
-        branch = store.branch(branch_id)
+        else:
+            target, target_tree = lifecycle.undo_baseline(store, branch, session.entry)
 
         changed = target != branch.head_id
         workspace_only = _flag(params, 'workspaceOnly', False)
         if changed:
             lifecycle.undo_in_store(store, branch_id, session.entry, target, session.cwd,
-                                    current_tree=session.entry.get('undo_tree'), target_tree=target_tree,
+                                    target_tree=target_tree,
                                     reset_base=True, policy=session.policy or self.policy, workspace_only=workspace_only)
             branch = store.branch(session.branch_id)
         return {"changed": changed, "undoneToNodeId": target, "branchId": branch.branch_id,
@@ -786,7 +779,7 @@ class _Server:
         base = store.branch(session.branch_id)
         live = snapshots.capture(store.db, session.cwd, base_tree_id=base.tree_id,
                                  protected=policy.protected_for(session.cwd))
-        entry = {**session.entry, "base_tree": live, "base_node": base.head_id, "undo_tree": None}
+        entry = {**session.entry, "base_tree": live, "base_node": base.head_id}
         handle = lifecycle.SessionHandle(store, base.branch_id, entry, session.cwd, policy)
         try:
             result = await lifecycle.run_race(handle, task, session.resolved, strategies=strategies,
@@ -796,9 +789,6 @@ class _Server:
                                               share_deps=_flag(params, "shareDeps", True))
         finally:
             if handle.branch_id != base.branch_id:
-                # Reverse only the winner's delta, not unrelated edits captured at publication.
-                published = store.node(store.branch(handle.branch_id).head_id)
-                entry["undo_tree"] = store.node(published["parent"])["tree_id"]
                 session.save(**entry)
         return {"state": result.state, "winnerBranch": result.winner_branch, "branchId": result.branch_id,
                 "treeId": result.tree_id, "verification": result.verification, "materialized": result.materialized,
@@ -833,7 +823,7 @@ class _Server:
         baseline = _required_str(params, "baseTree") if "baseTree" in params else session.entry["base_tree"]
         steps = _integer(params, "maxSteps", min(self.args.max_steps, workflows.DEFAULT_REVIEW_MAX_STEPS), 1)
         return await workflows.blind_review(session.store, branch.head_id, task, model,
-                                            reap.TrackedBatchRunner(4, session_id=session.sid),
+                                            reap.TrackedBatchRunner(4, session_id=session.sid, store_root=self.store_root),
                                             policy=session.policy, tools_factory=self.tools_factory,
                                             snapshot_root=session.cwd,
                                             baseline_tree=baseline, spill_dir=session.spill, max_steps=steps)
@@ -903,8 +893,8 @@ class _Server:
                     result = await self.review(session, {}, model)
                     message = f"{result.verdict}: {result.reason}"
                 else:
-                    result = await self.run_turn(session, text, images, branch, model,
-                                                 reap.TrackedBatchRunner(4, session_id=session.sid))
+                    runner = reap.TrackedBatchRunner(4, session_id=session.sid, store_root=self.store_root)
+                    result = await self.run_turn(session, text, images, branch, model, runner)
                     message = result.text
                     for index, parts in streamed.items():
                         streamed_text = "".join(parts).strip()
@@ -921,10 +911,10 @@ class _Server:
             summary = telemetry.summary()
         session.save()
         self.info_update(session)
-        config.append_run({"session_id": sid, "branch_id": branch_id, "cwd": str(session.cwd),
-                           "model": resolved["model"], "reasoning_effort": resolved["reasoning_effort"],
-                           "state": result.state, "steps": result.steps, "error": result.error,
-                           "elapsed_ms": (time.monotonic() - started) * 1000, "telemetry": summary})
+        lifecycle.append_run({"session_id": sid, "branch_id": branch_id, "cwd": str(session.cwd),
+                              "model": resolved["model"], "reasoning_effort": resolved["reasoning_effort"],
+                              "state": result.state, "steps": result.steps, "error": result.error,
+                              "elapsed_ms": (time.monotonic() - started) * 1000, "telemetry": summary}, self.store_root)
         return {**response, "usage": _usage(summary)}
 
     async def run_turn(self, session: _Session, text: str, images: list[dict[str, str]], branch, model, runner):
@@ -933,12 +923,8 @@ class _Server:
         policy = getattr(session, 'policy', None) or self.policy
         tree = snapshots.capture(store.db, session.cwd, base_tree_id=branch.tree_id,
                                  protected=policy.protected_for(session.cwd))
-        if read_only:
-            # Observing a user's dirty files must not make them eligible for undo.
-            if tree != branch.tree_id and not session.entry.get("undo_tree"):
-                session.save(undo_tree=branch.tree_id)
-        else:
-            session.save(base_node=branch.head_id, base_tree=tree, undo_tree=None)
+        if not read_only:
+            session.save(base_node=branch.head_id, base_tree=tree)
         system_prompt = branch.system_prompt or DEFAULT_SYSTEM_PROMPT
         sources = ((session.dsbot, _DSBOT_NOTE), (getattr(session, "mcp_bus", None), mcp.MCP_NOTE))
         notes = tuple(note for attached, note in sources if attached)
@@ -946,6 +932,8 @@ class _Server:
         if branch.state in ("COMPLETE", "FAILED"):
             store.set_state(branch_id, "READY")
         messages.append({"role": "user", "content": text, **({"images": images} if images else {})})
+        if read_only:
+            messages[-1]['workspace_observation'] = True
         store.append_node(branch_id, messages, tree_id=tree)
         tools = self.tools(session, tree, policy=policy)
         allow_probe = (bool(policy.read_roots) or getattr(self.args, 'probe', False)) and self.args.max_worldlines >= 1
@@ -1049,14 +1037,15 @@ class _Server:
         undo = _flag(params, "undo", False)
         if undo:
             session.writable()
-        root = reap.root_session_id(session.sid)
-        groups = reap.session_groups(reap._read(root), root, session.sid)
+        root = session.store.session_id
+        groups = reap.session_groups(reap._read(root, self.store_root), root, session.sid)
         running = set(session.store.running_here)
         present = {g['pgid'] for g in groups if reap._alive(g['pgid'], g['start_token'])}
         session.preempting = True
         try:
             task = await self.stop_turn(session, grace)
             sweep = await _to_daemon_thread(partial(reap.sweep_session_children, session.sid, grace=grace,
+                                                    store_root=self.store_root,
                                                     extra_groups=groups, stopped=task is None or task.done()))
             if session.mcp_bus:
                 await _to_daemon_thread(session.mcp_bus.stop_stdio)
@@ -1072,21 +1061,23 @@ class _Server:
                         recovered.append(bid)
                 session.store.running_here.clear()
             history = session.store.effects(session.branch_id)
-            workspace_undone = changed = False
-            error = {}
+            recovery = {}
             if undo and fenced:
                 try:
-                    changed = self.undo(session, {'workspaceOnly': True})['changed']
-                    workspace_undone = True
-                except (OSError, RuntimeError, ValueError) as exc:
-                    error = {'error': str(exc)}  # Workspace conflicts do not undo a local process fence.
-            fully_undone = workspace_undone and not history.operations
+                    branch = session.store.branch(session.branch_id)
+                    recovery = reap.undo_workspace(session.store, branch, session.entry, history,
+                                                   policy=session.policy or self.policy)
+                except (KeyError, OSError, RuntimeError, ValueError) as exc:
+                    recovery['error'] = str(exc)  # A conflict does not undo the process fence.
             return dict(sessionId=session.sid, cancelled=task is not None, fenced=fenced,
-                        recoveredBranches=sorted(recovered), changed=changed, undone=fully_undone,
-                        workspaceUndone=workspace_undone, fullyUndone=fully_undone,
+                        recoveredBranches=sorted(recovered), changed=recovery.get('changed', False),
+                        undone=recovery.get('undone', False), workspaceUndone=recovery.get('workspace_undone', False),
+                        fullyUndone=recovery.get('fully_undone', False),
+                        uncommittedWorkspaceChanges=recovery.get('uncommitted_workspace_changes', False),
                         externalEffects=len(history.operations), pendingEffects=len(history.pending),
                         killedPgids=sorted(set(sweep['killed_pgids']) | (present if fenced else set())),
-                        killedEscapedPids=sweep['killed_escaped_pids'], **error)
+                        killedEscapedPids=sweep['killed_escaped_pids'],
+                        **({'error': recovery['error']} if 'error' in recovery else {}))
         finally:
             session.preempting = False
 
@@ -1096,6 +1087,7 @@ class _Server:
         if session.mcp_bus:
             await _to_daemon_thread(session.mcp_bus.close)
         sweep = await _to_daemon_thread(partial(reap.sweep_session_children, session.sid,
+                                                store_root=self.store_root,
                                                 stopped=task is None or task.done()))
         if not sweep['fenced']:
             raise RuntimeError('session did not stop')
@@ -1216,7 +1208,7 @@ def _arm_eof_watchdog(server: _Server, *, deadline: float = 3.5):
             try:
                 # Popen.poll distinguishes our child from a recycled numeric PID.
                 extra = [dict(pid=pid, pgid=pid, start_token=token)] if pid and bridge.pid == pid else []
-                reap.emergency_kill_session(sid, bridges=extra)
+                reap.emergency_kill_session(sid, bridges=extra, store_root=server.store_root)
             except (OSError, ValueError):
                 continue  # One inaccessible session must not disable the other fuses.
 

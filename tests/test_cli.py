@@ -25,6 +25,7 @@ from steward.tools import Tools
 def isolated_home(tmp_path, monkeypatch):
     home = tmp_path / "home"
     monkeypatch.setenv("STEWARD_HOME", str(home))
+    monkeypatch.setenv('STEWARD_BASH_LOGIN', '0')
     for name in (
         "STEWARD_BASE_URL", "OPENAI_BASE_URL",
         "STEWARD_API_KEY", "OPENAI_API_KEY",
@@ -348,7 +349,7 @@ def test_config_check_uses_local_models_endpoint(isolated_home, capsys):
             pass
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread = threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True)
     thread.start()
     try:
         port = server.server_address[1]
@@ -476,6 +477,7 @@ def test_race_symlinks_materialization_cleanup_and_status(isolated_home, tmp_pat
     class RaceFakeModel:
         def __init__(self) -> None:
             self.counts: dict[str, int] = {}
+            self.ready = asyncio.Event()
 
         async def complete(self, messages, tools=None, *, branch_id=None, **kwargs):
             count = self.counts.get(branch_id, 0) + 1
@@ -514,11 +516,10 @@ def test_race_symlinks_materialization_cleanup_and_status(isolated_home, tmp_pat
                         for line in str(m["content"]).splitlines():
                             if line.startswith("WS="):
                                 seen_workspaces.append(Path(line[3:].strip()))
+                self.ready.set()
                 return ModelReply(text="winner finished cleanly")
 
-            # Other candidates pause so candidate 1 deterministically wins and they get cancelled.
-            import asyncio
-            await asyncio.sleep(2.0)
+            await asyncio.wait_for(self.ready.wait(), 2)
             return ModelReply(text="slow loser")
 
     _install_model(monkeypatch, RaceFakeModel())
@@ -751,7 +752,7 @@ def test_sigterm_cancels_live_blocking_http_stream_immediately(isolated_home, tm
             return
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), SlowHandler)
-    server_thread = threading.Thread(target=server.serve_forever, daemon=True)
+    server_thread = threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True)
     server_thread.start()
     try:
         port = server.server_address[1]
@@ -1028,6 +1029,7 @@ def test_race_continue_syncs_live_disk_edits_and_no_share_deps(
     class LiveSyncRaceModel:
         def __init__(self) -> None:
             self.counts: dict[str, int] = {}
+            self.ready = asyncio.Event()
 
         async def complete(self, messages, tools=None, *, branch_id=None, **kwargs):
             count = self.counts.get(branch_id, 0) + 1
@@ -1045,9 +1047,9 @@ def test_race_continue_syncs_live_disk_edits_and_no_share_deps(
                     ])
                 (ws / "a.py").write_text("A = 1000  # editor during race\n", encoding="utf-8")
                 (ws / "new.py").write_text("NEW = 1\n", encoding="utf-8")
+                self.ready.set()
                 return ModelReply(text="winner kept user a.py and updated b.py")
-            import asyncio
-            await asyncio.sleep(1.0)
+            await asyncio.wait_for(self.ready.wait(), 2)
             return ModelReply(text="slow")
 
     _install_model(monkeypatch, LiveSyncRaceModel())
@@ -1074,6 +1076,10 @@ def test_race_continue_syncs_live_disk_edits_and_no_share_deps(
     record = json.loads(runs_path().read_text().splitlines()[-1])
     assert record["tree_id"] == payload["tree_id"]
     assert record["files_changed"] == payload["files_changed"]
+    assert cli.main(['undo', '--cwd', str(ws)]) == 0
+    assert (ws / 'a.py').read_text() == 'A = 1000  # editor during race\n'
+    assert (ws / 'b.py').read_text() == 'B = 1\n'
+    assert (ws / 'new.py').read_text() == 'NEW = 1\n'
 
 
 def test_undo_handles_directory_transitions_and_concurrent_saves(isolated_home, tmp_path):
@@ -1268,7 +1274,7 @@ def test_race_cli_reports_recovery_path_when_editor_saves_before_rollback(
     assert cli.main(["run", "init", "--cwd", str(workspace), "--output", "json"]) == 0
     initial = json.loads(capsys.readouterr().out)
 
-    def save_then_fail(_workspace, _entry):
+    def save_then_fail(_workspace, _entry, _root):
         assert host_file.read_text() == "candidate"
         host_file.write_text("editor save")
         raise OSError("injected session index failure")
@@ -1667,6 +1673,7 @@ def test_zombie_running_owner_reaped_and_race_live_status_same_device(
         class LiveRaceModel:
             def __init__(self):
                 self.counts: dict[str, int] = {}
+                self.ready = asyncio.Event()
 
             async def complete(self, messages, tools=None, *, branch_id=None, **kwargs):
                 c = self.counts.get(branch_id, 0) + 1
@@ -1690,9 +1697,9 @@ def test_zombie_running_owner_reaped_and_race_live_status_same_device(
                         with Store(cli.config.session_db_path(cli.config.lookup_session(ws_race)["session_id"])) as obs_store:
                             obs_entry = cli.config.lookup_session(ws_race)
                             mid_race_statuses.append(cli._status_payload(obs_store, obs_entry["branch_id"], obs_entry))
+                        self.ready.set()
                         return ModelReply(text="done")
-                    import asyncio
-                    await asyncio.sleep(1.5)
+                    await asyncio.wait_for(self.ready.wait(), 2)
                     return ModelReply(text="slow")
                 finally:
                     telemetry.finish_attempt(req_id)
@@ -1723,6 +1730,7 @@ def test_race_cli_recon_trace_role_review_task_and_undo(tmp_path, monkeypatch, c
         class ReconRaceModel:
             def __init__(self):
                 self.counts: dict[str, int] = {}
+                self.ready = asyncio.Event()
 
             async def complete(self, messages, tools=None, *, branch_id=None, **kwargs):
                 c = self.counts.get(branch_id, 0) + 1
@@ -1745,9 +1753,9 @@ def test_race_cli_recon_trace_role_review_task_and_undo(tmp_path, monkeypatch, c
                         return ModelReply(tool_calls=[
                             ToolCall("e1", "edit", {"file_path": "calc.py", "old_string": "0", "new_string": "7"}),
                         ])
+                    self.ready.set()
                     return ModelReply(text="Updated ANSWER to 7.")
-                import asyncio
-                await asyncio.sleep(0.5)
+                await asyncio.wait_for(self.ready.wait(), 2)
                 return ModelReply(text="other candidate")
 
         return ReconRaceModel()

@@ -161,6 +161,7 @@ fn capture_once(
     protected: &[PathBuf],
 ) -> Result<String, StoreError> {
     let root = validate_workspace(workspace)?;
+    let reuse_cache = crate::journal::reuse_stat_cache(&root)?;
     let mut excluded = excluded_paths(connection, &root, protected)?;
     if let Some(pool) = pool.as_deref() {
         excluded.extend(pool_paths(pool)?);
@@ -179,7 +180,14 @@ fn capture_once(
     let transaction = connection.transaction().map_err(sql_error)?;
     let blobs = pool.as_deref().unwrap_or(&transaction);
     let mut batch = BlobBatch::default();
-    let cache = read_cache(&transaction, &root)?;
+    // Even when reuse is disabled, refresh source hints for external files.
+    let cache = if reuse_cache {
+        read_cache(&transaction, &root)?
+    } else {
+        transaction.execute("DELETE FROM workspace_stat_cache WHERE workspace=?1", [root.to_string_lossy()])
+            .map_err(sql_error)?;
+        HashMap::new()
+    };
     let files = scan(&root, &excluded, &tracked)?.files;
     let mut entries = Vec::with_capacity(files.len());
     let mut updates = Vec::new();
@@ -187,8 +195,7 @@ fn capture_once(
         let external = file.size > MAX_BLOB_BYTES;
         let prior = cache.get(&file.path);
         let reusable = prior.filter(|cached| {
-            cfg!(unix)
-                && file_matches_cached(file, cached)
+            file_matches_cached(file, cached)
                 && file.mtime_ns.saturating_add(RACY_WINDOW_NS) < cached.captured_ns
         });
         let sha256 = if let Some(cached) = reusable
@@ -864,7 +871,16 @@ pub fn materialize(
     target: &Path,
     paths: &[String],
 ) -> Result<Vec<String>, StoreError> {
-    materialize_into(db, tree_id, target, paths, None)
+    materialize_into(db, tree_id, target, paths, false, None)
+}
+
+pub fn materialize_strict(
+    db: &impl SnapshotSource,
+    tree_id: &str,
+    target: &Path,
+    paths: &[String],
+) -> Result<Vec<String>, StoreError> {
+    materialize_into(db, tree_id, target, paths, true, None)
 }
 
 pub(crate) fn materialize_into(
@@ -872,6 +888,7 @@ pub(crate) fn materialize_into(
     tree_id: &str,
     target: &Path,
     paths: &[String],
+    strict_external: bool,
     mut fork: Option<&mut ForkWrites>,
 ) -> Result<Vec<String>, StoreError> {
     let connection = db.session();
@@ -908,6 +925,9 @@ pub(crate) fn materialize_into(
         let write_result = (|| {
             if entry.external {
                 if !copy_external(connection, &entry, &mut file)? {
+                    if strict_external {
+                        return Err(StoreError::Backend(format!("cannot materialize external file: {path}")));
+                    }
                     return Ok(false);
                 }
             } else {

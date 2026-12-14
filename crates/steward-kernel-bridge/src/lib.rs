@@ -4,8 +4,9 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use steward_kernel::{BranchState, Event, EventKind, EventStore, WorkspaceRef};
 use steward_kernel_sqlite::{
-    ConflictKind, MergeConflict, SqliteStore, SqliteStoreError, TreeEntry, changed_files, entries,
-    file_diff, list_files, materialize, read_text, tree_diff, tree_stats,
+    AppendExtras, ConflictKind, MergeConflict, ReceiptInput, SqliteStore, SqliteStoreError, TreeEntry,
+    changed_files, entries, file_diff, list_files, materialize, materialize_strict, read_text,
+    tree_diff, tree_stats,
 };
 
 #[derive(Debug, Deserialize)]
@@ -25,6 +26,12 @@ pub enum Request {
         events: Vec<WireEvent>,
         workspace: Option<String>,
         supersedes: Option<String>,
+        #[serde(default)]
+        receipts: Vec<WireReceipt>,
+        #[serde(default)]
+        consume_inbox_ids: Vec<i64>,
+        #[serde(default)]
+        report_claim_ids: Vec<WireClaimId>,
     },
     Fork {
         node: String,
@@ -99,6 +106,7 @@ pub enum Request {
     },
     StaleClaims {
         branch: String,
+        mark_reported: Option<bool>,
     },
     RecordReceipt {
         branch: String,
@@ -116,6 +124,9 @@ pub enum Request {
         branch: String,
         content: String,
         supersedes: bool,
+    },
+    PendingInbox {
+        branch: String,
     },
     ConsumeInbox {
         branch: String,
@@ -180,6 +191,8 @@ pub enum Request {
         target: String,
         #[serde(default)]
         paths: Vec<String>,
+        #[serde(default)]
+        strict_external: bool,
     },
     TreeStats,
 }
@@ -188,6 +201,22 @@ pub enum Request {
 pub struct MergeSlice {
     pub slice: usize,
     pub tree_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct WireReceipt {
+    pub command: String,
+    pub exit_code: i32,
+    pub workspace: Option<String>,
+    pub output: String,
+}
+
+// Kernel claims use opaque text IDs. Numeric wire IDs also bind as SQLite TEXT.
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+pub enum WireClaimId {
+    Text(String),
+    Integer(i64),
 }
 
 #[derive(Debug, Deserialize)]
@@ -223,6 +252,9 @@ impl Bridge {
         Ok(Self {
             store: SqliteStore::open_with_pool(path, pool)?,
         })
+    }
+    pub fn open_read_only(path: impl AsRef<Path>, pool: Option<&Path>) -> Result<Self, SqliteStoreError> {
+        Ok(Self { store: SqliteStore::open_read_only(path, pool)? })
     }
     pub fn handle_json(&mut self, line: &str) -> Response {
         let result = serde_json::from_str(line)
@@ -277,18 +309,36 @@ impl Bridge {
                 events,
                 workspace,
                 supersedes,
+                receipts,
+                consume_inbox_ids,
+                report_claim_ids,
             } => {
                 let events = events.into_iter().map(Event::from).collect();
-                let node = self
+                let extras = AppendExtras {
+                    receipts: receipts.into_iter().map(|r| ReceiptInput {
+                        command: r.command, exit_code: r.exit_code, workspace: r.workspace, output: r.output,
+                    }).collect(),
+                    consume_inbox_ids,
+                    report_claim_ids: report_claim_ids.into_iter().map(|id| match id {
+                        WireClaimId::Text(id) => id,
+                        WireClaimId::Integer(id) => id.to_string(),
+                    }).collect(),
+                };
+                let (node, receipt_ids) = self
                     .store
-                    .append(
+                    .append_atomic(
                         &branch,
                         events,
                         workspace.map(WorkspaceRef::new),
                         supersedes,
+                        extras,
                     )
                     .map_err(display_error)?;
-                Ok(serde_json::json!({"node": node}))
+                let mut result = serde_json::json!({"node": node});
+                if !receipt_ids.is_empty() {
+                    result["receipt_ids"] = receipt_ids.into();
+                }
+                Ok(result)
             }
             Request::Fork {
                 node,
@@ -417,8 +467,8 @@ impl Bridge {
             } => Ok(
                 serde_json::json!({"claim_id": self.store.record_claim(&branch, &text, &paths).map_err(display_error)?}),
             ),
-            Request::StaleClaims { branch } => Ok(
-                serde_json::json!({"claims": self.store.stale_claims(&branch).map_err(display_error)?.iter().map(wire_claim).collect::<Vec<_>>() }),
+            Request::StaleClaims { branch, mark_reported } => Ok(
+                serde_json::json!({"claims": self.store.stale_claims_mode(&branch, mark_reported.unwrap_or(true)).map_err(display_error)?.iter().map(wire_claim).collect::<Vec<_>>() }),
             ),
             Request::RecordReceipt {
                 branch,
@@ -439,6 +489,9 @@ impl Bridge {
                 supersedes,
             } => Ok(
                 serde_json::json!({"inbox_id": self.store.enqueue_inbox(&branch, &content, supersedes).map_err(display_error)?}),
+            ),
+            Request::PendingInbox { branch } => Ok(
+                serde_json::json!({"messages": self.store.pending_inbox(&branch).map_err(display_error)?.iter().map(wire_inbox).collect::<Vec<_>>() }),
             ),
             Request::ConsumeInbox { branch } => Ok(
                 serde_json::json!({"messages": self.store.consume_inbox(&branch).map_err(display_error)?.iter().map(wire_inbox).collect::<Vec<_>>() }),
@@ -533,11 +586,16 @@ impl Bridge {
                 tree_id,
                 target,
                 paths,
+                strict_external,
             } => {
+                self.store.ensure_writable().map_err(display_error)?;
                 let path = PathBuf::from(target);
-                Ok(
-                    serde_json::json!({"paths": materialize(&self.store, &tree_id, &path, &paths).map_err(display_error)?}),
-                )
+                let written = if strict_external {
+                    materialize_strict(&self.store, &tree_id, &path, &paths)
+                } else {
+                    materialize(&self.store, &tree_id, &path, &paths)
+                };
+                Ok(serde_json::json!({"paths": written.map_err(display_error)?}))
             }
             Request::TreeStats => {
                 let stats = tree_stats(&self.store).map_err(display_error)?;

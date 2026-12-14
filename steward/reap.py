@@ -23,33 +23,31 @@ REAP_SCHEMA = "steward.reap.v1"
 _PROC = Path('/proc')
 
 
-def root_session_id(sid: str) -> str:
-    path = config.session_db_path(sid)  # Validate before interpreting a composite ACP ID.
-    root, dot, _ = sid.partition('.')
-    return root if dot and root and not path.exists() and config.session_db_path(root).exists() else sid
+def root_session_id(sid: str, store_root: Path | None = None) -> str:
+    return config.resolve_session(sid, store_root, existing=False)[0].stem
 
 
-def session_id_for_db(db_path: str | Path) -> str | None:
+def session_id_for_db(db_path: str | Path, store_root: Path | None = None) -> str | None:
     path = Path(db_path)
     if path.suffix == '.db':
         parent = path.parent.resolve()
-        if parent.name == 'sessions' and parent == config.sessions_dir().resolve():
+        if parent.name == 'sessions' and parent == config.sessions_dir(store_root).resolve():
             return path.stem
     return None
 
 
 @contextmanager
-def _locked(root):
+def _locked(root, store_root):
     # Independent opens serialize threads, other CLI observers, and competing reapers.
-    with config.session_live_path(root).with_suffix('.lock').open('a') as lock:
+    with config._lock_file(config.session_live_path(root, store_root).with_suffix('.lock')) as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         yield
 
 
-def _read(root):
+def _read(root, store_root=None):
     # Status readers are best effort. A corrupt/unreadable process ledger is NOT empty.
     try:
-        live = json.loads(config.session_live_path(root).read_bytes())
+        live = json.loads(config.session_live_path(root, store_root).read_bytes())
     except FileNotFoundError:
         live = {}
     if not isinstance(live, dict):
@@ -86,10 +84,11 @@ def _different_boot(live):
     return False
 
 
-def update_live_state(sid, mutate):
-    root = root_session_id(sid)
-    with _locked(root):
-        live = dict(owner_pid=None, owner_ns=None, owner_token=None, live_unrecorded=False) | _read(root)
+def update_live_state(sid, mutate, store_root=None):
+    store_root = store_root or config.store_dir()
+    root = root_session_id(sid, store_root)
+    with _locked(root, store_root):
+        live = dict(owner_pid=None, owner_ns=None, owner_token=None, live_unrecorded=False) | _read(root, store_root)
         _require_local_host(live)
         if _different_boot(live):
             live.update(owner_pid=None, owner_ns=None, owner_token=None, bridges=[], process_groups=[])
@@ -97,40 +96,40 @@ def update_live_state(sid, mutate):
         live['boot_id'] = config.boot_id()
         live.setdefault('updated_ms', int(time.time() * 1000))  # An observer is not a heartbeat.
         mutate(live)
-        config.write_live_state(root, live)
+        config.write_live_state(root, live, store_root)
 
 
-def register_bridge(sid, pid):
+def register_bridge(sid, pid, store_root):
     # Keep its creator identity even between turns, when the telemetry lease is idle.
     bridge = dict(pid=pid, pgid=pid, start_token=config.proc_start_token(pid), owner_pid=os.getpid(),
                   owner_token=config.proc_start_token(os.getpid()), owner_ns=config.pid_namespace_id())
-    update_live_state(sid, lambda live: live['bridges'].append(bridge))
+    update_live_state(sid, lambda live: live['bridges'].append(bridge), store_root)
     return bridge
 
 
-def unregister_bridge(sid, bridge):
+def unregister_bridge(sid, bridge, store_root):
     def remove(live):
         live['bridges'] = [b for b in live['bridges'] if b != bridge]
-    update_live_state(sid, remove)
+    update_live_state(sid, remove, store_root)
 
 
-def new_runtime_token(sid: str) -> str:
-    root = root_session_id(sid)
+def new_runtime_token(sid: str, store_root=None) -> str:
+    root = root_session_id(sid, store_root)
     # Forks share a crash domain, but in-band cancellation targets just one fork.
     scope = root if sid == root else f'{root}:{sid}'
     return f'{scope}:{uuid.uuid4().hex}'
 
 
-def register_process_group(sid: str | None, task_id: str, pid: int, env_token: str) -> dict | None:
+def register_process_group(sid: str | None, task_id: str, pid: int, env_token: str, store_root=None) -> dict | None:
     if sid is None:
         return None
     group = dict(id=task_id, pgid=pid, start_token=config.proc_start_token(pid), env_token=env_token,
                  started_ms=int(time.time() * 1000), owner_ns=config.pid_namespace_id(), escaped=False)
-    update_live_state(sid, lambda live: live['process_groups'].append(group))
+    update_live_state(sid, lambda live: live['process_groups'].append(group), store_root)
     return group
 
 
-def unregister_process_group(sid: str | None, env_token: str, *, escaped: bool = False) -> None:
+def unregister_process_group(sid: str | None, env_token: str, *, escaped: bool = False, store_root=None) -> None:
     if sid is None:
         return
 
@@ -143,26 +142,27 @@ def unregister_process_group(sid: str | None, env_token: str, *, escaped: bool =
                     live['process_groups'].remove(group)
                 break
 
-    update_live_state(sid, finish)
+    update_live_state(sid, finish, store_root)
 
 
 class TrackedBatchRunner(BatchRunner):
-    def __init__(self, max_concurrency: int, *, session_id: str | None):
+    def __init__(self, max_concurrency: int, *, session_id: str | None, store_root=None):
         super().__init__(max_concurrency, store=None)
         self.sid = session_id
+        self.store_root = store_root
         self.tokens: set[str] = set()
 
     def __enter__(self):
         return self
 
     def __exit__(self, *_):
-        if self.tokens and not sweep_session_children(self.sid, tokens=self.tokens)['fenced']:
+        if self.tokens and not sweep_session_children(self.sid, tokens=self.tokens, store_root=self.store_root)['fenced']:
             raise RuntimeError('could not fence command children')
 
     async def _run_command(self, spec: CommandSpec, rec: TaskRecord) -> None:
         if self.sid is None:
             return await super()._run_command(spec, rec)
-        token = new_runtime_token(self.sid)
+        token = new_runtime_token(self.sid, self.store_root)
         self.tokens.add(token)
         env = dict(os.environ if spec.env is None else spec.env, AGENT_RUNTIME_TOKEN=token)
         command = CommandRecord()
@@ -170,7 +170,7 @@ class TrackedBatchRunner(BatchRunner):
 
         def register(pid):
             nonlocal spawned
-            register_process_group(self.sid, spec.task_id, pid, token)
+            register_process_group(self.sid, spec.task_id, pid, token, self.store_root)
             spawned = True
 
         try:
@@ -195,7 +195,8 @@ class TrackedBatchRunner(BatchRunner):
             raise
         finally:
             if spawned:
-                unregister_process_group(self.sid, token, escaped=rec.cleanup is not Cleanup.DONE)
+                unregister_process_group(self.sid, token, escaped=rec.cleanup is not Cleanup.DONE,
+                                         store_root=self.store_root)
 
 
 def _stat(pid):
@@ -377,10 +378,10 @@ class _Targets:
         return {**{k: sorted(v) for k, v in self.killed.items()}, 'fenced': fenced}
 
 
-def sweep_session_children(sid, *, grace=0.2, extra_groups=(), tokens=None, stopped=True):
+def sweep_session_children(sid, *, grace=0.2, extra_groups=(), tokens=None, stopped=True, store_root=None):
     """In-band: target this session only. Never touch a sibling fork or store bridge."""
-    root = root_session_id(sid)
-    live = _read(root)
+    root = root_session_id(sid, store_root)
+    live = _read(root, store_root)
     _require_local_host(live)
     if _different_boot(live):
         raise ValueError('stale ledger for open session')
@@ -393,21 +394,21 @@ def sweep_session_children(sid, *, grace=0.2, extra_groups=(), tokens=None, stop
         tokens = {g['env_token'] for g in groups}
         def remove(state):
             state['process_groups'] = [g for g in state['process_groups'] if g['env_token'] not in tokens]
-        update_live_state(root, remove)
+        update_live_state(root, remove, store_root)
     return sweep
 
 
-def emergency_kill_session(sid, *, bridges=()):
+def emergency_kill_session(sid, *, bridges=(), store_root=None):
     """Watchdog: no registry, bridge or event-loop locks on the emergency path."""
-    root = root_session_id(sid)
-    live = _read(root)
+    root = root_session_id(sid, store_root)
+    live = _read(root, store_root)
     _require_local_host(live)
     if not _different_boot(live):
         _Targets(root, live['process_groups'], [*live['bridges'], *bridges]).visit(signal.SIGKILL)
 
 
-def discover_reap_sessions():
-    return sorted(p.name.removesuffix('.live.json') for p in config.sessions_dir().glob('*.live.json'))
+def discover_reap_sessions(store_root=None):
+    return sorted(p.name.removesuffix('.live.json') for p in config.sessions_dir(store_root).glob('*.live.json'))
 
 
 def _owners(live):
@@ -423,16 +424,15 @@ def _owners(live):
             yield pid, token
 
 
-def _recover(root, sid, result, undo):
+def _recover(db, sid, explicit, result, undo):
     from . import session
     from .dag import Store
 
-    db = config.session_db_path(root)
     if not db.is_file():
         if undo:
             raise FileNotFoundError(f'no workspace baseline for {sid}')
         return
-    with Store(db, track=False) as store:  # The exclusive ledger lock covers this temporary bridge.
+    with Store(db, track=False, store_root=db.parent.parent) as store:
         branches = store.branches()
         for branch in branches:
             if branch.state == 'RUNNING':
@@ -441,7 +441,7 @@ def _recover(root, sid, result, undo):
         if not branches and not undo:
             return
         try:
-            entry = session.resume_entry(store, sid, sid[len(root) + 1:] or None)
+            entry = session.resume_entry(store, sid, explicit)
         except ValueError:
             if undo:
                 raise
@@ -451,23 +451,38 @@ def _recover(root, sid, result, undo):
         history = store.effects(branch.branch_id)
         result.update(external_effects=len(history.operations), pending_effects=len(history.pending))
         if undo:
-            target = entry['base_node']
-            if target != branch.head_id:
-                # CLI turns carry their observed baseline on the user node. ACP saves
-                # its last writable baseline separately, across read-only turns.
-                _, target = session.undo_in_store(store, branch.branch_id, entry,
-                                                  target if 'undo_tree' in entry else None, branch.workspace,
-                                                  current_tree=entry.get('undo_tree'), target_tree=entry['base_tree'],
-                                                  reset_base=True, workspace_only=True)
-                result['changed'] = True
-            result.update(undone=not history.operations, undone_to_node_id=target,
-                          workspace_undone=True, fully_undone=not history.operations)
+            result.update(undo_workspace(store, branch, entry, history))
 
 
-def session_is_quiet(root):
+def undo_workspace(store, branch, entry, history, *, policy=None):
+    """Reverse committed work and independently check what remains on disk."""
+    from . import session, snapshots
+
+    workspace = branch.workspace
+    target, baseline = session.undo_baseline(store, branch, entry)
+    protected = session.session_policy(entry, policy).protected_for(workspace)
+    result = dict(changed=False, workspace_undone=False, undone=False, uncommitted_workspace_changes=False)
+    try:
+        if target != branch.head_id:
+            session.undo_in_store(store, branch.branch_id, entry, target, workspace, target_tree=baseline,
+                                  reset_base=True, policy=policy, workspace_only=True)
+            result['changed'] = True
+        result.update(workspace_undone=True, undone=not history.operations, undone_to_node_id=target)
+    except (KeyError, OSError, RuntimeError, ValueError) as exc:
+        result['error'] = str(exc)
+    try:
+        live = snapshots.capture(store.db, workspace, base_tree_id=baseline, protected=protected)
+        result['uncommitted_workspace_changes'] = live != baseline
+    except (KeyError, OSError, RuntimeError, ValueError) as exc:
+        result.setdefault('error', str(exc))
+    result['fully_undone'] = result['undone'] and 'error' not in result and not result['uncommitted_workspace_changes']
+    return result
+
+
+def session_is_quiet(root, store_root=None):
     """Observe the same fence as reap without signalling, opening a Store or writing a ledger."""
     try:
-        live = _read(root)
+        live = _read(root, store_root)
         if _foreign_host(live):
             return not _has_live_processes(live)
         return _different_boot(live) or (not any(_owners(live)) and
@@ -476,28 +491,36 @@ def session_is_quiet(root):
         return False
 
 
-def reap_session(session_id, *, force=False, grace=0.5, undo=False):
-    with config.storage_lock():
-        return _reap_session(session_id, force, grace, undo)
+def reap_session(session_id, *, force=False, grace=0.5, undo=False, store_root=None):
+    store_root = store_root or config.store_dir()
+    with config.storage_lock(store_root):
+        return _reap_session(session_id, force, grace, undo, store_root)
 
 
-def _reap_session(session_id, force, grace, undo):
-    from . import session
-
+def _reap_session(session_id, force, grace, undo, store_root):
     if not math.isfinite(grace) or grace < 0:
         raise ValueError('grace must be finite and non-negative')
-    root = root_session_id(session_id)
-    db = config.session_db_path(root)
-    if (not db.is_file() and not config.session_live_path(root).exists() or
-            root != session_id and not session.find_session_entry(session_id)):
+    db, explicit = config.resolve_session(session_id, store_root, existing=False)
+    root = db.stem
+    if not db.is_file() and not config.session_live_path(root, store_root).exists():
         raise FileNotFoundError(f'unknown session: {session_id}')
-    before = _read(root)
+    if explicit:
+        from .dag import Store
+
+        # A mistyped composite id must never authorize fencing the entire root.
+        with Store(db, read_only=True, store_root=store_root) as store:
+            try:
+                store.branch(explicit)
+            except KeyError:
+                raise FileNotFoundError(f'unknown session: {session_id}') from None
+    before = _read(root, store_root)
     _require_local_host(before)
     mismatch = _different_boot(before)
     targets = _Targets(root, [], [])
     result = dict(schema=REAP_SCHEMA, session_id=root, skipped_alive=False, fenced=False, boot_mismatch=mismatch,
                   killed_owner_pid=None, recovered_branches=[], undone=False, changed=False, undone_to_node_id=None,
-                  workspace_undone=False, fully_undone=False, external_effects=0, pending_effects=0,
+                  workspace_undone=False, fully_undone=False, uncommitted_workspace_changes=False,
+                  external_effects=0, pending_effects=0,
                   **{k: [] for k in targets.killed})
     owners = set() if mismatch else set(_owners(before))
     if owners:
@@ -516,9 +539,9 @@ def _reap_session(session_id, force, grace, undo):
             if not _wait(lambda: not _alive(pid, token), 1.0):
                 return result
 
-    with _locked(root):
+    with _locked(root, store_root):
         # No new owner may publish work between this observation and recovery.
-        live = _read(root)
+        live = _read(root, store_root)
         _require_local_host(live)
         if not _different_boot(live):
             if any(_owners(live)):
@@ -536,9 +559,9 @@ def _reap_session(session_id, force, grace, undo):
                     live_unrecorded=False)
         if live.get('live_telemetry'):
             live['live_telemetry']['in_flight'] = None
-        config.write_live_state(root, live)
+        config.write_live_state(root, live, store_root)
         try:
-            _recover(root, session_id, result, undo)
+            _recover(db, session_id, explicit, result, undo)
         except (KeyError, OSError, RuntimeError, ValueError) as exc:
             result['error'] = str(exc)  # An undo conflict does not undo the process fence.
     return result

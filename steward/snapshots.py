@@ -152,7 +152,7 @@ def tree_diff(db: KernelBridge, base_tree: str | None, head_tree: str | None) ->
 
 
 def materialize(db: KernelBridge, tree_id: str, target: str | os.PathLike[str], *,
-                paths: Sequence[str] | str | None = None) -> list[str]:
+                paths: Sequence[str] | str | None = None, strict_external: bool = False) -> list[str]:
     """Write a full or sparse tree to disk; returns the relative paths written."""
     if paths is None:
         selected: list[str] = []
@@ -161,7 +161,7 @@ def materialize(db: KernelBridge, tree_id: str, target: str | os.PathLike[str], 
     else:
         selected = [normalise_path(path) for path in paths]
     return db.request("materialize", tree_id=tree_id, target=str(Path(target)),
-                      paths=selected)["paths"]
+                      paths=selected, strict_external=strict_external)["paths"]
 
 
 def tree_stats(db: KernelBridge) -> dict:

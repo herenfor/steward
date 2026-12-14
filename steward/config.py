@@ -8,10 +8,12 @@ import os
 import re
 import socket
 import stat
+import sys
 import tempfile
 import time
 import uuid
 from collections import Counter
+from contextlib import contextmanager
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
@@ -62,20 +64,32 @@ def _private_state_dir() -> Path:
     return Path(tmp) / f"steward-state-{os.getuid()}"
 
 
+def _store_override() -> Path | None:
+    value = os.environ.get('STEWARD_STORE_DIR')
+    return Path(value).expanduser() if value else None
+
+
 def sensitive_paths() -> tuple[Path, ...]:
-    return (config_path(), *(root / name for root in (_configured_state_dir(), _private_state_dir())
-                             for name in ("sessions", "usage", "runs.jsonl", "blobs", "spill",
-                                          "storage.lock", "auth.json", "auth.lock", "auth.tmp")))
+    cfg = config_path()
+    roots = {_configured_state_dir(), _private_state_dir()}
+    if override := _store_override():
+        roots.add(override)
+    # Protect the data subtrees individually. Race workspaces also live under
+    # the store and must remain usable by their own tools.
+    return (cfg, cfg.with_name('config.lock'), cfg.with_name('config.tmp'),
+            *(root / name for root in roots for name in (
+                'sessions', 'usage', 'runs.jsonl', 'blobs', 'spill', 'storage.lock',
+                'auth.json', 'auth.lock', 'auth.tmp')))
 
 
 def state_dir() -> Path:
     path = _configured_state_dir()
     try:
-        _prepare_state(path)
+        _prepare_state(path, active=_store_override() is None)
         return path
     except OSError as exc:
-        if os.environ.get("STEWARD_HOME") or os.environ.get("XDG_STATE_HOME"):
-            source = "STEWARD_HOME" if _home_override() else "XDG_STATE_HOME"
+        if source := next((key for key in ('STEWARD_HOME', 'XDG_STATE_HOME', 'STEWARD_STORE_DIR')
+                           if os.environ.get(key)), None):
             raise PermissionError(f"state directory {path} is not writable ({source})") from exc
 
     uid = os.getuid()
@@ -84,8 +98,20 @@ def state_dir() -> Path:
     return private
 
 
-def _prepare_state(root: Path, *, owner: int | None = None) -> None:
-    for index, path in enumerate((root, root / "sessions", root / "usage", root / "blobs")):
+def store_dir() -> Path:
+    root = _store_override()
+    if root is None:
+        return state_dir().resolve()
+    try:
+        _prepare_state(root)
+    except OSError as exc:
+        raise PermissionError(f'store directory {root} is not writable (STEWARD_STORE_DIR)') from exc
+    return root.resolve()
+
+
+def _prepare_state(root: Path, *, owner: int | None = None, active: bool = True) -> None:
+    paths = (root, root / 'sessions', root / 'usage', root / 'blobs') if active else (root,)
+    for index, path in enumerate(paths):
         if not path.is_symlink():
             path.mkdir(mode=0o700, parents=(index == 0 and owner is None), exist_ok=True)
         info = path.lstat()
@@ -107,8 +133,10 @@ def _probe_sessions(path: Path, device: int, inode: int) -> None:
     os.rmdir(tempfile.mkdtemp(dir=path))
 
 
-def sessions_dir() -> Path:
-    root = state_dir()
+def sessions_dir(root: Path | None = None) -> Path:
+    if root is not None:
+        return root / 'sessions'
+    root = store_dir()
     lock = storage_lock_path(root)
     if not lock.exists():
         os.close(os.open(lock, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600))
@@ -136,18 +164,78 @@ def _auth_file(name: str, root: Path | None) -> Path:
     return (state_dir() if root is None else Path(root)) / name
 
 
+def _lock_file(path: Path):
+    return open(path, 'a+b', opener=lambda name, flags: os.open(name, flags | os.O_NOFOLLOW, 0o600))
+
+
+NETWORK_FILESYSTEMS = frozenset({'nfs', 'nfs4', 'lustre', 'gpfs', 'cifs', 'smb3', 'ceph', '9p',
+                                 'beegfs', 'glusterfs', 'fuse.glusterfs', 'fuse.sshfs', 'afs', 'ocfs2', 'gfs2'})
+_LOCAL_FILESYSTEMS = frozenset({'ext2', 'ext3', 'ext4', 'xfs', 'btrfs', 'tmpfs', 'ramfs', 'overlay',
+                                'zfs', 'f2fs', 'ubifs', 'jffs2', 'ufs', 'bcachefs'})
+
+
+def _mount_filesystem(raw: bytes, path: Path, *, mountinfo=True) -> str | None:
+    """Find the deepest mount after splitting raw fields, then decoding escapes."""
+    best, depth = None, -1
+    escapes = {b'040': b' ', b'011': b'\t', b'012': b'\n', b'134': b'\\'}
+    for line in raw.split(b'\n'):
+        fields = line.split()
+        if mountinfo:
+            try:
+                separator = fields.index(b'-')
+            except ValueError:
+                continue
+            if separator < 6 or len(fields) < separator + 4:
+                continue
+            mount, kind = fields[4], fields[separator + 1]
+        else:
+            if len(fields) < 6:
+                continue
+            mount, kind = fields[1:3]
+        mount = re.sub(rb'\\([0-7]{3})', lambda m: escapes.get(m[1], m[0]), mount)
+        mount = Path(os.fsdecode(mount))
+        if mount.is_absolute() and path.is_relative_to(mount) and len(mount.parts) >= depth:
+            best, depth = os.fsdecode(kind), len(mount.parts)
+    return best
+
+
+def filesystem_type(path: Path) -> str | None:
+    if not sys.platform.startswith('linux'):
+        return None
+    try:
+        path = path.resolve()
+    except OSError:
+        return None
+    for table, mountinfo in (('/proc/self/mountinfo', True), ('/proc/self/mounts', False)):
+        try:
+            kind = _mount_filesystem(Path(table).read_bytes(), path, mountinfo=mountinfo)
+        except OSError:
+            continue
+        if kind is not None:
+            return kind
+    return None
+
+
+def blob_storage(root: Path) -> str:
+    mode = os.environ.get('STEWARD_BLOB_STORAGE', 'auto').lower()
+    if mode == 'auto':
+        return 'pool' if filesystem_type(root / 'blobs') in _LOCAL_FILESYSTEMS else 'inline'
+    if mode not in ('inline', 'pool'):
+        raise ValueError('STEWARD_BLOB_STORAGE must be auto, pool or inline')
+    return mode
+
+
 def storage_lock(root: Path | None = None, *, exclusive: bool = False):
     # A busy GC need not probe the sessions directory (or change its mtime).
-    fast = exclusive and root is None and storage_lock_path(_configured_state_dir()).is_file()
-    path = storage_lock_path(_configured_state_dir() if fast else root)
-    fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600)
-    lock = os.fdopen(fd, 'rb+')
+    configured = _store_override() or _configured_state_dir()
+    fast = exclusive and root is None and storage_lock_path(configured).is_file()
+    lock = _lock_file(storage_lock_path(configured if fast else root))
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB if exclusive else fcntl.LOCK_SH)
-        if fast and not os.path.samefile(fd, storage_lock_path()):
+        if fast and not os.path.samefile(lock.fileno(), storage_lock_path()):
             # State setup selected the private fallback instead.
             lock.close()
-            return storage_lock(state_dir(), exclusive=True)
+            return storage_lock(store_dir(), exclusive=True)
     except BaseException:
         lock.close()
         raise
@@ -160,40 +248,53 @@ def validate_session_id(session_id: str) -> str:
     return session_id
 
 
-def session_spill_dir(session_id: str) -> Path:
+def session_spill_dir(session_id: str, root: Path | None = None) -> Path:
     sid = validate_session_id(session_id)
-    return state_dir() / 'spill' / f's-{sid}'
+    return (root or store_dir()) / 'spill' / f's-{sid}'
 
 
-def usage_dir() -> Path:
-    return state_dir() / "usage"
+def usage_dir(root: Path | None = None) -> Path:
+    return (root or store_dir()) / "usage"
 
 
-def session_usage_path(session_id: str) -> Path:
-    return usage_dir() / f"{validate_session_id(session_id)}.jsonl"
+def session_usage_path(session_id: str, root: Path | None = None) -> Path:
+    return usage_dir(root) / f"{validate_session_id(session_id)}.jsonl"
 
 
-def index_path() -> Path:
-    return sessions_dir() / "index.json"
+def index_path(root: Path | None = None) -> Path:
+    return sessions_dir(root) / "index.json"
 
 
-def runs_path() -> Path:
-    return state_dir() / "runs.jsonl"
+def runs_path(root: Path | None = None) -> Path:
+    return (root or store_dir()) / "runs.jsonl"
 
 
-def session_db_path(session_id: str) -> Path:
-    return sessions_dir() / f"{validate_session_id(session_id)}.db"
+def session_db_path(session_id: str, root: Path | None = None) -> Path:
+    return sessions_dir(root) / f"{validate_session_id(session_id)}.db"
 
 
-def session_live_path(session_id: str) -> Path:
-    return sessions_dir() / f"{validate_session_id(session_id)}.live.json"
+def resolve_session(sid: str, root: Path | None = None, *, existing: bool = True) -> tuple[Path, str | None]:
+    """Prefer an exact database name, then an ACP branch of an existing root."""
+    path = session_db_path(sid, root)
+    if not path.is_file():
+        parent, _, branch = sid.rpartition('.')
+        if parent and branch and (db := session_db_path(parent, path.parent.parent)).is_file():
+            return db, branch
+        if existing:
+            raise FileNotFoundError(f'session database is missing: {sid}')
+    return path, None
 
 
-def read_live_state(session_id: str | None) -> dict:
+def session_live_path(session_id: str, root: Path | None = None) -> Path:
+    db, _ = resolve_session(session_id, root, existing=False)
+    return db.with_suffix('.live.json')
+
+
+def read_live_state(session_id: str | None, root: Path | None = None) -> dict:
     if not isinstance(session_id, str) or not session_id:
         return {}
     try:
-        path = session_live_path(session_id)
+        path = session_live_path(session_id, root)
         if not path.is_file():
             return {}
         data = json.loads(path.read_text(encoding="utf-8"))
@@ -202,8 +303,8 @@ def read_live_state(session_id: str | None) -> dict:
         return {}
 
 
-def write_live_state(session_id: str, state: dict) -> None:
-    path = session_live_path(session_id)
+def write_live_state(session_id: str, state: dict, root: Path | None = None) -> None:
+    path = session_live_path(session_id, root)
     state = {**state, "host_id": state.get("host_id") or host_id()}
     _atomic_write(path, json.dumps(_sanitize(state), ensure_ascii=False) + "\n", 0o600)
 
@@ -394,7 +495,14 @@ def save_config(config: dict) -> Path:
     _prepare_config(config, profiles)
     path = config_path()
     path.parent.mkdir(parents=True, exist_ok=True)
-    _atomic_write(path, json.dumps(config, ensure_ascii=False, indent=2) + "\n", 0o600)
+    data = json.dumps(config, ensure_ascii=False, indent=2) + '\n'
+    with _lock_file(path.with_name('config.lock')) as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        staging = path.with_name('config.tmp')
+        staging.mkdir(mode=0o700, exist_ok=True)
+        if not stat.S_ISDIR(staging.lstat().st_mode):
+            raise ValueError('unsafe config staging directory')
+        _atomic_write(path, data, temp_dir=staging)
     return path
 
 
@@ -713,36 +821,53 @@ def load_workspace_guide(workspace: str | Path, *, enabled: bool = True,
     return ""
 
 
-def load_index() -> dict:
-    path = index_path()
-    if not path.exists():
-        return {}
+_INDEX_KEYS = frozenset(('session_id', 'branch_id', 'base_node', 'base_tree', 'workspace',
+                         'updated_ms', 'title', 'workspace_exclusions'))
+
+
+def load_index(root: Path | None = None) -> dict:
+    path = index_path(root)
     try:
         value = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    except FileNotFoundError:
         return {}
-    return value if isinstance(value, dict) else {}
+    except ValueError as exc:
+        raise ValueError(f'invalid session index {path}: {exc}') from exc
+    if not isinstance(value, dict) or not all(isinstance(entry, dict) for entry in value.values()):
+        raise ValueError(f'invalid session index {path}: expected an object of session entries')
+    return value
+
+
+@contextmanager
+def edit_index(root: Path):
+    path = index_path(root)
+    with _lock_file(path.with_suffix('.lock')) as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        index = load_index(root)
+        yield index
+        durable = {key: {k: v for k, v in entry.items() if k in _INDEX_KEYS} for key, entry in index.items()}
+        _atomic_write(path, json.dumps(durable, ensure_ascii=False, indent=2) + '\n')
 
 
 def save_index(index: dict) -> None:
     if not isinstance(index, dict):
         raise ValueError("session index must be a JSON object")
-    _atomic_write(index_path(), json.dumps(index, ensure_ascii=False, indent=2) + "\n", 0o600)
+    with edit_index(store_dir()) as current:
+        current.clear()
+        current.update(index)
 
 
-def update_session_index(workspace: str | Path, entry: dict) -> None:
-    index = load_index()
-    # Never copy a transient process identity table into the durable workspace index.
-    index[str(Path(workspace).resolve())] = {k: v for k, v in entry.items()
-                                             if k not in ('process_groups', 'bridges', 'boot_id')}
-    save_index(index)
+def update_session_index(workspace: str | Path, entry: dict, root: Path | None = None) -> None:
+    with edit_index(root or store_dir()) as index:
+        index[str(Path(workspace).resolve())] = entry
 
 
-def lookup_session(workspace: str | Path) -> dict | None:
-    entry = load_index().get(str(Path(workspace).resolve()))
+def lookup_session(workspace: str | Path, root: Path | None = None) -> dict | None:
+    root = root or store_dir()
+    entry = load_index(root).get(str(Path(workspace).resolve()))
     if not isinstance(entry, dict):
         return None
-    live = read_live_state(entry.get("session_id"))
+    live = read_live_state(entry.get("session_id"), root)
     return {**entry, **live} if live else dict(entry)
 
 
@@ -758,12 +883,12 @@ def _sanitize(value: Any) -> Any:
     return value
 
 
-def append_usage(session_id: str, record: dict) -> None:
+def append_usage(session_id: str, record: dict, root: Path | None = None) -> None:
     if not isinstance(record, dict):
         raise ValueError("usage record must be a JSON object")
     line = json.dumps(_sanitize(record), ensure_ascii=False, separators=(",", ":")) + "\n"
     data = memoryview(line.encode("utf-8"))
-    fd = os.open(session_usage_path(session_id), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    fd = os.open(session_usage_path(session_id, root), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
     try:
         while data:
             written = os.write(fd, data)
@@ -774,14 +899,14 @@ def append_usage(session_id: str, record: dict) -> None:
         os.close(fd)
 
 
-def append_run(record: dict) -> None:
+def append_run(record: dict, root: Path | None = None) -> None:
     """Append one flight-recorder line; secret-looking keys are dropped."""
     if not isinstance(record, dict):
         raise ValueError("run record must be a JSON object")
     row = _sanitize(record)
     row.setdefault("timestamp", time.strftime("%Y-%m-%dT%H:%M:%S%z"))
     line = json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n"
-    path = runs_path()
+    path = runs_path(root)
     with path.open("a", encoding="utf-8") as stream:
         stream.write(line)
         stream.flush()

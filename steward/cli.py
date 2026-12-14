@@ -5,12 +5,12 @@ import argparse
 import asyncio
 import builtins
 import codecs
+import fcntl
 import getpass
 import json
 import math
 import os
 import platform
-import re
 import select
 import shutil
 import signal
@@ -33,6 +33,7 @@ from agent_runtime.batch import BatchRunner
 
 from . import __version__, acp, auth, config, gc, loop, mcp, packs, reap, session, trace
 from .bridge import bridge_version, resolve_binary
+from .config import _mount_filesystem, filesystem_type as _state_filesystem
 from .dag import Store
 from .llm import Telemetry
 from .paths import VALID_PERMISSIONS, normalise_permissions
@@ -128,27 +129,25 @@ def _cwd(args) -> Path:
     return Path(args.cwd or os.getcwd()).expanduser().resolve()
 
 
-def _run_policy(args, resolved):
+def _open_session(args, resolved):
+    root = config.store_dir()
     cwd = _cwd(args)
-    if args.session and not args.cwd and (found := session.find_session_entry(args.session)):
+    if args.session and not args.cwd and (found := session.find_session_entry(args.session, root)):
         cwd = found[0]
     policy, checks = packs.resolve_execution_policy(
         workspace=cwd,
         explicit_read_dirs=args.read_dirs or (), explicit_packs=args.packs or (),
         ambient_read_dirs=resolved["read_dirs"], ambient_packs=resolved["packs"])
     packs.apply_pack_checks(resolved, checks)
-    return policy, checks
+    handle = session.open_session(cwd=cwd, session_id=args.session, continue_session=args.continue_, policy=policy,
+                                  explicit_cwd=args.cwd, no_guide=args.no_guide, store_root=root,
+                                  extra_system_notes=(mcp.MCP_NOTE,) if resolved.get("mcp_servers") else ())
+    return handle, checks
 
 
-def _open_session(args, resolved, policy) -> session.SessionHandle:
-    return session.open_session(cwd=_cwd(args), session_id=args.session, continue_session=args.continue_, policy=policy,
-                                explicit_cwd=args.cwd, no_guide=args.no_guide,
-                                extra_system_notes=(mcp.MCP_NOTE,) if resolved.get("mcp_servers") else ())
-
-
-def _open_existing(args) -> session.SessionHandle | None:
+def _open_existing(args, *, read_only=False) -> session.SessionHandle | None:
     try:
-        return session.open_existing(cwd=_cwd(args), session_id=args.session, explicit_cwd=args.cwd)
+        return session.open_existing(cwd=_cwd(args), session_id=args.session, explicit_cwd=args.cwd, read_only=read_only)
     except Exception as exc:
         print(f"steward: {exc}", file=sys.stderr)
         return None
@@ -386,8 +385,7 @@ def _cmd_race(args) -> int:
 def _run_command(args, prompt, run, **options) -> int:
     try:
         resolved = _resolved_for_run(args)
-        policy, _ = _run_policy(args, resolved)
-        handle = _open_session(args, resolved, policy)
+        handle, _ = _open_session(args, resolved)
     except Exception as exc:
         print(f"steward: {exc}", file=sys.stderr)
         return 1
@@ -1074,7 +1072,7 @@ def _cmd_review(args) -> int:
 
 
 def _cmd_diff(args) -> int:
-    handle = _open_existing(args)
+    handle = _open_existing(args, read_only=True)
     if handle is None:
         return 1
     with handle:
@@ -1087,7 +1085,7 @@ def _cmd_diff(args) -> int:
 
 
 def _cmd_status(args) -> int:
-    handle = _open_existing(args)
+    handle = _open_existing(args, read_only=True)
     if handle is None:
         return 1
     with handle:
@@ -1123,7 +1121,11 @@ def _cmd_status(args) -> int:
 
 
 def _cmd_sessions(args) -> int:
-    index = config.load_index()
+    try:
+        index = config.load_index()
+    except (OSError, ValueError) as exc:
+        print(f'steward sessions: {exc}', file=sys.stderr)
+        return 1
     if args.output == "json":
         print(json.dumps(index, ensure_ascii=False, default=str))
         return 0
@@ -1140,8 +1142,9 @@ def _cmd_sessions(args) -> int:
 
 def _format_reap_line(result: dict) -> str:
     sid = result["session_id"]
+    dirty = ' (uncommitted workspace changes remain)' if result.get('uncommitted_workspace_changes') else ''
     if 'error' in result:
-        return f"{sid}: {result['error']}"
+        return f"{sid}: {result['error']}{dirty}"
     if result["skipped_alive"]:
         return f"{sid}: skipped (live owner; pass --force to terminate)"
     status = "fenced" if result["fenced"] else "UNFENCED"
@@ -1149,7 +1152,7 @@ def _format_reap_line(result: dict) -> str:
     if result.get('external_effects'):
         line += (f"; external effects={result['external_effects']}, pending={result['pending_effects']}"
                  + ('; only workspace files undone' if result['workspace_undone'] else ''))
-    return line
+    return line + dirty
 
 
 def _cmd_reap(args) -> int:
@@ -1164,20 +1167,24 @@ def _cmd_reap(args) -> int:
         print('steward reap: choose either --cwd or --session', file=sys.stderr)
         return 2
     output = args.output
-    if args.reap_all:
-        sids = reap.discover_reap_sessions()
-    elif args.session is not None:
-        sids = [args.session]
-    else:
-        entry = config.lookup_session(_cwd(args))
-        if entry is None or not entry.get("session_id"):
-            print("steward reap: no session for this workspace", file=sys.stderr)
-            return 1
-        sids = [entry['session_id']]
+    try:
+        root = config.store_dir()
+        if args.reap_all:
+            sids = reap.discover_reap_sessions(root)
+        elif args.session is not None:
+            sids = [args.session]
+        else:
+            entry = config.load_index(root).get(str(_cwd(args)))
+            if not entry or not entry.get('session_id'):
+                raise ValueError('no session for this workspace')
+            sids = [entry['session_id']]
+    except (OSError, ValueError) as exc:
+        print(f'steward reap: {exc}', file=sys.stderr)
+        return 1
     results = []
     for sid in sids:
         try:
-            result = reap.reap_session(sid, force=args.force, grace=args.grace, undo=args.undo)
+            result = reap.reap_session(sid, force=args.force, grace=args.grace, undo=args.undo, store_root=root)
         except (OSError, ValueError) as exc:
             result = dict(schema=reap.REAP_SCHEMA, session_id=sid, fenced=False, skipped_alive=False, error=str(exc))
         results.append(result)
@@ -1229,46 +1236,8 @@ def _cmd_stats(args) -> int:
     return 0
 
 
-def _mount_filesystem(raw: bytes, path: Path, *, mountinfo=True) -> str | None:
-    """Find the deepest mount after splitting raw fields, then decoding escapes."""
-    best, depth = None, -1
-    escapes = {b'040': b' ', b'011': b'\t', b'012': b'\n', b'134': b'\\'}
-    for line in raw.split(b'\n'):
-        fields = line.split()
-        if mountinfo:
-            try:
-                separator = fields.index(b'-')
-            except ValueError:
-                continue
-            if separator < 6 or len(fields) < separator + 4:
-                continue
-            mount, kind = fields[4], fields[separator + 1]
-        else:
-            if len(fields) < 6:
-                continue
-            mount, kind = fields[1:3]
-        mount = re.sub(rb'\\([0-7]{3})', lambda m: escapes.get(m[1], m[0]), mount)
-        mount = Path(os.fsdecode(mount))
-        if mount.is_absolute() and path.is_relative_to(mount) and len(mount.parts) >= depth:
-            best, depth = os.fsdecode(kind), len(mount.parts)
-    return best
-
-
-def _state_filesystem(path: Path) -> str | None:
-    if not sys.platform.startswith('linux'):
-        return None
-    try:
-        path = path.resolve(strict=True) if path.exists() else path.parent.resolve(strict=True) / path.name
-    except OSError:
-        return None
-    for table, mountinfo in (('/proc/self/mountinfo', True), ('/proc/self/mounts', False)):
-        try:
-            kind = _mount_filesystem(Path(table).read_bytes(), path, mountinfo=mountinfo)
-        except OSError:
-            continue
-        if kind is not None:
-            return kind
-    return None
+def _location(path: Path) -> dict:
+    return {'path': str(path), 'filesystem': _state_filesystem(path)}
 
 
 def _cmd_doctor(args) -> int:
@@ -1290,23 +1259,30 @@ def _cmd_doctor(args) -> int:
         kernel["ok"] = kernel["version_matches"]
     except Exception as exc:
         kernel["error"] = str(exc)
-    state = {"path": None, "ok": False}
+    state = {'path': None, 'ok': False, 'flock': False}
+    pool = {'path': None, 'ok': False}
     try:
-        state_path = config.state_dir()
-        state["path"] = str(state_path)
-        kind = _state_filesystem(state_path)
-        if kind in {'nfs', 'nfs4', 'lustre', 'gpfs', 'cifs', 'smb3', 'ceph', '9p',
-                    'beegfs', 'glusterfs', 'fuse.glusterfs', 'fuse.sshfs', 'afs', 'ocfs2', 'gfs2'}:
-            state['filesystem'] = kind
-            state['hint'] = (f"State directory is on a network filesystem ({kind}). "
-                             "Point STEWARD_HOME to node-local storage for full WAL concurrency.")
+        state_path = config.store_dir()
+        state.update(_location(state_path))
+        kind = state['filesystem']
+        if kind in config.NETWORK_FILESYSTEMS:
+            state['hint'] = (f'Store is on a network filesystem ({kind}). Set STEWARD_STORE_DIR to node-local '
+                             'storage for full WAL concurrency while keeping config.json and auth.json shared.')
+        pool.update(_location(config.blob_pool_path(state_path)), mode=config.blob_storage(state_path), ok=True)
         with tempfile.TemporaryDirectory(prefix=".doctor-", dir=state_path) as tmp:
+            with config._lock_file(Path(tmp) / 'probe.lock') as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                state['flock'] = True
             with Store(Path(tmp) / "probe.db") as store:
                 store.create_root(None)
         state["ok"] = True
     except Exception as exc:
         state["error"] = str(exc)
     cfg_path = config.config_path()
+    try:
+        vault = {**_location(config.auth_path()), 'ok': True}
+    except OSError as exc:
+        vault = {**_location(config._configured_state_dir() / 'auth.json'), 'ok': False, 'error': str(exc)}
     cfg = {"config_path": str(cfg_path), "exists": cfg_path.is_file(), "profile": args.profile,
            "model": None, "api": None, "base_url": None, "api_key_configured": False, "ready": False}
     try:
@@ -1329,17 +1305,20 @@ def _cmd_doctor(args) -> int:
             cfg["hint"] = "Run steward config to set the base URL, model, and API key."
     bash = {"path": bash_path, "ok": bool(bash_path)}
     payload = {"schema": "steward.doctor.v1", "version": __version__, "python": python,
-               "bash": bash, "kernel_bridge": kernel, "state_dir": state, "config": cfg}
+               "bash": bash, "kernel_bridge": kernel, "state_dir": state, "config": cfg,
+               'config_file': _location(cfg_path), 'auth': vault, 'store': state, 'blob_pool': pool,
+               'cwd': _location(Path.cwd())}
     if args.output in {"json", "jsonl"}:
         print(json.dumps(payload, ensure_ascii=False))
     else:
         print(f"Steward {__version__}")
-        for name in ("python", "bash", "kernel_bridge", "state_dir", "config"):
+        for name in ('python', 'bash', 'kernel_bridge', 'config', 'auth', 'store', 'blob_pool', 'cwd'):
             check = payload[name]
             if name == "config":
                 status = "ready" if check["ready"] else "not ready"
+                check = {**check, 'filesystem': payload['config_file']['filesystem']}
             else:
-                status = "ok" if check["ok"] else "failed"
+                status = "ok" if check.get('ok', True) else "failed"
             fields = ", ".join(f"{key}={value}" for key, value in check.items()
                                if key not in {"ok", "ready", "hint"} and value is not None)
             print(f"{name}: {status} ({fields})")
@@ -1350,12 +1329,12 @@ def _cmd_doctor(args) -> int:
 
 
 def _cmd_trace(args) -> int:
-    handle = _open_existing(args)
+    handle = _open_existing(args, read_only=True)
     if handle is None:
         return 1
     with handle:
         payload = trace.build_session_trace(handle.store, active_branch_id=handle.branch_id,
-                                            entry=handle.entry, runs_path=config.runs_path())
+                                            entry=handle.entry, runs_path=config.runs_path(handle.store_root))
     html_path: Path | None = None
     if getattr(args, "html", None):
         html_path = Path(args.html).expanduser().resolve()
@@ -1373,13 +1352,11 @@ def _cmd_trace(args) -> int:
 def _cmd_repl(args) -> int:
     try:
         resolved = _resolved_for_run(args)
-        policy, pack_checks = _run_policy(args, resolved)
-        handle = _open_session(args, resolved, policy)
+        handle, pack_checks = _open_session(args, resolved)
     except Exception as exc:
         print(f"steward: {exc}", file=sys.stderr)
         return 1
     store, entry = handle.store, handle.entry
-    telemetry = Telemetry()
     args.output = "text"
     progress = _TTYProgress(enabled=_progress_enabled(args))
     sink = _make_sink(args, progress)
@@ -1461,8 +1438,8 @@ def _cmd_repl(args) -> int:
             store.reconnect()
             started = time.monotonic()
             store.running_here.clear()
-            telemetry.on_record = session.make_usage_sink(
-                handle.session_id, handle.cwd, resolved, main_branch_id=handle.branch_id)
+            telemetry = Telemetry(on_record=session.make_usage_sink(
+                handle.session_id, handle.cwd, resolved, main_branch_id=handle.branch_id, store_root=handle.store_root))
             try:
                 result = _run_async(session.execute_turn(
                     handle, text, resolved, telemetry, review=args.review, max_steps=args.max_steps,

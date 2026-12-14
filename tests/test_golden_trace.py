@@ -300,8 +300,7 @@ def test_steward_import_boundaries_and_tool_surface():
     assert TOOL_NAMES == ("read", "edit", "write", "glob", "grep", "bash")
     for path in sorted((Path(__file__).resolve().parents[1] / "steward").glob("*.py")):
         allowed = sys.stdlib_module_names | {"agent_runtime", "steward"}
-        if path.name != "gc.py":
-            allowed -= {"sqlite3"}
+        allowed -= {"sqlite3"}
         if path.name not in {"bridge.py", "gc.py", "mcp.py"}:
             allowed -= {"subprocess"}
         for node in ast.walk(ast.parse(path.read_text(), filename=str(path))):

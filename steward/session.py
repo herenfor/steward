@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import os
 import shutil
+import sys
 import tempfile
 import threading
 import time
@@ -36,6 +37,10 @@ class SessionHandle:
     @property
     def session_id(self) -> str:
         return self.entry["session_id"]
+
+    @property
+    def store_root(self) -> Path | None:
+        return self.store.store_root
 
     def close(self) -> None:
         self.store.close()
@@ -91,7 +96,7 @@ def make_model(resolved: dict, telemetry: Telemetry) -> OpenAIStreamClient:
 
 
 def make_usage_sink(session_id: str, cwd: str | Path, resolved: dict, *,
-                    main_branch_id: str | None = None) -> Callable[[RequestRecord], None]:
+                    main_branch_id: str | None = None, store_root: Path | None = None) -> Callable[[RequestRecord], None]:
     """Bind transport records to one user turn, including its side branches."""
     lock = threading.Lock()
     turn_started = False
@@ -114,24 +119,24 @@ def make_usage_sink(session_id: str, cwd: str | Path, resolved: dict, *,
                 "is_main_branch": is_main, "is_turn_start": is_turn_start,
             }
             try:
-                config.append_usage(session_id, row)
+                config.append_usage(session_id, row, store_root)
             except Exception:  # Usage reporting is best effort.
                 pass
 
     return emit
 
 
-def find_session_entry(session_id: str) -> tuple[Path, dict] | None:
-    for workspace, entry in config.load_index().items():
-        if isinstance(entry, dict) and entry.get("session_id") == session_id:
-            return Path(workspace), {**entry, **config.read_live_state(session_id)}
-    return None
+def find_session_entry(session_id: str, store_root=None, *, index=None) -> tuple[Path, dict] | None:
+    if index is None:
+        index = config.load_index(store_root)
+    matches = ((Path(ws), entry) for ws, entry in index.items() if entry.get('session_id') == session_id)
+    return max(matches, key=lambda pair: pair[1].get('updated_ms', 0), default=None)
 
 
-def _write_live(session_id: str, entry: dict) -> None:
+def _write_live(session_id: str, entry: dict, store_root: Path) -> None:
     fields = ('owner_pid', 'owner_ns', 'owner_token', 'live_steps', 'live_telemetry', 'updated_ms')
     reap.update_live_state(session_id, lambda state: state.update(
-        {k: entry.get(k) for k in fields}, live_unrecorded=bool(entry.get('live_unrecorded'))))
+        {k: entry.get(k) for k in fields}, live_unrecorded=bool(entry.get('live_unrecorded'))), store_root)
 
 
 def resume_entry(store: Store, sid: str, explicit_branch: str | None, index=None) -> dict:
@@ -139,10 +144,8 @@ def resume_entry(store: Store, sid: str, explicit_branch: str | None, index=None
         explicit = store.branch(explicit_branch) if explicit_branch else None
     except KeyError:
         raise FileNotFoundError(f"session branch is missing: {sid}") from None
-    matches = [entry for entry in (config.load_index() if index is None else index).values()
-               if isinstance(entry, dict) and entry.get("session_id") == sid]
-    if matches:
-        return max(reversed(matches), key=lambda entry: entry["updated_ms"])
+    if found := find_session_entry(sid, store.store_root, index=index):
+        return found[1]
     if explicit:
         candidates = (explicit,)
     else:
@@ -152,31 +155,31 @@ def resume_entry(store: Store, sid: str, explicit_branch: str | None, index=None
     for branch in candidates:
         if branch.workspace is not None:
             chain = store.raw_chain(branch.branch_id)
-            for parent, node in reversed(list(zip(chain, chain[1:]))):
-                if any(message["role"] == "user" for message in node["messages"]):
-                    break
-            else:
-                parent = node = chain[0]
+            target, baseline = _turn_baseline(chain) or (chain[0]['id'], chain[0]['tree_id'])
             return {"session_id": sid, "branch_id": branch.branch_id,
-                    "base_node": parent["id"], "base_tree": node["tree_id"],
+                    "base_node": target, "base_tree": baseline, 'workspace': str(branch.workspace),
                     "updated_ms": max(branch.created_ms, chain[-1]["created_ms"])}
     raise ValueError("session has no workspace branch")
+
+
+def _owner_active(entry: dict) -> bool:
+    if reap._foreign_host(entry) and reap._has_live_processes(entry):
+        return True
+    owner_pid = entry.get("owner_pid")
+    if owner_pid is None:
+        return False
+    if entry.get('owner_ns') not in (None, config.pid_namespace_id()):
+        return int(time.time() * 1000) - entry.get('updated_ms', 0) < 30_000
+    return config.is_pid_alive(owner_pid, entry.get('owner_token'))
 
 
 def reconcile_session_liveness(store: Store, entry: dict, cwd: Path | None, *,
                                persist: bool = True) -> None:
     sid = entry.get("session_id")
-    entry.update(config.read_live_state(sid))
-    if reap._foreign_host(entry) and reap._has_live_processes(entry):
+    entry.update(config.read_live_state(sid, store.store_root))
+    if _owner_active(entry):
         return
-    owner_pid = entry.get("owner_pid")
-    if owner_pid is not None:
-        owner_ns = entry.get("owner_ns")
-        if owner_ns is not None and owner_ns != config.pid_namespace_id():
-            if int(time.time() * 1000) - entry.get("updated_ms", 0) < 30_000:
-                return
-        elif config.is_pid_alive(owner_pid, entry.get("owner_token")):
-            return
+    owner_pid = entry.get('owner_pid')
     changed = False
     for branch in store.branches():
         if branch.branch_id in store.running_here or branch.state != "RUNNING":
@@ -195,7 +198,7 @@ def reconcile_session_liveness(store: Store, entry: dict, cwd: Path | None, *,
         changed = True
     if persist and changed and isinstance(sid, str) and sid:
         entry["updated_ms"] = int(time.time() * 1000)
-        _write_live(sid, entry)
+        _write_live(sid, entry, store.store_root)
 
 
 def mark_running_incomplete(store: Store) -> None:
@@ -218,9 +221,9 @@ def _check_workspace(session_id: str, workspace: Path, explicit_cwd: str | Path 
 
 
 @contextmanager
-def _opening_store(path: Path):
+def _opening_store(path: Path, *, read_only=False):
     with ExitStack() as stack:
-        yield stack.enter_context(Store(path))
+        yield stack.enter_context(Store(path, read_only=read_only, store_root=path.parent.parent))
         stack.pop_all()  # The newly constructed SessionHandle now owns the store.
 
 
@@ -235,96 +238,75 @@ def session_policy(entry: dict, policy: ExecutionPolicy | None = None) -> Execut
     return policy
 
 
-def _indexed_handle(cwd: Path, entry: dict, *, require_exists: bool = False,
-                    policy: ExecutionPolicy | None = None) -> SessionHandle:
-    sid = entry.get("session_id")
-    if not isinstance(sid, str):
-        raise ValueError("session index has no session_id")
-    db_path = config.session_db_path(sid)
-    if require_exists and not db_path.is_file():
-        raise FileNotFoundError(f"session database is missing: {db_path}")
-    branch_id = entry.get("branch_id")
-    if not isinstance(branch_id, str) or not branch_id:
-        raise ValueError("session index has no active branch")
-    with _opening_store(db_path) as store:
-        try:
-            store.branch(branch_id)
-        except (KeyError, ValueError):
-            raise ValueError("session branch no longer exists") from None
-        reconcile_session_liveness(store, entry, cwd)
-        return SessionHandle(store, branch_id, entry, cwd, session_policy(entry, policy))
-
-
 def open_session(*, cwd: Path, session_id: str | None = None, continue_session: bool = False,
-                 explicit_cwd: str | Path | None = None, no_guide: bool = False,
-                 extra_system_notes: tuple[str, ...] = (), policy: ExecutionPolicy | None = None) -> SessionHandle:
-    config.ensure_state_dir()
+                  explicit_cwd: str | Path | None = None, no_guide: bool = False,
+                 extra_system_notes: tuple[str, ...] = (), policy: ExecutionPolicy | None = None,
+                 store_root: Path | None = None) -> SessionHandle:
+    root = store_root or config.store_dir()
     cwd = cwd.expanduser().resolve()
-    entry = None
-    if session_id:
-        found = find_session_entry(session_id)
-        if found is not None:
-            cwd, entry = found
-            _check_workspace(session_id, cwd, explicit_cwd)
-    elif continue_session:
-        entry = config.lookup_session(cwd)
+    if session_id or continue_session:
+        index = config.load_index(root)
+        if session_id:
+            db, _ = config.resolve_session(session_id, root, existing=False)
+            resume = db.is_file() or find_session_entry(session_id, index=index) is not None
+        else:
+            resume = str(cwd) in index
+        if resume:
+            return _existing_handle(cwd, session_id, explicit_cwd, root, index, policy=policy)
     policy = policy or ExecutionPolicy()
     policy.validate_workspace(cwd)
-    if entry is not None:
-        return _indexed_handle(cwd, entry, require_exists=True, policy=policy)
 
     session_id = session_id or config.new_session_id()
     guide = config.load_workspace_guide(cwd, enabled=not no_guide)
     prompt = "\n\n".join(filter(None, (DEFAULT_SYSTEM_PROMPT, guide, *extra_system_notes)))
-    with _opening_store(config.session_db_path(session_id)) as store:
+    with _opening_store(config.session_db_path(session_id, root)) as store:
         branch_id = store.create_root(cwd, prompt, protected=policy.protected_for(cwd))
         branch = store.branch(branch_id)
         entry = {"session_id": session_id, "branch_id": branch_id, "base_node": branch.head_id,
                  "base_tree": branch.tree_id, "workspace": str(cwd), "updated_ms": int(time.time() * 1000)}
         session_policy(entry, policy)
-        config.update_session_index(cwd, entry)
+        config.update_session_index(cwd, entry, root)
         return SessionHandle(store, branch_id, entry, cwd, policy)
 
 
 def open_existing(*, cwd: Path, session_id: str | None = None,
-                  explicit_cwd: str | Path | None = None) -> SessionHandle:
-    cwd = cwd.expanduser().resolve()
-    if not session_id:
-        entry = config.lookup_session(cwd)
+                  explicit_cwd: str | Path | None = None, read_only: bool = False) -> SessionHandle:
+    root = config.store_dir()
+    return _existing_handle(cwd.expanduser().resolve(), session_id, explicit_cwd, root, config.load_index(root),
+                            read_only=read_only)
+
+
+def _existing_handle(cwd, sid, explicit_cwd, root, index, *, policy=None, read_only=False):
+    if not sid:
+        entry = index.get(str(cwd))
         if entry is None:
             raise ValueError("no session for this workspace; run `steward run` first")
-        return _indexed_handle(cwd, entry)
-    found = find_session_entry(session_id)
-    if found is not None:
-        cwd, entry = found
-        _check_workspace(session_id, cwd, explicit_cwd)
-        return _indexed_handle(cwd, entry)
-
-    # A previous session can still be inspected after its workspace index was replaced.
-    try:
-        db_path = config.session_db_path(session_id)
-    except ValueError:
-        db_path = None
-    if db_path is None or not db_path.is_file():
-        raise ValueError(f"unknown session: {session_id}")
-    with _opening_store(db_path) as store:
-        branches = store.branches()
-        if not branches:
-            raise ValueError("session database has no branches")
-        chosen = next((b for b in reversed(branches) if b.workspace is not None
-                       and not trace._is_race_workspace(b.workspace)), branches[-1])
-        if chosen.workspace is not None:
-            cwd = Path(chosen.workspace).resolve()
-            _check_workspace(session_id, cwd, explicit_cwd)
-        root_chain = store.raw_chain(branches[0].branch_id)
-        entry = {
-            "session_id": session_id, "branch_id": chosen.branch_id,
-            "base_node": root_chain[0]["id"] if root_chain else chosen.head_id,
-            "base_tree": store.root_tree(branches[0].branch_id),
-            "workspace": str(cwd), "updated_ms": chosen.created_ms or 0,
-        }
-        reconcile_session_liveness(store, entry, cwd, persist=False)
-        return SessionHandle(store, chosen.branch_id, entry, cwd)
+        sid = entry.get('session_id')
+        index = {str(cwd): entry}
+    db, explicit = config.resolve_session(sid, root)
+    with _opening_store(db, read_only=read_only) as store:
+        entry = resume_entry(store, sid, explicit, index)
+        branch_id = entry.get('branch_id')
+        if not branch_id:
+            raise ValueError('session index has no active branch')
+        try:
+            branch = store.branch(branch_id)
+        except KeyError:
+            raise ValueError('session branch no longer exists') from None
+        cwd = branch.workspace or cwd
+        _check_workspace(sid, cwd, explicit_cwd)
+        if policy is not None:
+            policy.validate_workspace(cwd)
+        if read_only:
+            entry.update(config.read_live_state(sid, root))
+            # Present expired leases without changing the persisted ledger or DAG.
+            if entry.get('owner_pid') is not None and not _owner_active(entry):
+                entry.update(owner_pid=None, _expired=True)
+                if isinstance(entry.get('live_telemetry'), dict):
+                    entry['live_telemetry']['in_flight'] = None
+        else:
+            reconcile_session_liveness(store, entry, cwd)
+        return SessionHandle(store, branch_id, entry, cwd, session_policy(entry, policy))
 
 
 def review_payload(review: ReviewResult | None) -> dict | None:
@@ -364,11 +346,20 @@ def result_payload(*, session_id: str, result: InplaceResult, elapsed_ms: float,
     }
 
 
+def append_run(record: dict, store_root: Path | None) -> bool:
+    try:
+        config.append_run(record, store_root)
+    except Exception as exc:
+        print(f'steward: warning: could not append runs.jsonl ({exc})', file=sys.stderr)
+        return False
+    return True
+
+
 def _append_run(handle: SessionHandle, resolved: dict, telemetry: Telemetry, elapsed_ms: float, *,
                 state: str, steps: int, error: str | None, files_changed: list[str],
                 review_enabled: bool = False, folded: int = 0, tool_counts=None,
-                review_verdict: str | None = None, branch_id: str | None = None, **metadata) -> None:
-    config.append_run({
+                review_verdict: str | None = None, branch_id: str | None = None, **metadata) -> bool:
+    return append_run({
         "session_id": handle.session_id, "branch_id": branch_id or handle.branch_id,
         "cwd": str(handle.cwd), **metadata,
         "model": resolved.get("model"), "reasoning_effort": resolved.get("reasoning_effort"),
@@ -376,25 +367,20 @@ def _append_run(handle: SessionHandle, resolved: dict, telemetry: Telemetry, ela
         "elapsed_ms": round(elapsed_ms, 3), "error": error, "folded": folded,
         "tool_counts": tool_counts or {}, "files_changed": files_changed,
         "review_verdict": review_verdict, "telemetry": run_telemetry(telemetry),
-    })
+    }, handle.store_root)
 
 
 def record_run(handle: SessionHandle, resolved: dict, result: InplaceResult, telemetry: Telemetry,
-               elapsed_ms: float, *, review_enabled: bool, leased: bool = False) -> None:
+               elapsed_ms: float, *, review_enabled: bool, leased: bool = False) -> bool:
     entry = handle.entry
     handle.branch_id = entry["branch_id"] = result.branch_id
-    if leased:
-        # Ownership belongs to live state, not the durable workspace index.
-        index_entry = {k: v for k, v in entry.items()
-                       if k not in {"owner_pid", "owner_ns", "owner_token", "live_unrecorded"}}
-    else:
+    if not leased:
         entry["updated_ms"] = int(time.time() * 1000)
-        index_entry = entry
-    config.update_session_index(handle.cwd, index_entry)
-    _append_run(handle, resolved, telemetry, elapsed_ms, state=result.state, steps=result.steps,
-                error=result.error, folded=result.folded, tool_counts=result.tool_counts,
-                files_changed=result.files_changed, review_enabled=review_enabled,
-                review_verdict=result.review.verdict if result.review else None)
+    config.update_session_index(handle.cwd, entry, handle.store_root)
+    return _append_run(handle, resolved, telemetry, elapsed_ms, state=result.state, steps=result.steps,
+                       error=result.error, folded=result.folded, tool_counts=result.tool_counts,
+                       files_changed=result.files_changed, review_enabled=review_enabled,
+                       review_verdict=result.review.verdict if result.review else None)
 
 
 class _LeaseHeartbeat(threading.Thread):
@@ -422,7 +408,7 @@ class SessionLease:
         self.steps = 0
         self.lock = threading.Lock()
         self.heartbeat = _LeaseHeartbeat(self.flush)
-        self.telemetry = Telemetry(on_change=self.flush, on_record=on_record)
+        self.telemetry = Telemetry(on_record=on_record)
         self.started = time.monotonic()
 
     def elapsed_ms(self) -> float:
@@ -438,7 +424,6 @@ class SessionLease:
     def flush(self, *, unrecorded: bool | None = None, clear_owner: bool = False) -> None:
         if clear_owner:
             self.heartbeat.stop()
-            self.telemetry.on_change = None
         with self.lock:
             entry = self.handle.entry
             if clear_owner:
@@ -447,12 +432,13 @@ class SessionLease:
                 entry["live_unrecorded"] = unrecorded
             entry.update(live_steps=self.steps, live_telemetry=run_telemetry(self.telemetry),
                          updated_ms=int(time.time() * 1000))
-            _write_live(self.handle.session_id, entry)
+            _write_live(self.handle.session_id, entry, self.handle.store_root)
 
     def emit(self, event: dict) -> None:
         if event.get("type") == "step.committed":
             self.steps += 1
-            self.flush()
+            if self.steps == 1:  # Later progress is sampled by the heartbeat.
+                self.flush()
         if self.on_event is not None:
             self.on_event(event)
 
@@ -476,7 +462,7 @@ def _record_exception(lease: SessionLease, resolved: dict, exc: BaseException, i
         if not race:
             try:
                 handle.entry["updated_ms"] = int(time.time() * 1000)
-                config.update_session_index(handle.cwd, handle.entry)
+                config.update_session_index(handle.cwd, handle.entry, handle.store_root)
             except Exception:
                 pass
         try:
@@ -488,13 +474,12 @@ def _record_exception(lease: SessionLease, resolved: dict, exc: BaseException, i
             error = interrupted_reason(exc) if interrupted_reason else type(exc).__name__
         else:
             error = f"{type(exc).__name__}: {exc}"
-        _append_run(handle, resolved, lease.telemetry, elapsed_ms, error=error, files_changed=changed,
-                    state="INCOMPLETE" if interrupted else "FAILED", steps=lease.steps if interrupted else 0,
-                    review_enabled=review_enabled, **race)
+        recorded = _append_run(handle, resolved, lease.telemetry, elapsed_ms, error=error, files_changed=changed,
+                               state="INCOMPLETE" if interrupted else "FAILED", steps=lease.steps if interrupted else 0,
+                               review_enabled=review_enabled, **race)
     except Exception:  # never mask the original error
-        lease.flush(clear_owner=True)
-    else:
-        lease.flush(unrecorded=False, clear_owner=True)
+        recorded = False
+    lease.flush(unrecorded=not recorded, clear_owner=True)
 
 
 @contextmanager
@@ -520,7 +505,7 @@ async def execute_turn(handle: SessionHandle, prompt: str, resolved: dict, telem
     permissions = resolved.get('permissions', DEFAULT_PERMISSIONS)
     policy = session_policy(handle.entry, policy or handle.policy)
     sid = handle.entry.get('session_id')
-    bus = mcp.McpBus(resolved.get('mcp_servers', {}), session_id=sid)
+    bus = mcp.McpBus(resolved.get('mcp_servers', {}), session_id=sid, store_root=handle.store_root)
     turn = worldline.SplitTurn(handle.branch_id, explicit_split=resolved.get('explicit_split', False),
                                allow_split=permissions != 'read-only',
                                allow_probe=bool(policy.read_roots) or resolved.get('explicit_probe', False),
@@ -528,12 +513,12 @@ async def execute_turn(handle: SessionHandle, prompt: str, resolved: dict, telem
                                timeout=resolved.get('worldline_timeout'),
                                child_tools=mcp.bind_tools(tools_factory, bus))
     with (bus, llm.causal_scope(session=sid, branch=handle.branch_id, role="trunk", parent_branch=None),
-          reap.TrackedBatchRunner(4, session_id=sid) as runner,
+          reap.TrackedBatchRunner(4, session_id=sid, store_root=handle.store_root) as runner,
           worldline.trunk_scope(turn), _attached_model(resolved, telemetry, model_factory, attach_client) as client):
         return await run_turn_inplace(
             handle.store, handle.branch_id, prompt, client, runner,
             baseline_tree=handle.entry.get("base_tree"), review=review, max_steps=max_steps,
-            spill_dir=config.session_spill_dir(sid) if sid else None, on_event=on_event,
+            spill_dir=config.session_spill_dir(sid, handle.store_root) if sid else None, on_event=on_event,
             policy=policy, tools_factory=tools_factory,
             permissions=permissions,
             verification_commands=resolved.get("verification_commands", ()), new_turn=new_turn,
@@ -546,7 +531,7 @@ async def run_turn(handle: SessionHandle, prompt: str, resolved: dict, *, review
                    max_steps: int = 120, new_turn: bool = False, on_event=None,
                    model_factory=make_model, attach_client=None, interrupted_reason=None) -> TurnOutcome:
     lease = SessionLease(handle, on_event, on_record=make_usage_sink(
-        handle.session_id, handle.cwd, resolved, main_branch_id=handle.branch_id))
+        handle.session_id, handle.cwd, resolved, main_branch_id=handle.branch_id, store_root=handle.store_root))
     telemetry = lease.telemetry
     try:
         lease.start()
@@ -560,8 +545,8 @@ async def run_turn(handle: SessionHandle, prompt: str, resolved: dict, *, review
         await asyncio.sleep(0)  # Honor cancellation before recording the finished turn.
         elapsed_ms = lease.elapsed_ms()
         lease.steps = result.steps
-        record_run(handle, resolved, result, telemetry, elapsed_ms, review_enabled=review, leased=True)
-        lease.flush(unrecorded=False, clear_owner=True)
+        recorded = record_run(handle, resolved, result, telemetry, elapsed_ms, review_enabled=review, leased=True)
+        lease.flush(unrecorded=not recorded, clear_owner=True)
         if result.review is not None:
             lease.emit({"type": "review.finished", "branch_id": result.review.branch_id,
                         "verdict": result.review.verdict, "reason": result.review.reason,
@@ -603,13 +588,13 @@ def resolve_race_strategies(candidates: int | None, strategies: list[str] | None
     return result
 
 
-def create_race_root(cwd: Path, *, prefix='steward-race-') -> Path:
+def create_race_root(cwd: Path, *, prefix='steward-race-', store_root=None) -> Path:
     try:
         target_dev = cwd.stat().st_dev
     except OSError:
         target_dev = None
     try:
-        staging = config.state_dir() / "race"
+        staging = (store_root or config.store_dir()) / 'race'
         staging.mkdir(mode=0o700, parents=True, exist_ok=True)
         if not staging.is_relative_to(cwd) and (target_dev is None or staging.stat().st_dev == target_dev):
             return Path(tempfile.mkdtemp(prefix=prefix, dir=staging)).resolve()
@@ -628,11 +613,12 @@ async def run_race(handle: SessionHandle, prompt: str, resolved: dict, *, strate
     policy.validate_workspace(cwd)
     protected = policy.protected_for(cwd)
     n = len(strategies)
-    lease = SessionLease(handle, on_event, on_record=make_usage_sink(handle.session_id, cwd, resolved))
+    lease = SessionLease(handle, on_event, on_record=make_usage_sink(
+        handle.session_id, cwd, resolved, store_root=handle.store_root))
     telemetry = lease.telemetry
     race_root = None
     try:
-        race_root = create_race_root(cwd)
+        race_root = create_race_root(cwd, store_root=handle.store_root)
         lease.start()
         base = store.branch(initial_branch_id)
         baseline = entry.get("base_tree") or base.tree_id
@@ -659,16 +645,16 @@ async def run_race(handle: SessionHandle, prompt: str, resolved: dict, *, strate
         lease.emit({"type": "session.started", "session_id": handle.session_id,
                     "branch_id": initial_branch_id, "cwd": str(cwd), "model": resolved.get("model"),
                     "mode": "race", "candidates": n, "recon_steps": recon_steps})
-        with (mcp.McpBus(resolved.get("mcp_servers", {}), session_id=handle.session_id) as bus,
+        with (mcp.McpBus(resolved.get("mcp_servers", {}), session_id=handle.session_id, store_root=handle.store_root) as bus,
               llm.causal_scope(session=handle.session_id, branch=initial_branch_id, role="trunk", parent_branch=None),
-              reap.TrackedBatchRunner(max(4, n * 2), session_id=handle.session_id) as runner,
+              reap.TrackedBatchRunner(max(4, n * 2), session_id=handle.session_id, store_root=handle.store_root) as runner,
               _attached_model(resolved, telemetry, model_factory, attach_client) as client):
             race = await speculative_race(
                 store, base.head_id, prompt, client, runner,
                 source_branch=initial_branch_id, workspaces=[race_root / f"c{i}" for i in range(n)],
                 strategies=strategies, max_steps=max_steps, recon_steps=recon_steps,
                 policy=policy, tools_factory=mcp.bind_tools(tools_factory, bus),
-                spill_dir=config.session_spill_dir(handle.session_id), cleanup_losers=True,
+                spill_dir=config.session_spill_dir(handle.session_id, handle.store_root), cleanup_losers=True,
                 setup_workspace=link_heavy_deps if share_deps else None, on_event=lease.emit,
                 base_tree=live_tree, permissions=permissions, verification_commands=checks,
                 default_system_prompt=base.system_prompt or DEFAULT_SYSTEM_PROMPT,
@@ -689,13 +675,18 @@ async def run_race(handle: SessionHandle, prompt: str, resolved: dict, *, strate
                     winner_branch.head_id, cwd, system_prompt=base.system_prompt,
                     source_branch=winner, tree_id=merged_tree,
                 )
+                store.append_node(merged_branch, [{
+                    'role': 'context', 'content': 'Published the winning race candidate.',
+                    'collapse_base': live_tree, 'collapse_merged': race.winner_tree,
+                    'collapse_parent': base.head_id,
+                }], tree_id=merged_tree)
                 if checks and merged_tree != race.winner_tree:
                     store.require_verification(merged_branch, live_tree, checks, warned=False)
                     store.set_state(merged_branch, "INCOMPLETE")
                 elif winner_branch.state == "COMPLETE":
                     store.set_state(merged_branch, "COMPLETE")
                 updated = {**entry, "branch_id": merged_branch, "updated_ms": int(time.time() * 1000)}
-                config.update_session_index(cwd, updated)
+                config.update_session_index(cwd, updated, store.store_root)
                 entry.update(updated)
                 handle.branch_id = merged_branch
 
@@ -734,10 +725,10 @@ async def run_race(handle: SessionHandle, prompt: str, resolved: dict, *, strate
                        winner_branch=winner, tree_id=final_tree, verification=verification,
                        winner_verification=winner_verification)
         lease.steps = total_steps
-        _append_run(handle, resolved, telemetry, elapsed_ms, mode="race", candidates=n, **details,
-                    state=state, steps=total_steps, error=error, files_changed=changed,
-                    folded=sum(r.folded for r in race.results.values()), tool_counts=tool_counts)
-        lease.flush(unrecorded=False, clear_owner=True)
+        recorded = _append_run(handle, resolved, telemetry, elapsed_ms, mode="race", candidates=n, **details,
+                               state=state, steps=total_steps, error=error, files_changed=changed,
+                               folded=sum(r.folded for r in race.results.values()), tool_counts=tool_counts)
+        lease.flush(unrecorded=not recorded, clear_owner=True)
         lease.emit({"type": "turn.completed", "session_id": handle.session_id,
                     "branch_id": handle.branch_id, "winner_branch": winner, "state": state,
                     "steps": total_steps, "files_changed": changed, "mode": "race"})
@@ -810,12 +801,15 @@ def status_payload(store: Store, branch_id: str, entry: dict) -> dict:
             "steps": cand_steps, "head_id": item.head_id, "tree_id": item.tree_id, "last_ts_ms": last_ts,
         })
     running = recon_running or any(c["state"] == "RUNNING" for c in candidates)
+    state = 'RUNNING' if running else branch.state
+    if state == 'RUNNING' and entry.get('_expired'):
+        state = 'INCOMPLETE'
     history = store.effects(branch_id)
     payload = {
         "session_id": entry.get("session_id"), "branch_id": branch_id, "head_id": branch.head_id,
         "effect_id": history.effect_id, "external_effects": len(history.operations), "pending_effects": len(history.pending),
         "tree_id": branch.tree_id, "workspace": str(branch.workspace) if branch.workspace else None,
-        "state": "RUNNING" if running else branch.state, "owner_pid": entry.get("owner_pid"),
+        "state": state, "owner_pid": entry.get("owner_pid"),
         "verification_required": verification_required, "base_tree": baseline, "files_changed": files,
         "live_steps": entry.get("live_steps"), "live_telemetry": entry.get("live_telemetry"),
         "receipts": store.receipts(branch_id, limit=5),
@@ -831,27 +825,49 @@ def diff_text(store: Store, branch_id: str, entry: dict) -> str:
     return snapshots.tree_diff(store.db, baseline, current) if baseline and current else ""
 
 
+def _turn_baseline(chain, stop=None):
+    """The most recent authored turn starts at the tree observed before its work."""
+    for node in reversed(chain):
+        if node['id'] == stop:
+            break
+        for message in node['messages']:
+            if 'collapse_parent' in message:
+                return message['collapse_parent'], message['collapse_base']
+            if (message['role'] == 'user' and not message.get('workspace_observation')
+                    and is_genuine_user_task(message.get('content'))):
+                return node['parent'], node['tree_id']
+    return None
+
+
+def undo_baseline(store, branch, entry):
+    # A CLI index entry can span several turns. An ACP fork or a completed
+    # recovery may already be at its baseline and must not undo older work.
+    target = entry['base_node']
+    if target != branch.head_id:
+        if observed := _turn_baseline(store.raw_chain(branch.branch_id), stop=target):
+            return observed
+    return target, entry['base_tree']
+
+
 def undo_in_store(store: Store, branch_id: str, entry: dict, target: str | None,
-                  cwd: Path, *, current_tree=None, target_tree=None, reset_base=False,
+                  cwd: Path, *, target_tree=None, reset_base=False,
                   policy: ExecutionPolicy | None = None, workspace_only: bool = False) -> tuple[str, str]:
     protected = session_policy(entry, policy).protected_for(cwd)
     branch = store.branch(branch_id)
     chain = store.raw_chain(branch_id)
     by_id = {node["id"]: node for node in chain}
     if target is None:
-        user_nodes = [node for node in chain if any(
-            message.get("role") == "user" and is_genuine_user_task(message.get("content"))
-            for message in node["messages"])]
-        if not user_nodes:
+        baseline = _turn_baseline(chain)
+        if not baseline:
             raise ValueError("no user turn to undo")
-        target = user_nodes[-1].get("parent")
-        target_tree = user_nodes[-1]['tree_id']  # The turn observed, did not author, this baseline.
+        target, target_tree = baseline
         if target is None:
             raise ValueError("the first user turn has no parent node")
     if target not in by_id:
         raise ValueError(f"node is not an ancestor of the current branch: {target}")
     start = next(i for i, node in enumerate(chain, 1) if node['id'] == target)
-    history = effect_history(chain[start:])
+    after_target = chain[start:]
+    history = effect_history(after_target)
     if history.operations and not workspace_only:
         labels = ', '.join(op.get('title') or op.get('tool', 'edit') for op in history.operations[:5])
         raise ValueError(f'Cannot undo {len(history.operations)} irreversible external effects '
@@ -877,26 +893,36 @@ def undo_in_store(store: Store, branch_id: str, entry: dict, target: str | None,
             }], tree_id=merged)
         updated = {**entry, "branch_id": new_branch, "updated_ms": int(time.time() * 1000)}
         if reset_base:
-            updated.update(base_node=store.branch(new_branch).head_id, base_tree=merged, undo_tree=None)
-        config.update_session_index(cwd, updated)
+            updated.update(base_node=store.branch(new_branch).head_id, base_tree=merged)
+        config.update_session_index(cwd, updated, store.store_root)
         entry.update(updated)
 
     # A collapse observes P but owns only B_child → M. Group ordinary serial
     # work on either side. Nest publications so a conflict in an earlier
     # segment also rolls back the later segments, without advancing the head.
     deltas = []
-    current = current_tree or branch.tree_id
-    for node in reversed(chain):
-        if node['id'] == target:
-            break
+    current = branch.tree_id
+    node = chain[-1]
+    while node['id'] != target:
+        parent = by_id[node['parent']]
         msgs = node['messages']
         if msgs and 'collapse_base' in msgs[0] and 'collapse_merged' in msgs[0]:
-            deltas.extend(((current, node['tree_id']),
-                           (msgs[0]['collapse_merged'], msgs[0]['collapse_base'])))
-            current = by_id[node['parent']]['tree_id']
-        elif any(m.get('worldline_split') for m in msgs):
+            delta = msgs[0]
             deltas.append((current, node['tree_id']))
-            current = by_id[node['parent']]['tree_id']  # n_split only observed the live B.
+            # A race inherits the winner's history and receipts, but its scratch
+            # work was published only once. Resume at the pre-race trunk.
+            if anchor := delta.get('collapse_parent'):
+                if anchor != target and not any(n['id'] == anchor for n in after_target):
+                    current = delta['collapse_merged']  # Explicit target inside the candidate.
+                    break
+                parent = by_id[anchor]
+            deltas.append((delta['collapse_merged'], delta['collapse_base']))
+            current = target_tree if parent['id'] == target else parent['tree_id']
+        elif not msgs or any(m.get('worldline_split') or m.get('workspace_observation') for m in msgs):
+            # Empty fork nodes can carry editor saves preserved by an earlier undo.
+            deltas.append((current, node['tree_id']))
+            current = parent['tree_id']
+        node = parent
     deltas.append((current, target_tree))
     actions = iter((a, b) for a, b in deltas if a != b)
 
@@ -916,14 +942,16 @@ async def review_in_store(store: Store, branch_id: str, entry: dict, resolved: d
                           max_steps: int = DEFAULT_REVIEW_MAX_STEPS, model_factory=make_model) -> ReviewResult:
     branch = store.branch(branch_id)
     sid = entry.get("session_id")
-    on_record = make_usage_sink(sid, entry.get("workspace") or branch.workspace or "", resolved) if sid else None
+    on_record = make_usage_sink(sid, entry.get('workspace') or branch.workspace or '', resolved,
+                                store_root=store.store_root) if sid else None
     with (llm.causal_scope(session=sid, role="review", parent_branch=branch_id),
-          reap.TrackedBatchRunner(4, session_id=sid) as runner,
+          reap.TrackedBatchRunner(4, session_id=sid, store_root=store.store_root) as runner,
           _attached_model(resolved, Telemetry(on_record=on_record), model_factory, None) as client):
         return await blind_review(
             store, branch.head_id, last_user_task(store, branch_id),
             client, runner,
-            baseline_tree=entry.get("base_tree"), max_steps=max_steps, spill_dir=config.session_spill_dir(sid) if sid else None,
+            baseline_tree=entry.get("base_tree"), max_steps=max_steps,
+            spill_dir=config.session_spill_dir(sid, store.store_root) if sid else None,
             policy=session_policy(entry, policy), tools_factory=tools_factory,
             snapshot_root=entry.get("workspace") or branch.workspace,
         )

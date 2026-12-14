@@ -653,7 +653,7 @@ def test_failed_node_commit_does_not_ack_bus(repo, monkeypatch):
         assert '[W2] code.py: modified' in messages[-1]['content']
         raise RuntimeError('commit failed')
 
-    monkeypatch.setattr(store, 'append_node', fail)
+    monkeypatch.setattr(store, 'append_step', fail)
     with pytest.raises(RuntimeError, match='commit failed'):
         asyncio.run(loop.step(store, trunk, Model(), tools, BatchRunner(1), channel=(bus, 1), step_index=1))
     assert not bus.delivered and 1 not in bus.views

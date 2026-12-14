@@ -119,7 +119,7 @@ def _spill_dir(value: str | Path | None, store: Store) -> Path:
     if value is not None:
         return Path(value)
     if store.session_id:
-        return config.session_spill_dir(store.session_id)
+        return config.session_spill_dir(store.session_id, store.store_root)
     return Path(tempfile.mkdtemp(prefix="steward-spill-"))
 
 
@@ -641,7 +641,8 @@ async def speculative_race(store: Store, base_node: str, task: str, model,
             if path.exists() and any(path.iterdir()):
                 raise ValueError("fork workspace must be empty")
             path.mkdir(parents=True, exist_ok=True)
-            snapshots.materialize(store.db, resolved_base_tree, path)
+            # Match the kernel's strict writable fork when the live base differs.
+            snapshots.materialize(store.db, resolved_base_tree, path, strict_external=True)
             branch = store.fork_in_place(fork_node, path,
                                          system_prompt=default_system_prompt,
                                          source_branch=recon_branch or source_branch)

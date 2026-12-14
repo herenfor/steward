@@ -142,6 +142,26 @@ def test_pool_and_session_share_explicit_journal_policy(tmp_path, monkeypatch, m
             assert db.execute('PRAGMA journal_mode').fetchone() == (expected,)
 
 
+def test_stat_cache_off_rehashes_even_with_stale_remote_attributes(tmp_path, monkeypatch):
+    db, ws = tmp_path / 'session.db', tmp_path / 'repo'
+    ws.mkdir()
+    note = ws / 'note'
+    note.write_text('old')
+    os.utime(note, (100, 100))
+    monkeypatch.setenv('STEWARD_STAT_CACHE', 'on')
+    with Store(db) as store:
+        before = snapshots.capture(store.db, ws)
+    note.write_text('new')
+    os.utime(note, (100, 100))
+    # Simulate an NFS attribute cache reporting indistinguishable timestamps.
+    with closing(sqlite3.connect(db)) as conn, conn:
+        conn.execute('UPDATE workspace_stat_cache SET ctime_ns=?', (note.stat().st_ctime_ns,))
+    monkeypatch.setenv('STEWARD_STAT_CACHE', 'off')
+    with Store(db) as store:
+        after = snapshots.capture(store.db, ws, base_tree_id=before)
+        assert snapshots.read_text(store.db, after, 'note') == 'new'
+
+
 def test_invalid_journal_override_is_a_clear_error(tmp_path, monkeypatch):
     monkeypatch.setenv('STEWARD_SQLITE_JOURNAL', 'invalid-value')
     with Store(tmp_path / 'session.db') as store:
@@ -178,7 +198,7 @@ def test_doctor_network_filesystem_hint_and_proc_fallback(tmp_path, monkeypatch,
     for output in ('json', 'text'):
         assert cli.main(['doctor', '--output', output]) == 0
         text = capsys.readouterr().out
-        assert 'STEWARD_HOME' in text and 'node-local storage' in text and 'WAL concurrency' in text
+        assert 'STEWARD_STORE_DIR' in text and 'node-local storage' in text and 'WAL concurrency' in text
         if output == 'json':
             assert json.loads(text)['state_dir']['filesystem'] == 'nfs4'
 

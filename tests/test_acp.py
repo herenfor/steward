@@ -21,6 +21,7 @@ from steward.llm import ModelReply, OpenAIStreamClient, ToolCall, Usage
 @pytest.fixture
 def workspace(tmp_path, monkeypatch):
     monkeypatch.setenv("STEWARD_HOME", str(tmp_path / "state"))
+    monkeypatch.setenv('STEWARD_BASH_LOGIN', '0')
     for key in ("STEWARD_BASE_URL", "OPENAI_BASE_URL", "STEWARD_MODEL", "OPENAI_MODEL",
                 "STEWARD_API", "STEWARD_SERVICE_TIER", "STEWARD_API_KEY", "OPENAI_API_KEY",
                 "STEWARD_EFFORT", "STEWARD_MAX_TOKENS", "STEWARD_FOLD_TOKENS"):

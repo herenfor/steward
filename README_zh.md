@@ -35,7 +35,7 @@
 - **零先验无盘盲审（`--review`）、投机竞速（`race --recon`）与三树因果回滚（`undo`）**
   - **独立无盘盲审**：作者收敛后派生零历史、零物理目录的只读审查分支审计 `tree_diff`，`NEEDS_FIX` 自动分叉修复。
   - **共享探路 + 多路竞速**：`steward race --recon -n 3 --check "..."` 先无盘读码，再让三个隔离候选从相同的上下文开始并行实现。每个候选用自己的 `branch_id` 生成独立的 `prompt_cache_key`，代理通过 `X-Steward-Parent-Branch` 识别父分支并进行亲和路由。仅发布首个通过全部校验的候选增量。
-  - **三树分离（`B, M, P`）、外部不可逆因果轴 `S = (T, E)` 与诚实 `undo`**：区分分裂基线树 `B`、作者合成树 `M` 与宿主实时树 `P`；`steward undo` 仅逆转作者增量 `M -> B`，**绝不误删用户在编辑器中并发保存的无关文件**。一旦发生不可逆外部副作用（MCP、`dsbot` 或 `full-access` 工作区外写入），内核先落盘写前意图（`steward.effect.intent`）并推进 `(tree_id, effect_id)` 因果屏障；`undo` 默认拒绝静默部分回滚，仅在显式指定 `--workspace-only`（ACP `workspaceOnly: true`）时恢复文件并写入残余屏障，彻底阻断旧 `PASS` 回执复活。
+  - **三树分离（`B, M, P`）、外部不可逆因果轴 `S = (T, E)` 与诚实 `undo`**：区分分裂基线树 `B`、作者合成树 `M` 与宿主实时树 `P`；`steward undo` 在 `worldline` 坍缩与 `race` 胜出发布两条路径上统一仅逆转作者增量 `M -> B`，**绝不误删用户在编辑器中并发保存的无关文件**。一旦发生不可逆外部副作用（MCP、`dsbot` 或 `full-access` 工作区外写入），内核先落盘写前意图（`steward.effect.intent`）并推进 `(tree_id, effect_id)` 因果屏障；`undo` 默认拒绝静默部分回滚，仅在显式指定 `--workspace-only`（ACP `workspaceOnly: true`）时恢复文件并写入残余屏障，彻底阻断旧 `PASS` 回执复活。
 - **快照外置只读参考空间、无盘查册坍缩与 Domain Pack Contract v1（`--read-dir` / `--pack` / `--probe`）**
   不增加第 7 个模型工具、不污染 Bonsai 快照库，即可挂载百兆级外部参考手册、硬件 SDK 与零成本静态校验器：Layer 1（`--read-dir`）以严格 S1 `O_NOFOLLOW` 全模式穿透读写/只读/无盘/世界线/竞速分支；Layer 2（`STEWARD_PROBE: [...]`）在 `workspace=None` 上派生共享提示词前缀、各用独立缓存键的无盘只读查册分支，翻阅万页手册后仅将精炼契约卡坍缩回主干；Layer 3 & 4（`pack.json` / `steward.pack.v1`）以极薄宏串联 `llms.txt` 路由、解释器隔离的 `<pack>/bin` 注入与带 `[DOC] <canon>#Lstart-Lend` 行号指针的 `--check` 校验器。
 - **外围标准 MCP Client 总线、能力作用域审批与开放 OAuth 2.1 金库（`steward mcp`）**
@@ -166,7 +166,7 @@ steward trace  --cwd /path/to/repo --html /tmp/steward-trace.html
 }
 ```
 
-> **跨平台 / 远端 `ssh -T` 接入要点**：ACP 协议直接复用 `stdout`/`stdin` 传输单行 JSON-RPC 帧——远端启动时务必禁用伪终端（`ssh -T`），并在包装脚本中将登录初始化噪音重定向至 `stderr`（如先 `exec 3>&1`，初始化输出 `>&2`，最后 `exec steward acp <&0 >&3`），防止 shell profile 横幅或交互提示污染 `stdout`/`stdin`。若 `$HOME` 位于 NFS/Lustre/GPFS/CIFS 等网络文件系统，SQLite 会自动降级为 `DELETE` 回滚日志且 `live.json` 写入 `host_id` 防止跨宿主机误清账本；建议按 `steward doctor` 提示将 `STEWARD_HOME` 指向节点本地盘以获得完整 `WAL` 并发性能。
+> **跨平台 / 远端 `ssh -T` 与共享 NFS 机房接入要点**：ACP 协议直接复用 `stdout`/`stdin` 传输单行 JSON-RPC 帧——远端启动时务必禁用伪终端（`ssh -T`），并在包装脚本中将登录初始化噪音重定向至 `stderr`（如先 `exec 3>&1`，初始化输出 `>&2`，最后 `exec steward acp <&0 >&3`），防止 shell profile 横幅或交互提示污染 `stdout`/`stdin`。在共享 NFS/Lustre/GPFS/CIFS 机房中，SQLite 自动降级为 `DELETE` 日志、`STEWARD_BLOB_STORAGE=auto` 自动选用自包含单文件 `inline` 胶囊、`STEWARD_STAT_CACHE=auto` 对网络盘工作区自动跳过跨机 `stat_cache` 复用，且 `live.json` 记录 `host_id` 防止跨机误收割；设置 **`STEWARD_STORE_DIR`** 指向节点本地盘即可只将热存储域（`sessions/blobs/spill/runs`）迁往本地 NVMe 吃满 `WAL` 并发，同时保留跨节点共享的 `config.json` 与 `auth.json`。`status`/`diff`/`trace`/`session/list` 均走纯只读桥接（`--read-only`，零写 `live.json` 与 DB），支持异机无损巡检；`steward gc` 全程委派静态 Rust 桥执行（零宿主 Python `sqlite3` 依赖，原生兼容 RHEL 7）。
 
 ### 3. 硬抢占、带外进程收割与本地因果头
 

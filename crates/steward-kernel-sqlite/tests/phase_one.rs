@@ -449,12 +449,25 @@ fn external_materialization_uses_only_intact_cached_sources() {
         ["small"]
     );
     assert_eq!(fs::read(target.join("z")).unwrap(), b"do not replace");
-    fs::remove_file(src.join("z")).unwrap();
-    let sparse = tmp.0.join("sparse");
-    s.fork_with_workspace(&branch.head, Some(&sparse), None, true, Some(&b))
-        .unwrap();
-    assert_eq!(fs::read_dir(&sparse).unwrap().count(), 1);
-    assert_eq!(fs::read(sparse.join("small")).unwrap(), b"ok");
+    let error = steward_kernel_sqlite::materialize_strict(&s, &tree, &target, &[]).unwrap_err();
+    assert!(error.to_string().contains("cannot materialize external file: z"));
+    assert_eq!(fs::read(target.join("z")).unwrap(), b"do not replace");
+    let failed = tmp.0.join("failed");
+    for missing in [false, true] {
+        if missing {
+            fs::remove_file(src.join("z")).unwrap();
+            fs::create_dir(&failed).unwrap();
+        }
+        let err = s.fork_with_workspace(&branch.head, Some(&failed), None, true, Some(&b))
+            .unwrap_err();
+        assert!(err.to_string().contains("cannot materialize external file: z"));
+        assert_eq!(s.branches().unwrap().len(), 2);
+        if missing {
+            assert_eq!(fs::read_dir(&failed).unwrap().count(), 0);
+        } else {
+            assert!(!failed.exists());
+        }
+    }
 }
 
 #[cfg(unix)]

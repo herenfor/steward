@@ -178,8 +178,10 @@ def test_sigkill_leaves_group_and_setsid_escapee_until_out_of_band_reap(ws):
         assert owner.wait(timeout=1) == -signal.SIGKILL
         assert all(map(alive, (pg, child, escaped)))
         branch = config.lookup_session(ws)['branch_id']
-        result = cli_reap('--session', sid)
+        result = cli_reap('--session', sid, '--undo')
         assert result['fenced'] and result['recovered_branches'] == [branch]
+        assert result['uncommitted_workspace_changes'] and not result['fully_undone']
+        assert (ws / 'child').read_text().strip() == str(child)
         assert pg in result['killed_pgids'] and escaped in result['killed_escaped_pids']
         assert not any(map(alive, (pg, child, escaped)))
         with Store(config.session_db_path(sid)) as store:
@@ -194,6 +196,7 @@ def test_force_undo_preserves_concurrent_save(ws):
         (ws / 'other').write_text('concurrent save')
         result = cli_reap('--session', sid, '--force', '--undo', '--grace', '0.1')
         assert result['fenced'] and result['undone'] and result['changed'] and result['undone_to_node_id']
+        assert result['uncommitted_workspace_changes'] and not result['fully_undone']
         assert owner.poll() is not None and not any(map(alive, (pg, child, bridge)))
         assert (ws / 'note').read_text() == 'before'
         assert (ws / 'other').read_text() == 'concurrent save'
@@ -352,6 +355,7 @@ def test_acp_stubborn_process_group(ws, eof):
             data = reply(owner, 3)
             assert data['cancelled'] and data['fenced'] and pg in data['killedPgids']
             assert data['undone'] and data['changed']
+            assert data['uncommittedWorkspaceChanges'] and not data['fullyUndone']
             assert not alive(pg) and not alive(child)
             assert (ws / 'note').read_text() == 'before' and (ws / 'other').read_text() == 'my save'
             send(owner, 4, '_steward/status', sessionId=sid)
@@ -369,8 +373,8 @@ def test_eof_watchdog_kills_writers_even_if_close_pops_session_then_wedges(ws):
         assert owner.poll() is None  # Not normal interpreter/pipe cleanup.
 
 
-def test_watchdog_retains_popped_sessions_and_includes_new_ones(monkeypatch):
-    server = SimpleNamespace(sessions={})
+def test_watchdog_retains_popped_sessions_and_includes_new_ones(monkeypatch, tmp_path):
+    server = SimpleNamespace(sessions={}, store_root=tmp_path)
     def add(sid):
         server.sessions[sid] = SimpleNamespace(sid=sid, store=SimpleNamespace(db=None))
     seen = set()

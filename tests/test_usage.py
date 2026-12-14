@@ -129,7 +129,7 @@ def test_bare_transport_and_telemetry_do_not_touch_disk(tmp_path, monkeypatch):
 
 def test_sink_waits_for_first_main_record_and_ignores_io_failure(monkeypatch):
     rows = []
-    monkeypatch.setattr(config, "append_usage", lambda sid, row: rows.append(row))
+    monkeypatch.setattr(config, "append_usage", lambda sid, row, root: rows.append(row))
     emit = session.make_usage_sink("s", "/ws", {"model": "default"}, main_branch_id="main")
     side = RequestRecord("side", 1, 0, 1, 0, 0, 1)
     main = RequestRecord("main", 4, 1, 3, 2, 1.234567, 1)
@@ -213,8 +213,9 @@ def test_race_reports_recon_and_both_candidates_as_side_branches(workspace, monk
 def test_repl_binds_current_configuration_per_turn(workspace, monkeypatch):
     inputs = iter(["inspect", "/model new-model", "/effort high", "follow up", "/exit"])
     monkeypatch.setattr("builtins.input", lambda _: next(inputs))
-    replies = iter([ModelReply(tool_calls=[ToolCall("files", "glob", {"pattern": "*"})]),
-                    ModelReply(text="done"), ModelReply(text="done again")])
+    replies = iter([ModelReply(tool_calls=[ToolCall("files", "glob", {"pattern": "*"})], usage=Usage(prompt_tokens=7)),
+                    ModelReply(text="done", usage=Usage(prompt_tokens=9)),
+                    ModelReply(text="done again", usage=Usage(prompt_tokens=5))])
     ledgers = []
 
     def stream(client, *args):
@@ -231,3 +232,4 @@ def test_repl_binds_current_configuration_per_turn(workspace, monkeypatch):
     assert all(r["is_main_branch"] and r["branch_id"] == entry["branch_id"] for r in rows)
     assert [(r["model"], r["reasoning_effort"]) for r in rows] == [("old", "low")] * 2 + [("new-model", "high")]
     assert all(t.on_record is None for t in ledgers)
+    assert [(r['telemetry']['calls'], r['telemetry']['prompt_tokens']) for r in config.read_runs()] == [(2, 16), (1, 5)]

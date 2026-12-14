@@ -224,9 +224,9 @@ def _start_heartbeat(model, branch_id: str, step_index: int | None,
     return lambda: handle[0].cancel() if handle[0] is not None else None
 
 
-def _stale_reminders(store: Store, branch_id: str, edited_paths=()) -> list[str]:
+def _stale_reminders(claims, edited_paths) -> list[str]:
     parts = []
-    for claim in store.stale_claims(branch_id):
+    for claim in claims:
         text = " ".join(str(claim["text"]).splitlines()).strip()
         paths = ", ".join(p for p in claim["paths"] if p not in edited_paths)
         if paths:
@@ -235,14 +235,21 @@ def _stale_reminders(store: Store, branch_id: str, edited_paths=()) -> list[str]
 
 
 def _absorb_boundary(store: Store, branch_id: str) -> None:
-    inbox = [item["content"] for item in store.consume_inbox(branch_id)]
+    pending = store.pending_inbox(branch_id)
+    claims = store.stale_claims(branch_id, mark_reported=False)
+    if not pending and not claims:
+        return
+    inbox = [item['content'] for item in pending]
     steering = [text for text in inbox if not text.startswith("Stale claim: ")]
     reminders = [text for text in inbox if text.startswith("Stale claim: ")]
-    reminders.extend(_stale_reminders(store, branch_id))
-    if steering:
-        store.append_user(branch_id, "\n\n".join([*steering, *reminders]))
-    elif reminders:
-        store.append_node(branch_id, [{"role": "context", "content": "\n\n".join(reminders)}])
+    if claims:
+        head = store.node(store.branch(branch_id).head_id)
+        edited = {p for msg in head['messages'] for p in msg.get('_steward_effect', {}).get('edited_paths', ())}
+        reminders.extend(_stale_reminders(claims, edited))
+    content = '\n\n'.join([*steering, *reminders]) or 'The previous edit invalidated earlier file claims.'
+    store.append_node(branch_id, [{'role': 'user' if steering else 'context', 'content': content}],
+                      consume_inbox_ids=[item['id'] for item in pending],
+                      report_claim_ids=[claim['id'] for claim in claims])
 
 
 async def _capture_workspace(store: Store, tools: Tools,
@@ -414,8 +421,9 @@ async def _execute_segments(store: Store, branch_id: str, base_tree: str | None,
                 if effect.writes & Write.EXTERNAL:
                     tool_messages[-1]['external_write_after'] = len(receipts)
                 touched = context.invalidate_reads(prior_reads, effect.writes, call.name, call.arguments, tools)
-                if not failed:
+                if not failed and touched:
                     edited_paths.update(touched)
+                    tool_messages[-1]['_steward_effect']['edited_paths'] = sorted(touched)
             receipt = tools.extract_receipt(call, text)
             if receipt is None and effect.check is not None and (rc := context.exit_code(text)) is not None:
                 receipt = effect.check, rc
@@ -537,21 +545,19 @@ async def step(store: Store, branch_id: str, model, tools: Tools, runner: BatchR
         notice, ack = bus.prepare(i, batch.tree_id, interest)
         if notice:
             context.append_tool_hint(batch.messages, notice)
-    node_id = store.append_node(branch_id, [*prefix, assistant, *batch.messages], tree_id=batch.tree_id)
+    boundary = context.external_write_after(batch.messages)
+    if boundary == 0:
+        contract.min_receipt_id = max((r['id'] for r in store.receipts(branch_id, limit=1)), default=0)
+    receipts = [dict(command=command, output=text, exit_code=rc, workspace=tree)
+                for _, command, text, rc, tree in batch.receipts]
+    node_id, receipt_ids = store.append_step(branch_id, [*prefix, assistant, *batch.messages],
+                                             tree_id=batch.tree_id, receipts=receipts)
+    if boundary:
+        contract.min_receipt_id = receipt_ids[boundary - 1]
     if channel:
         ack()
     if _turn:
         _turn.observe(store.db, branch.tree_id, batch, reply.tool_calls, tools)
-    if batch.edited_paths and batch.tree_id != branch.tree_id:
-        for reminder in _stale_reminders(store, branch_id, batch.edited_paths):
-            store.enqueue_inbox(branch_id, reminder)
-    boundary = context.external_write_after(batch.messages)
-    if boundary == 0:
-        contract.min_receipt_id = max((r["id"] for r in store.receipts(branch_id, limit=1)), default=0)
-    for index, (_, command, text, rc, receipt_tree) in enumerate(batch.receipts, 1):
-        receipt_id = store.record_receipt(branch_id, node_id, command, rc, receipt_tree, text)
-        if index == boundary:
-            contract.min_receipt_id = receipt_id
     folded |= await context.post_step_fold(store, branch_id, node_id, batch.tree_id, model,
                                            default_system_prompt, contract=contract, remaining_steps=remaining,
                                            sent_messages=sent_messages, result_count=1 + len(batch.messages),

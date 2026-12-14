@@ -399,7 +399,7 @@ class SplitTurn:
         child_base = snapshots.race_base(store.db, base)
         files = set(snapshots.list_files(store.db, child_base))
         budget = (remaining - _TRUNK_RESERVE) // len(tasks)
-        root = session.create_race_root(cwd, prefix='steward-split-')
+        root = session.create_race_root(cwd, prefix='steward-split-', store_root=store.store_root)
         try:
             if root.is_relative_to(cwd):
                 raise Declined('no staging directory outside the workspace')

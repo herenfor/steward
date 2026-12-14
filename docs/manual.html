@@ -1206,7 +1206,7 @@ steward config --show   # 安全查看配置（自动脱敏 api_key）</pre>
               <code>_steward/status</code>（支持回合中查询，含 <code>effectId</code> / <code>externalEffects</code> / <code>pendingEffects</code>）、<code>_steward/contract</code>（读写验证契约锁）、
               <code>_steward/undo</code>（三路回滚，存在不可逆外部操作时默认拒绝，支持 <code>workspaceOnly: true</code> 写残余屏障）、<code>_steward/review</code>（无盘盲审，零文件 diff 但有外部效果时明确提示）、
               <code>_steward/race</code>（多路竞速，统一禁止外部写并按策略审批）与
-              <code>_steward/reap</code>（强抢占并围栏清剿本地受管进程组，同时保持桥接库在线，显式区分 <code>workspaceUndone</code> / <code>externalEffects</code> / <code>pendingEffects</code> / <code>fullyUndone</code>）。
+              <code>_steward/reap</code>（强抢占并围栏清剿本地受管进程组，同时保持桥接库在线，显式区分 <code>workspaceUndone</code> / <code>uncommittedWorkspaceChanges</code> / <code>externalEffects</code> / <code>pendingEffects</code> / <code>fullyUndone</code>）。
               取消模型请求时会立刻关断底层流式 Socket；宿主关闭 <code>stdin</code> 管道即触发有界清理并武装独立的 3.5 秒强杀看门狗。
             </p>
             <p>
@@ -1228,9 +1228,9 @@ steward config --show   # 安全查看配置（自动脱敏 api_key）</pre>
         </div>
 
         <div class="callout">
-          <strong>推荐接入流 &amp; 远端 SSH 净化：</strong>先在终端为每个 API Key 池跑一次 <code>steward config --profile &lt;pool&gt; --discover</code> 勾选白名单 →
+          <strong>推荐接入流 &amp; 远端 SSH / NFS 机房规范：</strong>先在终端为每个 API Key 池跑一次 <code>steward config --profile &lt;pool&gt; --discover</code> 勾选白名单 →
           重启或新建 ACP 会话 → 前端顶栏即刻出现 <code>gpt-5.4 (work)</code>、<code>deepseek-reasoner (fast)</code> 等多池模型，且各自滑块点数互不串味。
-          若经 <code>ssh -T</code> 跨机拉起远端 <code>steward acp</code>，请用包装脚本先保存原始 <code>stdout</code> 并将 shell profile 噪音重定向至 <code>stderr</code>，确保 <code>stdout</code>/<code>stdin</code> 仅传输纯净 JSON-RPC 帧；若 <code>$HOME</code> 位于 NFS 等网络文件系统，SQLite 会自动降级 <code>DELETE</code> 模式，可按 <code>steward doctor</code> 提示将 <code>STEWARD_HOME</code> 指向节点本地盘。
+          若经 <code>ssh -T</code> 跨机拉起远端 <code>steward acp</code>，请用包装脚本先保存原始 <code>stdout</code> 并将 shell profile 噪音重定向至 <code>stderr</code>，确保 <code>stdout</code>/<code>stdin</code> 仅传输纯净 JSON-RPC 帧；若共享 <code>$HOME</code> 位于 NFS 等网络文件系统，SQLite 自动降级 <code>DELETE</code>、<code>STEWARD_BLOB_STORAGE=auto</code> 选用自包含 <code>inline</code> 胶囊、<code>STEWARD_STAT_CACHE=auto</code> 自动防御跨机时钟漂移，按 <code>steward doctor</code> 提示设置 <code>STEWARD_STORE_DIR</code> 指向节点本地盘即可只迁移热存储域吃满 <code>WAL</code> 并发，同时保留跨节点共享的 <code>config.json</code> 与 <code>auth.json</code>（<code>status</code>/<code>diff</code>/<code>trace</code>/<code>session/list</code> 均走纯只读 <code>--read-only</code> 桥接，支持异机无损巡检）。
         </div>
       </section>
 
@@ -1292,17 +1292,17 @@ steward config --show   # 安全查看配置（自动脱敏 api_key）</pre>
               <tr>
                 <td><code>steward status</code></td>
                 <td><code>--cwd</code> · <code>--session</code> · <code>--output</code></td>
-                <td>检查会话、活跃分支、验证锁状态、实时缓存遥测、改动文件与命令收据。</td>
+                <td>检查会话、活跃分支、验证锁状态、实时缓存遥测、改动文件与命令收据（纯只读 <code>--read-only</code> 桥接，支持异机安全巡检）。</td>
               </tr>
               <tr>
                 <td><code>steward gc</code></td>
                 <td><code>--dry-run</code> · <code>--apply</code> · <code>--prune-older-than 30d</code> · <code>--migrate</code> · <code>--export-inline SESSION --out COPY.db</code> · <code>--output</code></td>
-                <td>离线维护，默认仅预览。关闭会话后可迁移内联 blob、清理旧 spill 与无引用 blob，或导出独立会话文件。按天清理时保留索引引用的会话及未确认停止的会话。</td>
+                <td>离线维护（全程委派内置静态 Rust 桥，零宿主 Python <code>sqlite3</code> 依赖，原生兼容 RHEL 7），默认仅预览。关闭会话后可清理退役临时工作区 <code>stat_cache</code>、迁移内联 blob、清理旧 spill 与无引用 blob，或原子导出自包含单文件会话胶囊。</td>
               </tr>
               <tr>
                 <td><code>steward reap</code></td>
                 <td><code>--session</code> · <code>--cwd</code> · <code>--all</code> · <code>--grace</code> · <code>--force</code> · <code>--undo</code> · <code>--output</code></td>
-                <td>带外孤儿进程收割与围栏恢复（<code>steward.reap.v1</code>）：先 <code>SIGTERM</code> 后按宽限期升级 <code>SIGKILL</code>，确认完全无残留（<code>fenced: true</code>）才恢复分支状态或执行三路回滚；<code>--all</code> 自动跳过存活会话，并拒绝与 <code>--force</code> / <code>--undo</code> 混用。</td>
+                <td>带外孤儿进程收割与围栏恢复（<code>steward.reap.v1</code>）：先 <code>SIGTERM</code> 后按宽限期升级 <code>SIGKILL</code>，确认完全无残留（<code>fenced: true</code>）才恢复分支状态或执行三路回滚，并实测是否残留未提交工作区偏离（<code>uncommitted_workspace_changes</code>）；<code>--all</code> 自动跳过存活会话，并拒绝与 <code>--force</code> / <code>--undo</code> 混用。</td>
               </tr>
               <tr>
                 <td><code>steward undo</code></td>

@@ -54,6 +54,33 @@ def test_race_apply_only_writes_delta_and_captures_the_merged_tree(trees):
     assert snapshots.read_text(db, merged, "new-from-editor.txt") == "new from editor"
 
 
+def test_manifest_precedes_moves_and_cleanup_failure_warns(trees, monkeypatch, caplog):
+    db, host, candidate = trees
+    _write(host, 'a', 'old')
+    _write(host, 'dir/b', 'old')
+    _write(candidate, 'a', 'new')
+    base, target = snapshots.capture(db, host), snapshots.capture(db, candidate)
+    rename = os.rename
+    moves = []
+
+    def check_manifest(src, dst, **kwargs):
+        journal, = host.parent.glob('.steward-race-apply-*')
+        assert json.loads((journal / 'manifest.json').read_text()) == {
+            'base_tree': base, 'target_tree': target, 'moved': {'a': 'original-0', 'dir/b': 'original-1'}}
+        moves.append(dst)
+        return rename(src, dst, **kwargs)
+
+    def busy(path):
+        raise OSError('directory not empty (.nfs1234)')
+
+    monkeypatch.setattr(os, 'rename', check_manifest)
+    monkeypatch.setattr(race_apply.shutil, 'rmtree', busy)
+    published = []
+    assert apply_tree_delta(db, host, base, target, published.append) == target
+    assert moves == ['original-0', 'original-1'] and published == [target]
+    assert '.steward-race-apply-' in caplog.text and '.nfs1234' in caplog.text
+
+
 def test_race_base_keeps_regular_venv_files_through_publication(trees):
     db, host, candidate = trees
     for path in (".venv", "pkg/.venv"):

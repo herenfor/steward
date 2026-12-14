@@ -219,9 +219,10 @@ class _Client:
 
 
 class StdioMcpClient(_Client):
-    def __init__(self, name: str, spec: dict, *, session_id: str | None = None, timeout: float = 120):
+    def __init__(self, name: str, spec: dict, *, session_id: str | None = None, timeout: float = 120, store_root=None):
         super().__init__(name, timeout)
         self.spec, self.session_id = spec, session_id
+        self.store_root = store_root
         self._proc = None
         self._drain = None
         self._buffer = bytearray()
@@ -230,7 +231,7 @@ class StdioMcpClient(_Client):
     def _spawn(self):
         sid = self.session_id
         self._stderr = deque(maxlen=4)
-        self._env_token = reap.new_runtime_token(sid) if sid is not None else ""
+        self._env_token = reap.new_runtime_token(sid, self.store_root) if sid is not None else ""
         env = {k: v for k, v in os.environ.items() if k not in SENSITIVE_ENV_KEYS and k != "AGENT_RUNTIME_TOKEN"}
         env.update(self.spec.get("env", {}))
         if sid is not None:
@@ -242,7 +243,7 @@ class StdioMcpClient(_Client):
         except OSError:
             raise McpError(f"could not start MCP server {self.name}") from None
         self._drain = None
-        reap.register_process_group(sid, f"mcp:{self.name}", proc.pid, self._env_token)
+        reap.register_process_group(sid, f"mcp:{self.name}", proc.pid, self._env_token, self.store_root)
         self._buffer.clear()
         self._drain = threading.Thread(target=self._drain_stderr, args=(proc.stderr, self._stderr), daemon=True)
         self._drain.start()
@@ -353,7 +354,7 @@ class StdioMcpClient(_Client):
             if self.session_id is not None:
                 # A leader that exited on EOF can still have descendants, including setsid escapees.
                 exited = reap.sweep_session_children(self.session_id, tokens={self._env_token},
-                                                     stopped=exited)["fenced"]
+                                                     stopped=exited, store_root=self.store_root)["fenced"]
         finally:
             if self._drain is not None:
                 self._drain.join(timeout=0.2)
@@ -361,7 +362,7 @@ class StdioMcpClient(_Client):
             # Popen uses unbuffered pipes, so closing stderr cannot wait on a
             # buffered-reader lock if a descendant still holds the write end.
             proc.stderr.close()
-            reap.unregister_process_group(self.session_id, self._env_token, escaped=not exited)
+            reap.unregister_process_group(self.session_id, self._env_token, escaped=not exited, store_root=self.store_root)
 
     def close(self):
         self._closed = True
@@ -554,9 +555,9 @@ def _call_fields(tool, arguments, uri):
 
 
 class McpBus:
-    def __init__(self, servers: dict[str, dict], *, session_id: str | None = None):
+    def __init__(self, servers: dict[str, dict], *, session_id: str | None = None, store_root=None):
         self.clients = {
-            name: (StdioMcpClient(name, spec, session_id=session_id) if spec["transport"] == "stdio"
+            name: (StdioMcpClient(name, spec, session_id=session_id, store_root=store_root) if spec["transport"] == "stdio"
                    else HttpMcpClient(name, spec))
             for name, spec in validate_servers(servers).items()
         }

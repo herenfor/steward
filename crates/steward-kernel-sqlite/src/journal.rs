@@ -1,11 +1,11 @@
 //! Connection policy shared by sessions, blob pools, and offline maintenance.
 use std::ffi::OsStr;
 use std::fs;
-use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
+use std::os::unix::{ffi::OsStrExt, fs::{FileExt, MetadataExt}};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use rusqlite::{Connection, ErrorCode};
+use rusqlite::{Connection, ErrorCode, OpenFlags};
 use steward_kernel::StoreError;
 
 use crate::SqliteStoreError;
@@ -13,6 +13,39 @@ use crate::SqliteStoreError;
 pub(crate) fn busy_timeout(db: &Connection) -> Result<(), SqliteStoreError> {
     db.busy_timeout(Duration::from_millis(15_000))?;
     Ok(())
+}
+
+pub(crate) fn read_only(path: &Path) -> Result<Connection, SqliteStoreError> {
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI;
+    let db = Connection::open_with_flags(path, flags)?;
+    busy_timeout(&db)?;
+    Ok(db)
+}
+
+pub(crate) fn immutable(path: &str) -> Result<Connection, SqliteStoreError> {
+    let escaped = path.replace('%', "%25").replace('?', "%3F").replace('#', "%23");
+    read_only(Path::new(&format!("file:{escaped}?immutable=1")))
+}
+
+pub(crate) fn read_view(path: &Path) -> Result<Connection, SqliteStoreError> {
+    let db = read_only(path)?;
+    let file = db.path().filter(|p| !p.is_empty())
+        .ok_or_else(|| StoreError::InvalidPath("expected an on-disk SQLite database".into()))?;
+    // Keep SQLite locking for live WAL readers and rollback-journal databases.
+    for suffix in ["-wal", "-shm", "-journal"] {
+        if Path::new(&format!("{file}{suffix}")).try_exists().map_err(crate::io_error)? {
+            return Ok(db);
+        }
+    }
+    // SQLite header bytes 18 and 19 are both 2 in WAL mode. A schema query
+    // on a checkpointed WAL database would otherwise create -wal and -shm.
+    let mut versions = [0; 2];
+    fs::File::open(file).and_then(|f| f.read_at(&mut versions, 18)).map_err(crate::io_error)?;
+    if versions == [2, 2] {
+        immutable(file)
+    } else {
+        Ok(db)
+    }
 }
 
 fn resolved_path(path: &Path) -> std::io::Result<PathBuf> {
@@ -89,22 +122,35 @@ fn filesystem(raw: &[u8], path: &Path, mountinfo: bool) -> Option<String> {
     best
 }
 
-fn auto_mode(kind: Option<&str>) -> &'static str {
-    // Only positively identified local Linux filesystems opt in to WAL.
-    match kind {
+fn is_local(kind: Option<&str>) -> bool {
+    matches!(kind,
         Some("ext2" | "ext3" | "ext4" | "xfs" | "btrfs" | "zfs" | "tmpfs" | "ramfs"
-            | "overlay" | "f2fs" | "bcachefs" | "ubifs" | "jffs2" | "ufs") => "WAL",
-        _ => "DELETE",
+            | "overlay" | "f2fs" | "bcachefs" | "ubifs" | "jffs2" | "ufs"))
+}
+
+pub(crate) fn is_local_linux_fs(path: &Path) -> bool {
+    if !cfg!(target_os = "linux") { return false; }
+    let Ok(path) = resolved_path(path) else { return false };
+    let kind = fs::read("/proc/self/mountinfo").ok().and_then(|raw| filesystem(&raw, &path, true))
+        .or_else(|| fs::read("/proc/self/mounts").ok().and_then(|raw| filesystem(&raw, &path, false)));
+    is_local(kind.as_deref())
+}
+
+fn stat_cache_policy(value: Option<&str>, local: impl FnOnce() -> bool) -> Result<bool, StoreError> {
+    match value.unwrap_or("auto").to_ascii_lowercase().as_str() {
+        "auto" => Ok(local()),
+        "on" => Ok(true),
+        "off" => Ok(false),
+        other => Err(StoreError::Backend(format!(
+            "invalid STEWARD_STAT_CACHE value {other:?}; expected auto, on, or off"
+        ))),
     }
 }
 
-fn detected_mode(db: &Connection) -> &'static str {
-    if !cfg!(target_os = "linux") { return "DELETE"; }
-    let Some(path) = db.path().filter(|p| !p.is_empty()) else { return "DELETE" };
-    let Ok(path) = resolved_path(Path::new(path)) else { return "DELETE" };
-    let kind = fs::read("/proc/self/mountinfo").ok().and_then(|raw| filesystem(&raw, &path, true))
-        .or_else(|| fs::read("/proc/self/mounts").ok().and_then(|raw| filesystem(&raw, &path, false)));
-    auto_mode(kind.as_deref())
+pub(crate) fn reuse_stat_cache(workspace: &Path) -> Result<bool, StoreError> {
+    let value = std::env::var_os("STEWARD_STAT_CACHE");
+    let value = value.as_deref().map(OsStr::to_string_lossy);
+    stat_cache_policy(value.as_deref(), || is_local_linux_fs(workspace))
 }
 
 pub(crate) fn configure_journal_mode(db: &Connection) -> Result<(), SqliteStoreError> {
@@ -124,7 +170,8 @@ fn configure(db: &Connection, requested: Option<&str>) -> Result<(), SqliteStore
         Some(value) => return Err(StoreError::Backend(format!(
             "invalid STEWARD_SQLITE_JOURNAL value {value:?}; expected WAL, DELETE, TRUNCATE, or MEMORY"
         )).into()),
-        None => detected_mode(db),
+        None if db.path().is_some_and(|p| !p.is_empty() && is_local_linux_fs(Path::new(p))) => "WAL",
+        None => "DELETE",
     };
     // Concurrent first opens can race the lock upgrade to WAL. SQLite may not
     // invoke its busy handler for that upgrade, so retry just this pragma.
@@ -165,12 +212,22 @@ mod tests {
             }
         }
         let raw = b"1 0 0:1 / / rw - nfs remote rw\n2 1 0:2 / /local rw - ext4 /dev/a rw\n3 2 0:3 / /local/nested rw - cifs remote rw\n";
-        assert_eq!(auto_mode(filesystem(raw, Path::new("/local/db"), true).as_deref()), "WAL");
-        assert_eq!(auto_mode(filesystem(raw, Path::new("/local/nested/db"), true).as_deref()), "DELETE");
-        for fs in ["nfs", "nfs4", "lustre", "gpfs", "cifs", "smb3", "ceph", "9p", "beegfs", "glusterfs", "fuse.sshfs", "afs", "ocfs2", "gfs2", "unknown"] {
-            assert_eq!(auto_mode(Some(fs)), "DELETE");
+        let local = |path: &str| is_local(filesystem(raw, Path::new(path), true).as_deref());
+        assert!(local("/local/db"));
+        assert!(!local("/local/nested/db"));
+        for mode in [None, Some("AuTo")] {
+            assert!(stat_cache_policy(mode, || local("/local/work")).unwrap());
+            assert!(!stat_cache_policy(mode, || local("/work")).unwrap());
         }
-        assert_eq!(auto_mode(None), "DELETE");
+        assert!(stat_cache_policy(Some("ON"), || false).unwrap());
+        assert!(!stat_cache_policy(Some("Off"), || true).unwrap());
+        for bad in ["", "yes", "1"] {
+            assert!(stat_cache_policy(Some(bad), || true).unwrap_err().to_string().contains("invalid STEWARD_STAT_CACHE"));
+        }
+        for fs in ["nfs", "nfs4", "lustre", "gpfs", "cifs", "smb3", "ceph", "9p", "beegfs", "glusterfs", "fuse.sshfs", "afs", "ocfs2", "gfs2", "unknown"] {
+            assert!(!is_local(Some(fs)));
+        }
+        assert!(!is_local(None));
         assert_eq!(filesystem(b"malformed", Path::new("/db"), true), None);
     }
 
