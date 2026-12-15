@@ -30,7 +30,7 @@ from .snapshots import (
     tree_diff,
     tree_stats,
 )
-from .tools import DEFAULT_SYSTEM_PROMPT, ApprovalRequest, Effect, Invocation, Tools, Write
+from .tools import DEFAULT_SYSTEM_PROMPT, ApprovalRequest, Effect, Invocation, RoutedTools, Tools, Write, route_tools
 from .workflows import (
     InplaceResult,
     ProbeResult,
@@ -50,7 +50,7 @@ __all__ = [
     "capture", "read_text", "list_files", "tree_diff", "changed_files",
     "materialize", "tree_stats",
     "DEFAULT_SYSTEM_PROMPT", "Tools", "Invocation", "Write", "ApprovalRequest", "Effect", "CausalState",
-    "ExecutionPolicy", "ReadMount",
+    "RoutedTools", "route_tools", "ExecutionPolicy", "ReadMount",
     "OpenAIStreamClient", "ModelReply", "ToolCall", "Usage", "Telemetry",
     "RequestRecord", "ModelTransportError", "ModelHTTPError", "ModelResponseError",
     "step", "run_branch", "StepResult", "RunResult",

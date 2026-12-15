@@ -16,7 +16,7 @@ from pathlib import Path
 from . import snapshots
 from .dag import EFFECT_INTENT, CausalState, Store, VerificationContract, effect_history
 from .llm import HANDOFF_SUFFIX, ToolCall, _serialized_bytes, complete_with_recovery
-from .tools import Tools, Write, _format_outline, write_targets
+from .tools import Tools, Write, _EXIT_CODE, _format_outline, write_targets
 
 
 @dataclass(frozen=True)
@@ -218,9 +218,6 @@ def _canonical_arguments(arguments) -> str:
         return repr(arguments)
 
 
-_EXIT_CODE = re.compile(r"\[exit code: (-?\d+)\]\s*$")
-
-
 def exit_code(text: str) -> int | None:
     match = _EXIT_CODE.search(text)
     return int(match.group(1)) if match else None
@@ -345,6 +342,7 @@ def _parse_read_result(text: str) -> _ReadRange | None:
 
 def touched_paths_in_call(name: str, args: dict, tools: Tools):
     try:
+        name, args = tools.resolve_call(name, args)
         paths = list(write_targets(name, args))
     except ValueError:
         return

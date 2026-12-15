@@ -1122,6 +1122,12 @@ steward config --show   # 安全查看配置（自动脱敏 api_key）</pre>
           <strong>Layer 2</strong> 通过对偶指令 <code>STEWARD_PROBE: ["主题"]</code>（<code>1 ≤ K ≤ max_worldlines</code>，亦支持租约 <code>STEWARD_STATUS: PROBE</code>）在 <code>workspace=None</code> 上零拷贝派生无盘只读查册分支，原样透传主干 3/5/6/8 工具 Schema 与 <code>system_prompt</code> 保持相同的请求前缀，每个查册分支使用独立的 <code>prompt_cache_key</code>，翻完海量手册后仅向主干坍缩 1 条带精确 <code>path#Lstart-Lend</code> 引用的有界证据卡（零磁盘改写、零 <code>undo</code> 边、<code>read-only</code> 模式同样可用）；
           <strong>Layer 3 &amp; 4</strong> 约定 <code>llms.txt</code> 薄路由 + <code>##</code> 标题原子文档 + 带 <code>[DOC] &lt;canon&gt;#Lstart-Lend</code> 指针的 Unix <code>--check</code> 校验器，可选极薄 <code>pack.json</code>（<code>schema: "steward.pack.v1"</code>，<code>--pack</code>）按宏展开为只读根 + 解释器隔离的 <code>&lt;pack&gt;/bin</code> 安全 <code>PATH</code> 注入 + 最低优先级默认校验 + 单段 <code>role="context"</code> 路由提示（绝不自动加载仓库内未授权包；环境变量 <code>STEWARD_BASH_LOGIN=0</code> 支持 csh/LSF 集群保留外部 <code>PATH</code>）。
         </p>
+        <p>
+          <strong>官方三层正交扩展边界：</strong>
+          ① <strong>静态知识库 + Unix CLI 校验器</strong> → <code>Domain Pack (steward.pack.v1)</code>（纯声明式，绝不塞入可执行 JSON 工具目录）；
+          ② <strong>跨进程 / 跨语言结构化工具集</strong> → <code>MCP Server</code>（固定 <code>mcp_list</code> / <code>mcp_call</code>）；
+          ③ <strong>进程内 Python <code>Tools</code> 深度定制基座</strong> → <code>RoutedTools</code> / <code>route_tools</code> + <code>Effect.exclusive</code> + <code>Tools.resolve_call</code>（热工具直出并支持紧凑 Schema 覆盖，冷工具与全量 Schema 经 <code>&lt;prefix&gt;_help</code> / <code>&lt;prefix&gt;_call</code> 按需发现与调用；跨 <code>STEWARD_PROBE</code> 与 <code>recon → race</code> 保持 Byte-0 工具前缀零漂移；纯只读调用自动并发合批，写/审批/校验/<code>exclusive=True</code> 严格串行；ACP 审批与外部意图均按解包后的真实目标工具名隔离防串权）。
+        </p>
         <div class="diagram-box" aria-label="Phase 12 四层只读参考空间与无盘查册坍缩图">
           <svg viewBox="0 0 880 144" xmlns="http://www.w3.org/2000/svg" role="img">
             <rect x="14" y="22" width="194" height="100" rx="10" fill="rgba(56,189,248,0.12)" stroke="#38bdf8"/>

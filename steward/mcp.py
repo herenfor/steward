@@ -19,7 +19,7 @@ from agent_runtime.batch import TaskSpec
 
 from . import __version__, auth, reap
 from .llm import _ACTIVE_ABORT, _AbortHandle, _ConnectionPool, _to_daemon_thread, ModelTransportError
-from .tools import ApprovalRequest, Effect, Invocation, SENSITIVE_ENV_KEYS, Tools, Write, _definition, _opt_str, _req_str
+from .tools import ApprovalRequest, Effect, Invocation, SENSITIVE_ENV_KEYS, Tools, Write, _ToolView, _definition, _opt_str, _req_str
 
 MCP_SCHEMA = "steward.mcp.v1"
 MCP_PROTOCOL_VERSION = "2025-06-18"
@@ -673,37 +673,23 @@ class McpBus:
                     client.stop()
 
 
-class McpTools:
+class McpTools(_ToolView):
     """Compose peripherals around an ordinary tool view, without changing its constructor."""
 
     _peripherals = (MCP_LIST, MCP_CALL)
 
     def __init__(self, *, base=None, mcp_bus: McpBus | None = None, **kwargs):
-        self._base = base if base is not None else Tools(**kwargs)
+        super().__init__(base if base is not None else Tools(**kwargs))
         self.mcp_bus = mcp_bus
         if mcp_bus and not (self.read_only_probe and self._wire_definitions is not None):
             reserved = {d['function']['name'] for d in self._base.definitions()} & {MCP_LIST, MCP_CALL}
             if reserved:
                 raise ValueError(f"custom tools define reserved MCP names {sorted(reserved)}")
 
-    def __getattr__(self, name):
-        return getattr(self._base, name)
-
-    @property
-    def tree_id(self):
-        return self._base.tree_id
-
-    @tree_id.setter
-    def tree_id(self, value):
-        self._base.tree_id = value
-
-    @property
-    def writable(self):
-        return self._base.writable
-
-    @writable.setter
-    def writable(self, value):
-        self._base.writable = value
+    def resolve_call(self, name, arguments):
+        if name in self._peripherals:
+            return name, arguments
+        return self._base.resolve_call(name, arguments)
 
     async def resolve_effect(self, name, arguments):
         if not self.mcp_bus or name not in (MCP_LIST, MCP_CALL):

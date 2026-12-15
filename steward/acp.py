@@ -382,12 +382,17 @@ class _Server:
         finally:
             self.pending.pop(request_id, None)
 
-    async def authorize(self, session, task_id, call, request: ApprovalRequest, *, child=False, race=False):
-        authority, operation = 'tool', call.name
+    async def authorize(self, session, task_id, call, request: ApprovalRequest, *, tools, child=False, race=False):
+        title, raw_input = request.title, call.arguments
         if call.name == mcp.MCP_CALL:
             authority, operation = 'mcp', f"{call.arguments['server']}/{call.arguments['tool']}"
         elif call.name == _DSBOT_CALL:
             authority, operation = 'dsbot', call.arguments['name']
+        else:
+            target, raw_input = tools.resolve_call(call.name, call.arguments)
+            authority, operation = 'tool', target
+            if target != call.name and title != target and not title.startswith(f'{target}:'):
+                title = f'{target}: {title}'
         key = ((authority, operation, request.scope)
                if isinstance(request.scope, str) and request.scope.strip() else None)
         # Independent candidates must be able to request permission concurrently.
@@ -395,7 +400,7 @@ class _Server:
             if key and key in session.approvals:
                 return True
             tool = dict(toolCallId=task_id if child or race else call.call_id, name=call.name,
-                        title=request.title, kind=request.kind, rawInput=call.arguments)
+                        title=title, kind=request.kind, rawInput=raw_input)
             if request.meta:
                 tool['_meta'] = request.meta
             options = [o for o in _PERMISSION_OPTIONS if key or o['optionId'] != 'allow_always']
@@ -798,15 +803,19 @@ class _Server:
     def _tool_factory(self, session, tools_factory=None, *, child=False, race=False):
         factory = tools_factory or self.tools_factory or Tools
         bus = getattr(session, 'mcp_bus', None)
-        authorizer = None
-        if session.mode != 'bypass':
+        needs_approval = session.mode != 'bypass'
+        if needs_approval:
             binding = (bus, session.dsbot, tuple(bus.clients.items()) if bus else ())
             if getattr(session, 'approval_binding', binding) != binding:
                 session.approvals.clear()
             session.approval_binding = binding
-            authorizer = partial(self.authorize, session, child=child, race=race)
-        return lambda **kwargs: AcpTools(base=factory(**kwargs), dsbot=session.dsbot, mcp_bus=bus,
-                                         authorizer=authorizer)
+
+        def build(**kwargs):
+            base = factory(**kwargs)
+            authorizer = partial(self.authorize, session, tools=base, child=child, race=race) if needs_approval else None
+            return AcpTools(base=base, dsbot=session.dsbot, mcp_bus=bus, authorizer=authorizer)
+
+        return build
 
     def tools(self, session, tree, *, policy: ExecutionPolicy | None = None, tools_factory=None):
         factory = self._tool_factory(session, tools_factory)

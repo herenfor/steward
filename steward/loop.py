@@ -31,7 +31,7 @@ from .context import (
 )
 from .dag import EFFECT_INTENT, CausalState, Store, VerificationContract, effect_history
 from .llm import ToolCall, _ACTIVE_ROLE, _serialized_bytes, complete_with_recovery, request_with_recovery
-from .tools import DEFAULT_SYSTEM_PROMPT, Effect, Invocation, Tools, Write
+from .tools import DEFAULT_SYSTEM_PROMPT, Effect, Invocation, Tools, Write, _PROBE_ERROR
 
 FOLD_HIGH_WATER_BYTES = context.DEFAULT_FOLD_LIMITS.high_water_bytes
 FOLD_MIN_RECLAIM_BYTES = context.DEFAULT_FOLD_LIMITS.min_reclaim_bytes
@@ -330,11 +330,11 @@ async def _segments(tool_calls: list[ToolCall], tools: Tools):
     for call in tool_calls:
         try:
             if tools.read_only_probe and call.name not in ('read', 'glob', 'grep'):
-                raise ValueError('read-only probe worldline; only read, glob, and grep are allowed.')
+                raise ValueError(_PROBE_ERROR)
             effect = await tools.resolve_effect(call.name, call.arguments)
             if effect.writes & ~tools.writable:
                 raise ValueError(tools.write_denied(call.name))
-            if not (effect.writes or effect.check is not None or effect.approval or tools.is_exclusive(call.name)):
+            if not (effect.writes or effect.check is not None or effect.approval or effect.exclusive):
                 parallel.append(_Dispatch(call, effect))
                 continue
             single = _Dispatch(call, effect)
@@ -388,8 +388,12 @@ async def _execute_segments(store: Store, branch_id: str, base_tree: str | None,
                     tree = await _capture_workspace(store, tools, tree)
                 # The operation itself names the new causal state, even without any receipts.
                 effect_id = uuid.uuid4().hex
-                title = effect.approval.title if effect.approval else call.name
-                item.audit.update(operation_id=effect_id, effect_id=effect_id, tool=call.name,
+                try:
+                    target, _ = tools.resolve_call(call.name, call.arguments)
+                except ValueError:
+                    target = call.name
+                title = effect.approval.title if effect.approval else target
+                item.audit.update(operation_id=effect_id, effect_id=effect_id, tool=target,
                                   title=title[:240], call_id=call.call_id, writes=int(effect.writes))
                 store.append_node(branch_id, [{'role': EFFECT_INTENT, **item.audit}], tree_id=tree)
             writes |= effect.writes

@@ -5,7 +5,19 @@
 
 ---
 
-## 1. Four-Layer Progressive Architecture
+## 1. Three-Tier Orthogonal Extension Spectrum
+
+Steward separates domain knowledge, cross-process tool protocols, and in-process Python customization into three clean layers—never mixing executable JSON tool manifests into declarative packs and never inflating the default 6-tool Byte-0 prefix:
+
+| Tier | Mechanism | When to Use |
+| --- | --- | --- |
+| **Tier 1 · Static Knowledge + Unix CLI Validators** | **Domain Pack (`steward.pack.v1`, `--pack` / `--read-dir`)** | Reference manuals, SDK headers, and deterministic shell/binary validators (`--check` + `[DOC]` pointers). Purely declarative—never embeds executable JSON tool catalogs. |
+| **Tier 2 · Cross-Process / Cross-Language Tools** | **Peripheral MCP Server (`steward mcp` / ACP `mcpServers`)** | External `stdio` or Streamable HTTP services accessed through fixed `mcp_list` / `mcp_call` meta-tools with OAuth 2.1, `reap` fencing, and host approval. |
+| **Tier 3 · Deep In-Process Python `Tools` Embedders** | **`RoutedTools` / `route_tools` + `Effect.exclusive`** | Embedded Python `Tools` subclasses exposing 20+ domain tools: keep core 6 tools + chosen `hot` tools (with optional `compact` schemas) at Byte-0, route cold/full schemas through `<prefix>_help` / `<prefix>_call`, preserve per-call `Effect.exclusive` parallelism, `Tools.resolve_call` target-scoped ACP approval, external causal barriers, and verification receipts. |
+
+---
+
+## 2. Four-Layer Progressive Domain Pack Architecture
 
 Every layer works independently; a bare directory of Markdown or header files needs zero packaging to gain 90% of the value.
 

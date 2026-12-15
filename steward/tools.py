@@ -27,12 +27,13 @@ from dataclasses import dataclass, replace
 from enum import IntFlag
 from pathlib import Path, PurePosixPath
 from re import _parser
-from typing import Callable, Iterable
+from typing import Callable, Iterable, Mapping
 
 from agent_runtime.batch import CommandSpec, TaskSpec
 from agent_runtime.task_state import Cleanup, TaskRecord, TaskState
 
 from . import config, snapshots
+from .llm import ToolCall
 from .paths import (DEFAULT_PERMISSIONS, READ_FLAGS, ExecutionPolicy, ReadMount, absolute_parent, file_parent,
                     mount_read_roots, normalise_permissions, open_directory, validate_path_prepend, workspace_relative)
 
@@ -45,6 +46,7 @@ DEFAULT_SYSTEM_PROMPT = """You are a pragmatic software engineer working in the 
 
 TOOL_NAMES = ("read", "edit", "write", "glob", "grep", "bash")
 EXCLUSIVE_TOOLS = frozenset({"edit", "write", "bash"})
+_PROBE_ERROR = 'read-only probe worldline; only read, glob, and grep are allowed.'
 SENSITIVE_ENV_KEYS = frozenset({
     "STEWARD_API_KEY",
     "OPENAI_API_KEY",
@@ -70,6 +72,7 @@ BASH_TAIL_BYTES = 6 * 1024
 MAX_BASH_BYTES = BASH_HEAD_BYTES + BASH_TAIL_BYTES
 _DEFAULT_SPILL = object()
 _SPILL_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,31}-[0-9a-f]{32}\.log")
+_EXIT_CODE = re.compile(r"\[exit code: (-?\d+)\]\s*$")
 _SGR = re.compile(rb"\x1b\[[0-9:;]*m")
 DEFAULT_BASH_TIMEOUT_MS = 300_000
 MAX_BASH_TIMEOUT_MS = 1_800_000
@@ -204,6 +207,7 @@ class Effect:
     writes: Write = Write(0)
     check: str | None = None
     approval: ApprovalRequest | None = None
+    exclusive: bool = False
 
 
 @dataclass
@@ -516,17 +520,22 @@ class Tools:
     def mutates_state(self, name: str) -> bool:
         return False if self.read_only_probe else name in ("edit", "write")
 
+    def resolve_call(self, name: str, arguments: dict) -> tuple[str, dict]:
+        return name, arguments
+
     def effect(self, name: str, arguments: dict) -> Effect:
+        exclusive = self.is_exclusive(name)
         if name == 'bash' and name in self.allowed and not self.read_only_probe:
-            return Effect(check=arguments.get('command'), approval=ApprovalRequest('bash', scope='bash'))
+            return Effect(check=arguments.get('command'), approval=ApprovalRequest('bash', scope='bash'),
+                          exclusive=exclusive)
         if not self.mutates_state(name):
-            return Effect()
+            return Effect(exclusive=exclusive)
+        writes = Write.TREE
         if name in ('edit', 'write') and self.permissions == 'full-access':
             writes = Write(0)
             for path in write_targets(name, arguments):
                 writes |= Write.EXTERNAL if Path(self.write_cache_key(path)).is_absolute() else Write.TREE
-            return Effect(writes)
-        return Effect(Write.TREE)
+        return Effect(writes, exclusive=exclusive)
 
     async def resolve_effect(self, name: str, arguments: dict) -> Effect:
         return self.effect(name, arguments)
@@ -551,7 +560,7 @@ class Tools:
 
     def invocation(self, name: str, arguments: dict, task_id: str) -> Invocation:
         if self.read_only_probe and name not in ("read", "glob", "grep"):
-            return self._error_invocation(task_id, "Error: read-only probe worldline; only read, glob, and grep are allowed.")
+            return self._error_invocation(task_id, f'Error: {_PROBE_ERROR}')
         if name not in self.allowed:
             raise ValueError(f"tool is not available in this view: {name}")
         if not isinstance(arguments, dict):
@@ -1348,6 +1357,226 @@ class Tools:
             return data.decode("utf-8")
         except UnicodeDecodeError:
             return None
+
+
+class _ToolView:
+    """Keep branch state on the underlying tools when composing views."""
+
+    def __init__(self, base: Tools):
+        self._base = base
+
+    def __getattr__(self, name):
+        return getattr(self._base, name)
+
+    @property
+    def tree_id(self):
+        return self._base.tree_id
+
+    @tree_id.setter
+    def tree_id(self, value):
+        self._base.tree_id = value
+
+    @property
+    def writable(self):
+        return self._base.writable
+
+    @writable.setter
+    def writable(self, value):
+        self._base.writable = value
+
+
+_UNROUTED = frozenset((*TOOL_NAMES, 'mcp_list', 'mcp_call', 'dsbot_list_tools', 'dsbot_call_tool',
+                       'dsbot_list', 'dsbot_call'))
+
+
+def _compact_definition(name, schema, original):
+    """Accept a complete function tool, a function override, or its parameters alone."""
+    error = f'invalid compact schema for {name}'
+    if not isinstance(schema, dict):
+        raise ValueError(error)
+    if schema.get('type') == 'function':
+        fn = schema.get('function')
+    else:
+        override = schema if 'parameters' in schema else {'parameters': schema}
+        fn = {'name': name, **original.get('function', {}), **override}
+    if not isinstance(fn, dict) or fn.get('name') != name or not isinstance(fn.get('description', ''), str):
+        raise ValueError(error)
+    params = fn.get('parameters')
+    if (not isinstance(params, dict) or params.get('type') != 'object'
+            or not isinstance(params.get('properties', {}), dict) or not isinstance(params.get('required', []), list)):
+        raise ValueError(error)
+    return {'type': 'function', 'function': fn}
+
+
+class RoutedTools(_ToolView):
+    """Expose hot domain tools directly and discover the full catalog on demand."""
+
+    def __init__(self, base: Tools, *, prefix: str = 'extension', hot: Iterable[str] = (),
+                 compact: Mapping[str, dict] | None = None, groups: Mapping[str, str] | None = None):
+        super().__init__(base)
+        if not isinstance(prefix, str) or not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', prefix):
+            raise ValueError('tool prefix must be an ASCII identifier')
+        self.help_name, self.call_name = f'{prefix}_help', f'{prefix}_call'
+        meta = {self.help_name, self.call_name}
+        self._hot = frozenset(hot)
+        compact, groups = compact or {}, groups or {}
+        configured = self._hot | compact.keys() | groups.keys()
+        if reserved := (meta & _UNROUTED) | (configured & (_UNROUTED | meta)):
+            raise ValueError(f'reserved tool names: {sorted(reserved)}')
+
+        # A frozen wire is preserved unchanged rather than re-routed.
+        frozen = self._wire_definitions is not None
+        self._definitions = []
+        self._catalog = {}
+        for item in (() if frozen else base.definitions()):
+            name = item['function']['name']
+            if name in meta or name in self._catalog:
+                raise ValueError(f'tool name collision: {name}')
+            if name in _UNROUTED:
+                self._definitions.append(item)
+            else:
+                self._catalog[name] = item
+
+        # Read-only factories may omit some of the configured write tools.
+        unknown = configured - self._catalog.keys()
+        if unknown and not frozen and self.permissions != 'read-only':
+            raise ValueError(f'unknown domain tools: {sorted(unknown)}')
+        if any(not isinstance(group, str) or not group.strip() for group in groups.values()):
+            raise ValueError('tool groups must be non-empty strings')
+        self._groups = {name: group for name, group in groups.items() if name in self._catalog}
+        overrides = {name: _compact_definition(name, schema, self._catalog.get(name, {}))
+                     for name, schema in compact.items()}
+        if self._catalog:
+            self._definitions.extend(overrides.get(name, item) for name, item in self._catalog.items()
+                                     if name in self._hot)
+            self._definitions.extend((
+                _definition(self.help_name, f"List or search {prefix} tools, or inspect a tool's full schema.",
+                            {'tool': {'type': 'string'}, 'group': {'type': 'string'}, 'query': {'type': 'string'}}, []),
+                _definition(self.call_name, f'Call a {prefix} tool with its full arguments. See {self.help_name}.',
+                            {'tool': {'type': 'string'}, 'arguments': {'type': 'object'}}, ['tool']),
+            ))
+
+    @property
+    def authorizer(self):
+        return self._base.authorizer
+
+    @authorizer.setter
+    def authorizer(self, value):
+        self._base.authorizer = value
+
+    def definitions(self) -> list[dict]:
+        if self._wire_definitions is not None:
+            return list(self._wire_definitions)
+        return list(self._definitions)
+
+    def _help(self, arguments):
+        tool = _opt_str(arguments, 'tool')
+        if tool is not None:
+            if tool not in self._catalog:
+                return f'Error: unknown domain tool: {tool}'
+            item = self._catalog[tool]
+            if tool in self._groups:
+                item = {**item, 'group': self._groups[tool]}
+            return json.dumps(item, ensure_ascii=False)
+
+        group = _opt_str(arguments, 'group', '').casefold()
+        query = _opt_str(arguments, 'query', '').casefold()
+        lines = []
+        for name, item in sorted(self._catalog.items()):
+            label = self._groups.get(name, '')
+            if group and group != label.casefold():
+                continue
+            description = ' '.join(item['function'].get('description', '').split())
+            if query not in f'{name} {label} {description}'.casefold():
+                continue
+            tags = f' [{label}]' if label else ''
+            if name in self._hot:
+                tags += ' [hot]'
+            lines.append(f'{name}{tags}: {description[:160]}')
+        header = 'Groups: ' + ', '.join(sorted(set(self._groups.values()))) if self._groups else ''
+        if not lines:
+            text = f'No matching tools.\n{header}' if header else 'No matching tools.'
+        else:
+            if header:
+                lines.insert(0, header)
+            text = '\n'.join(lines)
+        return self.spill_output(text, source=self.help_name)
+
+    def _unwrap(self, arguments: dict) -> tuple[str, dict]:
+        if not isinstance(arguments, dict):
+            raise ValueError('tool arguments must be an object')
+        target = _req_str(arguments, 'tool', 'tool must be a non-empty string')
+        if target not in self._catalog:
+            raise ValueError(f'unknown domain tool: {target}')
+        payload = arguments.get('arguments')
+        if payload is not None and not isinstance(payload, dict):
+            raise ValueError('arguments must be an object')
+        return target, payload or {}
+
+    def resolve_call(self, name: str, arguments: dict) -> tuple[str, dict]:
+        if name != self.call_name:
+            return self._base.resolve_call(name, arguments)
+        target, payload = self._unwrap(arguments)
+        return self._base.resolve_call(target, payload)
+
+    def effect(self, name, arguments):
+        if name == self.help_name:
+            return Effect()
+        if name == self.call_name:
+            name, arguments = self._unwrap(arguments)
+        return self._base.effect(name, arguments)
+
+    async def resolve_effect(self, name, arguments):
+        if name == self.help_name:
+            return Effect()
+        if name == self.call_name:
+            name, arguments = self._unwrap(arguments)
+        return await self._base.resolve_effect(name, arguments)
+
+    def extract_receipt(self, call, text):
+        if call.name == self.help_name:
+            return None
+        if call.name == self.call_name:
+            try:
+                call = ToolCall(call.call_id, *self._unwrap(call.arguments))
+            except ValueError:
+                return None
+        return self._base.extract_receipt(call, text)
+
+    def invocation(self, name: str, arguments: dict, task_id: str) -> Invocation:
+        if self.read_only_probe and name not in ('read', 'glob', 'grep'):
+            return self._error_invocation(task_id, f'Error: {_PROBE_ERROR}')
+        if name == self.help_name:
+            if not isinstance(arguments, dict):
+                raise ValueError('tool arguments must be an object')
+            async def run():
+                return self._help(arguments)
+
+            return Invocation(TaskSpec(task_id, run, 30), self._finish_task)
+        if name != self.call_name:
+            return self._base.invocation(name, arguments, task_id)
+        target, payload = self._unwrap(arguments)
+        inner = self._base.invocation(target, payload, task_id)
+
+        def finish(record):
+            text = inner.finish(record)
+            match = _EXIT_CODE.search(text)
+            end = match.start() if match else len(text)
+            return self.spill_output(text[:end], source=target) + text[end:]
+
+        return Invocation(inner.spec, finish)
+
+
+def route_tools(factory, *, prefix='extension', hot=(), compact=None, groups=None):
+    """Bind routing configuration once for all branch views of a tools factory."""
+    hot = tuple(hot)
+    compact = dict(compact) if compact is not None else None
+    groups = dict(groups) if groups is not None else None
+
+    def build(**kwargs):
+        return RoutedTools(factory(**kwargs), prefix=prefix, hot=hot, compact=compact, groups=groups)
+
+    return build
 
 
 # ---------------------------------------------------------------------------

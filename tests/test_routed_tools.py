@@ -1,0 +1,369 @@
+"""Progressive in-process tools keep the underlying call's effects and identity."""
+import asyncio
+import json
+from collections import defaultdict
+from pathlib import Path
+
+import pytest
+from agent_runtime.batch import BatchRunner, TaskSpec
+
+from steward import (ApprovalRequest, Effect, Invocation, ModelReply, RoutedTools, ToolCall, Tools, Write,
+                     acp, cli, context, llm, loop, mcp, route_tools, session, workflows)
+from steward.dag import EFFECT_INTENT
+from steward.tools import MAX_BASH_BYTES, TOOL_NAMES, _definition
+from test_acp import workspace  # noqa: F401
+from test_effects import READ, Script, advance
+from test_golden_trace import wire
+
+
+CATALOG = {
+    name: _definition(name, f'Inspect\n{name} records. ' + 'Details. ' * 20,
+                      {'detail': {'type': 'string', 'description': 'Full options for ' + name}}, [])
+    for name in ('lookup', 'save', 'publish', 'verify', 'legacy', 'tool_a', 'tool_b',
+                 *(f'item_{i:02}' for i in range(60)))
+}
+SMALL = {'type': 'object', 'properties': {}}
+GROUPS = {'lookup': 'Search', 'item_01': 'Search', 'save': 'Storage'}
+
+
+class Domain(Tools):
+    def definitions(self):
+        # Deliberately unaware of overlays and frozen wire definitions.
+        return [*super().definitions(), *CATALOG.values()]
+
+    def is_exclusive(self, name):
+        return name in ('lookup', 'legacy', 'lab_call', 'lab_help') or super().is_exclusive(name)
+
+    def effect(self, name, arguments):
+        if name == 'lookup':
+            return Effect(exclusive=arguments.get('lock', False))
+        if name == 'save':
+            return Effect(Write.TREE)
+        if name == 'publish':
+            return Effect(Write.EXTERNAL)
+        if name == 'verify':
+            return Effect(check='verify')
+        if name in ('tool_a', 'tool_b'):
+            return Effect(approval=ApprovalRequest('Shared action', scope='shared'))
+        return super().effect(name, arguments)
+
+    def extract_receipt(self, call, text):
+        if call.name == 'verify' and 'command' in call.arguments:
+            return call.arguments['command'], context.exit_code(text)
+        return super().extract_receipt(call, text)
+
+    def invocation(self, name, arguments, task_id):
+        if name not in CATALOG:
+            return super().invocation(name, arguments, task_id)
+
+        async def run():
+            if name == 'save':
+                return self._write(arguments)
+            if name == 'verify':
+                return ('x' * 20000 if arguments.get('large') else 'ok') + '\n[exit code: 0]'
+            if name == 'lookup' and 'key' in arguments:
+                self.events.append('start ' + arguments['key'])
+                await asyncio.sleep(0)
+                self.events.append('end ' + arguments['key'])
+            return name
+
+        return Invocation(TaskSpec(task_id, run, 5), self._finish_task)
+
+
+def routed(cid, tool, **args):
+    return ToolCall(cid, 'lab_call', {'tool': tool, 'arguments': args})
+
+
+@pytest.fixture
+def handle(workspace):
+    with session.open_session(cwd=workspace) as live:
+        yield live
+
+
+@pytest.fixture
+def base(handle, tmp_path):
+    return Domain(db=handle.store.db, workspace=handle.cwd, spill_dir=tmp_path / 'spill')
+
+
+def test_catalog_compression_discovery_and_spill(handle, base):
+    original = wire(base.definitions())
+    compact = {'lookup': SMALL, 'save': {'description': 'Save.', 'parameters': SMALL},
+               'verify': _definition('verify', 'Check.', {}, [])}
+    view = RoutedTools(base, prefix='lab', hot=compact, compact=compact, groups=GROUPS)
+    definitions = view.definitions()
+    assert [d['function']['name'] for d in definitions] == [*TOOL_NAMES, *compact, 'lab_help', 'lab_call']
+    assert definitions[:6] == base.definitions()[:6] and len(wire(definitions)) < len(original) // 2
+    assert definitions[6]['function']['parameters'] == SMALL
+    assert definitions[7]['function']['description'] == 'Save.' and definitions[8] == compact['verify']
+    definitions.clear()
+    assert len(view.definitions()) == 11
+    assert len(RoutedTools(base, hot=CATALOG, compact=compact).definitions()) == len(CATALOG) + 8
+
+    calls = [ToolCall('cold', 'lab_help', {'tool': 'item_01'}), ToolCall('hot', 'lab_help', {'tool': 'lookup'}),
+             ToolCall('filtered', 'lab_help', {'group': 'SEARCH', 'query': 'ReCorDs'}),
+             ToolCall('by_group', 'lab_help', {'query': 'StorAge'}), ToolCall('all', 'lab_help', {})]
+    result = advance(handle, *calls, tools=view)
+    cold, hot, filtered, by_group, all_tools = [m['content'] for m in handle.store.node(result.head_id)['messages']
+                                               if m['role'] == 'tool']
+    assert json.loads(cold) == {**CATALOG['item_01'], 'group': 'Search'}
+    assert json.loads(hot) == {**CATALOG['lookup'], 'group': 'Search'}
+    assert wire(base.definitions()) == original
+    assert filtered.startswith('Groups: Search, Storage') and len(filtered.splitlines()) == 3
+    assert filtered.index('item_01') < filtered.index('lookup') and 'save' not in filtered
+    assert 'save' in by_group and 'lookup' not in by_group
+    empty = advance(handle, ToolCall('none', 'lab_help', {'query': 'no_such_tool'}), tools=view)
+    assert handle.store.node(empty.head_id)['messages'][-1]['content'].startswith('No matching tools.\nGroups:')
+    big_schema = _definition('mega', 'Large tool.', {f'arg_{i}': {'type': 'string', 'description': 'd' * 120}
+                                                     for i in range(90)}, [])
+    assert len(json.dumps(big_schema).encode()) > MAX_BASH_BYTES
+    class BigDomain(Tools):
+        def definitions(self):
+            return [*super().definitions(), big_schema]
+    big_view = RoutedTools(BigDomain(db=handle.store.db, workspace=handle.cwd, spill_dir=base.spill_dir), prefix='lab')
+    looked_up = advance(handle, ToolCall('mega', 'lab_help', {'tool': 'mega'}), tools=big_view)
+    assert json.loads(handle.store.node(looked_up.head_id)['messages'][-1]['content']) == big_schema
+    [log] = (base.spill_dir / 'logs').glob('lab_help-*.log')
+    assert str(log) in all_tools and len(all_tools.encode()) <= MAX_BASH_BYTES
+    assert len(log.read_text().splitlines()) == len(CATALOG) + 1
+
+
+def test_pure_core_and_restricted_views(handle, base):
+    options = dict(db=handle.store.db, spill_dir=base.spill_dir)
+    plain = Tools(**options)
+    assert wire(RoutedTools(plain).definitions()) == wire(plain.definitions())
+    factory = route_tools(Domain, hot=iter(['save']), groups=GROUPS, compact={'save': SMALL})
+    trunk = factory(**options).definitions()
+    assert wire(factory(**options, read_only_probe=True).definitions()) == wire(trunk)
+    probe = factory(**options, read_only_probe=True, wire_definitions=trunk)
+    assert wire(probe.definitions()) == wire(trunk)
+    assert wire(factory(**options, wire_definitions=trunk).definitions()) == wire(trunk)
+    for name in ('extension_call', 'extension_help', 'publish'):
+        assert 'read-only probe' in asyncio.run(probe.invocation(name, {}, 'blocked').spec.tool())
+
+    class Filtered(Domain):
+        def definitions(self):
+            return [d for d in super().definitions() if d['function']['name'] != 'save']
+
+    for cls in (Domain, Filtered):
+        view = route_tools(cls, hot=['save'], compact={'save': SMALL}, groups=GROUPS)(**options, permissions='read-only')
+        assert ('save' in [d['function']['name'] for d in view.definitions()]) == (cls is Domain)
+        result = advance(handle, ToolCall('p', 'extension_call', {'tool': 'publish'}), tools=view)
+        assert 'read-only mode' in handle.store.node(result.head_id)['messages'][-1]['content']
+
+
+def test_invalid_configuration_and_escape_attempts(handle, base, monkeypatch):
+    for prefix in ('', '1bad', 'two-parts', 'a\n', 'é', 'mcp', 'dsbot'):
+        with pytest.raises(ValueError):
+            RoutedTools(base, prefix=prefix)
+    for name in ('lab_call', 'lab_help'):
+        class Colliding(Tools):
+            def definitions(self):
+                return [*super().definitions(), _definition(name, '', {}, [])]
+        with pytest.raises(ValueError, match='collision'):
+            RoutedTools(Colliding(db=base.db, spill_dir=None), prefix='lab')
+    for name in ('unknown', 'read', 'mcp_list', 'dsbot_call_tool', 'extension_call'):
+        for options in ({'hot': [name]}, {'groups': {name: 'x'}}, {'compact': {name: SMALL}}):
+            with pytest.raises(ValueError):
+                RoutedTools(base, **options)
+    for bad in (None, [], {'type': 'string'}, {'parameters': []}, _definition('other', 'wrong name', {}, [])):
+        with pytest.raises(ValueError, match='compact'):
+            RoutedTools(base, hot=['lookup'], compact={'lookup': bad})
+
+    reserved = ('mcp_list', 'mcp_call', 'dsbot_list_tools', 'dsbot_call_tool', 'dsbot_list', 'dsbot_call')
+    definitions = base.definitions() + [_definition(name, name, {}, []) for name in reserved]
+    monkeypatch.setattr(base, 'definitions', lambda: definitions)
+    monkeypatch.setattr(base, 'invocation', lambda *_: pytest.fail('escaped router'))
+    view = RoutedTools(base, prefix='lab')
+    invalid = [{'tool': name} for name in (*TOOL_NAMES, *reserved, 'lab_help', 'lab_call', 'missing', ' ', 1)]
+    invalid.extend([{}, {'tool': 'lookup', 'arguments': []}, {'tool': 'lookup', 'arguments': False}])
+    calls = []
+    for i, args in enumerate(invalid):
+        with pytest.raises(ValueError):
+            view.resolve_call('lab_call', args)
+        calls.append(ToolCall(str(i), 'lab_call', args))
+    calls.extend(ToolCall(n, 'lab_help', {'tool': n}) for n in ('read', 'missing', 'lab_help', 'lab_call'))
+    result = advance(handle, *calls, tools=view)
+    outputs = [m for m in handle.store.node(result.head_id)['messages'] if m['role'] == 'tool']
+    assert len(outputs) == len(calls) and all(m['content'].startswith('Error:') for m in outputs)
+    assert view.resolve_call('lab_call', {'tool': 'lookup', 'arguments': None}) == ('lookup', {})
+    assert not list(context.touched_paths_in_call('lab_call', {}, view))
+
+
+def test_per_call_barriers_and_legacy_exclusivity(handle, base):
+    batches = []
+
+    class Runner(BatchRunner):
+        async def run(self, specs):
+            batches.append([s.task_id.split(':')[-1] for s in specs])
+            return await super().run(specs)
+
+    view = RoutedTools(base, prefix='lab')
+    assert view.effect('lab_help', {}) == Effect()
+    assert view.effect('lab_call', {'tool': 'publish'}) == Effect(Write.EXTERNAL)
+    view.authorizer = None
+    view.writable = Write.TREE
+    assert base.writable == Write.TREE
+    view.writable |= Write.EXTERNAL
+    base.events = []
+    advance(handle, routed('a', 'lookup', key='a'), ToolCall('help', 'lab_help', {'tool': 'verify'}),
+            routed('b', 'lookup', key='b'), routed('lock', 'lookup', lock=True), routed('legacy', 'legacy'),
+            routed('save', 'save', file_path='new', content='ok'), routed('pub', 'publish'),
+            routed('ask', 'tool_a'), routed('check', 'verify'), READ, routed('c', 'lookup'),
+            tools=view, runner=Runner(4))
+    assert base.events == ['start a', 'start b', 'end a', 'end b']
+    assert batches == [['a', 'help', 'b'], ['lock'], ['legacy'], ['save'], ['pub'], ['ask'], ['check'], ['r', 'c']]
+    assert base.tree_id == handle.entry['base_tree']
+
+
+@pytest.mark.parametrize('mode', ['probe', 'split', 'race'])
+def test_wire_prefix_and_external_write_barriers(handle, tmp_path, mode):
+    store, trunk = handle.store, handle.branch_id
+    factory = route_tools(Domain, prefix='lab', hot=['lookup'], compact={'lookup': SMALL}, groups=GROUPS)
+    client = llm.OpenAIStreamClient('http://offline', 'test', api='chat')
+    requests = defaultdict(list)
+
+    def stream(payload):
+        bid = llm._ACTIVE_BRANCH.get()
+        requests[bid].append(payload)
+        if len(requests[bid]) > 1:
+            return ModelReply(text='Done.')
+        if bid == trunk:
+            return ModelReply(text='STEWARD_SPLIT: ["one", "two"]' if mode == 'split' else 'STEWARD_PROBE: ["one"]')
+        if llm._ACTIVE_ROLE.get() == 'recon':
+            return ModelReply(tool_calls=[READ])
+        return ModelReply(tool_calls=[routed('p', 'publish')])
+
+    client._stream_once = stream
+    if mode == 'race':
+        result = asyncio.run(workflows.speculative_race(
+            store, store.branch(trunk).head_id, 'Inspect.', client, BatchRunner(4), tools_factory=factory,
+            recon_steps=1, workspaces=[tmp_path / 'one', tmp_path / 'two']))
+        parent = result.recon_branch
+        assert parent in requests and not result.winner_branch
+        client.close()
+    else:
+        result = asyncio.run(session.execute_turn(handle, 'Inspect.', {f'explicit_{mode}': True}, client.telemetry,
+                                                  tools_factory=factory, model_factory=lambda *_: client))
+        assert result.state == 'COMPLETE'
+        parent = trunk
+    assert len(requests) == (2 if mode == 'probe' else 3)
+    schemas = requests[parent][0]['tools']
+    assert [d['function']['name'] for d in schemas] == sorted([*TOOL_NAMES, 'lookup', 'lab_help', 'lab_call'])
+    for bid, payloads in requests.items():
+        assert all(wire(p['tools']) == wire(schemas) for p in payloads)
+        if bid != parent:
+            assert ('read-only probe' if mode == 'probe' else 'trunk-only') in payloads[-1]['messages'][-1]['content']
+        assert not store.effects(bid).operations
+    assert client.telemetry.summary()['append_only_rate'] == 1.0
+
+
+def test_external_intent_audit_and_undo(handle, base):
+    store, bid = handle.store, handle.branch_id
+    store.append_user(bid, 'Publish.')
+    before = store.causal_state(bid)
+    view = mcp.McpTools(base=RoutedTools(base, prefix='lab'))
+    advance(handle, routed('p', 'publish'), tools=view)
+    after = store.causal_state(bid)
+    assert before.tree_id == after.tree_id and before.effect_id != after.effect_id
+    intent, result = store.raw_chain(bid)[-2:]
+    [intent] = intent['messages']
+    assert intent['role'] == EFFECT_INTENT
+    for audit in (intent, result['messages'][-1]['_steward_effect']):
+        assert audit['tool'] == audit['title'] == 'publish'
+        assert audit['effect_id'] == after.effect_id
+    with pytest.raises(ValueError, match='--workspace-only'):
+        session.undo_in_store(store, bid, handle.entry, None, handle.cwd)
+
+
+def test_check_receipts_survive_routing_and_spill(handle, base):
+    checks = ('verify', 'custom')
+    base.verification_commands = checks
+    view = RoutedTools(base, prefix='lab', hot=['verify'])
+    calls = [routed('s', 'save', file_path='new', content='edit'), ToolCall('direct', 'verify', {}),
+             routed('via', 'verify'), routed('large', 'verify', large=True),
+             routed('custom', 'verify', large=True, command='custom')]
+    result = asyncio.run(loop.run_branch(handle.store, handle.branch_id, Script(*calls), view, BatchRunner(2)))
+    assert result.state == 'COMPLETE' and result.error is None
+    receipts = handle.store.receipts(handle.branch_id)
+    assert [(r['command'], r['exit_code']) for r in receipts] == [('verify', 0)] * 3 + [('custom', 0)]
+    assert all(r['tree_id'] == result.tree_id for r in receipts)
+    assert receipts[0]['output'] == receipts[1]['output'] == 'ok\n[exit code: 0]'
+    for receipt in receipts[2:]:
+        text = receipt['output']
+        assert text.endswith('\n[exit code: 0]') and len(text) < MAX_BASH_BYTES + 32
+        log = Path(text.split('full output at ')[1].split(']')[0])
+        assert log.name.startswith('verify-') and log.read_text() == 'x' * 20000 + '\n'
+
+
+def test_targeted_read_invalidation_and_anchored_claims(workspace, tmp_path):
+    pad = 'x' * 500 + '\n'
+    for name in ('a', 'b'):
+        (workspace / name).write_text(pad + 'old\n')
+    with session.open_session(cwd=workspace) as h:
+        store, bid = h.store, h.branch_id
+        view = route_tools(Domain, prefix='lab')(db=store.db, workspace=workspace, spill_dir=tmp_path / 'spill')
+        store.record_claim(bid, 'a is old', ['a'])
+        a, b = (ToolCall(name, 'read', {'file_path': name, 'limit': 1}) for name in ('a', 'b'))
+        advance(h, a, b, tools=view)
+        result = advance(h, routed('edit', 'save', file_path='a', content=pad + 'new\n'), a, b, tools=view)
+        edit, fresh, same = store.node(result.head_id)['messages'][-3:]
+        assert edit['_steward_effect']['edited_paths'] == ['a']
+        assert fresh['content'].startswith('1: xxx') and same['content'].startswith('[Unchanged in context: b')
+        assert store.stale_claims(bid, mark_reported=False)[0]['paths'] == ['a']
+        advance(h, routed('again', 'save', file_path='a', content=pad + 'next\n'), tools=view)
+        assert set(context.collect_context_reads(store, bid, view)) == {'b'}
+
+
+def test_acp_approval_scope_and_target_payload(workspace):
+    args = cli._parser().parse_args(['acp', '--model', 'test'])
+    server = acp._Server(args, lambda _: None, tools_factory=route_tools(Domain, prefix='lab', hot=['tool_a']))
+    live, _ = server.open_session({'cwd': str(workspace)}, 'session/new')
+    live.turn_request = {'id': 1}
+    prompts = []
+
+    async def select(method, params):
+        assert method == 'session/request_permission'
+        prompts.append(params['toolCall'])
+        return {'outcome': {'outcome': 'selected', 'optionId': 'allow_always'}}
+
+    server.request_client = select
+    try:
+        assert live.mode == 'accept-edits'
+        view = server.tools(live, live.store.tree_id(live.branch_id))
+        advance(live, routed('a', 'tool_a', value=1), ToolCall('direct', 'tool_a', {}),
+                routed('b', 'tool_b', value=2), routed('again', 'tool_b'), tools=view)
+        assert live.approvals == {('tool', 'tool_a', 'shared'), ('tool', 'tool_b', 'shared')}
+        assert len(prompts) == 2
+        for index, name in enumerate(('tool_a', 'tool_b')):
+            assert name in prompts[index]['title'] and prompts[index]['rawInput'] == {'value': index + 1}
+    finally:
+        asyncio.run(server.close(live))
+
+
+def test_composed_routers_unwrap_identity_through_audit_and_acp(workspace):
+    nested_factory = route_tools(route_tools(Domain, prefix='inner'), prefix='outer')
+    args = cli._parser().parse_args(['acp', '--model', 'test'])
+    server = acp._Server(args, lambda _: None, tools_factory=nested_factory)
+    live, _ = server.open_session({'cwd': str(workspace)}, 'session/new')
+    live.turn_request = {'id': 1}
+    prompts = []
+
+    async def select(method, params):
+        prompts.append(params['toolCall'])
+        return {'outcome': {'outcome': 'selected', 'optionId': 'allow_always'}}
+
+    server.request_client = select
+    try:
+        view = server.tools(live, live.store.tree_id(live.branch_id))
+        nested_a = ToolCall('a', 'outer_call', {'tool': 'inner_call', 'arguments': {'tool': 'tool_a', 'arguments': {'k': 1}}})
+        nested_pub = ToolCall('p', 'outer_call', {'tool': 'inner_call', 'arguments': {'tool': 'publish', 'arguments': {}}})
+        assert view.resolve_call(nested_a.name, nested_a.arguments) == ('tool_a', {'k': 1})
+        advance(live, nested_a, nested_pub, tools=view)
+        assert live.approvals == {('tool', 'tool_a', 'shared')}
+        assert len(prompts) == 1 and 'tool_a' in prompts[0]['title'] and prompts[0]['rawInput'] == {'k': 1}
+        intent, result = live.store.raw_chain(live.branch_id)[-2:]
+        [intent] = intent['messages']
+        assert intent['role'] == EFFECT_INTENT
+        assert intent['tool'] == 'publish' and result['messages'][-1]['_steward_effect']['tool'] == 'publish'
+    finally:
+        asyncio.run(server.close(live))
