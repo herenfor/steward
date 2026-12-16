@@ -1124,6 +1124,36 @@ def test_attached_host_note_and_handoff_across_fold(workspace, monkeypatch):
     asyncio.run(exercise())
 
 
+def test_status_base_tree_across_turns(workspace, monkeypatch):
+    (workspace / "other.txt").write_text("old\n")
+    install_replies(monkeypatch,
+        ModelReply(tool_calls=[ToolCall("a", "write", {"file_path": "note.txt", "content": "first\n"})]),
+        ModelReply(text="Updated note."),
+        ModelReply(tool_calls=[ToolCall("b", "write", {"file_path": "other.txt", "content": "second\n"})]),
+        ModelReply(text="Updated other."))
+
+    async def exercise():
+        async with server() as wire:
+            sid = await wire.new(workspace)
+            t0 = (await wire.call("_session/status", sessionId=sid))["treeId"]
+            await wire.prompt(sid, "Update note.txt")
+            t1 = (await wire.call("_session/status", sessionId=sid))["treeId"]
+            await wire.prompt(sid, "Update other.txt")
+
+            latest = await wire.call("_session/status", sessionId=sid)
+            assert latest["baseTree"] == t1 and latest["filesChanged"] == ["other.txt"]
+            cumulative = await wire.call("_session/status", sessionId=sid, baseTree=t0, includeDiff=True)
+            assert cumulative["baseTree"] == t0
+            assert cumulative["filesChanged"] == ["note.txt", "other.txt"]
+            assert cumulative["blastRadius"] == "changed_files=2 (+2/-2): note.txt (+1/-1), other.txt (+1/-1)"
+            assert "+first" in cumulative["diff"] and "+second" in cumulative["diff"]
+            assert await wire.call("_steward/status", sessionId=sid, baseTree=None) == latest
+            for invalid in ("0" * 64, "not-a-tree", "", 42):
+                await wire.invalid("_session/status", sessionId=sid, baseTree=invalid)
+
+    asyncio.run(exercise())
+
+
 def test_contract_status_review_and_explicit_undo(workspace, monkeypatch):
     requests = install_replies(monkeypatch, ModelReply(text="VERDICT: APPROVED\nChecked."),
                                ModelReply(text="VERDICT: NEEDS_FIX\nMissing case."))

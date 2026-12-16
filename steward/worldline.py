@@ -16,8 +16,9 @@ from . import context, race_apply, snapshots
 from .tools import Tools, Write
 
 SPLIT_CONTEXT_NOTE = (
-    "For independent workspace slices you may reply with only STEWARD_SPLIT: and a JSON array of distinct tasks:\n"
-    'STEWARD_SPLIT: ["first focused task", "second focused task"]')
+    "Establish shared interfaces and types on trunk first. Split only when each slice owns disjoint files "
+    "and has a clear local check. To split, reply only with:\n"
+    'STEWARD_SPLIT: ["scope A; owned files; acceptance", "scope B; owned files; acceptance"]')
 COLLAPSE_NOTE = 'Worldline collapse. Evidence is slice-local; verify the published workspace.'
 PROBE_CONTEXT_NOTE = ('For deep read-only research across multiple reference docs (use direct read for 1-2 known files), '
                       'reply with STEWARD_PROBE: ["focused research topic"].')

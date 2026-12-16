@@ -755,7 +755,13 @@ class _Server:
     def status(self, session, params):
         store, branch_id = session.store, session.branch_id
         branch = store.branch(branch_id)
-        base, tree = session.entry["base_tree"], branch.tree_id
+        tree = branch.tree_id
+        base = (_required_str(params, "baseTree") if params.get("baseTree") is not None
+                else session.entry["base_tree"])
+        try:
+            files = snapshots.changed_files(store.db, base, tree)
+        except KeyError as exc:
+            raise ValueError("unknown baseTree") from exc
         contract = self.contract(session, {})
         receipts = store.receipts(branch_id)
         history = store.effects(branch_id)
@@ -764,7 +770,7 @@ class _Server:
                 "effectId": history.effect_id, "externalEffects": len(history.operations), "pendingEffects": len(history.pending),
                 "baseNode": session.entry["base_node"], "baseTree": base, "state": branch.state, "mode": session.mode,
                 "blastRadius": context.tree_blast_radius(store, base, tree),
-                "filesChanged": snapshots.changed_files(store.db, base, tree),
+                "filesChanged": files,
                 "verification": {"commands": contract["commands"], "status": status, "exitCode": code,
                                  "locked": contract["locked"]}, "folds": store.folds(branch_id), "receipts": receipts,
                 **({"diff": snapshots.tree_diff(store.db, base, tree)} if _flag(params, "includeDiff", False) else {})}
@@ -1147,11 +1153,11 @@ class _Server:
                     self.replay_history(opened)
             elif method == "_session/steering":
                 result = self.steer(self.session(params), params)
+            elif method in ("_session/status", "_steward/status"):
+                result = self.status(self.session(params), params)
             elif method in _METHODS:
                 session = self.session(params)
-                if method == "_steward/status":
-                    result = self.status(session, params)
-                elif method == "_steward/contract":
+                if method == "_steward/contract":
                     result = self.contract(session, params)
                 elif method == "_steward/reap":
                     result = await self.reap(session, params)
