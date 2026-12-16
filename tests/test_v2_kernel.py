@@ -432,7 +432,7 @@ def test_high_water_folds_pin_prefix(tmp_path):
         assert 'epoch #2]' in receipts[0]['content']
 
 
-def test_large_image_data_does_not_drive_folding(tmp_path):
+def test_image_pointers_budget_separately_from_wire_data(tmp_path):
     image = {"mime_type": "image/png", "data": "A" * 400_000}
     plain = {"role": "user", "content": ""}
     with Store(tmp_path / "s.db") as store:
@@ -441,8 +441,11 @@ def test_large_image_data_does_not_drive_folding(tmp_path):
         store.append_node(branch, [{"role": "assistant", "content": "Details " * 5_000}])
         head = store.append_user(branch, "", images=[image, image])
         message = store.projection(branch)[-1]
-        assert message == {**plain, "images": [image, image]}
-        assert _serialized_bytes(message) == _serialized_bytes(plain) + 2 * 4096
+        pointers = message['images']
+        assert len(pointers) == 2 and pointers[0] == pointers[1] and 'data' not in pointers[0]
+        assert store.hydrate_image(pointers[0])['data'] == image['data']
+        assert _serialized_bytes(message) == _serialized_bytes(plain) + 2 * 24_000
+        assert _serialized_bytes({**plain, 'images': [image]}) == _serialized_bytes(plain) + 400_000
         assert not _maybe_fold(store, branch, head, None, None, high_water_bytes=100_000)
 
 

@@ -189,10 +189,36 @@ impl BlobBatch {
     }
 }
 
+impl crate::SqliteStore {
+    pub fn put_blob(&mut self, bytes: Vec<u8>) -> Result<String, SqliteStoreError> {
+        self.ensure_writable()?;
+        let hash = sha256_hex(&bytes);
+        let db = self.pool.as_mut().unwrap_or(&mut self.connection);
+        if !blob_exists(db, &hash)? {
+            let blob = Blob::encode(bytes)?;
+            let tx = db.transaction()?;
+            blob.insert(&tx, &hash)?;
+            tx.commit()?;
+        }
+        Ok(hash)
+    }
+
+    pub fn read_blob(&self, hash: &str) -> Result<Vec<u8>, StoreError> {
+        load_blob(crate::SnapshotSource::blobs(self), hash)
+    }
+}
+
 pub(crate) fn referenced(db: &Connection) -> rusqlite::Result<Vec<String>> {
-    db.prepare("SELECT DISTINCT e.value->>'$.sha256' FROM artifact_trees,
+    let mut sql = String::from("SELECT DISTINCT e.value->>'$.sha256' FROM artifact_trees,
         json_each(entries, CASE json_type(entries) WHEN 'array' THEN '$' ELSE '$.upserts' END) e
-        WHERE NOT coalesce(e.value->>'$.external', 0)")?
+        WHERE NOT coalesce(e.value->>'$.external', 0)");
+    if crate::has_table(db, "events")? {
+        sql.push_str(" UNION SELECT i.value->>'$.blob_sha256' FROM events,
+            json_each(payload, '$.images') i
+            WHERE instr(payload, 'blob_sha256') > 0 AND json_valid(payload)
+              AND i.type = 'object' AND i.value->>'$.blob_sha256' IS NOT NULL");
+    }
+    db.prepare(&sql)?
         .query_map([], |r| r.get(0))?
         .collect()
 }

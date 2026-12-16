@@ -25,7 +25,7 @@ Use Python 3.12+ and Bash with a [prebuilt release](https://github.com/herenfor/
 ## Key Capabilities
 
 - **Immutable 6-Tool Surface & Single-Turn Batching**
-  `TOOL_NAMES` is locked at `read` / `edit` / `write` / `glob` / `grep` / `bash`—no `spawn_agent`, `poll_agent`, or bureaucratic state envelopes. Built-in `read(..., outline=True)` symbol skeletons, within-epoch read deduplication (`[Unchanged in context]`), multi-hunk `edits` / multi-file `*** Begin Patch` atomic mutations, and parallel read-only tool batching eliminate $O(N^2)$ single-tool shell round-trips.
+  `TOOL_NAMES` is locked at `read` / `edit` / `write` / `glob` / `grep` / `bash`—no `spawn_agent`, `poll_agent`, or bureaucratic state envelopes. Built-in `read(..., outline=True)` symbol skeletons, zero-PyPI-dependency multimodal `read` (static images with lossless `1:1` `crop`, timestamped animated-GIF/FFmpeg-video contact sheets & time-window drill-down, native WAV/FFmpeg audio acoustics + waveform/STFT-spectrogram PNGs, and `mcp_call` image pass-through backed by CAS `blobs.db` pointers), within-epoch read deduplication (`[Unchanged in context]`), multi-hunk `edits` / multi-file `*** Begin Patch` atomic mutations, and parallel read-only tool batching eliminate $O(N^2)$ single-tool shell round-trips.
 - **Rust Bonsai Snapshots & Sub-30ms Diskless Branching**
   Every tool batch commits an immutable Bonsai tree (32-step keyframes + deltas, nanosecond Racy-Git `stat` cache, content-addressed Zlib blobs). `fork(carry_history=False, workspace=None)` spawns diskless read-only views in `O(1)`; Rust multi-core unique-blob decompression (`grep_candidates`) searches a **1,638-file repository in `25.5 ms` over 3 pipe RPCs**.
 - **Causal Worldline Split-Fold (`depth <= 1`)**

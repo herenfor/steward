@@ -19,7 +19,7 @@ pub use snapshot::{
     CHECKPOINT_INTERVAL, COMPRESS_THRESHOLD, ConflictKind, Excerpt, GrepCandidates, MAX_BLOB_BYTES,
     MergeConflict, MergeResult, TreeEntry, TreeStats, capture, changed_files, database_files,
     entries, file_diff, grep_candidates, ignore_patterns, list_files, materialize, materialize_strict,
-    merge_trees, read_text, tree_diff, tree_stats, workspace_files,
+    merge_trees, read_bytes, read_text, tree_diff, tree_stats, workspace_files,
 };
 
 const SCHEMA: &str = r#"

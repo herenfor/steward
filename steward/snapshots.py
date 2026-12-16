@@ -6,6 +6,7 @@ Rust kernel; every function here forwards to a ``KernelBridge``.
 """
 from __future__ import annotations
 
+import base64
 import os
 from pathlib import Path, PurePosixPath
 from typing import Iterable, Sequence
@@ -122,6 +123,14 @@ def list_files(db: KernelBridge, tree_id: str) -> list[str]:
 def read_text(db: KernelBridge, tree_id: str, path: str) -> str:
     """Read a stored text file without touching a physical workspace."""
     return db.request("read_text", tree_id=tree_id, path=path)["text"]
+
+
+def read_bytes(db: KernelBridge, tree_id: str, path: str, max_bytes: int | None = None) -> bytes:
+    """Read stored bytes only, never falling back to a live workspace."""
+    result = db.request("read_bytes", tree_id=tree_id, path=path, max_bytes=max_bytes)
+    if result["external"]:
+        raise ValueError(f"file is external or too large ({result['size']} bytes): {path}")
+    return base64.b64decode(result["data_b64"])
 
 
 def grep_candidates(

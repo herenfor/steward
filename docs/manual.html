@@ -1378,6 +1378,11 @@ steward config --show   # 安全查看配置（自动脱敏 api_key）</pre>
                 <td>所有结构化输出均为纯 UTF-8 JSON，可直接被外层 Agent 或 CI 流水线消费。</td>
               </tr>
               <tr>
+                <td>多媒体预览</td>
+                <td><code>read</code> · <code>crop=[x,y,width,height]</code> · <code>start_sec</code> · <code>end_sec</code> · <code>frames</code>（1–16，默认 9，1 为单帧）</td>
+                <td>图片、GIF 和 WAV 原生解码，SVG 仍按文本读取。视频和压缩音频使用 PATH 中的 ffmpeg 和 ffprobe，可用 <code>STEWARD_FFMPEG</code> 和 <code>STEWARD_FFPROBE</code> 指定路径。模型可见最近八张工具图片，含 MCP 图片。</td>
+              </tr>
+              <tr>
                 <td>运行时环境变量</td>
                 <td><code>STEWARD_HOME</code> · <code>STEWARD_STORE_DIR</code> · <code>STEWARD_BLOB_STORAGE</code> · <code>STEWARD_SQLITE_JOURNAL</code> · <code>STEWARD_STAT_CACHE</code> · <code>STEWARD_KERNEL_BIN</code> · <code>STEWARD_BASH_LOGIN</code> · <code>STEWARD_CAUSAL_HEADERS</code> · <code>STEWARD_NO_PROGRESS</code> · <code>STEWARD_BASE_URL</code> · <code>STEWARD_MODEL</code> · <code>STEWARD_API_KEY</code> · <code>STEWARD_API</code> · <code>STEWARD_SERVICE_TIER</code> · <code>STEWARD_EFFORT</code> · <code>STEWARD_MAX_TOKENS</code> · <code>STEWARD_FOLD_TOKENS</code> · <code>STEWARD_TIMEOUT</code> · <code>STEWARD_IDLE_TIMEOUT</code> · <code>STEWARD_WORLDLINE_TIMEOUT</code> · <code>STEWARD_PERMISSIONS</code></td>
                 <td>覆盖目录拓扑（<code>STEWARD_STORE_DIR</code> 分离热存储域）、存储与缓存策略（<code>auto|pool|inline</code>、<code>WAL|DELETE|TRUNCATE|MEMORY</code>、<code>auto|on|off</code>）、桥接二进制定位、集群登录 Shell 继承与单次模型参数覆盖。</td>

@@ -309,7 +309,9 @@ def _serialized_bytes(message: dict, reasoning_mode: str = "none") -> int:
     visible = {k: v for k, v in message.items()
                if k not in {"response_items", "response_model", "images"}
                and (k != "reasoning_content" or reasoning_mode == "all")}
-    return len(json.dumps(visible, ensure_ascii=False).encode()) + 4096 * len(message.get("images") or ())
+    media_bytes = sum(len(image['data']) if 'data' in image else 24_000
+                      for image in message.get('images') or ())
+    return len(json.dumps(visible, ensure_ascii=False).encode()) + media_bytes
 
 
 def _summarize_in_flight(items: list[dict], now: float) -> dict[str, Any] | None:
@@ -489,6 +491,22 @@ def _image_url(image: dict[str, str]) -> str:
     return f"data:{image['mime_type']};base64,{image['data']}"
 
 
+def _wire_order(messages: list[dict]):
+    """Keep a multi-call assistant's tool results contiguous across write barriers."""
+    pending = []
+    for message in messages:
+        if not isinstance(message, dict):
+            raise ValueError('each message must be a JSON object')
+        if message.get('tool_media'):
+            pending.append(message)
+            continue
+        if pending and message.get('role') != 'tool':
+            yield from pending
+            pending.clear()
+        yield message
+    yield from pending
+
+
 def _clean_messages(messages: list[dict], *,
                     reasoning_mode: str = "active_turn",
                     tool_free: bool = False,
@@ -507,19 +525,18 @@ def _clean_messages(messages: list[dict], *,
     _validate_reasoning_mode(reasoning_mode)
     if not isinstance(messages, list):
         raise ValueError("messages must be a list")
+    ordered = list(_wire_order(messages))
     last_user_idx = -1
     # A tool-free closing instruction continues this turn. Don't evict earlier
     # active-turn reasoning from the cached prefix as if it were a new task.
-    history = messages[:-1] if tool_free else messages
+    history = ordered[:-1] if tool_free else ordered
     for index, message in enumerate(history):
         if isinstance(message, dict) and message.get("role") == "user":
             last_user_idx = index
     cleaned: list[dict] = []
-    for index, message in enumerate(messages):
-        if not isinstance(message, dict):
-            raise ValueError("each message must be a JSON object")
+    for index, message in enumerate(ordered):
         item = {key: value for key, value in message.items()
-                if key not in {"reasoning", "response_items", "response_model"}}
+                if key not in {"reasoning", "response_items", "response_model", "tool_media"}}
         reasoning = message.get("reasoning_content")
         role = message.get("role")
         if role == "context":
@@ -546,7 +563,7 @@ def _clean_messages(messages: list[dict], *,
             else:
                 item.pop("reasoning_content", None)
         images = item.pop("images", None)
-        if role == "user" and images:
+        if role in {"user", "context"} and images:
             text = item.get("content")
             item["content"] = ([{"type": "text", "text": text}] if text else []) + [
                 {"type": "image_url", "image_url": {"url": _image_url(image)}} for image in images
@@ -580,9 +597,7 @@ def _responses_input(messages: list[dict], model: str, *, rejected: set[str] | N
     instructions_parts: list[str] = []
     items: list[dict] = []
     leading_system = True
-    for message in messages:
-        if not isinstance(message, dict):
-            raise ValueError("each message must be a JSON object")
+    for message in _wire_order(messages):
         role = message.get("role")
         if role == "system":
             text = str(message.get("content") or "")

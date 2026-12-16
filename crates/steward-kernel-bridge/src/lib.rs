@@ -1,11 +1,14 @@
+mod media;
+
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 
+use base64::{Engine, prelude::BASE64_STANDARD};
 use serde::{Deserialize, Serialize};
 use steward_kernel::{BranchState, Event, EventKind, EventStore, WorkspaceRef};
 use steward_kernel_sqlite::{
     AppendExtras, ConflictKind, MergeConflict, ReceiptInput, SqliteStore, SqliteStoreError, TreeEntry,
-    changed_files, entries, file_diff, list_files, materialize, materialize_strict, read_text,
+    changed_files, entries, file_diff, list_files, materialize, materialize_strict, read_bytes, read_text,
     tree_diff, tree_stats,
 };
 
@@ -164,6 +167,19 @@ pub enum Request {
     ReadText {
         tree_id: String,
         path: String,
+    },
+    ReadBytes {
+        tree_id: String,
+        path: String,
+        max_bytes: Option<u64>,
+    },
+    PutBlob { data_b64: String },
+    ReadBlob { sha256: String },
+    InspectMedia(media::ImageRequest),
+    InspectAudio(media::AudioRequest),
+    ComposeContactSheet {
+        frames: Vec<media::FrameInput>,
+        max_edge: Option<u32>,
     },
     GrepCandidates {
         tree_id: String,
@@ -551,6 +567,26 @@ impl Bridge {
             Request::ReadText { tree_id, path } => Ok(
                 serde_json::json!({"text": read_text(&self.store, &tree_id, &path).map_err(display_error)?}),
             ),
+            Request::ReadBytes { tree_id, path, max_bytes } => {
+                let (size, bytes) = read_bytes(&self.store, &tree_id, &path, max_bytes).map_err(display_error)?;
+                Ok(serde_json::json!({"size":size, "external":bytes.is_none(),
+                    "data_b64":BASE64_STANDARD.encode(bytes.unwrap_or_default())}))
+            }
+            Request::PutBlob { data_b64 } => {
+                let bytes = BASE64_STANDARD.decode(data_b64).map_err(display_error)?;
+                let size = bytes.len();
+                let hash = self.store.put_blob(bytes).map_err(display_error)?;
+                Ok(serde_json::json!({"size":size, "sha256":hash}))
+            }
+            Request::ReadBlob { sha256 } => {
+                let bytes = self.store.read_blob(&sha256).map_err(display_error)?;
+                Ok(serde_json::json!({"size":bytes.len(), "data_b64":BASE64_STANDARD.encode(bytes)}))
+            }
+            Request::InspectMedia(input) => media::visual::inspect(input)?.store(&mut self.store),
+            Request::InspectAudio(input) => media::audio::inspect(input)?.store(&mut self.store),
+            Request::ComposeContactSheet { frames, max_edge } => {
+                media::visual::compose(frames, max_edge)?.store(&mut self.store)
+            }
             Request::GrepCandidates {
                 tree_id,
                 paths,

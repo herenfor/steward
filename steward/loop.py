@@ -357,6 +357,10 @@ class _ExecutedTools:
     writes: Write = Write(0)
     effect_id: str | None = None
 
+    @property
+    def tool_results(self) -> list[dict]:
+        return [m for m in self.messages if m['role'] == 'tool']
+
 
 async def _execute_segments(store: Store, branch_id: str, base_tree: str | None, tools: Tools,
                             runner: BatchRunner, calls: list[ToolCall], task_prefix: str, on_event) -> _ExecutedTools:
@@ -407,6 +411,7 @@ async def _execute_segments(store: Store, branch_id: str, base_tree: str | None,
             records = None
             batch_error = f"Error: tool batch failed: {exc}"
         segment_receipts = []
+        media_calls, images = [], []
         results = iter(records or ())
         for item in segment:
             call, effect = item.call, item.effect
@@ -418,6 +423,9 @@ async def _execute_segments(store: Store, branch_id: str, base_tree: str | None,
                              "preview": text[:500]})
             if item.invocation is None:
                 continue
+            if attached := tools.pop_media(item.invocation.spec.task_id):
+                media_calls.append(call.call_id)
+                images.extend(attached)
             if effect.writes:
                 needs_capture = True
                 failed = context.tool_result_failed(text)
@@ -434,6 +442,9 @@ async def _execute_segments(store: Store, branch_id: str, base_tree: str | None,
             if receipt is not None:
                 key, rc = receipt
                 segment_receipts.append((call, key, text, rc))
+        if images:
+            tool_messages.append({'role': 'context', 'tool_media': True, 'images': images,
+                                  'content': f"[Visual media attached for tool call(s) {', '.join(media_calls)}]"})
         if segment_receipts:
             tree = await _capture_workspace(store, tools, tree)
             needs_capture = False
@@ -539,7 +550,7 @@ async def step(store: Store, branch_id: str, model, tools: Tools, runner: BatchR
     before = CausalState(branch.tree_id, contract.effect_id)
     contract.effect_id = batch.effect_id or contract.effect_id
     context.annotate_step_observations(
-        reply.tool_calls, batch.messages, batch.receipts, prev_state=before,
+        reply.tool_calls, batch.tool_results, batch.receipts, prev_state=before,
         new_state=CausalState(batch.tree_id, contract.effect_id), step_index=step_index,
         max_steps=max_steps, progress=_progress, commands=contract.commands)
 
@@ -548,7 +559,7 @@ async def step(store: Store, branch_id: str, model, tools: Tools, runner: BatchR
         interest = {*worldline.read_paths(reply.tool_calls, tools), *worldline.batch_changes(store.db, branch.tree_id, batch)}
         notice, ack = bus.prepare(i, batch.tree_id, interest)
         if notice:
-            context.append_tool_hint(batch.messages, notice)
+            context.append_tool_hint(batch.tool_results, notice)
     boundary = context.external_write_after(batch.messages)
     if boundary == 0:
         contract.min_receipt_id = max((r['id'] for r in store.receipts(branch_id, limit=1)), default=0)

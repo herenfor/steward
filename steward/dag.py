@@ -379,6 +379,20 @@ class Store:
     def append_node(self, branch_id: str, messages: list[dict], **kwargs) -> str:
         return self.append_step(branch_id, messages, **kwargs)[0]
 
+    def _store_image(self, image: dict) -> dict:
+        if 'data' not in image:
+            return image
+        pointer = image.copy()
+        result = self._writer().request('put_blob', data_b64=pointer.pop('data'))
+        pointer['blob_sha256'] = result['sha256']
+        return pointer
+
+    def hydrate_image(self, image: dict) -> dict:
+        if 'data' in image:  # Legacy inline event.
+            return image
+        result = self._kernel().request('read_blob', sha256=image['blob_sha256'])
+        return {**image, 'data': result['data_b64']}
+
     def append_step(self, branch_id: str, messages: list[dict], *, tree_id: str | None = None,
                     supersedes: str | None = None, receipts=(), consume_inbox_ids=(),
                     report_claim_ids=()) -> tuple[str, list[int]]:
@@ -386,7 +400,12 @@ class Store:
         if not isinstance(messages, list) or not messages:
             raise ValueError("append_node requires a non-empty message list")
         created_ms = int(time.time() * 1000)
-        events = [_event(message, created_ms) for message in messages]
+        events = []
+        for message in messages:
+            # ACP also appends user prompts in a batch with contextual notes.
+            if images := message.get('images'):
+                message = {**message, 'images': [self._store_image(image) for image in images]}
+            events.append(_event(message, created_ms))
         result = self._writer().request(
             "append",
             branch=branch_id,
@@ -424,7 +443,7 @@ class Store:
         } for fold in folds]
 
     def projection(self, branch_id: str, *, default_system_prompt: str | None = None) -> list[dict]:
-        """The exact message list sent to the model."""
+        """Folded message history, with images still represented by CAS pointers."""
         branch = self.branch(branch_id)
         system = branch.system_prompt if branch.system_prompt is not None else default_system_prompt
         messages: list[dict] = []

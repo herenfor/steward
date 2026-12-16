@@ -25,7 +25,7 @@
 ## 核心特性
 
 - **死守 6 工具不变量与高吞吐单轮合批**
-  工具表面永久固定为 `read` / `edit` / `write` / `glob` / `grep` / `bash`，不引入 `spawn_agent` / `poll` 等管理学伪工具。原生支持 `read(..., outline=True)` 符号骨架速览、同折叠周期重复读取自动去重（`[Unchanged in context]`）、单文件多处 `edits` 与跨文件 `*** Begin Patch` 原子修改，以及只读工具单轮并发合批执行——直接砍掉单线程 Shell Agent 的 $O(N^2)$ 串行重放。
+  工具表面永久固定为 `read` / `edit` / `write` / `glob` / `grep` / `bash`，不引入 `spawn_agent` / `poll` 等管理学伪工具。原生支持 `read(..., outline=True)` 符号骨架速览、零 PyPI 依赖统一多模态 `read`（静态图片缩放与 `1:1` `crop` 局部放大、GIF/FFmpeg 视频时间戳故事板网格与区间下钻、原生 WAV/FFmpeg 音频声学指标与波形/STFT 频谱图，以及 `mcp_call` 图片直通，全程以 `blobs.db` 哈希指针落盘零膨胀）、同折叠周期重复读取自动去重（`[Unchanged in context]`）、单文件多处 `edits` 与跨文件 `*** Begin Patch` 原子修改，以及只读工具单轮并发合批执行——直接砍掉单线程 Shell Agent 的 $O(N^2)$ 串行重放。
 - **Rust Bonsai 快照树与毫秒级无盘分支**
   每轮工具批次自动落盘不可变快照（32 步关键帧 + 增量树、Racy-Git 纳秒级 `stat` 缓存、内容寻址去重 Zlib Blob）。`fork(carry_history=False, workspace=None)` 零磁盘拷贝派生隔离只读视图；Rust 侧按唯一 Blob 多核并行解压与必含字面量预筛（`grep_candidates`），在 **1,638 文件大仓上无盘 `grep` 仅需 3 次管道 RPC、耗时 `25.5 ms`**。
 - **因果世界线分裂与坍缩（Worldline Split-Fold，`depth <= 1`）**

@@ -110,6 +110,11 @@ steward-kernel-bridge --export-inline <session.db> --blob-pool <blobs.db> --out 
 | `list_files` | `tree_id` | `files[]` |
 | `entries` | `tree_id` | `entries[]`，含 `path, sha256, size, mode, external` |
 | `read_text` | `tree_id, path` | `text`（UTF-8） |
+| `read_bytes` | `tree_id, path, max_bytes?` | `data_b64, size, external`；外部或超限文件不返回内容 |
+| `put_blob` / `read_blob` | `data_b64` / `sha256` | `sha256, size` / `data_b64, size`，读取时校验哈希 |
+| `inspect_media` | `data_b64, crop?, max_edge?, frames?, start_sec?, end_sec?` | `blob_sha256, mime_type, width, height, orig_width, orig_height, format, color, byte_size`；动画另含 `frame_count, duration_sec, sampled_timestamps` |
+| `compose_contact_sheet` | `frames[{path 或 data_b64, timestamp_sec?, label?}], max_edge?` | `blob_sha256, mime_type, width, height, frame_count, sampled_timestamps` |
+| `inspect_audio` | `data_b64, format?`（`wav` 或 `s16le`）`，sample_rate?, channels?, start_sec?, end_sec?, offset_sec?` | `metrics, duration_sec, blob_sha256, mime_type, width, height` |
 | `changed_files` | `base_tree?, head_tree?` | `files[]` |
 | `file_diff` | `base_tree?, head_tree?, path` | `diff` |
 | `tree_diff` | `base_tree?, head_tree?` | `diff` |

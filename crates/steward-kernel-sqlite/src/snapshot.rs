@@ -646,17 +646,23 @@ pub fn list_files(connection: &Connection, tree_id: &str) -> Result<Vec<String>,
     Ok(load_entries(connection, tree_id)?.into_keys().collect())
 }
 
-pub fn read_text(db: &impl SnapshotSource, tree_id: &str, path: &str) -> Result<String, StoreError> {
+pub fn read_bytes(
+    db: &impl SnapshotSource, tree_id: &str, path: &str, max_bytes: Option<u64>,
+) -> Result<(u64, Option<Vec<u8>>), StoreError> {
     let path = normalise_path(path).map_err(StoreError::InvalidPath)?;
     let entry = load_entries(db.session(), tree_id)?
         .remove(&path)
         .ok_or_else(|| StoreError::Backend(format!("path not in snapshot: {path}")))?;
-    if entry.external {
-        return Err(StoreError::Backend(format!(
-            "file is external (too large to store): {path}"
-        )));
+    if entry.external || max_bytes.is_some_and(|limit| entry.size > limit) {
+        return Ok((entry.size, None));
     }
-    let bytes = load_blob(db.blobs(), &entry.sha256)?;
+    Ok((entry.size, Some(load_blob(db.blobs(), &entry.sha256)?)))
+}
+
+pub fn read_text(db: &impl SnapshotSource, tree_id: &str, path: &str) -> Result<String, StoreError> {
+    let bytes = read_bytes(db, tree_id, path, None)?.1.ok_or_else(|| {
+        StoreError::Backend(format!("file is external (too large to store): {path}"))
+    })?;
     String::from_utf8(bytes)
         .map_err(|_| StoreError::Backend(format!("file is not valid UTF-8 text: {path}")))
 }

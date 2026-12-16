@@ -28,6 +28,7 @@ class FoldLimits:
 
 
 DEFAULT_FOLD_LIMITS = FoldLimits()
+MAX_ACTIVE_TOOL_MEDIA_IMAGES = 8
 FOLD_TAIL_SPRINT_STEPS = 10
 RECON_READ_PROMPT = "Read the key target files before concluding shared recon."
 NOGIT_NOTE = ("Workspace note: this directory has no .git repository; "
@@ -186,6 +187,28 @@ def pending_context_note(messages, tools, contract, extra_note=None) -> dict | N
     return {"role": "context", "content": "\n\n".join(notes)} if notes else None
 
 
+def hydrate_images(store, messages: list[dict]) -> list[dict]:
+    """Resolve only active images, counting individual tool images newest first."""
+    remaining = MAX_ACTIVE_TOOL_MEDIA_IMAGES
+    result = messages.copy()
+    for i in reversed(range(len(messages))):
+        message = messages[i]
+        if not (images := message.get('images')):
+            continue
+        result[i] = item = message.copy()
+        if message.get('tool_media'):
+            keep = min(len(images), remaining)
+            remaining -= keep
+            if keep < len(images):
+                item['content'] += f' [{len(images) - keep} image(s) evicted from the active vision window.]'
+                if not keep:
+                    del item['images']
+                    continue
+                images = images[-keep:]
+        item['images'] = [store.hydrate_image(img) for img in images]
+    return result
+
+
 def prepare_step_messages(store, branch_id, default_system_prompt, tools, contract, lease_hint,
                           extra_note=None) -> tuple[list[dict], dict | None]:
     messages = store.projection(branch_id, default_system_prompt=default_system_prompt)
@@ -195,7 +218,7 @@ def prepare_step_messages(store, branch_id, default_system_prompt, tools, contra
     if lease_hint and messages and messages[-1].get("role") in {"tool", "user", "context"}:
         last = messages[-1]
         messages[-1] = {**last, "content": f"{last.get('content') or ''}\n\n{lease_hint}"}
-    return messages, note
+    return hydrate_images(store, messages), note
 
 
 def build_step_messages(store, branch_id, default_system_prompt, tools, contract, lease_hint) -> list[dict]:
@@ -951,6 +974,7 @@ async def post_step_fold(store, branch_id, node_id, tree_id, model, system_promp
     ck_tree = prepared[3]
     # Handoff sees the exact cached prefix up to c_k; when tail is empty, include committed step results.
     history = sent_messages[:len(messages) - len(tail)] if tail else [*sent_messages, *messages[-result_count:]]
+    history = hydrate_images(store, history)
     prompt = {"role": "context", "content": HANDOFF_PROMPT}
     handoff, claim_paths = '', []
     if hard is None or estimated_tokens(model, branch_id, history) + (_serialized_bytes(prompt) + 3) // 4 < hard:

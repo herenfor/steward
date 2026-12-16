@@ -679,7 +679,8 @@ class _Server:
                 if role == "user":
                     for image in message.get("images", ()):
                         self.update(session.sid, "user_message_chunk", content={
-                            "type": "image", "mimeType": image["mime_type"], "data": image["data"]})
+                            "type": "image", "mimeType": image["mime_type"],
+                            "data": session.store.hydrate_image(image)["data"]})
 
     def compaction(self, session: _Session) -> None:
         fold = session.store.folds(session.branch_id)[-1]

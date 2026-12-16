@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import shlex
 import subprocess
@@ -826,7 +827,7 @@ def test_image_prompts_and_history_replay(workspace, monkeypatch):
                 branch = config.lookup_session(workspace)["branch_id"]
                 users = [m for n in store.raw_chain(branch) for m in n["messages"] if m["role"] == "user"]
                 assert users == [{"role": "user", "content": text, "images": [
-                    {"mime_type": image["mimeType"], "data": image["data"]}]} for text in prompts]
+                    {"mime_type": image["mimeType"], "blob_sha256": hashlib.sha256(b'image').hexdigest()}]} for text in prompts]
             wire.updates.clear()
             await wire.call("session/load", sessionId=sid)
             assert [u["content"] for u in wire.updates if u["sessionUpdate"] == "user_message_chunk"] == [

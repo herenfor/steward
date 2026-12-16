@@ -229,7 +229,7 @@ class SplitTurn:
         if not self.allow_split or self.offered or self.splits_used >= self.max_splits:
             return
         paths = set()
-        for call, message in zip(calls, batch.messages):
+        for call, message in zip(calls, batch.tool_results):
             if call.name == 'read':
                 paths.update(read_paths([call], tools))
             elif call.name == 'glob':
@@ -259,7 +259,7 @@ class SplitTurn:
             if remaining is None or not eligible(remaining):
                 raise Declined('offer expired')
             projection = store.projection(self.trunk, default_system_prompt=prompt)
-            if not reply.prefix_reproducible or sent != [*projection, *prefix]:
+            if not reply.prefix_reproducible or sent != [*context.hydrate_images(store, projection), *prefix]:
                 raise Declined('transient request prefix')
             coordinate = self.coordinate_probe if probe else self.coordinate
             spent = await coordinate(store, model, tools, runner, [*prefix, _assistant_message(reply)],

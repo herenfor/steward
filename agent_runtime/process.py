@@ -156,13 +156,14 @@ async def _finish(proc: asyncio.subprocess.Process, group: OwnedGroup, readers: 
 
 
 async def run_command(argv: list[str], timeout: float, *, env: dict[str, str] | None = None,
+                      stdin: int | None = None,
                       max_output: int = 64 * 1024, grace: float = 2.0, drain_grace: float = DRAIN_GRACE,
                       record: CommandRecord | None = None,
                       on_spawn: Callable[[int], None] | None = None) -> CommandResult:
     if grace < 0:
         raise ValueError(f"grace 不能为负数：{grace}")
     proc = await asyncio.create_subprocess_exec(
-        *argv, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+        *argv, stdin=stdin, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
         env=env, start_new_session=True)
     group = OwnedGroup(proc.pid)            # start_new_session 让子进程成为组长：组号 = pid
     if on_spawn is not None:                # 进程一启动就通知调用方（落盘 pgid 等）

@@ -19,6 +19,7 @@ import re
 import stat
 import sys
 import tempfile
+import threading
 import time
 import uuid
 from collections import deque
@@ -32,7 +33,7 @@ from typing import Callable, Iterable, Mapping
 from agent_runtime.batch import CommandSpec, TaskSpec
 from agent_runtime.task_state import Cleanup, TaskRecord, TaskState
 
-from . import config, snapshots
+from . import config, media, snapshots
 from .llm import ToolCall
 from .paths import (DEFAULT_PERMISSIONS, READ_FLAGS, ExecutionPolicy, ReadMount, absolute_parent, file_parent,
                     mount_read_roots, normalise_permissions, open_directory, validate_path_prepend, workspace_relative)
@@ -323,6 +324,8 @@ class Tools:
                  verification_commands: Iterable[str] = (),
                  writable: Write = Write.TREE | Write.EXTERNAL, authorizer=None) -> None:
         self.db = db
+        self._media: dict[str, list[dict]] = {}
+        self._media_lock = threading.Lock()
         self.permissions = normalise_permissions(permissions)
         self.tree_id = tree_id
         self.workspace: Path | None = None
@@ -438,11 +441,17 @@ class Tools:
                 "read",
                 "Read a UTF-8 text file with 1-based line numbers. Returns at most 2000 lines or 50 KB; "
                 "use offset/limit to paginate, or set outline=true on large files to inspect symbol declarations "
-                "and line numbers before reading specific slices.",
+                "and line numbers before reading specific slices. Also previews images, timestamped GIF/video "
+                "contact sheets and audio waveforms/spectrograms. SVG remains text.",
                 {"file_path": _string("File path (absolute and ~/ paths when permitted), or session spill path."),
                  "offset": _integer("First 1-based line to return.", minimum=1, default=1),
                  "limit": _integer("Maximum number of lines (or outline symbols) to return.", minimum=1,
                                    maximum=MAX_READ_LINES, default=MAX_READ_LINES),
+                 "crop": {"type": "array", "items": {"type": "integer", "minimum": 0}, "minItems": 4, "maxItems": 4,
+                          "description": "1:1 detail [x, y, width, height] in source pixels (image or single frame)."},
+                 "start_sec": {"type": "number", "minimum": 0, "description": "Start time for GIF, video or audio."},
+                 "end_sec": {"type": "number", "exclusiveMinimum": 0, "description": "End time after start_sec."},
+                 "frames": _integer("GIF/video samples; 1 for a full frame at start_sec.", minimum=1, maximum=16, default=9),
                  "outline": {"type": "boolean", "default": False,
                              "description": "Return a compact line-numbered symbol map (classes, functions, types, methods, headings) instead of full text."}},
                 ["file_path"]),
@@ -558,6 +567,15 @@ class Tools:
 
     # -- invocation construction ------------------------------------------
 
+    def attach_media(self, task_id: str, images: list[dict]) -> None:
+        if images:
+            with self._media_lock:
+                self._media[task_id] = images
+
+    def pop_media(self, task_id: str) -> list[dict]:
+        with self._media_lock:
+            return self._media.pop(task_id, [])
+
     def invocation(self, name: str, arguments: dict, task_id: str) -> Invocation:
         if self.read_only_probe and name not in ("read", "glob", "grep"):
             return self._error_invocation(task_id, f'Error: {_PROBE_ERROR}')
@@ -572,6 +590,14 @@ class Tools:
             try:
                 if name in ("glob", "grep"):
                     return await self._search(name, arguments)
+                if name == 'read':
+                    path = _req_str(arguments, 'file_path', 'read requires file_path')
+                    suffix = Path(path.strip()).suffix.lower()
+                    if suffix in media.SUPPORTED:
+                        data = await asyncio.to_thread(self._media_bytes, path)
+                        text, images = await media.inspect(self.db, suffix, data, arguments, self.subprocess_env())
+                        self.attach_media(task_id, images)
+                        return text
                 return self._dispatch(name, arguments)
             except Exception as exc:  # noqa: BLE001 - tool errors are plain text
                 return f"Error: {exc}"
@@ -952,6 +978,32 @@ class Tools:
         return prefix, selected
 
     # -- read --------------------------------------------------------------
+
+    def _media_bytes(self, raw: str) -> bytes:
+        spill = self._spill_path(raw)
+        mount, rel = self._mount_target(raw) if spill is None else (None, "")
+        root = None
+        if mount:
+            if not rel:
+                raise ValueError('not a file')
+            path, root = self._checked(mount.canon / rel), mount.canon
+        elif spill is not None:
+            path = spill
+        elif self.workspace is None:
+            if self.tree_id is None:
+                raise ValueError('no snapshot is available for this view')
+            return snapshots.read_bytes(self.db, self.tree_id, self._snapshot_path(raw), media.MAX_BYTES)
+        elif self.permissions != 'read-only':
+            path = self._checked(Path(os.path.normpath(
+                self.workspace.resolve() / Path(raw.strip().replace('\\', '/')).expanduser())))
+            if path.exists() and path.resolve(strict=True) != path or path.is_symlink():
+                raise ValueError(f'refusing to follow a symlink: {raw}')
+        else:
+            path = self._checked(self.workspace / workspace_relative(raw, self.workspace))
+        with self._open_binary(path, raw, root=root) as stream:
+            if os.fstat(stream.fileno()).st_size > media.MAX_BYTES:
+                raise ValueError('media exceeds the 256 MiB read limit')
+            return stream.read(media.MAX_BYTES + 1)
 
     def _read(self, arguments: dict) -> str:
         file_path = _req_str(arguments, "file_path", "read requires file_path")

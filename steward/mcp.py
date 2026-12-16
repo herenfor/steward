@@ -17,7 +17,7 @@ from urllib.request import Request
 
 from agent_runtime.batch import TaskSpec
 
-from . import __version__, auth, reap
+from . import __version__, auth, media, reap
 from .llm import _ACTIVE_ABORT, _AbortHandle, _ConnectionPool, _to_daemon_thread, ModelTransportError
 from .tools import ApprovalRequest, Effect, Invocation, SENSITIVE_ENV_KEYS, Tools, Write, _ToolView, _definition, _opt_str, _req_str
 
@@ -531,12 +531,17 @@ class HttpMcpClient(_Client):
             self._pool.close()
 
 
-def _format_content(block):
+def _format_content(block, images=None):
     kind = block.get("type")
+    mime = block.get('mimeType', '')
+    if images is not None and isinstance(mime, str) and mime.startswith('image/'):
+        data = block.get('data') if kind == 'image' else block.get('blob')
+        if isinstance(data, str) and data:
+            images.append((mime, data))
     if kind == "text" or "text" in block:
         return block.get("text", "")
     if kind == "resource":
-        return _format_content(block.get("resource", {}))
+        return _format_content(block.get("resource", {}), images)
     if kind in ("image", "audio"):
         return f"[{kind}: {block.get('mimeType', 'unknown')}]"
     if "uri" in block:
@@ -656,9 +661,10 @@ class McpBus:
         return client.request("resources/read", {"uri": uri})
 
     def call(self, server: str, *, tool: str | None = None, arguments: dict | None = None,
-             uri: str | None = None) -> str:
+             uri: str | None = None, images=None) -> str:
         result = self.call_raw(server, tool=tool, arguments=arguments, uri=uri)
-        text = "\n".join(filter(None, map(_format_content, result.get("content", result.get("contents", [])))))
+        blocks = result.get('content', result.get('contents', []))
+        text = "\n".join(filter(None, (_format_content(block, images) for block in blocks)))
         return f"Error: {text}" if result.get("isError") is True else text
 
     def close(self):
@@ -744,7 +750,24 @@ class McpTools(_ToolView):
         server = _req_str(arguments, "server", "MCP server is required")
         uri, payload = _opt_str(arguments, "uri"), arguments.get("arguments")
         _call_fields(tool, payload, uri)
-        run = partial(_blocking, self._model_output, name, bus.call, server, tool=tool, arguments=payload, uri=uri)
+
+        async def run():
+            images = []
+            text = await _blocking(self._model_output, name, bus.call, server, tool=tool,
+                                   arguments=payload, uri=uri, images=images)
+            attachments = []
+            for mime, data in images:
+                try:
+                    preview = await _blocking(self.db.request, 'inspect_media', data_b64=data)
+                    attachments.append(media.attachment(preview))
+                except ValueError:
+                    # Preserve unrecognized image formats; malformed base64 stays a text placeholder.
+                    with suppress(ValueError):
+                        blob = await _blocking(self.db.request, 'put_blob', data_b64=data)
+                        attachments.append(dict(mime_type=mime, blob_sha256=blob['sha256']))
+            self.attach_media(task_id, attachments)
+            return text
+
         return Invocation(TaskSpec(task_id, run, 120), self._finish_task)
 
 

@@ -360,6 +360,40 @@ mod tests {
     }
 
     #[test]
+    fn sweep_and_export_include_event_images_and_snapshot_bytes() {
+        use steward_kernel::{Event, EventKind};
+        let dir = Temp::new();
+        let sessions = dir.0.join("sessions");
+        let ws = dir.0.join("work");
+        fs::create_dir(&sessions).unwrap();
+        fs::create_dir(&ws).unwrap();
+        let session = sessions.join("one.db");
+        let pool = dir.0.join("blobs.db");
+        let out = dir.0.join("out.db");
+        fs::write(ws.join("raw"), [255, 0, 1]).unwrap();
+        fs::write(ws.join("big"), vec![0; crate::MAX_BLOB_BYTES as usize + 1]).unwrap();
+        let mut store = SqliteStore::open_with_pool(&session, Some(&pool)).unwrap();
+        let branch = store.create_root_input(WorkspaceInput::Path(ws.clone()), None).unwrap();
+        let tree = store.branch(&branch).unwrap().workspace.unwrap().id;
+        fs::remove_dir_all(ws).unwrap();
+        let hash = store.put_blob(vec![7; 8192]).unwrap();
+        store.put_blob(b"orphan".to_vec()).unwrap();
+        let payload = format!(r#"{{"images":[{{"blob_sha256":"{hash}"}},{{"blob_sha256":"{hash}"}}]}}"#);
+        let events = vec![Event::new(EventKind::UserMessage, payload, 0),
+                          Event::new(EventKind::ToolResult, "invalid json blob_sha256", 0)];
+        store.append(&branch, events, None, None).unwrap();
+        drop(store);
+        let result = sweep_pool(&pool, &sessions, false).unwrap();
+        assert_eq!((result.kept_blobs, result.removed_blobs), (2, 1));
+        assert_eq!(export_inline(&session, &pool, &out).unwrap(), 2);
+        let copy = SqliteStore::open_read_only(&out, None).unwrap();
+        assert_eq!(copy.read_blob(&hash).unwrap(), vec![7; 8192]);
+        assert_eq!(crate::read_bytes(&copy, &tree, "raw", Some(3)).unwrap(), (3, Some(vec![255, 0, 1])));
+        assert_eq!(crate::read_bytes(&copy, &tree, "raw", Some(2)).unwrap(), (3, None));
+        assert_eq!(crate::read_bytes(&copy, &tree, "big", None).unwrap().1, None);
+    }
+
+    #[test]
     fn export_verifies_before_publication_and_preserves_recovery_hints() {
         let dir = Temp::new();
         let session = dir.0.join("session.db");
