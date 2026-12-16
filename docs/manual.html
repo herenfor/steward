@@ -530,7 +530,7 @@ tr.search-hidden { display: none; }
       <div class="brand-mark">S</div>
       <div>
         <h1>Steward</h1>
-        <span>v2.5.0 · 因果微内核手册</span>
+        <span>v2.5.1 · 因果微内核手册</span>
       </div>
     </div>
     <div>
@@ -1210,7 +1210,7 @@ steward config --show   # 安全查看配置（自动脱敏 api_key）</pre>
           <div class="card">
             <h4><span class="badge b-violet">6 个因果微内核扩展原语</span></h4>
             <p>
-              <code>_steward/status</code>（支持回合中查询，含 <code>effectId</code> / <code>externalEffects</code> / <code>pendingEffects</code>）、<code>_steward/contract</code>（读写验证契约锁）、
+              <code>_steward/status</code>（支持回合中查询与可选 <code>baseTree</code> 跨轮累计对比，含 <code>effectId</code> / <code>externalEffects</code> / <code>pendingEffects</code>）、<code>_steward/contract</code>（读写验证契约锁）、
               <code>_steward/undo</code>（三路回滚，存在不可逆外部操作时默认拒绝，支持 <code>workspaceOnly: true</code> 写残余屏障）、<code>_steward/review</code>（无盘盲审，零文件 diff 但有外部效果时明确提示）、
               <code>_steward/race</code>（多路竞速，统一禁止外部写并按策略审批）与
               <code>_steward/reap</code>（强抢占并围栏清剿本地受管进程组，同时保持桥接库在线，显式区分 <code>workspaceUndone</code> / <code>uncommittedWorkspaceChanges</code> / <code>externalEffects</code> / <code>pendingEffects</code> / <code>fullyUndone</code>）。
