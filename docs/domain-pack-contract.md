@@ -116,3 +116,13 @@ sta-tcl/
 steward run --cwd /path/to/chip-repo --pack /opt/packs/sta-tcl \
   "Update timing constraints in constraints/top.tcl and pass sta-lint"
 ```
+
+---
+
+## 7. Passive `SKILL.md` Bundles (`steward.skills.v1`) vs. Domain Packs
+
+When a workflow needs progressive knowledge disclosure without granting executable `PATH` binaries or verification commands, package it as a passive **`SKILL.md`** directory instead of a `pack.json` Domain Pack:
+
+- **Strict Privilege Separation**: External `SKILL.md` directories compile to S1 `O_NOFOLLOW` Off-Bonsai `ReadMount`s (`index="SKILL.md"`), whereas workspace-contained skills (`<cwd>/.steward/skills/*`, `<cwd>/.agents/skills/*`) use workspace-relative paths without creating overlapping mounts. Neither form **ever** modifies `PATH`, `checks`, or Byte-0 `tools=[...]`.
+- **Bounded Frontmatter & Latest-Value Tail Catalog**: Steward reads at most `16 KiB` of `SKILL.md` to parse scalar or folded multiline `name` and `description` frontmatter, advertising a single-line entry in `Available skills (read SKILL.md on demand): ...` (emitting `none` as a latest-value tombstone when all previously active skills are unplugged via ACP `_steward/reconfigure`).
+- **Inventory & Semantic A Selection**: Manage registrations via `steward skill list [--cwd <dir>] [--discover-external] [--output json]` (`steward.skills.v1`), `steward skill add [<name>] <dir> [--disabled]`, `remove`, `enable`, and `disable`. `--discover-external` inventories `~/.claude/skills`, `~/.codex/skills`, and `~/.gemini/config/skills` read-only without auto-enabling them; explicit `--skill <name_or_dir>` (or ACP `skills: [...]`) activates a named or path-targeted skill even if its global registry `enabled` flag is `false` (`--no-skills` / `noSkills: true` disables all skills).

@@ -2,13 +2,14 @@
 name: steward
 description: >-
   Delegates self-contained coding, multi-module causal worldline split-fold,
-  Off-Bonsai reference manual / Domain Pack tasks (--read-dir / --pack / --probe),
+  Off-Bonsai reference manual / Domain Pack / SKILL.md tasks (--read-dir / --pack / --skill / --probe),
   speculative multi-candidate racing, zero-history blind code review,
   concurrent-save-safe causal snapshot rollback, and offline trace export to the
   local Steward CLI worker (~/.local/bin/steward). Use when isolating heavy
   repository or manual exploration and multi-step edits out of the main agent
   context, slicing broad refactors across parallel worldlines, racing hypotheses
-  against a tight check, running independent diff reviews, or serving ACP v1.
+  against a tight check, running independent diff reviews, or serving ACP v1
+  (with live _steward/reconfigure hot-plug and negotiated Desk bidirectional escalation).
 ---
 
 # Steward CLI Worker
@@ -59,7 +60,7 @@ Personal installations can use prebuilt release archives on Linux, macOS, and WS
 - **MCP Client isolation (`--mcp <name>` / `--no-mcp`) & Three-Tier Extension Boundary**: Static manuals and Unix `--check` validators belong in declarative Domain Packs (`steward.pack.v1`); cross-process/cross-language services use external `stdio` or Streamable HTTP MCP servers via `steward mcp add|remove|enable|disable|list|login|logout` (`steward.mcp.v1`; dynamic OAuth 2.1 tokens stay isolated in `<state_dir>/auth.json`, schema `steward.auth.v1`) exposing only two byte-constant meta-tools (`mcp_list` / `mcp_call`) without expanding remote schemas into Byte-0 `tools=[...]`; in-process Python `Tools` embedders use `RoutedTools` / `route_tools` + `Effect.exclusive` + `Tools.resolve_call` for hot/cold schema routing with Byte-0 stability, per-call parallel batching, and target-scoped ACP approval isolation. Pass `--mcp <name>` to attach specific server(s) or `--no-mcp` for a pure-kernel run without external MCP.
 - **Model & pool selection**: Override per call only when requested via `--profile <name>`, `--model <id>` or cross-pool `--model <profile>/<model>`, and `--effort none|minimal|low|medium|high|xhigh|max|ultra` (automatically converged to the model's supported tier). Humans can curate multi-key pools interactively via `~/.local/bin/steward config --discover`.
 
-### 2. Off-Bonsai Reference Manuals & Domain Packs (`--read-dir`, `--pack`, `--probe`)
+### 2. Off-Bonsai Reference Manuals, Domain Packs & Passive `SKILL.md` Bundles (`--read-dir`, `--pack`, `--skill`, `--probe`)
 
 ```bash
 # Mount a Domain Pack (pack.json: read-only manual + safe <pack>/bin PATH + default checks + diskless STEWARD_PROBE)
@@ -79,7 +80,8 @@ Personal installations can use prebuilt release archives on Linux, macOS, and WS
 ```
 
 - Repeatable `--read-dir <dir>` and `--pack <dir>` work across `run`, `race`, and `acp` (and in `read-only` audits and diskless `review` / `recon` / `STEWARD_PROBE` branches) with strict S1 `O_NOFOLLOW` traversal and zero Bonsai snapshot bloat.
-- Mounting any `--read-dir` / `--pack` automatically unlocks **`STEWARD_PROBE:`** (`1 <= K <= max_worldlines` zero-disk read-only research branches that evaporate heavy manual reads into a bounded `<canon_path>#L<start>-L<end>` contract card). Pass `--probe` to enable diskless probes even without external mounts.
+- **Passive `SKILL.md` bundles (`--skill <name_or_dir>` / `--no-skills`, `steward skill` CLI `steward.skills.v1`)**: Workspace skills (`.steward/skills/*`, `.agents/skills/*`) and enabled global/registered skills (`~/.config/steward/skills/*` or `config.json["skills"]`) advertise only a bounded 1-line frontmatter summary in a latest-value tail catalog (`Available skills (read SKILL.md on demand): ...`) and never modify `PATH` or `checks`. Pass `--skill <name_or_dir>` to select specific skills (even if globally disabled or discovered externally via `--discover-external` across `~/.claude/skills`, `~/.codex/skills`, `~/.gemini/config/skills`) or `--no-skills` to suppress all skills.
+- Mounting any external `--read-dir`, `--pack`, or external `--skill` automatically unlocks **`STEWARD_PROBE:`** (`1 <= K <= max_worldlines` zero-disk read-only research branches that evaporate heavy manual reads into a bounded `<canon_path>#L<start>-L<end>` contract card). Pass `--probe` to enable diskless probes even without external mounts.
 - Explicit CLI `--check` overrides `pack.json` default `checks`.
 
 ### 3. Speculative Multi-Candidate Race (`race`)
