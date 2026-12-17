@@ -1673,7 +1673,7 @@ def test_reasoning_effort_payload_view_and_telemetry():
             return ModelReply(text="ok", reasoning="think")
 
     assert VALID_REASONING_EFFORTS == frozenset(
-        {"minimal", "low", "medium", "high", "xhigh", "max", "ultra"})
+        {"minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"})
     telemetry = Telemetry()
     client = Capturing(telemetry=telemetry, reasoning_effort="high")
     _run(client.complete([{"role": "user", "content": "hi"}]))

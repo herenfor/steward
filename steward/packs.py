@@ -10,10 +10,11 @@ from pathlib import Path
 
 from . import config, skills
 from .paths import (READ_FLAGS, ExecutionPolicy, ReadMount, _mount_index, file_parent, mount_read_roots,
-                    open_directory, validate_path_prepend)
+                    mount_write_roots, open_directory, validate_path_prepend)
 
 PACK_SCHEMA = "steward.pack.v1"
 MOUNT_NOTE_PREFIX = "Reference mounts (read-only): "
+WRITE_MOUNT_NOTE_PREFIX = "Off-Bonsai writable mounts (trunk only): "
 _PACK_NAME = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
 _ALLOWED_KEYS = frozenset({"schema", "name", "version", "index", "bin", "checks"})
 
@@ -94,13 +95,14 @@ def format_mount_note(read_roots: Sequence[ReadMount], packs_by_canon: dict[Path
 
 
 def resolve_execution_policy(*, explicit_read_dirs=(), explicit_packs=(), ambient_read_dirs=(), ambient_packs=(),
+                             explicit_write_dirs=(), ambient_write_dirs=(), write_workspace=None, store_root=None,
                              selected_skills=None, explicit_skills=None, no_skills=False, cfg=None,
                              workspace=None, spill_dir=None, protected=(), base_policy: ExecutionPolicy | None = None
                              ) -> tuple[ExecutionPolicy, tuple[str, ...]]:
     base = base_policy or ExecutionPolicy()
     explicit_read_dirs = (*base.read_roots, *explicit_read_dirs)
-    options = dict(workspace=workspace, spill_dir=spill_dir,
-                   protected=(*protected, *config.sensitive_paths(), *base.published_log_roots))
+    protected = (*protected, *config.sensitive_paths(), *base.published_log_roots)
+    options = dict(workspace=workspace, spill_dir=spill_dir, protected=protected)
     roots, pack_mounts = [], {}
     for dirs, packs, skip in ((explicit_read_dirs, explicit_packs, False), (ambient_read_dirs, ambient_packs, True)):
         for m in mount_read_roots(map(ReadMount.directory, packs), **options, skip_overlapping_workspace=skip):
@@ -123,10 +125,18 @@ def resolve_execution_policy(*, explicit_read_dirs=(), explicit_packs=(), ambien
             roots = mount_read_roots((*roots, ReadMount(skill.path, skill.canon, 'SKILL.md')), **options)
     # Skill-only grants have their own catalog, never a pack or a PATH entry.
     skill_note = skills.format_skill_note(selected_skills, cwd)
-    notes = tuple(n for n in base.context_notes if not n.startswith((MOUNT_NOTE_PREFIX, skills.SKILL_NOTE_PREFIX)))
+    # A fork keeps reference discovery relative to its source, but writes bind to its destination.
+    writable = mount_write_roots((*base.write_roots, *explicit_write_dirs, *ambient_write_dirs),
+                                 workspace=workspace if write_workspace is None else write_workspace,
+                                 spill_dir=spill_dir, protected=protected, store_root=store_root, read_roots=roots)
+    write_note = (WRITE_MOUNT_NOTE_PREFIX + '; '.join(str(m.canon) for m in writable)
+                  .replace('\r', '\\r').replace('\n', '\\n')) if writable else ''
+    prefixes = (MOUNT_NOTE_PREFIX, skills.SKILL_NOTE_PREFIX, WRITE_MOUNT_NOTE_PREFIX)
+    notes = tuple(n for n in base.context_notes if not n.startswith(prefixes))
     bins = tuple(p.bin_dir for p in by_canon.values() if p.bin_dir)
-    policy = replace(base, read_roots=roots, path_prepend=tuple(dict.fromkeys(base.path_prepend + bins)),
-                     context_notes=tuple(filter(None, (note, skill_note, *notes))))
+    policy = replace(base, read_roots=roots, write_roots=writable,
+                     path_prepend=tuple(dict.fromkeys(base.path_prepend + bins)),
+                     context_notes=tuple(filter(None, (note, write_note, skill_note, *notes))))
     return policy, tuple(dict.fromkeys(c for p in by_canon.values() for c in p.checks))
 
 

@@ -414,9 +414,9 @@ async def run_turn_inplace(
         raise ValueError("run_turn_inplace requires a physical workspace branch")
     workspace = branch.workspace
     policy = policy or ExecutionPolicy()
-    policy.validate_workspace(workspace)
     task = prompt or "Review the current workspace changes."
     spill = _spill_dir(spill_dir, store)
+    policy.validate_workspace(workspace, spill_dir=spill, store_root=store.store_root)
 
     boundary_fold = False
     if prompt is not None:
@@ -592,7 +592,7 @@ async def speculative_race(store: Store, base_node: str, task: str, model,
         raise ValueError("race workspaces must be distinct")
     policy = (policy or ExecutionPolicy()).with_env(env)
     for path in paths:
-        policy.validate_workspace(path)
+        policy.validate_workspace(path, spill_dir=spill_dir, store_root=store.store_root)
     if strategies is not None:
         if len(strategies) != len(paths):
             raise ValueError("strategies must match the workspace count")

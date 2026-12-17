@@ -36,7 +36,8 @@ from agent_runtime.task_state import Cleanup, TaskRecord, TaskState
 from . import config, media, snapshots
 from .llm import ToolCall
 from .paths import (DEFAULT_PERMISSIONS, READ_FLAGS, ExecutionPolicy, ReadMount, absolute_parent, file_parent,
-                    mount_read_roots, normalise_permissions, open_directory, validate_path_prepend, workspace_relative)
+                     mount_read_roots, mount_write_roots, normalise_permissions, open_directory,
+                     validate_path_prepend, workspace_relative)
 
 DEFAULT_SYSTEM_PROMPT = """You are a pragmatic software engineer working in the repository at the current working directory.
 - Use `read`, `glob`, and `grep` for file inspection and search. During unknown-code investigation, follow the trail with parallel `read`/`glob`/`grep` calls in a single turn; on large files, use `read(..., outline=true)` to map symbol line numbers before reading target `offset`/`limit` slices.
@@ -379,11 +380,17 @@ class Tools:
         roots = mount_read_roots(policy.read_roots if read_roots is None else read_roots,
                                  workspace=self.workspace or self.snapshot_root,
                                  protected=(p for p in self.protected if p.is_absolute()))
+        writable_roots = mount_write_roots(policy.write_roots, workspace=self.workspace or self.snapshot_root,
+                                           read_roots=roots, protected=(p for p in self.protected if p.is_absolute()))
         prepend = validate_path_prepend(policy.path_prepend if path_prepend is None else path_prepend)
         notes = policy.context_notes if context_notes is None else tuple(context_notes)
-        if (roots, prepend, notes) != (policy.read_roots, policy.path_prepend, policy.context_notes):
-            policy = replace(policy, read_roots=roots, path_prepend=prepend, context_notes=notes)
+        if (roots, writable_roots, prepend, notes) != (
+            policy.read_roots, policy.write_roots, policy.path_prepend, policy.context_notes
+        ):
+            policy = replace(policy, read_roots=roots, write_roots=writable_roots,
+                             path_prepend=prepend, context_notes=notes)
         self.policy: ExecutionPolicy = policy
+        self._mounts = {p: m for m in (*roots, *writable_roots) for p in (m.alias, m.canon)}
         if self.spill_dir is not None:
             with absolute_parent(self.spill_dir / 'logs' / 'entry', create=True, mode=0o700):
                 pass  # Pin each component with O_NOFOLLOW, including the session namespace.
@@ -412,6 +419,10 @@ class Tools:
     @property
     def read_roots(self) -> tuple[ReadMount, ...]:
         return self.policy.read_roots
+
+    @property
+    def write_roots(self) -> tuple[ReadMount, ...]:
+        return self.policy.write_roots
 
     @property
     def path_prepend(self) -> tuple[Path, ...]:
@@ -527,7 +538,7 @@ class Tools:
         return name in EXCLUSIVE_TOOLS
 
     def mutates_state(self, name: str) -> bool:
-        return False if self.read_only_probe else name in ("edit", "write")
+        return not self.read_only_probe and name in ("edit", "write")
 
     def resolve_call(self, name: str, arguments: dict) -> tuple[str, dict]:
         return name, arguments
@@ -537,13 +548,12 @@ class Tools:
         if name == 'bash' and name in self.allowed and not self.read_only_probe:
             return Effect(check=arguments.get('command'), approval=ApprovalRequest('bash', scope='bash'),
                           exclusive=exclusive)
-        if not self.mutates_state(name):
-            return Effect(exclusive=exclusive)
-        writes = Write.TREE
-        if name in ('edit', 'write') and self.permissions == 'full-access':
-            writes = Write(0)
+        writes = Write(0)
+        if name in ('edit', 'write') and (self.write_roots or self.permissions == 'full-access'):
             for path in write_targets(name, arguments):
                 writes |= Write.EXTERNAL if Path(self.write_cache_key(path)).is_absolute() else Write.TREE
+        elif self.mutates_state(name):
+            writes = Write.TREE
         return Effect(writes, exclusive=exclusive)
 
     async def resolve_effect(self, name: str, arguments: dict) -> Effect:
@@ -781,7 +791,7 @@ class Tools:
             scan = _scan_mount_glob
         else:
             query, scan = arguments, _scan_mount_grep
-        if self.read_roots and base and base != "." and self._spill_path(base) is None:
+        if self._mounts and base and base != "." and self._spill_path(base) is None:
             mount, rel = await asyncio.to_thread(self._mount_target, base)
             if mount:
                 return await asyncio.to_thread(scan, mount, rel, query, self.protected)
@@ -815,7 +825,7 @@ class Tools:
             if mount:
                 path = self._checked(mount.canon / rel)
             elif mounts_only or self.workspace is None:
-                raise ValueError(f'not under an authorized read-only mount: {raw}')
+                raise ValueError(f'not under an authorized mount: {raw}')
             else:
                 path = self._checked(self.workspace / workspace_relative(raw, self.workspace))
         if path.resolve(strict=True) != path:
@@ -830,39 +840,40 @@ class Tools:
             yield stream
 
     def _classify_mount(self, raw: str) -> tuple[str, ReadMount | None, str]:
-        if not self.read_roots:
+        if not self._mounts:
             return "none", None, ""
         requested = Path(raw.strip().replace("\\", "/")).expanduser()
         if not requested.is_absolute():
             if self.workspace is None:
                 return "none", None, ""
             requested = self.workspace / requested
-        roots = {root: m for m in self.read_roots for root in (m.alias, m.canon)}
-        path = Path("/")
+        path = Path(requested.anchor)
         mount = None
+        label = ''
         # Normalize one component at a time: '..' must never erase a denial.
         for part in requested.parts[1:]:
             if part == "..":
                 if mount and path == mount.canon:
-                    return "denied", None, f"path escapes read-only mount: {raw}"
+                    return "denied", mount, f"path escapes {label} mount: {raw}"
                 path = path.parent
                 continue
             path /= part
             if mount is None:
-                mount = roots.get(path)
+                mount = self._mounts.get(path)
                 if mount:
+                    label = 'writable' if mount in self.write_roots else 'read-only'
                     path = mount.canon
             elif path.is_symlink():
-                return "denied", None, f"refusing to follow symlink inside read-only mount: {raw}"
+                return "denied", mount, f"refusing to follow symlink inside {label} mount: {raw}"
             elif self._is_protected(path):
-                return "denied", None, f"refusing to access a protected path: {path}"
+                return "denied", mount, f"refusing to access a protected path: {path}"
         if mount is None:
             return "none", None, ""
         return "mount", mount, path.relative_to(mount.canon).as_posix() if path != mount.canon else ""
 
     def _mount_target(self, raw, *, write=False):
         kind, mount, rel = self._classify_mount(raw)
-        if write and kind != "none":
+        if write and mount in self.read_roots:
             raise ValueError(f"cannot modify read-only mount: {raw}")
         if kind == "denied":
             raise ValueError(rel)
@@ -880,23 +891,57 @@ class Tools:
         relative = workspace_relative(raw, None, snapshot_root=self.snapshot_root)
         return str(self._checked(Path(relative)))
 
-    def _physical_path(self, raw: str, *, write: bool = False) -> Path:
-        if write:
-            self._mount_target(raw, write=True)
+    def _physical_path(self, raw: str) -> Path:
         if self.workspace is None:
             raise ValueError("editing requires a physical workspace")
-        if self.permissions == "read-only" or (write and self.permissions != "full-access"):
+        if self.permissions == "read-only":
             return self._checked(self.workspace / workspace_relative(raw, self.workspace))
         path = self._checked(self.workspace / Path(raw.strip().replace("\\", "/")).expanduser())
-        if write:
-            path = path.parent.resolve() / path.name
-            self._mount_target(str(path), write=True)
-            if path.is_symlink():
-                if self.read_roots:
-                    self._mount_target(str(path.resolve()), write=True)
-                raise ValueError(f"refusing to replace a symlink: {raw}")
-            return self._checked(Path(os.path.normpath(path)))
-        return self._checked(path.resolve())
+        resolved = path.resolve()
+        if self._write_mount(resolved):
+            raise ValueError(f"use a direct mounted path; refusing to follow a symlink: {raw}")
+        return self._checked(resolved)
+
+    def _write_mount(self, path: Path) -> ReadMount | None:
+        return next((m for m in self.write_roots if path.is_relative_to(m.canon)), None)
+
+    def _writable_path(self, raw: str) -> Path:
+        path = self._write_path(raw)
+        writes = Write.TREE if self.workspace and path.is_relative_to(self.workspace) else Write.EXTERNAL
+        if writes & ~self.writable:
+            raise ValueError(self.write_denied('write'))
+        return path
+
+    def _write_path(self, raw: str) -> Path:
+        mount, rel = self._mount_target(raw, write=True)
+        if mount:
+            if not rel:
+                raise ValueError(f"not a file: {raw}")
+            return self._checked(mount.canon / rel)
+        if self.workspace is None:
+            raise ValueError("editing requires a physical workspace")
+        if self.permissions != "full-access":
+            return self._checked(self.workspace / workspace_relative(raw, self.workspace))
+        path = self._checked(self.workspace / Path(raw.strip().replace("\\", "/")).expanduser())
+        path = Path(os.path.normpath(path.parent.resolve() / path.name))
+        if self._mount_target(str(path), write=True)[0]:
+            raise ValueError(f"use a direct mounted path; refusing to follow a symlink: {raw}")
+        if path.is_symlink():
+            if self.read_roots:
+                self._mount_target(str(path.resolve()), write=True)
+            raise ValueError(f"refusing to replace a symlink: {raw}")
+        return self._checked(path)
+
+    @contextmanager
+    def _write_parent(self, path: Path, *, create=False):
+        if mount := self._write_mount(path):
+            # A grant never allows recreating a missing root or any of its ancestors.
+            with absolute_parent(mount.canon) as (parent, name), open_directory(name, parent) as fd:
+                with file_parent(fd, path.relative_to(mount.canon).as_posix(), create=create) as leaf:
+                    yield leaf
+        else:
+            with absolute_parent(path, create=create) as leaf:
+                yield leaf
 
     def _display(self, path: Path) -> str:
         return str(path.relative_to(self.workspace) if self.workspace and path.is_relative_to(self.workspace) else path)
@@ -912,10 +957,10 @@ class Tools:
         return self._display(self._physical_path(raw))
 
     def write_cache_key(self, raw: str) -> str:
-        return self._display(self._physical_path(raw, write=True))
+        return self._display(self._write_path(raw))
 
     def _walk_files(self, root: Path) -> Iterable[str]:
-        mounts = {m.canon for m in self.read_roots}
+        mounts = {m.canon for m in self._mounts.values()}
         if mounts:
             root = root.resolve()
         if ".git" in root.parts or any(root.is_relative_to(p) for p in mounts):
@@ -982,11 +1027,10 @@ class Tools:
     def _media_bytes(self, raw: str) -> bytes:
         spill = self._spill_path(raw)
         mount, rel = self._mount_target(raw) if spill is None else (None, "")
-        root = None
         if mount:
             if not rel:
                 raise ValueError('not a file')
-            path, root = self._checked(mount.canon / rel), mount.canon
+            path = self._checked(mount.canon / rel)
         elif spill is not None:
             path = spill
         elif self.workspace is None:
@@ -1000,7 +1044,7 @@ class Tools:
                 raise ValueError(f'refusing to follow a symlink: {raw}')
         else:
             path = self._checked(self.workspace / workspace_relative(raw, self.workspace))
-        with self._open_binary(path, raw, root=root) as stream:
+        with self._open_binary(path, raw) as stream:
             if os.fstat(stream.fileno()).st_size > media.MAX_BYTES:
                 raise ValueError('media exceeds the 256 MiB read limit')
             return stream.read(media.MAX_BYTES + 1)
@@ -1020,7 +1064,7 @@ class Tools:
         if mount:
             if not rel:
                 raise ValueError("not a file")
-            lines = self._iter_lines(self._open_binary(mount.canon / rel, file_path, root=mount.canon), False)
+            lines = self._iter_lines(self._open_binary(mount.canon / rel, file_path), False)
         elif spill is None and self.workspace is None:
             if self.tree_id is None:
                 raise ValueError("no snapshot is available for this view")
@@ -1064,11 +1108,10 @@ class Tools:
         body = "\n".join(f"{number}: {line}" for number, line in selected)
         return f"{body}\n\n{footer}"
 
-    def _open_binary(self, path: Path, label: str = "", *, root: Path | None = None):
+    def _open_binary(self, path: Path, label: str = ""):
         shown = label or str(path)
         try:
-            parent_dir = file_parent(root, path.relative_to(root).as_posix()) if root else absolute_parent(path)
-            with parent_dir as (parent, name):
+            with absolute_parent(path) as (parent, name):
                 fd = os.open(name, READ_FLAGS, dir_fd=parent)
         except (FileNotFoundError, NotADirectoryError) as exc:
             raise FileNotFoundError(f"file not found: {shown}") from exc
@@ -1143,7 +1186,7 @@ class Tools:
                 raise ValueError("edits must be a non-empty list")
             items = [arguments]
 
-        path = self._physical_path(file_path, write=True)
+        path = self._writable_path(file_path)
         original = self._read_utf8_file(path, file_path)
         current = original
         first_begin = 0
@@ -1192,7 +1235,8 @@ class Tools:
             if path in states:
                 return states[path]
             try:
-                st = os.lstat(path)
+                with self._write_parent(path) as (parent, name):
+                    st = os.stat(name, dir_fd=parent, follow_symlinks=False)
             except FileNotFoundError:
                 state = (None, 0o644)
             else:
@@ -1207,7 +1251,7 @@ class Tools:
         for op in ops:
             kind = op["kind"]
             raw_path = op["path"]
-            path = self._physical_path(raw_path, write=True)
+            path = self._writable_path(raw_path)
             rel_display = self._display(path)
             text, mode = load_state(path, raw_path)
             if kind == "add":
@@ -1228,7 +1272,7 @@ class Tools:
                 after = after_lf.replace("\n", newline) if newline == "\r\n" else after_lf
                 move_raw = op.get("move_to")
                 if move_raw is not None:
-                    dest = self._physical_path(move_raw, write=True)
+                    dest = self._writable_path(move_raw)
                     if dest != path:
                         load_state(dest, move_raw)
                         states[dest] = (after, mode)
@@ -1244,7 +1288,7 @@ class Tools:
                 self._atomic_write(path, content.encode("utf-8"), mode, create_parents=True)
         for path, (content, _) in states.items():
             if content is None:
-                with absolute_parent(path) as (parent, name):
+                with self._write_parent(path) as (parent, name):
                     self._target_mode(parent, name)
                     with suppress(FileNotFoundError):
                         os.unlink(name, dir_fd=parent)
@@ -1255,7 +1299,7 @@ class Tools:
         content = arguments.get("content")
         if not isinstance(content, str):
             raise ValueError("write requires string content")
-        path = self._physical_path(file_path, write=True)
+        path = self._writable_path(file_path)
         self._atomic_write(path, content.encode("utf-8"), create_parents=True)
         return f"Wrote {file_path} ({len(content.splitlines())} lines)"
 
@@ -1270,7 +1314,7 @@ class Tools:
         return stat.S_IMODE(mode)
 
     def _atomic_write(self, path: Path, data: bytes, mode: int | None = None, *, create_parents: bool = False) -> None:
-        with absolute_parent(path, create=create_parents) as (parent, name):
+        with self._write_parent(path, create=create_parents) as (parent, name):
             old_mode = self._target_mode(parent, name)
             temporary = f".steward-{uuid.uuid4().hex}"
             fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=parent)
@@ -1280,6 +1324,7 @@ class Tools:
                     stream.flush()
                     os.fchmod(fd, old_mode if mode is None else mode)
                     os.fsync(fd)
+                self._target_mode(parent, name)  # Reject a symlink installed while staging the replacement.
                 os.replace(temporary, name, src_dir_fd=parent, dst_dir_fd=parent)
             except BaseException:
                 with suppress(FileNotFoundError):
@@ -1877,19 +1922,15 @@ def _scan_mount(mount, rel, protected, visit, chunks):
         return "(no matches)"
     try:
         tick()
-        if not rel:
-            with open_directory(base) as fd:
-                walk(fd, base, 0)
-        else:
-            with file_parent(mount.canon, rel) as (parent, name):
-                mode = os.stat(name, dir_fd=parent, follow_symlinks=False).st_mode
-                if stat.S_ISDIR(mode):
-                    with open_directory(name, parent) as fd:
-                        walk(fd, base, 0)
-                elif stat.S_ISREG(mode):
-                    visit(parent, name, base)
-                else:
-                    raise ValueError(f"not a regular file: {base}")
+        with absolute_parent(base) as (parent, name):
+            mode = os.stat(name, dir_fd=parent, follow_symlinks=False).st_mode
+            if stat.S_ISDIR(mode):
+                with open_directory(name, parent) as fd:
+                    walk(fd, base, 0)
+            elif rel and stat.S_ISREG(mode):
+                visit(parent, name, base)
+            else:
+                raise ValueError(f"not a {'regular file' if rel else 'directory'}: {base}")
         tick()
     except _PartialScan as exc:
         note = f"partial scan: {exc} — narrow path or include"

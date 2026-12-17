@@ -24,7 +24,7 @@ Prebuilt Steward release archives and wheels run on Linux x86_64/aarch64, macOS 
 ### Shared Model & Runtime Flags (`run`, `race`, `acp`, top-level)
 - `--profile <name>` — named profile from `config.json` (also accepts `<profile>/<model>` when `--model` is omitted).
 - `--model <id>` — model ID or `<profile>/<model>` selector (splits on first `/` when `--profile` is unset and prefix matches a configured profile; preserves provider-slashed IDs like `openrouter/anthropic/claude-sonnet-4`).
-- `--effort <level>` — reasoning effort: `none | minimal | low | medium | high | xhigh | max | ultra` (`off` accepted as `none`).
+- `--effort <level>` — reasoning effort: `none | minimal | low | medium | high | xhigh | max | ultra | persistent` (`off` accepted as `none`).
 - `--permissions <mode>` — `read-only | workspace-write | full-access`.
 - `--base-url <url>` — OpenAI-compatible base URL (trailing `/responses` auto-selects `responses` API).
 - `--api <proto>` — `chat` (`chat-completions`, `openai-completions`) or `responses` (`openai-responses`).
@@ -36,6 +36,7 @@ Prebuilt Steward release archives and wheels run on Linux x86_64/aarch64, macOS 
 - `--idle-timeout <sec>` — override per-request SSE idle timeout in seconds (defaults by active effort: `<= medium` `240s`, `high` `360s`, `xhigh|max|ultra` `600s`; synced to `socket_timeout` and `with_effort`).
 - `--max-steps <int>` — max tool steps per turn (default `120`).
 - `--read-dir <dir>` — mount an external Off-Bonsai read-only reference directory (repeatable; works in all modes, diskless views, worldlines, and races).
+- `--write-dir <dir>` — authorize an existing non-overlapping Off-Bonsai output directory (repeatable; merges with top-level and profile `write_dirs`). Read/search in any view; only writable trunk `edit`/`write` can change it. External changes are not snapshotted or undone and are reported separately as `external_files_changed`.
 - `--pack <dir>` — mount a `steward.pack.v1` Domain Pack (`pack.json` macro: read-only root + safe `<pack>/bin` `PATH` prepend + optional default `--check` + single-paragraph index route; repeatable).
 - `--split` — advertise active `STEWARD_SPLIT:` worldline slicing from step 1.
 - `--probe` — enable diskless read-only `STEWARD_PROBE:` research branches (also auto-enabled when `--read-dir` / `--pack` is mounted; disabled when `--max-worldlines 0`).
@@ -99,7 +100,7 @@ Prebuilt Steward release archives and wheels run on Linux x86_64/aarch64, macOS 
   - Whitelisted profiles define `"models": {"<model_id>": {overrides...}}` (hand-edited JSON arrays normalize on read) and expand in ACP as `<profile>/<model_id>` with display name `<model_id> (<profile>)` when multiple profiles exist.
   - Discovery clue absorption: when `GET /models` returns `supported_endpoint_types` containing `openai-response` / `openai-responses` / `responses`, newly selected models receive `"api": "responses"` unless the profile or model explicitly locks `api`.
   - Per-model override keys: `api`, `service_tier`, `reasoning_effort`, `reasoning_efforts`, `max_tokens`, `fold_tokens`.
-- **Allowed efforts (`EFFORT_ORDER`: `none, minimal, low, medium, high, xhigh, max, ultra`)**:
+- **Allowed efforts (`EFFORT_ORDER`: `none, minimal, low, medium, high, xhigh, max, ultra, persistent`)**:
   1. Explicit `model["reasoning_efforts"]` (strict authority; `[]` hides the thinking slider).
   2. Explicit `profile["reasoning_efforts"]` (strict authority).
   3. Built-in public family table (match lowercased stem after last `/`; `ultra` is NEVER included unless explicitly configured):
@@ -118,7 +119,7 @@ Prebuilt Steward release archives and wheels run on Linux x86_64/aarch64, macOS 
 | Mode | Tools | File & Execution Boundary |
 | :--- | :--- | :--- |
 | `read-only` | `read`, `glob`, `grep` | Workspace non-symlink files, mounted `read_roots`, & session spill only. |
-| `workspace-write` (default) | All 6 tools | Explicit `read`/`glob`/`grep` may read host paths & mounted `read_roots`; `edit`/`write` locked inside workspace (reject symlinks & `read_roots`). |
+| `workspace-write` (default) | All 6 tools | Explicit `read`/`glob`/`grep` may read host paths and mounts; `edit`/`write` stay inside the workspace or an authorized trunk `--write-dir` (reject symlinks and read-only mounts). |
 | `full-access` | All 6 tools | Also allows explicit non-symlink writes outside workspace (`race` candidates clamp to `workspace-write`; `read_roots` remain hard read-only). |
 
 - Diskless review and recon always read snapshots & spill only. `bash` executes with host user permissions; use an outer OS sandbox to isolate shell processes.
@@ -171,12 +172,12 @@ Prebuilt Steward release archives and wheels run on Linux x86_64/aarch64, macOS 
 ## 5. ACP v1 Server (`steward acp`)
 
 - **Transport**: JSON-RPC 2.0 over stdio (one UTF-8 JSON object per line; errors: `-32700` parse, `-32600` invalid request, `-32601` unknown method, `-32602` invalid params/mode/busy/unsupported effort). For remote launches via `ssh -T`, redirect any login shell/profile output to `stderr` so `stdout`/`stdin` carry only pure JSON-RPC frames.
-- **Handshake (`initialize`)**: `protocolVersion: 1`, `agentInfo: {name: "steward", version: "2.7.0"}`, `loadSession: true`, `sessionCapabilities: {list, resume, fork, close}`, `promptCapabilities: {image: true}`, `mcpCapabilities: {http: true, sse: false}`, `_meta.steering.supported: true`, `_meta.steward: {contractVersion: 1, methods: [...], hostBridge: {server: "dsbot", tools: ["dsbot_list_tools", "dsbot_call_tool"]}, readMounts: true}`.
+- **Handshake (`initialize`)**: `protocolVersion: 1`, `agentInfo: {name: "steward", version: "2.8.0"}`, `loadSession: true`, `sessionCapabilities: {list, resume, fork, close}`, `promptCapabilities: {image: true}`, `mcpCapabilities: {http: true, sse: false}`, `_meta.steering.supported: true`, `_meta.steward: {contractVersion: 1, methods: [...], hostBridge: {server: "dsbot", tools: ["dsbot_list_tools", "dsbot_call_tool"]}, readMounts: true}`.
 - **Standard session methods**:
   - `session/new(cwd, mcpServers?, _meta.steward.{readDirs?, packs?}?)` — open fresh root; returns `{sessionId, modes, models, configOptions}`.
   - `session/load(sessionId, cwd?, mcpServers?, _meta.steward.{readDirs?, packs?}?)` — open, re-authorize mounts & replay raw user/assistant history (including images).
-  - `session/resume(sessionId, cwd?, mcpServers?, _meta.steward.{readDirs?, packs?}?)` — open & re-authorize mounts without replay.
-  - `session/fork(sessionId, cwd?, mcpServers?, _meta.steward.{nodeId?, carryHistory?})` — open composite branch `{db_sid}.{branch_id}` in same SQLite DB (inheriting mounts and revalidating destination `cwd`); returns `_meta.steward.{branchId, parentSessionId, fromNodeId}`.
+  - `session/resume(sessionId, cwd?, mcpServers?, _meta.steward?)` — open & re-authorize mounts without replay. New/load/resume also accept `_meta.steward.{writeDirs?, foldTokens?}`.
+  - `session/fork(sessionId, cwd?, mcpServers?, _meta.steward.{nodeId?, carryHistory?})` — open composite branch `{db_sid}.{branch_id}` in same SQLite DB (inheriting the open parent's active capabilities unless explicitly overridden; revalidate destination `cwd`); returns `_meta.steward.{branchId, parentSessionId, fromNodeId}`.
   - `session/list(cwd?, cursor?)` — paginated (page size 50) local session discovery (`sessions`, `nextCursor?`).
   - `session/prompt(sessionId, prompt: ContentBlock[])` — run turn (text-only `/compact`, `!undo`, `!review` execute locally).
   - `session/cancel(sessionId)` / `session/close(sessionId)` — cancel running turn (`INCOMPLETE`) / release resources.
@@ -189,8 +190,8 @@ Prebuilt Steward release archives and wheels run on Linux x86_64/aarch64, macOS 
 - **Live capabilities** (`hotplug: true`): `skills` and `noSkills` are also accepted in new/load/resume `_meta.steward`. ACP keeps MCP declarations even at zero servers unless `--no-mcp`; HTTP clients recheck auth.json and renegotiate on change.
 - **Desk v1** (`deskProtocolVersion: 1`): opt into `askHost` and/or `milestones` in both `initialize.clientCapabilities._meta.steward` and session `_meta.steward`. `ask_host` is sole-call, Trunk-only, at most twice per turn. Reply to `_steward/ask_host` with `answered`, `declined` or `retry` after queuing a grant. `steward_milestone` (`steward.milestone.v1`) tracks committed progress, parallel work, host waits, verification and termination. No opt-in, no Desk tool or events.
 - **Causal Kernel Primitives (`_steward/*`)**:
-  - `_steward/reconfigure(sessionId, readDirs?, packs?, skills?, noSkills?, mcpServers?)` — replace supplied dimensions; idle `applied` or `queued` until the next Trunk boundary after step/collapse. `steward_capabilities_update` announces the active epoch. Read `_steward/status.capabilities` without spawning clients.
-  - `_steward/status(sessionId, baseTree?, includeDiff?)` — mid-turn safe status, cumulative baseline comparison, blast radius, verification, folds, receipts.
+  - `_steward/reconfigure(sessionId, readDirs?, writeDirs?, foldTokens?, packs?, skills?, noSkills?, mcpServers?)` — replace supplied dimensions; idle `applied` or `queued` until the next trunk safe point, without Byte-0 drift. `steward_capabilities_update` announces the active epoch. `foldTokens` accepts integers or shorthand (`512k`, `1m`), minimum 8000; `0`, `null`, `""` and `"none"` reset to ambient.
+  - `_steward/status(sessionId, baseTree?, includeDiff?)` — mid-turn safe status, cumulative baseline comparison, blast radius, `externalFilesChanged`, verification, folds, receipts. `capabilities.effectiveFoldTokens` reports the resolved window or the default 250000.
   - `_steward/contract(sessionId, commands?)` — read or replace exact verification commands (`[]` clears lock).
   - `_steward/undo(sessionId, nodeId?, workspaceOnly?)` — idle writable causal 3-way rollback.
   - `_steward/review(sessionId, task?, baseTree?, maxSteps?)` — idle diskless blind review.

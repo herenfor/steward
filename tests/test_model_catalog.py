@@ -6,11 +6,11 @@ from steward import cli, config
 
 
 @pytest.mark.parametrize(("ids", "levels", "nearest"), [
-    (("DeepSeek-reasoner",), "none low high max", "none low low low high high max max"),
-    (("gpt-5.4", "gpt-6", "codex"), "none low medium high xhigh", "none low low medium high xhigh xhigh xhigh"),
-    (("o1", "o3-mini", "o4", "other"), "none low medium high", "none low low medium high high high high"),
-    (("claude-sonnet-4",), "none low medium high max", "none low low medium high high max max"),
-    (("gemini",), "none minimal low medium high", "none minimal low medium high high high high"),
+    (("DeepSeek-reasoner",), "none low high max", "none low low low high high max max max"),
+    (("gpt-5.4", "gpt-6", "codex"), "none low medium high xhigh", "none low low medium high xhigh xhigh xhigh xhigh"),
+    (("o1", "o3-mini", "o4", "other"), "none low medium high", "none low low medium high high high high high"),
+    (("claude-sonnet-4",), "none low medium high max", "none low low medium high high max max max"),
+    (("gemini",), "none minimal low medium high", "none minimal low medium high high high high high"),
 ])
 def test_family_and_every_effort_transition(ids, levels, nearest):
     for mid in ids:

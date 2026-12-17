@@ -1,4 +1,4 @@
-# Steward ACP contract · Phase 21
+# Steward ACP contract
 
 `steward acp` serves JSON-RPC 2.0 over stdio: one UTF-8 object per line, one flushed line per response or notification. The host owns presentation, permissions and its external services. Steward owns the turn, causal graph and workspace publication. The protocol does not expose a database or a shell transport.
 
@@ -15,7 +15,7 @@
 | `_meta.steering` | `{"supported":true}` |
 | `_meta.steward.contractVersion` | `1` |
 | `_meta.steward.methods` | `['_steward/status', '_steward/contract', '_steward/undo', '_steward/review', '_steward/race', '_steward/reap', '_steward/reconfigure']` (ordered) |
-| `_meta.steward` extensions | `hotplug: true, deskProtocolVersion: 1, askHost: true, milestones: true` |
+| `_meta.steward` extensions | `hotplug: true, deskProtocolVersion: 1, writeDirs: true, foldTokens: true, askHost: true, milestones: true` |
 | `_meta.steward.hostBridge` | `{"server":"dsbot","tools":["dsbot_list_tools","dsbot_call_tool"]}` |
 | `_meta.steward.readMounts` | `true` (supports `_meta.steward.{readDirs, packs}` off-Bonsai mounts & diskless probes) |
 
@@ -27,7 +27,7 @@ Invalid JSON: `-32700`. Invalid request: `-32600`. Unknown method: `-32601`. Inv
 
 | Method | Parameters | Result / effect |
 | --- | --- | --- |
-| `session/new` | `cwd, mcpServers?, _meta.steward?` | Open a fresh root; validate explicit `readDirs`/`packs` before capture; return configuration. |
+| `session/new` | `cwd, mcpServers?, _meta.steward?` | Open a fresh root; validate mount and fold settings before capture; return configuration. |
 | `session/load` | `sessionId, cwd?, mcpServers?, _meta.steward?` | Open; re-authorize mounts; replay raw user/assistant history, including user images; return configuration. |
 | `session/resume` | same as `load` | Same resolution, mount re-authorization and configuration; **no replay**. |
 | `session/fork` | `sessionId, cwd?, mcpServers?, _meta.steward?` | Open a new branch; inherit mounts and revalidate destination `cwd`; return configuration plus fork metadata, without replay. |
@@ -102,9 +102,9 @@ Unknown idle behavior is invalid. Supersession consumes older *pending* entries 
 
 `steward skill list [--cwd DIR] [--discover-external] --output json` returns `steward.skills.v1`. Use `steward skill add [NAME] DIR [--disabled]`, then `enable NAME`, `disable NAME` or `remove NAME` (registry only). External discovery is inventory only. On new/load/resume, `_meta.steward.skills` replaces default selection: omit for valid enabled workspace, global and registered skills; specify exact names or directories (including disabled ones), or `[]` for none. This corresponds to repeatable `--skill` and `--no-skills`. Skills add only an on-demand SKILL.md catalog and read authority outside the workspace, never checks or PATH.
 
-`_steward/reconfigure` takes `{sessionId, readDirs?, packs?, skills?, noSkills?, mcpServers?}`. Each array replaces its dimension on the latest desired epoch; omission preserves it. Ambient mounts remain in force. Invalid grants, nonempty skills with `noSkills:true`, attempts to change Desk flags or exceed `--no-skills` / `--no-mcp` return `-32602` without changing either epoch. `dsbot` is fixed at open.
+`_steward/reconfigure` takes `{sessionId, readDirs?, writeDirs?, foldTokens?, packs?, skills?, noSkills?, mcpServers?}`. Each array replaces its dimension on the latest desired epoch; omission preserves it. Ambient mounts remain in force. Invalid grants, nonempty skills with `noSkills:true`, attempts to change Desk flags or exceed `--no-skills` / `--no-mcp` return `-32602` without changing either epoch. `dsbot` is fixed at open. See the [integration examples](acp-integration.md) for writable roots and fold-window resets.
 
-The result is `{epoch, status, activeEpoch, pendingEpoch, skills, readDirs, packs, mcpServers}` (names for skills and servers). Idle changes are `applied`; while busy, one `queued` candidate supersedes the previous one. Only Trunk promotes it after a committed step (including parallel collapse), lease checkpoint or normal operation completion. `session/update` → `steward_capabilities_update` reports `{epoch, previousEpoch, status:"applied", changed, skills, readDirs, packs, mcpServers}`. Catalog changes append tail context, including `none` on removal. Cancellation, reap, close and disconnect discard pending grants. `_steward/status.capabilities` returns the active catalog, `epoch`, `pendingEpoch`, `noSkills`, `mcpEnabled`, `askHost`, `milestones`, `hostWait` and only `{name,transport,toolCount}` per MCP server, from cache without discovery or credentials.
+The result is `{epoch, status, activeEpoch, pendingEpoch, skills, readDirs, writeDirs, foldTokens, packs, mcpServers}` (names for skills and servers). Idle changes are `applied`; while busy, one `queued` candidate supersedes the previous one. Only Trunk promotes it after a committed step (including parallel collapse), lease checkpoint or normal operation completion. `session/update` → `steward_capabilities_update` reports the catalog with `{epoch, previousEpoch, status:"applied", changed}`. Catalog changes append tail context, including `none` on removal. Cancellation, reap, close and disconnect discard pending grants. `_steward/status.capabilities` returns the active catalog, `effectiveFoldTokens`, `epoch`, `pendingEpoch`, `noSkills`, `mcpEnabled`, `askHost`, `milestones`, `hostWait` and only `{name,transport,toolCount}` per MCP server, from cache without discovery or credentials.
 
 ## Optional Desk channel
 
@@ -139,7 +139,7 @@ All methods below require an open `sessionId`. IDs and tree references are opaqu
 
 | Method | Additional parameters | Result fields |
 | --- | --- | --- |
-| `_steward/status` (alias `_session/status`) | `baseTree?: string, includeDiff?: bool` | `sessionId, branchId, headId, treeId, effectId, externalEffects, pendingEffects, baseNode, baseTree, state, mode, blastRadius, filesChanged, verification, folds, receipts, diff?` |
+| `_steward/status` (alias `_session/status`) | `baseTree?: string, includeDiff?: bool` | `sessionId, branchId, headId, treeId, effectId, externalEffects, pendingEffects, baseNode, baseTree, state, mode, blastRadius, filesChanged, externalFilesChanged, capabilities, verification, folds, receipts, diff?` |
 | `_steward/contract` | `commands?: string[]` | `commands, locked, baseline` |
 | `_steward/undo` | `nodeId?, workspaceOnly?: bool` | `changed, undoneToNodeId, branchId, headId, treeId` |
 | `_steward/review` | `task?, baseTree?, maxSteps?` | `verdict, reason, branchId, steps, usage` |

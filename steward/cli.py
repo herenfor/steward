@@ -135,8 +135,9 @@ def _open_session(args, resolved):
     if args.session and not args.cwd and (found := session.find_session_entry(args.session, root)):
         cwd = found[0]
     policy, checks = packs.resolve_execution_policy(
-        workspace=cwd, explicit_skills=args.skills, no_skills=args.no_skills,
+        workspace=cwd, store_root=root, explicit_skills=args.skills, no_skills=args.no_skills,
         explicit_read_dirs=args.read_dirs or (), explicit_packs=args.packs or (),
+        explicit_write_dirs=args.write_dirs or (), ambient_write_dirs=resolved["write_dirs"],
         ambient_read_dirs=resolved["read_dirs"], ambient_packs=resolved["packs"])
     packs.apply_pack_checks(resolved, checks)
     handle = session.open_session(cwd=cwd, session_id=args.session, continue_session=args.continue_, policy=policy,
@@ -584,7 +585,7 @@ def _cmd_mcp(args):
 
 def _print_config(cfg: dict) -> None:
     def mounts(section, indent=""):
-        for key in ("read_dirs", "packs"):
+        for key in config.MOUNT_FIELDS:
             if key in section:
                 print(f"{indent}{key}: {json.dumps(section[key], ensure_ascii=False)}")
 
@@ -1533,6 +1534,8 @@ def _positive_seconds(value: str) -> float:
 
 def _add_run_args(parser: argparse.ArgumentParser, *, top_level: bool,
                   include_review: bool = True) -> None:
+    default = None if top_level else argparse.SUPPRESS
+    flag_default = False if top_level else argparse.SUPPRESS
     if top_level:
         parser.add_argument("-p", "--prompt", help="Prompt text for a one-shot run.")
     else:
@@ -1540,64 +1543,70 @@ def _add_run_args(parser: argparse.ArgumentParser, *, top_level: bool,
                             help="Prompt text.")
         parser.add_argument("-p", "--prompt", dest="prompt_option", default=None,
                             help="Prompt text (alias for the positional prompt).")
-    parser.add_argument("--cwd", default=None, help="Workspace directory.")
-    parser.add_argument("-c", "--continue", dest="continue_", action="store_true",
-                        help="Continue the most recent session for this workspace.")
-    parser.add_argument("--session", default=None, help="Session id.")
+    parser.add_argument("--cwd", default=default, help="Workspace directory.")
+    parser.add_argument("-c", "--continue", dest="continue_", action="store_true", default=flag_default,
+                         help="Continue the most recent session for this workspace.")
+    parser.add_argument("--session", default=default, help="Session id.")
     if include_review:
-        parser.add_argument("--review", action="store_true", help="Run blind review and repair.")
-        parser.add_argument("--new-turn", action="store_true",
+        parser.add_argument("--review", action="store_true", default=flag_default, help="Run blind review and repair.")
+        parser.add_argument("--new-turn", action="store_true", default=flag_default,
                             help="Start an independent task in this session.")
-    parser.add_argument("--check", action="append", dest="verification_commands",
+    parser.add_argument("--check", action="append", dest="verification_commands", default=default,
                         help="Exact shell command required for verification. Repeat for multiple checks.")
-    parser.add_argument("--mcp", action="append", dest="mcp_servers", help="Attach a named MCP server. Repeatable.")
-    parser.add_argument("--no-mcp", action="store_true", default=False if top_level else argparse.SUPPRESS,
-                        help="Disable MCP for this run.")
-    _add_model_args(parser)
-    parser.add_argument("--output", choices=("text", "json", "jsonl"), default="text")
+    parser.add_argument("--mcp", action="append", dest="mcp_servers", default=default,
+                        help="Attach a named MCP server. Repeatable.")
+    parser.add_argument("--no-mcp", action="store_true", default=flag_default,
+                         help="Disable MCP for this run.")
+    _add_model_args(parser, top_level=top_level)
+    parser.add_argument("--output", choices=("text", "json", "jsonl"),
+                        default="text" if top_level else argparse.SUPPRESS)
 
 
-def _add_model_args(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument('--skill', dest='skills', action='append', help='Select a skill name or directory. Repeatable.')
-    parser.add_argument('--no-skills', action='store_true', default=argparse.SUPPRESS, help='Disable all skills.')
-    parser.add_argument("--read-dir", dest="read_dirs", action="append", default=None,
+def _add_model_args(parser: argparse.ArgumentParser, *, top_level: bool = False) -> None:
+    default = None if top_level else argparse.SUPPRESS
+    flag_default = False if top_level else argparse.SUPPRESS
+    parser.add_argument('--skill', dest='skills', action='append', default=default,
+                        help='Select a skill name or directory. Repeatable.')
+    parser.add_argument('--no-skills', action='store_true', default=flag_default, help='Disable all skills.')
+    parser.add_argument("--read-dir", dest="read_dirs", action="append", default=default,
                         help="Mount a reference directory read-only.")
-    parser.add_argument("--pack", dest="packs", action="append", default=None, help="Mount a domain pack (pack.json).")
-    parser.add_argument('--split', action='store_true', help='Offer independent workspace slices from step one.')
-    parser.add_argument('--probe', action='store_true', help='Offer diskless read-only research probes.')
-    parser.add_argument('--max-worldlines', type=int, default=4, help='Maximum parallel slices (0 disables splitting).')
-    parser.add_argument('--worldline-timeout', type=_positive_seconds, default=None,
+    parser.add_argument("--write-dir", dest="write_dirs", action="append", default=default,
+                        help="Authorize an Off-Bonsai writable directory. Repeatable.")
+    parser.add_argument("--pack", dest="packs", action="append", default=default, help="Mount a domain pack (pack.json).")
+    parser.add_argument('--split', action='store_true', default=flag_default,
+                        help='Offer independent workspace slices from step one.')
+    parser.add_argument('--probe', action='store_true', default=flag_default, help='Offer diskless read-only research probes.')
+    parser.add_argument('--max-worldlines', type=int, default=4 if top_level else argparse.SUPPRESS,
+                        help='Maximum parallel slices (0 disables splitting).')
+    parser.add_argument('--worldline-timeout', type=_positive_seconds, default=default,
                         help='Hard timeout in seconds for each child worldline slice.')
-    parser.add_argument("--permissions", choices=VALID_PERMISSIONS, help="File access and tool permissions.")
-    parser.add_argument("--base-url", default=None, help="Override OpenAI-compatible base URL.")
-    parser.add_argument("--api", default=None, help="Wire API protocol (chat or responses).")
-    parser.add_argument("--service-tier", default=None, help="Request service_tier (e.g. fast, priority, flex, none).")
-    parser.add_argument("--api-key", default=None, help="Override API key.")
-    parser.add_argument("--model", default=None, help="Override model id.")
-    parser.add_argument("--profile", default=None, help="Config profile name.")
-    parser.add_argument("--effort", default=None,
-                        help="Reasoning effort (none/minimal/low/medium/high/xhigh/max/ultra).")
-    parser.add_argument("--max-tokens", type=_positive_tokens, help="Maximum model output tokens.")
-    parser.add_argument("--fold-tokens", default=None,
+    parser.add_argument("--permissions", choices=VALID_PERMISSIONS, default=default, help="File access and tool permissions.")
+    parser.add_argument("--base-url", default=default, help="Override OpenAI-compatible base URL.")
+    parser.add_argument("--api", default=default, help="Wire API protocol (chat or responses).")
+    parser.add_argument("--service-tier", default=default, help="Request service_tier (e.g. fast, priority, flex, none).")
+    parser.add_argument("--api-key", default=default, help="Override API key.")
+    parser.add_argument("--model", default=default, help="Override model id.")
+    parser.add_argument("--profile", default=default, help="Config profile name.")
+    parser.add_argument("--effort", default=default,
+                        help=f"Reasoning effort ({'/'.join(config.EFFORT_ORDER)}).")
+    parser.add_argument("--max-tokens", type=_positive_tokens, default=default, help="Maximum model output tokens.")
+    parser.add_argument("--fold-tokens", default=default,
                         help="Causal fold high-water mark in tokens (e.g. 475k, 475000, none).")
-    parser.add_argument("--timeout", type=_positive_seconds, default=None,
+    parser.add_argument("--timeout", type=_positive_seconds, default=default,
                         help="Per-request total stream timeout in seconds (defaults by effort).")
-    parser.add_argument("--idle-timeout", type=_positive_seconds, default=None,
+    parser.add_argument("--idle-timeout", type=_positive_seconds, default=default,
                         help="Per-request SSE idle timeout in seconds (defaults by effort).")
-    parser.add_argument("--max-steps", type=int, default=120, dest="max_steps")
-    parser.add_argument("--no-guide", action="store_true", dest="no_guide")
+    parser.add_argument("--max-steps", type=int, default=120 if top_level else argparse.SUPPRESS)
+    parser.add_argument("--no-guide", action="store_true", default=flag_default)
 
 
 class _Subcommand(argparse._SubParsersAction):
     def __call__(self, parser, namespace, values, option_string=None):
         # argparse overlays the subcommand namespace; mount lists must accumulate instead.
-        leading = {key: vars(namespace).pop(key) for key in ("packs", "read_dirs", "mcp_servers", "skills")
-                   if getattr(namespace, key, None)}
-        timeouts = {key: getattr(namespace, key) for key in config.TIMEOUT_FIELDS}
+        leading = {key: vars(namespace).pop(key)
+                   for key in (*config.MOUNT_FIELDS, "mcp_servers", "skills", "verification_commands")
+                    if getattr(namespace, key, None)}
         super().__call__(parser, namespace, values, option_string)
-        for key, value in timeouts.items():
-            if getattr(namespace, key) is None:
-                setattr(namespace, key, value)
         for key, paths in leading.items():
             setattr(namespace, key, paths + (getattr(namespace, key, None) or []))
 
@@ -1652,7 +1661,6 @@ def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="steward")
     parser.add_argument("-V", "--version", action="version", version=f"%(prog)s {acp.VERSION}")
     _add_run_args(parser, top_level=True)
-    parser.set_defaults(no_skills=False)
     sub = parser.add_subparsers(dest="command", action=_Subcommand)
 
     acp_parser = sub.add_parser("acp", help="Serve the Agent Client Protocol on stdio.")
@@ -1662,22 +1670,17 @@ def _parser() -> argparse.ArgumentParser:
     _add_mcp_commands(sub.add_parser("mcp", help="Manage MCP servers and OAuth credentials."))
 
     config_parser = sub.add_parser("config", help="Manage OpenAI-compatible profiles.")
-    config_parser.add_argument("--profile", default=None)
-    config_parser.add_argument("--permissions", choices=(*VALID_PERMISSIONS, "none"))
-    config_parser.add_argument("--base-url", default=None)
-    config_parser.add_argument("--api", default=None)
-    config_parser.add_argument("--service-tier", default=None)
-    config_parser.add_argument("--api-key", default=None)
-    config_parser.add_argument("--model", default=None)
+    config_parser.add_argument("--profile", default=argparse.SUPPRESS)
+    config_parser.add_argument("--permissions", choices=(*VALID_PERMISSIONS, "none"), default=argparse.SUPPRESS)
+    for option in ("--base-url", "--api", "--service-tier", "--api-key", "--model", "--effort", "--fold-tokens"):
+        config_parser.add_argument(option, default=argparse.SUPPRESS)
     config_parser.add_argument("--discover", action="store_true", help="Fetch this endpoint's model list.")
     config_parser.add_argument("--models", help="Replace whitelist: CSV, all (with --discover), or clear.")
     config_parser.add_argument("--add-model", action="append", default=[], help="Add model IDs (CSV).")
     config_parser.add_argument("--remove-model", action="append", default=[], help="Remove model IDs (CSV).")
     config_parser.add_argument("--for-model", help="Apply transport, token and effort settings to this model.")
     config_parser.add_argument("--efforts", help="Allowed thinking levels: CSV, empty, or auto.")
-    config_parser.add_argument("--effort", default=None)
-    config_parser.add_argument("--max-tokens", type=_positive_tokens)
-    config_parser.add_argument("--fold-tokens", default=None)
+    config_parser.add_argument("--max-tokens", type=_positive_tokens, default=argparse.SUPPRESS)
     config_parser.add_argument("--set-default", action="store_true")
     config_parser.add_argument("--show", action="store_true")
     config_parser.add_argument("--check", action="store_true")

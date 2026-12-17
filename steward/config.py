@@ -25,9 +25,10 @@ from .llm import VALID_REASONING_EFFORTS as VALID_EFFORTS, normalise_api, normal
 from .paths import normalise_permissions
 
 _CONFIG_NAME = "config.json"
-EFFORT_ORDER = ("none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra")
+EFFORT_ORDER = ("none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent")
 EFFORT_LABELS = {e: "Extra high" if e == "xhigh" else e.title() for e in EFFORT_ORDER}
 TIMEOUT_FIELDS = ("timeout", "idle_timeout", "worldline_timeout")
+MOUNT_FIELDS = ("read_dirs", "write_dirs", "packs")
 _MODEL_FIELDS = {"api", "service_tier", "reasoning_effort", "max_tokens", "fold_tokens", *TIMEOUT_FIELDS}
 _SESSION_ID = re.compile(r"[A-Za-z0-9_.-]{1,120}")
 _SECRET_KEYS = frozenset({
@@ -462,7 +463,7 @@ def _prepare_config(cfg, profiles):
             profile["models"] = profile_models(profile)
     for section in (cfg, *profiles.values()):
         if isinstance(section, dict):
-            for key in ("read_dirs", "packs"):
+            for key in MOUNT_FIELDS:
                 path_list(section, key)
             for key in ("timeout", "idle_timeout", "worldline_timeout"):
                 if key in section:
@@ -695,14 +696,15 @@ def normalise_positive_seconds(value: Any, name: str) -> float | None:
 
 
 def normalise_fold_tokens(value: Any) -> int | None:
-    if value is None or value == "" or value == "none":
+    if value is None:
         return None
     if type(value) is int:
         tokens = value
     elif isinstance(value, str):
-        clean = value.strip().lower().replace("_", "")
-        if clean == "none":
+        clean = value.strip().lower()
+        if clean in ("", "none"):
             return None
+        clean = clean.replace("_", "")
         mult = 1_000_000 if clean.endswith("m") else 1_000 if clean.endswith("k") else 1
         digits = clean[:-1] if mult > 1 else clean
         if not digits.isdecimal():
@@ -801,7 +803,7 @@ def resolve_profile(config: dict | None = None, profile: str | None = None,
         "reasoning_effort": normalise_effort(effort),
         "verification_commands": check_commands(commands),
         "checks_configured": checks_configured,
-        **{k: tuple(dict.fromkeys(path_list(cfg, k) + path_list(selected, k))) for k in ("read_dirs", "packs")},
+        **{k: tuple(dict.fromkeys(path_list(cfg, k) + path_list(selected, k))) for k in MOUNT_FIELDS},
     }
     return resolved
 

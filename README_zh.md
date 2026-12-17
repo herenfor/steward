@@ -4,7 +4,7 @@
 
 > **All Context You Need; All Attention You Need.**
 > 面向长程软件工程与自举演进的**因果快照编码微内核**（Causal Snapshot Coding Microkernel）
-> `v2.7.0` · `Apache-2.0` · `Python >= 3.12（零第三方运行时依赖）` · `Rust Bonsai + SQLite` · `ACP v1`
+> `v2.8.0` · `Apache-2.0` · `Python >= 3.12（零第三方运行时依赖）` · `Rust Bonsai + SQLite` · `ACP v1`
 
 大多数编码 Agent 把状态管理堆进提示词、聊天轮询与串行 Shell，任务越长上下文越脏、重放账单越呈平方级膨胀。**Steward** 选择做极致的减法：向模型**永远只暴露 6 个纯文本物理工具**（`read`、`edit`、`write`、`glob`、`grep`、`bash`），而在水面之下由 **Rust 语义内核 + 零 PyPI 依赖 Python 调度层** 确定性维护 **Bonsai 内容寻址快照树、SQLite 因果 DAG、因果世界线分裂与坍缩（`Split-Fold`）、双水位工作集折叠、零先验无盘盲审与投机竞速（`race`）**。
 
@@ -38,6 +38,7 @@
   - **三树分离（`B, M, P`）、外部不可逆因果轴 `S = (T, E)` 与诚实 `undo`**：区分分裂基线树 `B`、作者合成树 `M` 与宿主实时树 `P`；`steward undo` 在 `worldline` 坍缩与 `race` 胜出发布两条路径上统一仅逆转作者增量 `M -> B`，**绝不误删用户在编辑器中并发保存的无关文件**。一旦发生不可逆外部副作用（MCP、`dsbot` 或 `full-access` 工作区外写入），内核先落盘写前意图（`steward.effect.intent`）并推进 `(tree_id, effect_id)` 因果屏障；`undo` 默认拒绝静默部分回滚，仅在显式指定 `--workspace-only`（ACP `workspaceOnly: true`）时恢复文件并写入残余屏障，彻底阻断旧 `PASS` 回执复活。
 - **快照外置只读参考空间、无盘查册坍缩与 Domain Pack Contract v1（`--read-dir` / `--pack` / `--probe`）**
   不增加第 7 个模型工具、不污染 Bonsai 快照库，即可挂载百兆级外部参考手册、硬件 SDK 与零成本静态校验器：Layer 1（`--read-dir`）以严格 S1 `O_NOFOLLOW` 全模式穿透读写/只读/无盘/世界线/竞速分支；Layer 2（`STEWARD_PROBE: [...]`）在 `workspace=None` 上派生共享提示词前缀、各用独立缓存键的无盘只读查册分支，翻阅万页手册后仅将精炼契约卡坍缩回主干；Layer 3 & 4（`pack.json` / `steward.pack.v1`）以极薄宏串联 `llms.txt` 路由、解释器隔离的 `<pack>/bin` 注入与带 `[DOC] <canon>#Lstart-Lend` 行号指针的 `--check` 校验器。
+- **限定范围的快照外写入（`--write-dir`）**：可重复指定已存在的工作区外目录，也可通过 `config.json` 的 `write_dirs` 或 ACP 的 `writeDirs` 授权。各模式均可读取和搜索，只有可写主干能执行 `edit`/`write`，世界线分片与竞速候选不可写入。变更不进入 Bonsai 快照，`steward status --output json` 通过 `external_files_changed` 单独报告。
 - **外围标准 MCP Client 总线、能力作用域审批与开放 OAuth 2.1 金库（`steward mcp`）**
   在 CLI（`steward mcp`）与 ACP（`mcpServers`）统一接入标准 `stdio` 与 `Streamable HTTP` MCP 服务，同时死守 Byte-0 前缀缓存不变性：绝不把远端工具目录展开进顶层 `tools=[...]`，仅暴露字节恒定的 `mcp_list` / `mcp_call` 双元工具，超大返回自动走 `spill_output` 落盘防爆窗，非幂等 HTTP `tools/call` 禁止断连与 `404` 自动重放，`stdio` 子进程清洗敏感环境变量并纳入 `reap` 进程账本围栏。ACP `accept-edits` 下审批按 `(authority, operation, scope)` 三元组精准缓存（`scope: null` 单次强审移除 `allow_always`），`STEWARD_SPLIT` 与 `race` 分支统一拦截全部 `Write.EXTERNAL` 副作用。动态 OAuth 2.1 令牌（RFC 9728 / RFC 8414 / RFC 7591 动态注册 / PKCE `S256` / RFC 8707 `resource` / RFC 8628 设备码 / 跨进程单飞刷新）独立存放于 `0600` 锁保护的 `<state_dir>/auth.json`（`steward.auth.v1`），与静态 `config.json` 物理隔离，对文件工具与 Bonsai 快照完全不可见。
 - **三层正交扩展边界（`Domain Pack` / `MCP` / `RoutedTools`）**
@@ -205,7 +206,7 @@ cargo test
 
 - [交互式操作手册（`docs/manual.html`）](docs/manual.html)：100% 离线单文件 HTML 工作台，含即时搜索、交互式命令拼装器、并发范式选型表与架构图解。
 - [Agent / LLM 机器契约（`llms.txt`）](llms.txt)：由自省单测锁死零漂移的高密度技术规格，供外部 Agent 直接加载。
-- [ACP v1 协议契约（`docs/acp-contract.md`）](docs/acp-contract.md)：`_steward/reconfigure` 在主干安全点切换挂载、技能和 MCP 服务，发送 `steward_capabilities_update`。除非指定 `--no-mcp`，零服务时也保留 MCP 工具定义。Desk 可在初始化与打开会话时双重协商 `ask_host`（反向 `_steward/ask_host`）及 `steward_milestone`（`steward.milestone.v1`）。
+- [ACP v1 协议契约（`docs/acp-contract.md`）](docs/acp-contract.md)与[集成示例](docs/acp-integration.md)：`_steward/reconfigure` 在主干安全点更新挂载、技能、MCP 服务及 `foldTokens`（`steward_capabilities_update`），不改变系统提示或工具定义。Desk 可在初始化与打开会话时双重协商 `ask_host`（反向 `_steward/ask_host`）及 `steward_milestone`（`steward.milestone.v1`）。
 - [MCP Client 与 OAuth 2.1 契约（`docs/mcp-and-auth-contract.md`）](docs/mcp-and-auth-contract.md)：`stdio` 与 Streamable HTTP 传输、`reap` 进程围栏、固定 `mcp_list`/`mcp_call` Byte-0 不变性、`<state_dir>/auth.json` 凭据金库安全模型与模型网关开放 OAuth 槽位规范。
 - [Domain Pack 领域包契约 v1（`docs/domain-pack-contract.md`）](docs/domain-pack-contract.md)：四层渐进式外部知识挂载、无盘只读查册坍缩 `STEWARD_PROBE`、`llms.txt` 路由、`[DOC]` 校验指针与极薄 `pack.json` 规范。
 - [开发手记：All Context You Need; All Attention You Need](docs/engineering-notes.md)：双水位折叠、无盘盲审与前缀缓存热力学复盘。

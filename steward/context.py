@@ -144,7 +144,7 @@ def renewed_lease_hint(steps: int, max_steps: int, new_limit: int, note: str) ->
 
 def pending_context_note(messages, tools, contract, extra_note=None) -> dict | None:
     from .mcp import MCP_CATALOG_PREFIX
-    from .packs import MOUNT_NOTE_PREFIX
+    from .packs import MOUNT_NOTE_PREFIX, WRITE_MOUNT_NOTE_PREFIX
     from .skills import SKILL_NOTE_PREFIX
     from .worldline import PROBE_CONTEXT_NOTE
 
@@ -172,7 +172,7 @@ def pending_context_note(messages, tools, contract, extra_note=None) -> dict | N
             continue
         else:
             paragraphs.append(b)
-    catalogs = (MOUNT_NOTE_PREFIX, SKILL_NOTE_PREFIX, MCP_CATALOG_PREFIX)
+    catalogs = (MOUNT_NOTE_PREFIX, WRITE_MOUNT_NOTE_PREFIX, SKILL_NOTE_PREFIX, MCP_CATALOG_PREFIX)
     for prefix in catalogs:
         last = next((b for b in reversed(blocks) if b.startswith(prefix)), None)
         desired = next((b for b in reversed(paragraphs) if b.startswith(prefix)), None)

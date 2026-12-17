@@ -39,7 +39,7 @@ from urllib.request import Request, getproxies, proxy_bypass
 
 # -- Wire types, errors & telemetry ------------------------------------------
 
-VALID_REASONING_EFFORTS = frozenset({"minimal", "low", "medium", "high", "xhigh", "max", "ultra"})
+VALID_REASONING_EFFORTS = frozenset({"minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"})
 VALID_REASONING_MODES = frozenset({"active_turn", "none", "all"})
 SOFT_FOLD_TOKENS = 250_000
 API_ALIASES = {
@@ -77,7 +77,7 @@ _RESPONSES_ACTIVITY_EVENTS = frozenset({
 
 def default_timeouts_for_effort(effort: str | None) -> tuple[float, float]:
     """Return ``(timeout, idle_timeout)`` scaled to the active reasoning effort."""
-    if effort in {"xhigh", "max", "ultra"}:
+    if effort in {"xhigh", "max", "ultra", "persistent"}:
         return 2400.0, 600.0
     if effort == "high":
         return 1500.0, 360.0

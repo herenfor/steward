@@ -23,8 +23,8 @@ from agent_runtime.batch import TaskSpec
 from . import (__version__, config, context, host, llm, loop, mcp, packs, reap, session as lifecycle,
                skills, snapshots, workflows, worldline)
 from .dag import Store, VerificationContract
-from .llm import OpenAIStreamClient, Telemetry, _ACTIVE_BRANCH, _to_daemon_thread
-from .paths import ExecutionPolicy
+from .llm import SOFT_FOLD_TOKENS, OpenAIStreamClient, Telemetry, _ACTIVE_BRANCH, _to_daemon_thread
+from .paths import ExecutionPolicy, ReadMount
 from .tools import DEFAULT_SYSTEM_PROMPT, ApprovalRequest, Effect, Invocation, Tools, Write, _definition, _opt_str, _req_str
 
 VERSION = __version__
@@ -293,6 +293,8 @@ def _usage(summary):
 @dataclass(frozen=True)
 class _CapabilitySpec:
     read_dirs: tuple[str, ...] = ()
+    write_dirs: tuple[str, ...] = ()
+    fold_tokens: int | None = None  # None inherits the ambient window.
     packs: tuple[str, ...] = ()
     skills: tuple[str, ...] | None = None
     no_skills: bool = False
@@ -307,9 +309,11 @@ class _Epoch:
     checks: tuple[str, ...]
     selected: tuple[skills.Skill, ...]
     bus: mcp.McpBus | None
+    fold_tokens: int | None
 
     def catalog(self) -> dict:
         return dict(skills=[s.name for s in self.selected], readDirs=list(self.spec.read_dirs),
+                    writeDirs=list(self.spec.write_dirs), foldTokens=self.fold_tokens,
                     packs=list(self.spec.packs), mcpServers=sorted(self.spec.servers))
 
 
@@ -323,6 +327,8 @@ class _Session:
     model_key: str
     allowed_efforts: tuple[str, ...]
     dsbot: _Dsbot | None
+    ambient_fold_tokens: int | None = None
+    last_usage_tokens: int | None = None
     policy: ExecutionPolicy | None = None
     pack_checks: tuple[str, ...] = ()
     checks_cleared: bool = False
@@ -575,15 +581,32 @@ class _Server:
             servers = mcp.parse_acp_servers(params['mcpServers'])
             if getattr(self.args, 'no_mcp', False) and params['mcpServers']:
                 raise ValueError('MCP disabled by --no-mcp')
-        return _CapabilitySpec(paths('readDirs', base.read_dirs), paths('packs', base.packs), targets, disabled, servers)
+        fold_tokens = base.fold_tokens
+        if 'foldTokens' in params:
+            value = params['foldTokens']
+            fold_tokens = None if type(value) is int and value == 0 else config.normalise_fold_tokens(value)
+        return _CapabilitySpec(read_dirs=paths('readDirs', base.read_dirs),
+                               write_dirs=paths('writeDirs', base.write_dirs), fold_tokens=fold_tokens,
+                               packs=paths('packs', base.packs), skills=targets, no_skills=disabled, servers=servers)
 
-    def _resolve_policy(self, resolved, cwd, spill_dir, spec, cfg):
+    def _resolve_policy(self, resolved, cwd, spill_dir, spec, cfg, *, write_workspace=None,
+                        bound_write_roots: tuple[ReadMount, ...] | None = None):
+        base = self.policy
+        if bound_write_roots is None:
+            explicit_write_dirs = spec.write_dirs
+            ambient_write_dirs = (*resolved['write_dirs'], *(getattr(self.args, 'write_dirs', None) or ()))
+        else:
+            # Revalidate the bound mounts against the new policy, not their alias targets.
+            base = replace(base, write_roots=bound_write_roots)
+            explicit_write_dirs = ambient_write_dirs = ()
         try:
             selected = skills.select_skills(cfg, cwd=cwd, explicit_skills=() if spec.no_skills else spec.skills)
             policy, checks = packs.resolve_execution_policy(
-                base_policy=self.policy, explicit_read_dirs=spec.read_dirs, explicit_packs=spec.packs,
-                selected_skills=selected, workspace=cwd, spill_dir=spill_dir,
+                base_policy=base, explicit_read_dirs=spec.read_dirs, explicit_write_dirs=explicit_write_dirs,
+                explicit_packs=spec.packs, selected_skills=selected, workspace=cwd, spill_dir=spill_dir,
+                write_workspace=write_workspace, store_root=self.store_root,
                 ambient_read_dirs=(*resolved['read_dirs'], *(self.args.read_dirs or ())),
+                ambient_write_dirs=ambient_write_dirs,
                 ambient_packs=(*resolved['packs'], *(self.args.packs or ())))
         except (OSError, RuntimeError) as exc:
             raise ValueError(str(exc)) from exc
@@ -593,21 +616,24 @@ class _Server:
         return policy, checks, selected
 
     def reconfigure(self, session, params):
-        if set(params) - {'sessionId', 'readDirs', 'packs', 'skills', 'noSkills', 'mcpServers'}:
-            raise ValueError('only readDirs, packs, skills, noSkills and mcpServers can be reconfigured')
+        if unknown := set(params) - {'sessionId', 'readDirs', 'writeDirs', 'foldTokens', 'packs', 'skills',
+                                     'noSkills', 'mcpServers'}:
+            raise ValueError(f'cannot reconfigure: {", ".join(sorted(unknown))}')
         active = session.active_epoch
         desired = session.pending_epoch or active
         spec = self._spec(params, desired.spec)
         if len(params.get('mcpServers', [])) > len(spec.servers):
             raise ValueError('the DS Bot bridge is fixed at session open')
-        policy, checks, selected = self._resolve_policy(session.resolved, session.cwd, session.spill, spec,
-                                                       config.load_config())
+        policy, checks, selected = self._resolve_policy(
+            session.resolved, session.cwd, session.spill, spec, config.load_config(),
+            bound_write_roots=desired.policy.write_roots if 'writeDirs' not in params else None)
         policy = lifecycle.session_policy(session.entry.copy(), policy)
-        policy.validate_workspace(session.cwd)
+        policy.validate_workspace(session.cwd, spill_dir=session.spill, store_root=self.store_root)
         # Stage only new clients. Transfer unchanged clients and their live caches at the safe point.
         additions = {n: s for n, s in spec.servers.items() if s != active.spec.servers.get(n)}
         bus = mcp.McpBus(additions, session_id=session.sid, store_root=self.store_root) if session.mcp_enabled else None
-        candidate = _Epoch(desired.number + 1, spec, policy, checks, selected, bus)
+        candidate = _Epoch(desired.number + 1, spec, policy, checks, selected, bus,
+                           spec.fold_tokens or session.ambient_fold_tokens)
         session.discard_pending()
         session.pending_epoch = candidate
         idle = session.turn is None
@@ -617,12 +643,14 @@ class _Server:
                     activeEpoch=session.active_epoch.number, pendingEpoch=None if idle else candidate.number,
                     **candidate.catalog())
 
-    def _promote(self, session):
+    def _promote(self, session, *, model=None, system_prompt=None):
         old, new = session.active_epoch, session.pending_epoch
         if new is None:
             return False
         prev, catalog = old.catalog(), new.catalog()
         changed = [k for k in catalog if catalog[k] != prev[k]]
+        if old.policy.write_roots != new.policy.write_roots and 'writeDirs' not in changed:
+            changed.append('writeDirs')
         if old.spec.no_skills != new.spec.no_skills:
             changed.append('noSkills')
         if old.spec.servers != new.spec.servers and 'mcpServers' not in changed:
@@ -637,12 +665,21 @@ class _Server:
             session.approval_binding = (new.bus, session.dsbot, tuple(new.bus.clients.items()))
         session.active_epoch, session.pending_epoch = new, None
         session.policy, session.pack_checks, session.mcp_bus = new.policy, new.checks, new.bus
+        session.resolved['fold_tokens'] = new.fold_tokens
+        if model is not None:
+            model.fold_tokens = new.fold_tokens
         if not session.resolved['checks_configured']:
             session.resolved['verification_commands'] = new.checks if session.mode != 'read-only' else ()
         if old.bus is not None and old.bus.clients:
             threading.Thread(target=old.bus.close, daemon=True).start()
         self.update(session.sid, 'steward_capabilities_update', epoch=new.number, previousEpoch=old.number,
-                    status='applied', changed=changed, **catalog)
+                     status='applied', changed=changed, **catalog)
+        if 'foldTokens' in changed:
+            if model is not None:
+                self.usage_update(session, model, system_prompt, False)
+            elif session.last_usage_tokens is not None:
+                self.update(session.sid, 'usage_update', used=session.last_usage_tokens,
+                            size=new.fold_tokens or SOFT_FOLD_TOKENS)
         return True
 
     def capabilities(self, session):
@@ -651,13 +688,14 @@ class _Server:
                         toolCount=len(active.bus._tools.get(n, ())) if active.bus is not None else 0)
                    for n, spec in sorted(active.spec.servers.items())]
         return {**active.catalog(), 'epoch': active.number, 'pendingEpoch': pending.number if pending else None,
+                'effectiveFoldTokens': active.fold_tokens or SOFT_FOLD_TOKENS,
                 'noSkills': active.spec.no_skills, 'mcpEnabled': session.mcp_enabled, 'mcpServers': servers,
                 'askHost': session.ask_host_enabled, 'milestones': session.milestones_enabled,
                 'hostWait': session.host_wait.summary() if session.host_wait else None}
 
     def open_session(self, params: dict, method: str) -> tuple[_Session, dict]:
-        servers = params.get("mcpServers", [])
-        dsbot = _Dsbot.attached(servers)
+        meta = _object(_object(params, "_meta"), "steward")
+        dsbot = _Dsbot.attached(meta.get('mcpServers', params.get('mcpServers', [])))
         mcp_enabled = not getattr(self.args, 'no_mcp', False)
         new, fork = method == "session/new", method == "session/fork"
         sid = config.new_session_id() if new else _required_str(params, "sessionId")
@@ -677,14 +715,16 @@ class _Server:
         allowed = config.model_efforts(mid, pcfg, self.args.effort)
         resolved["reasoning_effort"] = config.converge_effort(resolved["reasoning_effort"], allowed)
         extra = {}
-        meta = _object(_object(params, "_meta"), "steward")
         ask_host = _flag(meta, 'askHost', False) and 'askHost' in self.desk
         milestones = _flag(meta, 'milestones', False) and 'milestones' in self.desk
         initial = _CapabilitySpec(skills=tuple(self.args.skills) if getattr(self.args, 'skills', None) else None,
                                   no_skills=getattr(self.args, 'no_skills', False))
         if fork and source:
             initial = source.active_epoch.spec
-        spec = self._spec(dict({} if fork else meta, mcpServers=servers), initial)
+        capability_params = {'mcpServers': params['mcpServers'], **meta} if 'mcpServers' in params else meta
+        spec = self._spec(capability_params, initial)
+        ambient_fold_tokens = source.ambient_fold_tokens if fork and source else resolved['fold_tokens']
+        resolved['fold_tokens'] = spec.fold_tokens or ambient_fold_tokens
         with ExitStack() as stack:
             if new:
                 cwd = _workspace(_required_str(params, "cwd"))
@@ -694,16 +734,19 @@ class _Server:
                 branch = store.branch(entry["branch_id"])
                 cwd = Path(_required_str(params, "cwd")).expanduser().absolute() if "cwd" in params else branch.workspace
             checks_cleared = False
+            bound_write_roots = None
             if fork and source:
-                source.approvals.clear()
                 checks_cleared = source.checks_cleared
-                resolved.update(read_dirs=source.resolved['read_dirs'], packs=source.resolved['packs'])
+                resolved.update({key: source.resolved[key] for key in config.MOUNT_FIELDS})
                 if source.resolved["checks_configured"]:
                     resolved.update(checks_configured=True, verification_commands=source.resolved["verification_commands"])
+                if 'writeDirs' not in meta:
+                    bound_write_roots = source.active_epoch.policy.write_roots
             policy, pack_checks, selected = self._resolve_policy(
-                resolved, branch.workspace if fork else cwd, config.session_spill_dir(sid, root), spec, cfg)
+                resolved, branch.workspace if fork else cwd, config.session_spill_dir(sid, root), spec, cfg,
+                write_workspace=cwd, bound_write_roots=bound_write_roots)
             packs.apply_pack_checks(resolved, pack_checks)
-            policy.validate_workspace(cwd)
+            policy.validate_workspace(cwd, store_root=root)
             if not new:
                 policy = lifecycle.session_policy(entry, policy)
             if new:
@@ -739,15 +782,18 @@ class _Server:
                          "base_node": branch.head_id, "base_tree": branch.tree_id}
                 lifecycle.session_policy(entry, policy)
             bus = stack.enter_context(mcp.McpBus(spec.servers, session_id=sid, store_root=root)) if mcp_enabled else None
-            epoch = _Epoch(0, spec, policy, pack_checks, selected, bus)
+            epoch = _Epoch(0, spec, policy, pack_checks, selected, bus, resolved['fold_tokens'])
             session = _Session(store, cwd, entry, config.session_spill_dir(sid, root), resolved, model_key, allowed, dsbot,
-                               policy=policy, pack_checks=pack_checks, checks_cleared=checks_cleared,
+                               ambient_fold_tokens=ambient_fold_tokens, policy=policy,
+                               pack_checks=pack_checks, checks_cleared=checks_cleared,
                                active_epoch=epoch, mcp_enabled=mcp_enabled,
                                ask_host_enabled=ask_host, milestones_enabled=milestones,
                                cli_api=resolved["api"] if self.args.api else None, mcp_bus=bus)
             session.save()
             stack.pop_all()
         self.sessions[sid] = session
+        if fork and source:
+            source.approvals.clear()
         return session, extra
 
     def list_sessions(self, params: dict) -> dict:
@@ -823,7 +869,8 @@ class _Server:
         pool, mid = config.parse_model_selector(cfg, value)
         profile = pool or session.resolved["profile"]
         pcfg = cfg["profiles"].get(profile, {})
-        resolved = config.resolve_profile(cfg, profile, {"model": mid})
+        resolved = config.resolve_profile(cfg, profile, {
+            "model": mid, "fold_tokens": getattr(self.args, 'fold_tokens', None)})
         mid = resolved["model"]
         models = config.profile_models(pcfg)
         entry = models.get(mid, {})
@@ -851,6 +898,11 @@ class _Server:
             previous = models.get(session.resolved["model"], {})
             fields = [k for k in model_fields if k in entry or k in previous]
         session.resolved.update({k: resolved[k] for k in fields}, model=mid, reasoning_effort=effort)
+        if 'fold_tokens' in fields and (active := getattr(session, 'active_epoch', None)) is not None:
+            session.ambient_fold_tokens = resolved['fold_tokens']
+            fold_tokens = active.spec.fold_tokens or session.ambient_fold_tokens
+            session.resolved['fold_tokens'] = fold_tokens
+            session.active_epoch = replace(active, fold_tokens=fold_tokens)
         session.model_key = _model_key(pool, mid, pcfg, value) if pool else value
         session.allowed_efforts = allowed
 
@@ -903,6 +955,7 @@ class _Server:
         else:
             last = model.telemetry.last_record(branch)
             used = last.prompt_tokens + last.completion_tokens
+        session.last_usage_tokens = used
         self.update(session.sid, "usage_update", used=used, size=model.fold_tokens or model.soft_fold_tokens)
 
     def event(self, session: _Session, event: dict) -> None:
@@ -1005,7 +1058,8 @@ class _Server:
                 "effectId": history.effect_id, "externalEffects": len(history.operations), "pendingEffects": len(history.pending),
                 "baseNode": session.entry["base_node"], "baseTree": base, "state": branch.state, "mode": session.mode,
                 "blastRadius": context.tree_blast_radius(store, base, tree),
-                "filesChanged": files, 'capabilities': self.capabilities(session),
+                "filesChanged": files, 'externalFilesChanged': history.external_files_changed,
+                'capabilities': self.capabilities(session),
                 "verification": {"commands": contract["commands"], "status": status, "exitCode": code,
                                  "locked": contract["locked"]}, "folds": store.folds(branch_id), "receipts": receipts,
                 **({"diff": snapshots.tree_diff(store.db, base, tree)} if _flag(params, "includeDiff", False) else {})}
@@ -1020,7 +1074,7 @@ class _Server:
             raise ValueError("strategies must list non-empty strings")
         strategies = lifecycle.resolve_race_strategies(count, strategies)
         policy = session.policy or self.policy
-        policy.validate_workspace(session.cwd)
+        policy.validate_workspace(session.cwd, spill_dir=session.spill, store_root=session.store.store_root)
         store = session.store
         base = store.branch(session.branch_id)
         live = snapshots.capture(store.db, session.cwd, base_tree_id=base.tree_id,
@@ -1201,10 +1255,11 @@ class _Server:
 
         def bind_children(view):
             turn.child_tools = self._tool_factory(session, child=True)
-            turn.allow_probe = turn.max_worldlines >= 1 and (bool(view.read_roots) or getattr(self.args, 'probe', False))
+            turn.allow_probe = turn.max_worldlines >= 1 and (
+                bool(view.read_roots or view.write_roots) or getattr(self.args, 'probe', False))
 
         def safe_point():
-            if getattr(session, 'pending_epoch', None) and self._promote(session):
+            if getattr(session, 'pending_epoch', None) and self._promote(session, model=model, system_prompt=system_prompt):
                 view = self.tools(session, store.tree_id(branch_id))
                 bind_children(view)
                 return view
@@ -1424,7 +1479,8 @@ class _Server:
                                                 "sessionCapabilities": {k: {} for k in ("list", "resume", "fork", "close")},
                                                 "promptCapabilities": {"image": True},
                                                 "_meta": {"steering": {"supported": True}, "steward": {
-                                                    'hotplug': True, 'deskProtocolVersion': 1,
+                                                     'hotplug': True, 'deskProtocolVersion': 1,
+                                                     'writeDirs': True, 'foldTokens': True,
                                                     'askHost': True, 'milestones': True,
                                                     "contractVersion": 1, "readMounts": True, "methods": _METHODS, "hostBridge": {
                                                         "server": "dsbot", "tools": [_DSBOT_LIST, _DSBOT_CALL]}}}}}

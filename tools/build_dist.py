@@ -25,7 +25,7 @@ BRIDGE = "steward-kernel-bridge"
 INSTALLER = ROOT / "tools/install.sh"
 DOCS = (
     "LICENSE", "NOTICE", "README.md", "README_zh.md", "llms.txt", "docs/manual.html",
-    "docs/acp-contract.md", "docs/mcp-and-auth-contract.md", "docs/domain-pack-contract.md",
+    "docs/acp-contract.md", "docs/acp-integration.md", "docs/mcp-and-auth-contract.md", "docs/domain-pack-contract.md",
     "docs/rust-kernel-contract.md", "docs/engineering-notes.md", "docs/benchmarks.md",
     "docs/benchmark-cross-harness-3051c4d.md", "docs/runtime.md", "skills/steward/SKILL.md",
 )

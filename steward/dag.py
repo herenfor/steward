@@ -42,6 +42,12 @@ class EffectHistory:
     def effect_id(self) -> str | None:
         return self.operations[-1]['effect_id'] if self.operations else None
 
+    @property
+    def external_files_changed(self) -> list[str]:
+        return sorted({path for op in self.operations
+                       if op.get('writes', 0) & Write.EXTERNAL and not op.get('failed')
+                       for path in op.get('edited_paths', ()) if Path(path).is_absolute()})
+
 
 def effect_history(chain: Iterable[dict]) -> EffectHistory:
     """Reduce the immutable log, including inherited and residual operations, in dispatch order."""

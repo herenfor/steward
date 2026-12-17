@@ -254,7 +254,7 @@ def open_session(*, cwd: Path, session_id: str | None = None, continue_session: 
         if resume:
             return _existing_handle(cwd, session_id, explicit_cwd, root, index, policy=policy)
     policy = policy or ExecutionPolicy()
-    policy.validate_workspace(cwd)
+    policy.validate_workspace(cwd, store_root=root)
 
     session_id = session_id or config.new_session_id()
     guide = config.load_workspace_guide(cwd, enabled=not no_guide)
@@ -296,7 +296,7 @@ def _existing_handle(cwd, sid, explicit_cwd, root, index, *, policy=None, read_o
         cwd = branch.workspace or cwd
         _check_workspace(sid, cwd, explicit_cwd)
         if policy is not None:
-            policy.validate_workspace(cwd)
+            policy.validate_workspace(cwd, store_root=root)
         if read_only:
             entry.update(config.read_live_state(sid, root))
             # Present expired leases without changing the persisted ledger or DAG.
@@ -336,12 +336,13 @@ def run_telemetry(telemetry: Telemetry) -> dict:
 
 
 def result_payload(*, session_id: str, result: InplaceResult, elapsed_ms: float,
-                   telemetry: Telemetry) -> dict:
+                    telemetry: Telemetry, external_files_changed: list[str] | None = None) -> dict:
     return {
         "schema": "steward.result.v1", "session_id": session_id, "branch_id": result.branch_id,
         "head_id": result.head_id, "tree_id": result.tree_id, "state": result.state,
         "steps": result.steps, "text": result.text, "error": result.error,
-        "files_changed": result.files_changed, "review": review_payload(result.review),
+        "files_changed": result.files_changed, "external_files_changed": external_files_changed or [],
+        "review": review_payload(result.review),
         "telemetry": telemetry_payload(telemetry), "elapsed_ms": round(elapsed_ms, 3),
     }
 
@@ -509,7 +510,7 @@ async def execute_turn(handle: SessionHandle, prompt: str, resolved: dict, telem
     bus = mcp.McpBus(specs, session_id=sid, store_root=handle.store_root) if specs else None
     turn = worldline.SplitTurn(handle.branch_id, explicit_split=resolved.get('explicit_split', False),
                                allow_split=permissions != 'read-only',
-                               allow_probe=bool(policy.read_roots) or resolved.get('explicit_probe', False),
+                                allow_probe=bool(policy.read_roots or policy.write_roots) or resolved.get('explicit_probe', False),
                                max_worldlines=resolved.get('max_worldlines', 4),
                                timeout=resolved.get('worldline_timeout'),
                                child_tools=mcp.bind_tools(tools_factory, bus))
@@ -556,7 +557,8 @@ async def run_turn(handle: SessionHandle, prompt: str, resolved: dict, *, review
                     "branch_id": result.branch_id, "state": result.state,
                     "steps": result.steps, "files_changed": result.files_changed})
         return TurnOutcome(result, elapsed_ms, telemetry, result_payload(
-            session_id=handle.session_id, result=result, elapsed_ms=elapsed_ms, telemetry=telemetry))
+            session_id=handle.session_id, result=result, elapsed_ms=elapsed_ms, telemetry=telemetry,
+            external_files_changed=handle.store.effects(result.branch_id).external_files_changed))
     except (Exception, KeyboardInterrupt, asyncio.CancelledError) as exc:
         _record_exception(lease, resolved, exc, interrupted_reason, review_enabled=review)
         raise
@@ -611,7 +613,7 @@ async def run_race(handle: SessionHandle, prompt: str, resolved: dict, *, strate
                    model_factory=make_model, attach_client=None, interrupted_reason=None) -> RaceOutcome:
     store, initial_branch_id, entry, cwd = handle.store, handle.branch_id, handle.entry, handle.cwd
     policy = session_policy(entry, policy or handle.policy)
-    policy.validate_workspace(cwd)
+    policy.validate_workspace(cwd, store_root=store.store_root)
     protected = policy.protected_for(cwd)
     n = len(strategies)
     lease = SessionLease(handle, on_event, on_record=make_usage_sink(
@@ -813,6 +815,7 @@ def status_payload(store: Store, branch_id: str, entry: dict) -> dict:
         "tree_id": branch.tree_id, "workspace": str(branch.workspace) if branch.workspace else None,
         "state": state, "owner_pid": entry.get("owner_pid"),
         "verification_required": verification_required, "base_tree": baseline, "files_changed": files,
+        "external_files_changed": history.external_files_changed,
         "live_steps": entry.get("live_steps"), "live_telemetry": entry.get("live_telemetry"),
         "receipts": store.receipts(branch_id, limit=5),
     }

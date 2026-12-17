@@ -134,11 +134,12 @@ def _mount_index(root):
     return None
 
 
+def _overlaps(a: Path, b: Path) -> bool:
+    return a.is_relative_to(b) or b.is_relative_to(a)
+
+
 def mount_read_roots(raw_roots, *, workspace=None, spill_dir=None, protected=(),
                      skip_overlapping_workspace=False) -> tuple[ReadMount, ...]:
-    def overlaps(a, b):
-        return a.is_relative_to(b) or b.is_relative_to(a)
-
     raw_roots = tuple(raw_roots)
     if not raw_roots:
         return ()
@@ -150,15 +151,76 @@ def mount_read_roots(raw_roots, *, workspace=None, spill_dir=None, protected=(),
     for raw in raw_roots:
         mount = raw if isinstance(raw, ReadMount) else ReadMount.directory(raw)
         canon = mount.canon
-        if workspace is not None and overlaps(canon, workspace):
+        if workspace is not None and _overlaps(canon, workspace):
             if skip_overlapping_workspace:
                 continue
             raise ValueError(f"read-only mount overlaps workspace: {canon}")
         if canon in mounts:
             continue
-        if any(overlaps(canon, p) for p in (*excluded, *mounts)):
+        if any(_overlaps(canon, p) for p in (*excluded, *mounts)):
             raise ValueError(f"read-only mount overlaps another mount, spill or protected path: {canon}")
         mounts[canon] = mount if isinstance(raw, ReadMount) else ReadMount(mount.alias, canon, _mount_index(canon))
+    return tuple(mounts.values())
+
+
+def mount_write_roots(raw_roots, *, workspace=None, spill_dir=None, store_root=None,
+                      read_roots=(), protected=()) -> tuple[ReadMount, ...]:
+    """Validate Off-Bonsai grants without creating directories or touching store state."""
+    if not raw_roots:
+        return ()
+    if isinstance(raw_roots, (str, Path)):
+        raise ValueError('write roots must be a sequence of directories')
+    from . import config
+
+    home = Path.home()
+    state_parents = {home / '.local/state', config._configured_state_dir().parent}
+    if local := os.environ.get('LOCALAPPDATA'):
+        state_parents.add(Path(local))
+    excluded = set(map(Path, protected)) | {p for p in (
+        workspace, spill_dir, store_root, config._home_override(), config._store_override(),
+        config.config_path().parent, config._configured_state_dir(), config._private_state_dir(),
+        home / '.config/steward', home / '.config/steward-desk',
+        home / '.ssh', home / '.gnupg', home / '.aws',
+    ) if p is not None}
+    excluded.update(Path('/') / name for name in
+                    ('etc', 'usr', 'bin', 'sbin', 'lib', 'lib64', 'proc', 'sys', 'dev', 'boot'))
+    if os.name == 'nt':
+        system_drive = Path(os.environ.get('SystemDrive', 'C:') + '/')
+        excluded.update(system_drive / name for name in ('Windows', 'Program Files', 'Program Files (x86)'))
+    for parent in state_parents:
+        excluded.add(parent / 'steward')  # Also deny an ancestor of a not-yet-created state directory.
+        excluded.update(parent.glob('steward*'))
+    excluded.update(p for m in read_roots for p in (m.alias, m.canon))
+    excluded = {p.absolute() for p in excluded}
+    excluded.update(p.resolve() for p in tuple(excluded))
+
+    mounts = {}
+    bound_paths = set()
+    for raw in raw_roots:
+        # A bound grant must not silently retarget if its alias has changed.
+        if isinstance(raw, ReadMount):
+            mount = raw
+            if mount.canon.resolve(strict=True) != mount.canon:
+                raise ValueError(f'writable mount is no longer canonical: {mount.canon}')
+        else:
+            path = Path(raw).expanduser()
+            canon = path.resolve(strict=True)
+            alias = Path(os.path.abspath(path))
+            if '..' in path.parts and alias.resolve() != canon:
+                raise ValueError(f'ambiguous symlink traversal in writable mount: {raw}')
+            mount = ReadMount(alias, canon)
+        if not mount.canon.is_dir():
+            raise ValueError(f'not a directory: {mount.canon}')
+        paths = (mount.canon, mount.alias)
+        for path in paths:
+            if path == Path(path.anchor) or any(_overlaps(path, p) for p in excluded):
+                raise ValueError(f'writable mount overlaps workspace, read-only mount or protected path: {path}')
+        if mount.canon in mounts:
+            continue
+        if any(_overlaps(path, p) for path in paths for p in bound_paths):
+            raise ValueError(f'writable mount overlaps another writable mount: {mount.canon}')
+        mounts[mount.canon] = mount
+        bound_paths.update(paths)
     return tuple(mounts.values())
 
 
@@ -179,6 +241,7 @@ class ExecutionPolicy:
     context_notes: tuple[str, ...] = ()
     workspace_exclusions: tuple[str, ...] = ()
     published_log_roots: tuple[Path, ...] = ()
+    write_roots: tuple[ReadMount, ...] = ()
 
     def __post_init__(self):
         if isinstance(self.workspace_exclusions, str) or isinstance(self.published_log_roots, str):
@@ -214,20 +277,27 @@ class ExecutionPolicy:
             return self
         return replace(self, env=tuple({**self.env_dict(), **overrides}.items()))
 
-    def validate_workspace(self, workspace: Path) -> None:
+    def validate_workspace(self, workspace: Path, *, spill_dir=None, store_root=None) -> None:
         root = Path(workspace).resolve()
         if any(root.is_relative_to(p) for p in self.published_log_roots):
             raise ValueError("workspace inside published log root")
         mount_read_roots(self.read_roots, workspace=root, protected=self.published_log_roots)
+        mount_write_roots(self.write_roots, workspace=root, spill_dir=spill_dir, store_root=store_root,
+                          read_roots=self.read_roots, protected=self.published_log_roots)
 
     def tool_options(self, env=None):
         """Compatibility for callers that still construct Tools via **options."""
         return dict(policy=self.with_env(env))
 
 
-def make_execution_policy(*, read_roots=(), path_prepend=(), env=None, context_notes=(),
-                          workspace_exclusions=(), published_log_roots=(), **mount_options) -> ExecutionPolicy:
-    return ExecutionPolicy(read_roots=mount_read_roots(read_roots, **mount_options),
+def make_execution_policy(*, read_roots=(), write_roots=(), path_prepend=(), env=None, context_notes=(),
+                          workspace_exclusions=(), published_log_roots=(), store_root=None,
+                          **mount_options) -> ExecutionPolicy:
+    roots = mount_read_roots(read_roots, **mount_options)
+    writable = mount_write_roots(write_roots, workspace=mount_options.get('workspace'),
+                                 spill_dir=mount_options.get('spill_dir'), store_root=store_root,
+                                 read_roots=roots, protected=(*mount_options.get('protected', ()), *published_log_roots))
+    return ExecutionPolicy(read_roots=roots, write_roots=writable,
                            path_prepend=validate_path_prepend(path_prepend),
                            env=tuple((env or {}).items()), context_notes=tuple(context_notes),
                            workspace_exclusions=workspace_exclusions, published_log_roots=published_log_roots)
