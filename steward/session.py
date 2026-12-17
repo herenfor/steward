@@ -9,7 +9,7 @@ import tempfile
 import threading
 import time
 from collections.abc import Callable
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
@@ -505,14 +505,15 @@ async def execute_turn(handle: SessionHandle, prompt: str, resolved: dict, telem
     permissions = resolved.get('permissions', DEFAULT_PERMISSIONS)
     policy = session_policy(handle.entry, policy or handle.policy)
     sid = handle.entry.get('session_id')
-    bus = mcp.McpBus(resolved.get('mcp_servers', {}), session_id=sid, store_root=handle.store_root)
+    specs = resolved.get('mcp_servers')
+    bus = mcp.McpBus(specs, session_id=sid, store_root=handle.store_root) if specs else None
     turn = worldline.SplitTurn(handle.branch_id, explicit_split=resolved.get('explicit_split', False),
                                allow_split=permissions != 'read-only',
                                allow_probe=bool(policy.read_roots) or resolved.get('explicit_probe', False),
                                max_worldlines=resolved.get('max_worldlines', 4),
                                timeout=resolved.get('worldline_timeout'),
                                child_tools=mcp.bind_tools(tools_factory, bus))
-    with (bus, llm.causal_scope(session=sid, branch=handle.branch_id, role="trunk", parent_branch=None),
+    with (bus or nullcontext(), llm.causal_scope(session=sid, branch=handle.branch_id, role="trunk", parent_branch=None),
           reap.TrackedBatchRunner(4, session_id=sid, store_root=handle.store_root) as runner,
           worldline.trunk_scope(turn), _attached_model(resolved, telemetry, model_factory, attach_client) as client):
         return await run_turn_inplace(
@@ -645,7 +646,8 @@ async def run_race(handle: SessionHandle, prompt: str, resolved: dict, *, strate
         lease.emit({"type": "session.started", "session_id": handle.session_id,
                     "branch_id": initial_branch_id, "cwd": str(cwd), "model": resolved.get("model"),
                     "mode": "race", "candidates": n, "recon_steps": recon_steps})
-        with (mcp.McpBus(resolved.get("mcp_servers", {}), session_id=handle.session_id, store_root=handle.store_root) as bus,
+        specs = resolved.get('mcp_servers')
+        with ((mcp.McpBus(specs, session_id=handle.session_id, store_root=handle.store_root) if specs else nullcontext()) as bus,
               llm.causal_scope(session=handle.session_id, branch=initial_branch_id, role="trunk", parent_branch=None),
               reap.TrackedBatchRunner(max(4, n * 2), session_id=handle.session_id, store_root=handle.store_root) as runner,
               _attached_model(resolved, telemetry, model_factory, attach_client) as client):

@@ -162,6 +162,15 @@ def test_mcp_and_auth_contract_tokens(path):
         assert _has_token(text, token), f'{path.name} missing {token}'
 
 
+@pytest.mark.parametrize('path', [LLMS_TXT, MANUAL_HTML, ACP_CONTRACT, MCP_AUTH_CONTRACT, README_MD, README_ZH_MD, SKILL_MD])
+def test_skill_and_desk_contract_tokens(path):
+    text = path.read_text(encoding='utf-8')
+    for token in ('skill', '--skill', '--no-skills', '--discover-external', 'steward.skills.v1',
+                  '_steward/reconfigure', 'steward_capabilities_update', 'ask_host', '_steward/ask_host',
+                  'steward_milestone', 'steward.milestone.v1'):
+        assert _has_token(text, token), f'{path.name} missing {token}'
+
+
 def test_docs_privacy_and_readme_navigation():
     for path in (LLMS_TXT, MANUAL_HTML, DOMAIN_PACK_CONTRACT, ACP_CONTRACT, MCP_AUTH_CONTRACT,
                  README_MD, README_ZH_MD, SKILL_MD):

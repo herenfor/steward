@@ -1,8 +1,8 @@
-# Steward MCP Client & OAuth 2.1 Contract · Phase 15
+# Steward MCP Client & OAuth 2.1 Contract · Phase 21
 
 Steward's peripheral protocol and credential ring (`steward/mcp.py`, `steward/auth.py`) implements a zero-dependency Python stdlib **MCP Client bus** (`stdio` and Streamable HTTP) and an **open OAuth 2.1 credential vault** (`<state_dir>/auth.json`). Steward does not serve an inbound MCP server; external callers invoke Steward via the CLI or `steward acp`.
 
-Core kernel modules (`crates/steward-kernel*`, `steward/{loop,context,worldline,dag,tools}.py`) remain unchanged: `TOOL_NAMES` stays fixed at 6 deterministic tools, and no remote MCP tool catalog is ever expanded into Byte-0 `tools=[...]`.
+`TOOL_NAMES` stays fixed at 6 deterministic tools, and no remote MCP tool catalog is ever expanded into Byte-0 `tools=[...]`.
 
 ## 1. Transports & Process Fencing (MCP `2025-06-18` / `2025-03-26`)
 
@@ -17,11 +17,15 @@ Clients negotiate `protocolVersion: "2025-06-18"` (accepting `"2025-06-18"`, `"2
 ## 2. Fixed Meta-Tool Gateway & Byte-0 Cache Invariance
 
 - **Zero catalog expansion:** Enabling 1 or 20 MCP servers never injects remote `tools/list` schemas into top-level model `tools=[...]`.
-- **Zero-cost idle path:** With no generic MCP server enabled, model `tools=[...]` stays at the pure 6-tool (or 3-tool `read-only`) kernel surface.
-- **Byte-constant dual meta-tools:** When one or more generic MCP servers are enabled, Steward appends exactly two static tool definitions:
+- **Idle path:** CLI run/race omit MCP with no selected servers. ACP keeps the pair even at zero servers unless started with `--no-mcp`. An empty unfiltered list returns `No MCP servers attached.`
+- **Byte-constant dual meta-tools:** A bus appends exactly two static tool definitions:
   - `mcp_list(server?, query?, tool?, kind?)` — lists enabled servers, searches paginated `tools/list` or `resources/list` entries, or returns the full JSON schema for a named `tool`.
   - `mcp_call(server, tool?, arguments?, uri?)` — invokes one remote tool (`tools/call`) or reads one resource (`resources/read`); requires exactly one of `tool` or `uri`.
 - **Byte-0 preservation:** Only a brand-new session appends the static 2-line `MCP_NOTE` to its initial `system_prompt`. Continuing (`-c`), loading (`session/load`), resuming (`session/resume`), or forking (`session/fork`) never rewrites historical prefixes; if `MCP_NOTE` is absent from `system_prompt` and visible `context` messages, Steward prepends `[context(MCP_NOTE), user(prompt)]` inside one single node. `:handoff`, `write-split`, and `STEWARD_PROBE` requests serialize byte-identical top-level `tools` to Trunk.
+
+ACP `_steward/reconfigure` replaces `mcpServers` at Trunk safe points. `steward_capabilities_update` announces the epoch; only sorted names enter the tail catalog. Identical validated specifications retain clients, tool caches and grants. Removed or replaced clients retire and lose their approvals. Status never spawns clients. HTTP requests recheck the `auth.json` generation and resolved Authorization; a change invalidates the negotiated session before dispatch. A `401` allows one authenticated retry, rechecking a previously empty vault for a concurrent login. Static Authorization takes precedence.
+
+Skills are not servers: `steward skill list --discover-external --output json` (`steward.skills.v1`) inventories passive bundles; `steward skill add [NAME] DIR`, `remove`, `enable`, `disable` manage registrations. Select with `--skill` or suppress with `--no-skills`. Neither skills nor Desk escalation grant MCP approval. Separately negotiated `ask_host` uses reverse `_steward/ask_host`; Desk may queue a server and reply `retry`. Optional `steward_milestone` (`steward.milestone.v1`) reports wait and resolution without answers. See [ACP contract](acp-contract.md).
 
 ## 3. Permission & Execution-Domain Isolation
 

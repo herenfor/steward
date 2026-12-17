@@ -1171,7 +1171,7 @@ steward config --show   # 安全查看配置（自动脱敏 api_key）</pre>
         </div>
         <p>
           <code>steward acp</code> 通过 stdio 提供 <strong>JSON-RPC 2.0 ACP v1</strong> 服务（完整协议规范见 <a href="./acp-contract.md">docs/acp-contract.md</a>）。
-          前端壳子无需改动一行代码，即可直接获得多凭据池模型搜索下拉框、每模型独立思考强度滑块、会话内中途中继转向与 6 个因果微内核原语。
+          前端可使用多凭据池模型搜索下拉框、每模型独立思考强度滑块、会话内中途中继转向与能力热插拔。
         </p>
 
         <div class="code-block">
@@ -1197,7 +1197,7 @@ steward config --show   # 安全查看配置（自动脱敏 api_key）</pre>
             <h4><span class="badge b-emerald">2-Meta-Tool 隔离与世界线兼容</span></h4>
             <p>
               宿主挂载环回 HTTP MCP 服务 <code>dsbot</code> 时，仅固定追加 <code>dsbot_list_tools</code> 与 <code>dsbot_call_tool</code> 两个元工具。
-              触发世界线分裂时，子分片在线缆上原样保持 8 工具前缀，使用独立缓存键，执行层自动拦截外部团队调用；并发子分片 <code>bash</code> 审批通过会话级锁串行排队并以 <code>[W1]</code> / <code>[W2]</code> 标识。
+              触发世界线分裂时，子分片在线缆上原样保持主干工具前缀，使用独立缓存键，执行层自动拦截外部团队调用；并发子分片 <code>bash</code> 审批通过会话级锁串行排队并以 <code>[W1]</code> / <code>[W2]</code> 标识。
             </p>
           </div>
           <div class="card">
@@ -1208,7 +1208,10 @@ steward config --show   # 安全查看配置（自动脱敏 api_key）</pre>
             </p>
           </div>
           <div class="card">
-            <h4><span class="badge b-violet">6 个因果微内核扩展原语</span></h4>
+            <h4><span class="badge b-violet">能力热插拔与 Desk 双向协商</span></h4>
+            <p><code>steward skill</code> 使用 <code>steward.skills.v1</code> 管理被动的 SKILL.md；<code>--skill</code>、<code>--no-skills</code> 与 <code>--discover-external</code> 控制选择和盘点。<code>_steward/reconfigure</code> 仅替换传入的 readDirs、packs、skills、noSkills、mcpServers。空闲时立即生效，忙时排队至主干步骤提交、分片坍缩或租约检查后，发送 <code>steward_capabilities_update</code>。ACP 默认零服务也保留 MCP 定义，除非指定 <code>--no-mcp</code>。HTTP 客户端会重读变更后的 auth.json。</p>
+            <p>Desk 在初始化及打开会话两处均须显式启用 askHost / milestones。仅主干可单独调用 <code>ask_host</code>，每轮最多两次；反向请求 <code>_steward/ask_host</code> 等待期间若已排队新能力，回复 retry 即可继续。<code>steward_milestone</code>（<code>steward.milestone.v1</code>）按序报告并行、验证、等待与结束状态。</p>
+            <h4><span class="badge b-violet">因果微内核扩展原语</span></h4>
             <p>
               <code>_steward/status</code>（支持回合中查询与可选 <code>baseTree</code> 跨轮累计对比，含 <code>effectId</code> / <code>externalEffects</code> / <code>pendingEffects</code>）、<code>_steward/contract</code>（读写验证契约锁）、
               <code>_steward/undo</code>（三路回滚，存在不可逆外部操作时默认拒绝，支持 <code>workspaceOnly: true</code> 写残余屏障）、<code>_steward/review</code>（无盘盲审，零文件 diff 但有外部效果时明确提示）、
@@ -1369,7 +1372,7 @@ steward config --show   # 安全查看配置（自动脱敏 api_key）</pre>
               </tr>
               <tr>
                 <td>Steward 因果原语</td>
-                <td><code>_steward/status</code> · <code>_steward/contract</code> · <code>_steward/undo</code> · <code>_steward/review</code> · <code>_steward/race</code> · <code>_steward/reap</code></td>
+                <td><code>_steward/status</code> · <code>_steward/contract</code> · <code>_steward/undo</code> · <code>_steward/review</code> · <code>_steward/race</code> · <code>_steward/reap</code> · <code>_steward/reconfigure</code></td>
                 <td><code>contractVersion: 1</code>；将微内核状态、验证锁、三路回滚、无盘盲审、多路竞速与带外强抢占正交暴露给宿主。</td>
               </tr>
               <tr>

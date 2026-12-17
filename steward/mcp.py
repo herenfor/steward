@@ -17,11 +17,12 @@ from urllib.request import Request
 
 from agent_runtime.batch import TaskSpec
 
-from . import __version__, auth, media, reap
+from . import __version__, auth, config, media, reap
 from .llm import _ACTIVE_ABORT, _AbortHandle, _ConnectionPool, _to_daemon_thread, ModelTransportError
 from .tools import ApprovalRequest, Effect, Invocation, SENSITIVE_ENV_KEYS, Tools, Write, _ToolView, _definition, _opt_str, _req_str
 
 MCP_SCHEMA = "steward.mcp.v1"
+MCP_CATALOG_PREFIX = "Active MCP servers: "
 MCP_PROTOCOL_VERSION = "2025-06-18"
 MCP_LIST = "mcp_list"
 MCP_CALL = "mcp_call"
@@ -411,6 +412,7 @@ class HttpMcpClient(_Client):
         self._pool = _ConnectionPool(60)
         self._session = None
         self._authorization = None
+        self._auth_generation = None
         self._active = None
 
     def _send(self, method, message=None, *, authorization=None, timeout=None):
@@ -456,42 +458,35 @@ class HttpMcpClient(_Client):
         except (OSError, ValueError, http.client.HTTPException, ModelTransportError):
             raise McpError(f"MCP HTTP exchange failed for {self.name}") from None
 
-    def _exchange(self, message):
-        authorization = self._headers.get("authorization")
-        key = auth.mcp_key(self.name)
-        login = f"MCP server {self.name} requires authentication; run steward mcp login {self.name}"
-        token = None
+    def _resolve_auth(self, *, retry=False):
+        authorization = self._headers.get('authorization')
         if authorization is None:
+            refresh = {}
+            if retry and self._authorization:
+                refresh = dict(force_refresh=True, rejected_token=self._authorization.removeprefix('Bearer '))
             try:
-                token = auth.get_access_token(key, resource=self.url)
+                token = auth.get_access_token(auth.mcp_key(self.name), resource=self.url, **refresh)
             except auth.AuthRequiredError:
-                pass  # Never attach a mismatched, expired or rejected credential.
+                token = None
             except auth.AuthError:
-                raise McpError(login) from None
+                raise McpError(self._login_hint()) from None
             if token:
                 authorization = f"Bearer {token}"
         try:
-            result = self._send("POST", message, authorization=authorization)
-        except _HttpStatus as exc:
-            if exc.status != 401:
-                raise
-            if token is None:
-                raise McpError(login) from None
-            try:
-                refreshed = auth.get_access_token(key, resource=self.url, force_refresh=True, rejected_token=token)
-            except auth.AuthError:
-                raise McpError(login) from None
-            if not refreshed:
-                raise McpError(login) from None
-            authorization = f"Bearer {refreshed}"
-            try:
-                result = self._send("POST", message, authorization=authorization)
-            except _HttpStatus as retry:
-                if retry.status == 401:
-                    raise McpError(login) from None
-                raise
-        self._authorization = authorization
-        return result
+            stat = config.auth_path().stat()
+            generation = stat.st_mtime_ns, stat.st_size
+        except FileNotFoundError:
+            generation = None
+        if generation != self._auth_generation or authorization != self._authorization:
+            self._session = None
+            self._initialized = False
+            self._auth_generation, self._authorization = generation, authorization
+
+    def _login_hint(self):
+        return f'MCP server {self.name} requires authentication; run steward mcp login {self.name}'
+
+    def _exchange(self, message):
+        return self._send('POST', message, authorization=self._authorization)
 
     def request(self, method: str, params: dict) -> dict:
         with self._lock:
@@ -499,17 +494,29 @@ class HttpMcpClient(_Client):
             token = _ACTIVE_ABORT.set(self._active)
             try:
                 self._check_open()
-                for attempt in range(2):
+                self._resolve_auth()
+                retried_auth = retried_session = False
+                while True:
                     try:
                         self._initialize()
                         return self._rpc(method, params)
                     except _HttpStatus as exc:
+                        if exc.status == 401:
+                            if retried_auth or 'authorization' in self._headers:
+                                raise McpError(self._login_hint()) from None
+                            # Also re-probe a previously empty vault: Desk may have just logged in.
+                            self._resolve_auth(retry=True)
+                            if self._authorization is None:
+                                raise McpError(self._login_hint()) from None
+                            retried_auth = True
+                            continue
                         if exc.status != 404 or self._session is None:
                             raise
                         self._session = None
                         self._initialized = False
-                        if attempt or method == 'tools/call':
+                        if retried_session or method == 'tools/call':
                             raise
+                        retried_session = True
             finally:
                 self._active = None
                 _ACTIVE_ABORT.reset(token)
@@ -603,6 +610,8 @@ class McpBus:
     def list_entries(self, server=None, query=None, tool=None, kind="tools") -> str:
         if kind not in ("tools", "resources") or (kind == "resources" and tool is not None):
             raise ValueError("kind must be tools or resources; tool inspection requires kind=tools")
+        if server is None and not self.clients:
+            return 'No MCP servers attached.'
         servers = self.clients if server is None else (server,)
         lines = []
         for name in servers:
@@ -687,7 +696,7 @@ class McpTools(_ToolView):
     def __init__(self, *, base=None, mcp_bus: McpBus | None = None, **kwargs):
         super().__init__(base if base is not None else Tools(**kwargs))
         self.mcp_bus = mcp_bus
-        if mcp_bus and not (self.read_only_probe and self._wire_definitions is not None):
+        if mcp_bus is not None and self._wire_definitions is None:
             reserved = {d['function']['name'] for d in self._base.definitions()} & {MCP_LIST, MCP_CALL}
             if reserved:
                 raise ValueError(f"custom tools define reserved MCP names {sorted(reserved)}")
@@ -698,7 +707,7 @@ class McpTools(_ToolView):
         return self._base.resolve_call(name, arguments)
 
     async def resolve_effect(self, name, arguments):
-        if not self.mcp_bus or name not in (MCP_LIST, MCP_CALL):
+        if self.mcp_bus is None or name not in (MCP_LIST, MCP_CALL):
             return await self._base.resolve_effect(name, arguments)
         if name == MCP_LIST or self.read_only_probe:
             return Effect()
@@ -709,7 +718,7 @@ class McpTools(_ToolView):
 
     def definitions(self) -> list[dict]:
         definitions = list(self._base.definitions())
-        if self.mcp_bus and self._wire_definitions is None:
+        if self.mcp_bus is not None and self._wire_definitions is None:
             definitions.extend(MCP_DEFINITIONS)
         return definitions
 
@@ -737,7 +746,7 @@ class McpTools(_ToolView):
 
     def invocation(self, name: str, arguments: dict, task_id: str) -> Invocation:
         bus = self.mcp_bus
-        if self.read_only_probe or not bus or name not in (MCP_LIST, MCP_CALL):
+        if self.read_only_probe or bus is None or name not in (MCP_LIST, MCP_CALL):
             return self._base.invocation(name, arguments, task_id)
         if not isinstance(arguments, dict):
             raise ValueError("tool arguments must be an object")
@@ -772,7 +781,7 @@ class McpTools(_ToolView):
 
 
 def bind_tools(factory, bus: McpBus | None):
-    if not bus:
+    if bus is None:
         return factory
     return lambda **kwargs: McpTools(base=(factory or Tools)(**kwargs), mcp_bus=bus)
 

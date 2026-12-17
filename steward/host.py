@@ -1,0 +1,166 @@
+"""Negotiated Desk primitives. No tools, requests or events are enabled by default."""
+from __future__ import annotations
+
+import asyncio
+import time
+from dataclasses import dataclass, field
+from typing import Callable
+
+from . import context, snapshots
+from .tools import _definition
+
+ASK_HOST = 'ask_host'
+ASK_HOST_NOTE = (
+    'On Trunk only, use ask_host alone to resolve a real blocker, at most twice per turn. '
+    'Investigate locally first and cite concrete evidence. For product or irreversible decisions '
+    'offer at least two distinct options. A host answer is information, not tool approval.'
+)
+TIMEOUT = 900
+_INVESTIGATE = ('fact', 'convention', 'capability')
+_CATEGORIES = [*_INVESTIGATE, 'product', 'irreversible']
+
+
+def _string(limit):
+    return dict(type='string', minLength=1, maxLength=limit, pattern=r'\S')
+
+
+ASK_HOST_DEFINITION = _definition(ASK_HOST, 'Ask the host to resolve a blocker; send as the sole tool call.', {
+    'category': dict(type='string', enum=_CATEGORIES),
+    'question': _string(800),
+    'evidence': dict(type='array', minItems=1, maxItems=5, items=dict(
+        type='object', properties=dict(source=_string(240), finding=_string(400)),
+        required=['source', 'finding'], additionalProperties=False)),
+    'options': dict(type='array', minItems=0, maxItems=4, items=_string(300)),
+}, ['category', 'question', 'evidence', 'options'])
+
+
+def _text(value, limit):
+    return isinstance(value, str) and 0 < len(value) <= limit and value.strip()
+
+
+def _normalized(text):
+    return ' '.join(text.casefold().split())
+
+
+def _investigated(chain):
+    # A rejected escalation (including a rejected mixed batch) is not local research.
+    for node in reversed(chain):
+        for msg in node['messages']:
+            calls = msg.get('tool_calls')
+            if calls and all(call['function']['name'] != ASK_HOST for call in calls):
+                return True
+    return False
+
+
+def validate_question(args, questions, store, branch_id):
+    """Return a dedup key; the caller spends the slot only at dispatch."""
+    if not isinstance(args, dict) or set(args) != {'category', 'question', 'evidence', 'options'}:
+        raise ValueError('ask_host requires category, question, evidence and options')
+    category, evidence, options = args['category'], args['evidence'], args['options']
+    if category not in _CATEGORIES or not _text(args['question'], 800):
+        raise ValueError('invalid ask_host category or question')
+    if not (isinstance(evidence, list) and 1 <= len(evidence) <= 5 and all(
+            isinstance(e, dict) and set(e) == {'source', 'finding'} and _text(e['source'], 240)
+            and _text(e['finding'], 400) for e in evidence)):
+        raise ValueError('ask_host requires 1–5 evidence items with source and finding')
+    if not (isinstance(options, list) and len(options) <= 4 and all(_text(o, 300) for o in options)):
+        raise ValueError('ask_host options must list 0–4 non-empty strings of at most 300 characters')
+    if category in _INVESTIGATE:
+        if not _investigated(store.raw_chain(branch_id)):
+            raise ValueError('investigate locally with read/glob/grep/bash/mcp_list before calling ask_host '
+                             'for fact/convention/capability questions.')
+    elif len(set(map(_normalized, options))) < 2:
+        raise ValueError('product and irreversible questions require at least two distinct options')
+    key = _normalized(args['question'])
+    if key in questions:
+        raise ValueError('duplicate ask_host question this turn')
+    if len(questions) >= 2:
+        raise ValueError('ask_host limit reached (2 per turn)')
+    return key
+
+
+def format_reply(reply) -> str:
+    if isinstance(reply, dict):
+        outcome = reply.get('outcome')
+        if outcome == 'answered':
+            source, answer = reply.get('source'), reply.get('answer')
+            if (source in ('secretary', 'human') and isinstance(answer, str) and answer.strip()
+                    and type(reply.get('selectedOption', 0)) is int):
+                return f'[Host answer ({source})]: {answer.strip()[:4096]}'
+        if outcome == 'retry' and type(reply.get('epoch', 0)) is int and isinstance(reply.get('note', ''), str):
+            epoch = f" (epoch {reply['epoch']})" if 'epoch' in reply else ''
+            return (f'Host queued capability update{epoch}. Re-evaluate using the updated capability catalog '
+                    'on your next step.' + (' ' + reply['note'][:4096] if reply.get('note') else ''))
+        if outcome == 'declined' and isinstance(reply.get('reason', ''), str):
+            return 'Host declined escalation: ' + (reply.get('reason') or 'no reason supplied')[:4096]
+    raise ValueError('malformed ask_host response')
+
+
+@dataclass
+class HostWait:
+    request_id: str
+    category: str
+    future: asyncio.Future = field(default_factory=lambda: asyncio.get_running_loop().create_future())
+    started: float = field(default_factory=time.monotonic)
+    started_ms: int = field(default_factory=lambda: int(time.time() * 1000))
+
+    def summary(self):
+        return dict(requestId=self.request_id, category=self.category, timeoutMs=TIMEOUT * 1000,
+                    startedAtMs=self.started_ms)
+
+
+@dataclass
+class MilestoneReducer:
+    """One per live operation. Reduce committed Trunk facts, never model prose or child previews."""
+    turn_id: str
+    send: Callable
+    base_tree: str | None
+    sequence: int = 0
+    step: int = 0
+    reason: str | None = None
+    state: str | None = None
+    verification: str | None = None
+    changed: bool = False
+    parallel: tuple[str, int] | None = None
+    finished: bool = False
+
+    def emit(self, kind, **data):
+        if self.finished:
+            return
+        if kind == 'turn.finished':
+            self.finished = True
+        self.sequence += 1
+        self.send(schema='steward.milestone.v1', turnId=self.turn_id, sequence=self.sequence,
+                  kind=kind, timestampMs=int(time.time() * 1000), step=self.step, data=data)
+
+    def committed(self, store, branch_id, commands):
+        tree = store.tree_id(branch_id)
+        if not self.changed and tree != self.base_tree:
+            self.changed = True
+            self.emit('workspace.changed', filesChanged=snapshots.changed_files(store.db, self.base_tree, tree))
+        status = (context.check_status(context.branch_checks(store, branch_id, tree, commands))[0]
+                  if commands else 'not_configured')
+        if status != self.verification:
+            previous, self.verification = self.verification, status
+            self.emit('verification.changed', previous=previous, status=status)
+
+    def parallel_start(self, strategy, count):
+        if self.parallel is None:
+            self.parallel = strategy, count
+            self.emit('parallel.started', strategy=strategy, count=count)
+
+    def parallel_finish(self, states, materialized):
+        if self.parallel is not None:
+            (strategy, count), self.parallel = self.parallel, None
+            complete, failed = states.count('COMPLETE'), states.count('FAILED')
+            self.emit('parallel.finished', strategy=strategy, completed=complete, failed=failed,
+                      incomplete=count - complete - failed, materialized=materialized)
+
+    def finish(self, store, branch_id, commands, state, reason):
+        if self.finished:
+            return
+        self.parallel_finish([], False)
+        self.committed(store, branch_id, commands)
+        files = snapshots.changed_files(store.db, self.base_tree, store.tree_id(branch_id))
+        self.emit('turn.finished', state=state, reason=reason, steps=self.step,
+                  filesChanged=files, verification=self.verification)

@@ -140,6 +140,12 @@ Personal installations can use prebuilt release archives on Linux, macOS, and WS
 # Export self-contained offline HTML flight recorder (branches, worldlines, folded nodes, diffs, telemetry)
 ~/.local/bin/steward trace --cwd /path/to/repo --html /tmp/steward-trace.html
 
+# Passive skills (steward.skills.v1); external entries are inventory only
+steward skill list --cwd /repo --discover-external --output json
+steward skill add docs /opt/skills/docs --disabled
+steward skill enable docs  # also: disable docs, remove docs
+steward run --cwd /repo --skill docs "Check examples"  # or --no-skills
+
 # Manage external MCP servers & OAuth 2.1 vault (never prints raw tokens or secret headers)
 ~/.local/bin/steward mcp add docs --url https://mcp.example.com/mcp
 ~/.local/bin/steward mcp login docs --no-browser
@@ -149,6 +155,8 @@ Personal installations can use prebuilt release archives on Linux, macOS, and WS
 # Start zero-network ACP v1 stdio JSON-RPC server for IDE / bot hosts
 ~/.local/bin/steward acp --read-dir /opt/vendor/docs
 ```
+
+ACP `_steward/reconfigure` applies at Trunk boundaries (`steward_capabilities_update`); MCP declarations remain fixed even at zero servers unless `--no-mcp`. Desk must opt in at both initialization and session open for `ask_host` (reverse `_steward/ask_host`, sole call, Trunk only) and `steward_milestone` (`steward.milestone.v1`). Reply `retry` after queuing a capability during a host wait.
 
 ## Exit Codes & JSON Schemas
 

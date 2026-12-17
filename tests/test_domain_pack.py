@@ -7,7 +7,7 @@ from contextlib import closing
 
 import pytest
 
-from steward import cli, config, context, packs, snapshots, worldline
+from steward import cli, config, context, mcp, packs, snapshots, worldline
 from steward.dag import Store, VerificationContract
 from steward.llm import ModelReply, OpenAIStreamClient, ToolCall
 from steward.paths import ExecutionPolicy, ReadMount
@@ -67,8 +67,10 @@ def test_toy_eda_closed_loop(pack, workspace, monkeypatch, transport):
     def stream(client, payload, on_delta=None):
         clients.add(client)
         msgs = payload['messages']
-        assert msgs[0] == {'role': 'system', 'content': DEFAULT_SYSTEM_PROMPT}
-        assert {t['function']['name'] for t in payload['tools']} == set(TOOL_NAMES)
+        prompt = DEFAULT_SYSTEM_PROMPT + ('\n\n' + mcp.MCP_NOTE if transport == 'acp' else '')
+        assert msgs[0] == {'role': 'system', 'content': prompt}
+        assert {t['function']['name'] for t in payload['tools']} == set(TOOL_NAMES) | (
+            {'mcp_list', 'mcp_call'} if transport == 'acp' else set())
         last = msgs[-1]
         text, call_id = last['content'], last.get('tool_call_id')
         if text.startswith('[P1/1]'):

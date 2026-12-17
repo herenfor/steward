@@ -8,7 +8,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
 
-from . import config
+from . import config, skills
 from .paths import (READ_FLAGS, ExecutionPolicy, ReadMount, _mount_index, file_parent, mount_read_roots,
                     open_directory, validate_path_prepend)
 
@@ -94,6 +94,7 @@ def format_mount_note(read_roots: Sequence[ReadMount], packs_by_canon: dict[Path
 
 
 def resolve_execution_policy(*, explicit_read_dirs=(), explicit_packs=(), ambient_read_dirs=(), ambient_packs=(),
+                             selected_skills=None, explicit_skills=None, no_skills=False, cfg=None,
                              workspace=None, spill_dir=None, protected=(), base_policy: ExecutionPolicy | None = None
                              ) -> tuple[ExecutionPolicy, tuple[str, ...]]:
     base = base_policy or ExecutionPolicy()
@@ -111,11 +112,21 @@ def resolve_execution_policy(*, explicit_read_dirs=(), explicit_packs=(), ambien
     by_canon = {canon: _load_manifest(m) for canon, m in pack_mounts.items()}
     roots = tuple(by_canon[m.canon].mount if m.canon in by_canon else m for m in roots)
     note = format_mount_note(roots, by_canon)
-    # The aggregate mount paragraph replaces any server-only mount list.
-    notes = tuple(n for n in base.context_notes if not n.startswith(MOUNT_NOTE_PREFIX))
+    if selected_skills is None:
+        selected_skills = skills.select_skills(config.load_config() if cfg is None else cfg, cwd=workspace,
+                                                explicit_skills=explicit_skills, no_skills=no_skills)
+    cwd = Path(workspace).resolve() if workspace is not None else None
+    for skill in selected_skills:
+        if cwd is not None and skill.canon.is_relative_to(cwd):
+            continue
+        if not any(skill.canon.is_relative_to(m.canon) for m in roots):
+            roots = mount_read_roots((*roots, ReadMount(skill.path, skill.canon, 'SKILL.md')), **options)
+    # Skill-only grants have their own catalog, never a pack or a PATH entry.
+    skill_note = skills.format_skill_note(selected_skills, cwd)
+    notes = tuple(n for n in base.context_notes if not n.startswith((MOUNT_NOTE_PREFIX, skills.SKILL_NOTE_PREFIX)))
     bins = tuple(p.bin_dir for p in by_canon.values() if p.bin_dir)
     policy = replace(base, read_roots=roots, path_prepend=tuple(dict.fromkeys(base.path_prepend + bins)),
-                     context_notes=(note, *notes) if note else notes)
+                     context_notes=tuple(filter(None, (note, skill_note, *notes))))
     return policy, tuple(dict.fromkeys(c for p in by_canon.values() for c in p.checks))
 
 

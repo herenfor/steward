@@ -371,7 +371,8 @@ class SplitTurn:
         tree = store.branch(self.trunk).tree_id
         node = store.append_node(self.trunk, messages, tree_id=tree)
         self.probes_used += 1
-        loop._emit(on_event, {'type': 'worldline.probe_split', 'branch_id': self.trunk, 'node_id': node})
+        loop._emit(on_event, {'type': 'worldline.probe_split', 'branch_id': self.trunk, 'node_id': node,
+                              'count': len(tasks)})
         try:
             children, results = await self._run_children(store, model, tools, runner, node, tree, tasks, budget,
                                                          prompt, on_event)
@@ -383,7 +384,7 @@ class SplitTurn:
             await asyncio.sleep(0)
             node = store.append_node(self.trunk, [{'role': 'context', 'content': card}], tree_id=tree)
             loop._emit(on_event, {'type': 'worldline.probe_collapse', 'branch_id': self.trunk, 'node_id': node,
-                                  'tree_id': tree})
+                                  'tree_id': tree, 'children': children, 'steps': sum(r[0] for r in results)})
             await asyncio.sleep(0)
             return sum(steps for steps, _ in results)
         except asyncio.CancelledError:
@@ -413,7 +414,8 @@ class SplitTurn:
             split = store.append_node(self.trunk, [*messages[:-1], {**messages[-1], 'worldline_split': True}],
                                       tree_id=base)
             self.splits_used += 1
-            loop._emit(on_event, {'type': 'worldline.split', 'branch_id': self.trunk, 'node_id': split})
+            loop._emit(on_event, {'type': 'worldline.split', 'branch_id': self.trunk, 'node_id': split,
+                                  'count': len(tasks)})
             children, results = await self._run_children(store, model, tools, runner, split, child_base, tasks, budget,
                                                          prompt, on_event, paths=paths, bus=bus)
             merged, ledger = _merge(store, child_base, tasks, children, results)
@@ -422,7 +424,7 @@ class SplitTurn:
                 delta = {'collapse_base': child_base, 'collapse_merged': merged}
                 node = store.append_node(self.trunk, [{'role': 'context', 'content': ledger, **delta}], tree_id=live)
                 loop._emit(on_event, {'type': 'worldline.collapse', 'branch_id': self.trunk, 'node_id': node,
-                                      'tree_id': live, **delta})
+                                      'tree_id': live, 'children': children, 'steps': sum(r[0] for r in results), **delta})
 
             await asyncio.sleep(0)  # Last cancellable boundary before atomic publication.
             if merged != child_base:

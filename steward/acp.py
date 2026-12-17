@@ -9,8 +9,9 @@ import os
 import sys
 import threading
 import time
+import uuid
 from contextlib import ExitStack, closing, nullcontext
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
@@ -19,7 +20,8 @@ from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_ope
 
 from agent_runtime.batch import TaskSpec
 
-from . import __version__, config, context, llm, loop, mcp, packs, reap, session as lifecycle, snapshots, workflows, worldline
+from . import (__version__, config, context, host, llm, loop, mcp, packs, reap, session as lifecycle,
+               skills, snapshots, workflows, worldline)
 from .dag import Store, VerificationContract
 from .llm import OpenAIStreamClient, Telemetry, _ACTIVE_BRANCH, _to_daemon_thread
 from .paths import ExecutionPolicy
@@ -33,7 +35,7 @@ _MODE_ALIASES = dict.fromkeys(("plan", "ask", "readonly"), "read-only") | dict.f
     ("yolo", "bypassPermissions"), "bypass") | {value: mode for mode, value in _PERMISSIONS.items()}
 _DSBOT_LIST = "dsbot_list_tools"
 _DSBOT_CALL = "dsbot_call_tool"
-_METHODS = [f"_steward/{name}" for name in ("status", "contract", "undo", "review", "race", "reap")]
+_METHODS = [f"_steward/{name}" for name in ("status", "contract", "undo", "review", "race", "reap", "reconfigure")]
 _DSBOT_NOTE = (
     "Use dsbot_list_tools to discover DS Bot team actions and inspect their schemas.\n"
     "Use dsbot_call_tool with a discovered tool name and its arguments to perform a team action."
@@ -139,14 +141,22 @@ class _Dsbot:
 
 
 class AcpTools(mcp.McpTools):
-    _peripherals = (*mcp.McpTools._peripherals, _DSBOT_LIST, _DSBOT_CALL)
+    _peripherals = (*mcp.McpTools._peripherals, _DSBOT_LIST, _DSBOT_CALL, host.ASK_HOST)
 
-    def __init__(self, *, dsbot: _Dsbot | None = None, authorizer=None, **kwargs):
+    def __init__(self, *, dsbot: _Dsbot | None = None, authorizer=None, ask_host=None, trunk=True, **kwargs):
         super().__init__(**kwargs)
         self.dsbot = dsbot
         self.authorizer = authorizer
+        self.ask_host = ask_host
+        self.trunk = trunk
+        self.host_wait_seconds = 0.0
+
+    def requires_sole_call(self, name):
+        return name == host.ASK_HOST and self.ask_host is not None
 
     async def resolve_effect(self, name, arguments):
+        if self.requires_sole_call(name):
+            return Effect(exclusive=True)
         if self.dsbot and name == _DSBOT_CALL:
             tool = _req_str(arguments, 'name', 'name is required')
             request = ApprovalRequest(f'dsbot:{tool}', 'fetch', tool, {'mcpServer': 'dsbot'})
@@ -164,9 +174,16 @@ class AcpTools(mcp.McpTools):
         definitions = super().definitions()
         if self.dsbot and self._wire_definitions is None:
             definitions.extend(_DSBOT_DEFINITIONS)
+        if self.ask_host and self._wire_definitions is None:
+            definitions.append(host.ASK_HOST_DEFINITION)
         return definitions
 
     def invocation(self, name: str, arguments: dict, task_id: str) -> Invocation:
+        if self.requires_sole_call(name):
+            if not self.trunk or self.read_only_probe or loop._ACTIVE_ROLE.get() not in (None, 'trunk'):
+                raise ValueError('ask_host is Trunk-only; return findings to Trunk instead')
+            return Invocation(TaskSpec(task_id, partial(self.ask_host, self, arguments, task_id),
+                                       host.TIMEOUT + 5), self._finish_task)
         if self.read_only_probe or self.dsbot is None or name not in (_DSBOT_LIST, _DSBOT_CALL):
             return super().invocation(name, arguments, task_id)
         if not isinstance(arguments, dict):
@@ -273,6 +290,29 @@ def _usage(summary):
             "calls": summary["requests"]}
 
 
+@dataclass(frozen=True)
+class _CapabilitySpec:
+    read_dirs: tuple[str, ...] = ()
+    packs: tuple[str, ...] = ()
+    skills: tuple[str, ...] | None = None
+    no_skills: bool = False
+    servers: dict[str, dict] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class _Epoch:
+    number: int
+    spec: _CapabilitySpec
+    policy: ExecutionPolicy
+    checks: tuple[str, ...]
+    selected: tuple[skills.Skill, ...]
+    bus: mcp.McpBus | None
+
+    def catalog(self) -> dict:
+        return dict(skills=[s.name for s in self.selected], readDirs=list(self.spec.read_dirs),
+                    packs=list(self.spec.packs), mcpServers=sorted(self.spec.servers))
+
+
 @dataclass
 class _Session:
     store: Store
@@ -288,6 +328,15 @@ class _Session:
     checks_cleared: bool = False
     cli_api: str | None = None
     mcp_bus: mcp.McpBus | None = None
+    mcp_enabled: bool = False
+    active_epoch: _Epoch | None = None
+    pending_epoch: _Epoch | None = None
+    ask_host_enabled: bool = False
+    milestones_enabled: bool = False
+    turn_id: str = ''
+    questions: set[str] = field(default_factory=set)
+    host_wait: host.HostWait | None = None
+    milestones: host.MilestoneReducer | None = None
     approvals: set[tuple[str, str, str]] = field(default_factory=set)
     approval_binding: tuple = ()
     permission_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
@@ -320,6 +369,18 @@ class _Session:
     def idle(self) -> None:
         if self.turn is not None:
             raise ValueError("an operation is already in progress")
+
+    def discard_pending(self):
+        if self.pending_epoch and self.pending_epoch.bus is not None:
+            self.pending_epoch.bus.close()  # Pending buses own only new, cold clients.
+        self.pending_epoch = None
+
+    def observe(self, method, *args, **kwargs):
+        if self.milestones is not None:
+            try:
+                getattr(self.milestones, method)(*args, **kwargs)
+            except Exception:
+                logging.getLogger(__name__).debug('milestone unavailable', exc_info=True)
 
     def writable(self) -> None:
         if self.mode == "read-only":
@@ -371,16 +432,57 @@ class _Server:
         self.store_root = config.store_dir()
         self.pending: dict[str | int, asyncio.Future] = {}
         self.next_permission_id = 0
+        self.next_ask_id = 0
+        self.desk = set()
 
     async def request_client(self, method: str, params: dict):
-        self.next_permission_id += 1
-        request_id = f"perm-{self.next_permission_id}"
-        future = self.pending[request_id] = asyncio.get_running_loop().create_future()
+        if method == '_steward/ask_host':
+            wait = self.session(params).host_wait
+            request_id, future = wait.request_id, wait.future
+        else:
+            self.next_permission_id += 1
+            request_id = f"perm-{self.next_permission_id}"
+            future = asyncio.get_running_loop().create_future()
+        self.pending[request_id] = future
         try:
             self.write({"jsonrpc": "2.0", "id": request_id, "method": method, "params": params})
             return await future
         finally:
             self.pending.pop(request_id, None)
+
+    async def ask_host(self, session, tools, arguments, task_id):
+        try:
+            key = host.validate_question(arguments, session.questions, session.store, session.branch_id)
+        except ValueError as exc:
+            return f'Error: {exc}'
+        self.next_ask_id += 1
+        wait = session.host_wait = host.HostWait(f'ask-{self.next_ask_id}', arguments['category'])
+        params = dict(sessionId=session.sid, turnId=session.turn_id, epoch=session.active_epoch.number,
+                      toolCallId=task_id.removeprefix(session.branch_id + ':'), timeoutMs=host.TIMEOUT * 1000, **arguments)
+        session.questions.add(key)
+        session.observe('emit', 'host.waiting', requestId=wait.request_id, category=wait.category,
+                        timeoutMs=params['timeoutMs'])
+        outcome, source = 'cancelled', None
+        try:
+            async with asyncio.timeout(host.TIMEOUT):
+                reply = await self.request_client('_steward/ask_host', params)
+            result = host.format_reply(reply)
+            outcome = reply['outcome']
+            if outcome == 'answered':
+                source = reply['source']
+            return result
+        except TimeoutError:
+            outcome = 'timeout'
+            return 'Error: ask_host timed out'
+        except ValueError:
+            outcome = 'error'
+            return 'Error: malformed or failed ask_host response'
+        finally:
+            elapsed = time.monotonic() - wait.started
+            tools.host_wait_seconds += elapsed
+            session.host_wait = None
+            session.observe('emit', 'host.resolved', requestId=wait.request_id, outcome=outcome,
+                            source=source, elapsedMs=int(elapsed * 1000))
 
     async def authorize(self, session, task_id, call, request: ApprovalRequest, *, tools, child=False, race=False):
         title, raw_input = request.title, call.arguments
@@ -449,17 +551,114 @@ class _Server:
             return
         self.reply(request, error={"code": code, "message": str(exc)})
 
-    def _resolve_policy(self, resolved, cwd, spill_dir, read_dirs, pack_dirs):
-        return packs.resolve_execution_policy(
-            base_policy=self.policy, explicit_read_dirs=read_dirs, explicit_packs=pack_dirs,
-            workspace=cwd, spill_dir=spill_dir,
-            ambient_read_dirs=(*resolved["read_dirs"], *(self.args.read_dirs or ())),
-            ambient_packs=(*resolved["packs"], *(self.args.packs or ())))
+    def _spec(self, params, base):
+        def paths(key, default):
+            return tuple(config.path_list(params, key)) if key in params else default
+
+        ceiling = getattr(self.args, 'no_skills', False)
+        has_skills, has_flag = 'skills' in params, 'noSkills' in params
+        disabled = _flag(params, 'noSkills', base.no_skills)
+        if has_skills:
+            targets = None if params['skills'] is None else tuple(config.path_list(params, 'skills'))
+            if has_flag and disabled and targets:
+                raise ValueError('cannot combine skills and noSkills')
+            if not has_flag and not ceiling:
+                disabled = False
+        elif has_flag:
+            targets = () if disabled else (None if base.no_skills else base.skills)
+        else:
+            targets, disabled = base.skills, base.no_skills
+        if ceiling and (targets or not disabled):
+            raise ValueError('skills disabled by --no-skills')
+        servers = base.servers
+        if 'mcpServers' in params:
+            servers = mcp.parse_acp_servers(params['mcpServers'])
+            if getattr(self.args, 'no_mcp', False) and params['mcpServers']:
+                raise ValueError('MCP disabled by --no-mcp')
+        return _CapabilitySpec(paths('readDirs', base.read_dirs), paths('packs', base.packs), targets, disabled, servers)
+
+    def _resolve_policy(self, resolved, cwd, spill_dir, spec, cfg):
+        try:
+            selected = skills.select_skills(cfg, cwd=cwd, explicit_skills=() if spec.no_skills else spec.skills)
+            policy, checks = packs.resolve_execution_policy(
+                base_policy=self.policy, explicit_read_dirs=spec.read_dirs, explicit_packs=spec.packs,
+                selected_skills=selected, workspace=cwd, spill_dir=spill_dir,
+                ambient_read_dirs=(*resolved['read_dirs'], *(self.args.read_dirs or ())),
+                ambient_packs=(*resolved['packs'], *(self.args.packs or ())))
+        except (OSError, RuntimeError) as exc:
+            raise ValueError(str(exc)) from exc
+        if spec.servers:
+            note = mcp.MCP_CATALOG_PREFIX + ', '.join(sorted(spec.servers))
+            policy = replace(policy, context_notes=(*policy.context_notes, note))
+        return policy, checks, selected
+
+    def reconfigure(self, session, params):
+        if set(params) - {'sessionId', 'readDirs', 'packs', 'skills', 'noSkills', 'mcpServers'}:
+            raise ValueError('only readDirs, packs, skills, noSkills and mcpServers can be reconfigured')
+        active = session.active_epoch
+        desired = session.pending_epoch or active
+        spec = self._spec(params, desired.spec)
+        if len(params.get('mcpServers', [])) > len(spec.servers):
+            raise ValueError('the DS Bot bridge is fixed at session open')
+        policy, checks, selected = self._resolve_policy(session.resolved, session.cwd, session.spill, spec,
+                                                       config.load_config())
+        policy = lifecycle.session_policy(session.entry.copy(), policy)
+        policy.validate_workspace(session.cwd)
+        # Stage only new clients. Transfer unchanged clients and their live caches at the safe point.
+        additions = {n: s for n, s in spec.servers.items() if s != active.spec.servers.get(n)}
+        bus = mcp.McpBus(additions, session_id=session.sid, store_root=self.store_root) if session.mcp_enabled else None
+        candidate = _Epoch(desired.number + 1, spec, policy, checks, selected, bus)
+        session.discard_pending()
+        session.pending_epoch = candidate
+        idle = session.turn is None
+        if idle:
+            self._promote(session)
+        return dict(epoch=candidate.number, status='applied' if idle else 'queued',
+                    activeEpoch=session.active_epoch.number, pendingEpoch=None if idle else candidate.number,
+                    **candidate.catalog())
+
+    def _promote(self, session):
+        old, new = session.active_epoch, session.pending_epoch
+        if new is None:
+            return False
+        prev, catalog = old.catalog(), new.catalog()
+        changed = [k for k in catalog if catalog[k] != prev[k]]
+        if old.spec.no_skills != new.spec.no_skills:
+            changed.append('noSkills')
+        if old.spec.servers != new.spec.servers and 'mcpServers' not in changed:
+            changed.append('mcpServers')
+        if new.bus is not None:
+            for name in new.spec.servers.keys() - new.bus.clients.keys():
+                new.bus.clients[name] = old.bus.clients.pop(name)
+                if name in old.bus._tools:
+                    new.bus._tools[name] = old.bus._tools.pop(name)
+            retired = old.bus.clients.keys()
+            session.approvals = {k for k in session.approvals if k[0] != 'mcp' or k[1].partition('/')[0] not in retired}
+            session.approval_binding = (new.bus, session.dsbot, tuple(new.bus.clients.items()))
+        session.active_epoch, session.pending_epoch = new, None
+        session.policy, session.pack_checks, session.mcp_bus = new.policy, new.checks, new.bus
+        if not session.resolved['checks_configured']:
+            session.resolved['verification_commands'] = new.checks if session.mode != 'read-only' else ()
+        if old.bus is not None and old.bus.clients:
+            threading.Thread(target=old.bus.close, daemon=True).start()
+        self.update(session.sid, 'steward_capabilities_update', epoch=new.number, previousEpoch=old.number,
+                    status='applied', changed=changed, **catalog)
+        return True
+
+    def capabilities(self, session):
+        active, pending = session.active_epoch, session.pending_epoch
+        servers = [dict(name=n, transport=spec['transport'],
+                        toolCount=len(active.bus._tools.get(n, ())) if active.bus is not None else 0)
+                   for n, spec in sorted(active.spec.servers.items())]
+        return {**active.catalog(), 'epoch': active.number, 'pendingEpoch': pending.number if pending else None,
+                'noSkills': active.spec.no_skills, 'mcpEnabled': session.mcp_enabled, 'mcpServers': servers,
+                'askHost': session.ask_host_enabled, 'milestones': session.milestones_enabled,
+                'hostWait': session.host_wait.summary() if session.host_wait else None}
 
     def open_session(self, params: dict, method: str) -> tuple[_Session, dict]:
         servers = params.get("mcpServers", [])
         dsbot = _Dsbot.attached(servers)
-        mcp_specs = mcp.parse_acp_servers(servers)
+        mcp_enabled = not getattr(self.args, 'no_mcp', False)
         new, fork = method == "session/new", method == "session/fork"
         sid = config.new_session_id() if new else _required_str(params, "sessionId")
         root = self.store_root
@@ -479,7 +678,13 @@ class _Server:
         resolved["reasoning_effort"] = config.converge_effort(resolved["reasoning_effort"], allowed)
         extra = {}
         meta = _object(_object(params, "_meta"), "steward")
-        dirs, pack_dirs = config.path_list(meta, "readDirs"), config.path_list(meta, "packs")
+        ask_host = _flag(meta, 'askHost', False) and 'askHost' in self.desk
+        milestones = _flag(meta, 'milestones', False) and 'milestones' in self.desk
+        initial = _CapabilitySpec(skills=tuple(self.args.skills) if getattr(self.args, 'skills', None) else None,
+                                  no_skills=getattr(self.args, 'no_skills', False))
+        if fork and source:
+            initial = source.active_epoch.spec
+        spec = self._spec(dict({} if fork else meta, mcpServers=servers), initial)
         with ExitStack() as stack:
             if new:
                 cwd = _workspace(_required_str(params, "cwd"))
@@ -491,13 +696,12 @@ class _Server:
             checks_cleared = False
             if fork and source:
                 source.approvals.clear()
-                policy, pack_checks, checks_cleared = source.policy, source.pack_checks, source.checks_cleared
+                checks_cleared = source.checks_cleared
+                resolved.update(read_dirs=source.resolved['read_dirs'], packs=source.resolved['packs'])
                 if source.resolved["checks_configured"]:
                     resolved.update(checks_configured=True, verification_commands=source.resolved["verification_commands"])
-            else:
-                policy, pack_checks = self._resolve_policy(
-                    resolved, branch.workspace if fork else cwd, config.session_spill_dir(sid, root),
-                    () if fork else dirs, () if fork else pack_dirs)
+            policy, pack_checks, selected = self._resolve_policy(
+                resolved, branch.workspace if fork else cwd, config.session_spill_dir(sid, root), spec, cfg)
             packs.apply_pack_checks(resolved, pack_checks)
             policy.validate_workspace(cwd)
             if not new:
@@ -505,7 +709,8 @@ class _Server:
             if new:
                 guide = config.load_workspace_guide(cwd, enabled=not self.args.no_guide)
                 prompt = "\n\n".join(part for part in (
-                    DEFAULT_SYSTEM_PROMPT, guide, _DSBOT_NOTE if dsbot else "", mcp.MCP_NOTE if mcp_specs else "") if part)
+                    DEFAULT_SYSTEM_PROMPT, guide, _DSBOT_NOTE if dsbot else '', mcp.MCP_NOTE if mcp_enabled else '',
+                    host.ASK_HOST_NOTE if ask_host else '') if part)
                 store = stack.enter_context(Store(path, store_root=root))
                 branch = store.branch(store.create_root(cwd, prompt, protected=policy.protected_for(cwd)))
             elif fork:
@@ -533,9 +738,12 @@ class _Server:
                 entry = {"session_id": sid, "branch_id": branch.branch_id,
                          "base_node": branch.head_id, "base_tree": branch.tree_id}
                 lifecycle.session_policy(entry, policy)
-            bus = stack.enter_context(mcp.McpBus(mcp_specs, session_id=sid, store_root=root)) if mcp_specs else None
+            bus = stack.enter_context(mcp.McpBus(spec.servers, session_id=sid, store_root=root)) if mcp_enabled else None
+            epoch = _Epoch(0, spec, policy, pack_checks, selected, bus)
             session = _Session(store, cwd, entry, config.session_spill_dir(sid, root), resolved, model_key, allowed, dsbot,
                                policy=policy, pack_checks=pack_checks, checks_cleared=checks_cleared,
+                               active_epoch=epoch, mcp_enabled=mcp_enabled,
+                               ask_host_enabled=ask_host, milestones_enabled=milestones,
                                cli_api=resolved["api"] if self.args.api else None, mcp_bus=bus)
             session.save()
             stack.pop_all()
@@ -700,6 +908,8 @@ class _Server:
     def event(self, session: _Session, event: dict) -> None:
         call_id = event.get('call_id')
         prefix = f"[W{event['slice']}] " if 'slice' in event else f"[P{event['probe']}] " if 'probe' in event else ''
+        if not prefix and getattr(session, 'milestones', None):
+            self._milestone_event(session, event)
         if prefix and call_id is not None:
             call_id = f"{event['branch_id']}:{event['step']}:{call_id}"
         if event["type"] == "tool.started":
@@ -719,6 +929,30 @@ class _Server:
             self.update(session.sid, "tool_call_update", toolCallId=call_id, status=status, **title)
         elif event["type"] == "step.committed" and event["folded"] and not prefix:
             self.compaction(session)
+
+    def _milestone_event(self, session, event):
+        reducer = session.milestones
+        kind = event['type']
+        if kind == 'step.started':
+            reducer.step = event['step']
+        elif kind == 'lease.renewed':
+            reducer.emit(kind, reason=event['reason'], steps=event['steps'], leaseLimit=event['lease_limit'])
+        elif kind == 'progress.stalled':
+            reducer.emit(kind, severity=event['severity'])
+        elif kind in ('worldline.split', 'worldline.probe_split'):
+            reducer.parallel_start('split' if kind == 'worldline.split' else 'probe', event['count'])
+        elif kind in ('worldline.collapse', 'worldline.probe_collapse'):
+            reducer.step += event['steps']
+            reducer.parallel_finish([session.store.branch(b).state for b in event['children']],
+                                    event.get('collapse_base') != event.get('collapse_merged'))
+        if kind in ('step.committed', 'worldline.collapse', 'worldline.probe_collapse'):
+            reducer.reason = event.get('stop_reason')
+            reducer.committed(session.store, session.branch_id, self.contract(session, {})['commands'])
+
+    def _send_milestone(self, session, **fields):
+        branch = session.store.branch(session.branch_id)
+        self.update(session.sid, 'steward_milestone', branchId=branch.branch_id, epoch=session.active_epoch.number,
+                    nodeId=branch.head_id, treeId=branch.tree_id, **fields)
 
     def undo(self, session: _Session, params: dict) -> dict:
         session.writable()
@@ -771,7 +1005,7 @@ class _Server:
                 "effectId": history.effect_id, "externalEffects": len(history.operations), "pendingEffects": len(history.pending),
                 "baseNode": session.entry["base_node"], "baseTree": base, "state": branch.state, "mode": session.mode,
                 "blastRadius": context.tree_blast_radius(store, base, tree),
-                "filesChanged": files,
+                "filesChanged": files, 'capabilities': self.capabilities(session),
                 "verification": {"commands": contract["commands"], "status": status, "exitCode": code,
                                  "locked": contract["locked"]}, "folds": store.folds(branch_id), "receipts": receipts,
                 **({"diff": snapshots.tree_diff(store.db, base, tree)} if _flag(params, "includeDiff", False) else {})}
@@ -793,6 +1027,9 @@ class _Server:
                                  protected=policy.protected_for(session.cwd))
         entry = {**session.entry, "base_tree": live, "base_node": base.head_id}
         handle = lifecycle.SessionHandle(store, base.branch_id, entry, session.cwd, policy)
+        if session.milestones:
+            session.milestones.base_tree = live
+            session.observe('parallel_start', 'race', len(strategies))
         try:
             result = await lifecycle.run_race(handle, task, session.resolved, strategies=strategies,
                                               policy=policy, tools_factory=self._tool_factory(session, race=True),
@@ -802,6 +1039,9 @@ class _Server:
         finally:
             if handle.branch_id != base.branch_id:
                 session.save(**entry)
+        if session.milestones:
+            session.milestones.step, session.milestones.state = result.total_steps, result.state
+            session.observe('parallel_finish', [r['state'] for r in result.candidates], result.materialized)
         return {"state": result.state, "winnerBranch": result.winner_branch, "branchId": result.branch_id,
                 "treeId": result.tree_id, "verification": result.verification, "materialized": result.materialized,
                 "filesChanged": result.files_changed, "candidates": result.candidates, "text": result.text,
@@ -812,7 +1052,7 @@ class _Server:
         bus = getattr(session, 'mcp_bus', None)
         needs_approval = session.mode != 'bypass'
         if needs_approval:
-            binding = (bus, session.dsbot, tuple(bus.clients.items()) if bus else ())
+            binding = (bus, session.dsbot, tuple(bus.clients.items()) if bus is not None else ())
             if getattr(session, 'approval_binding', binding) != binding:
                 session.approvals.clear()
             session.approval_binding = binding
@@ -820,7 +1060,9 @@ class _Server:
         def build(**kwargs):
             base = factory(**kwargs)
             authorizer = partial(self.authorize, session, tools=base, child=child, race=race) if needs_approval else None
-            return AcpTools(base=base, dsbot=session.dsbot, mcp_bus=bus, authorizer=authorizer)
+            ask = partial(self.ask_host, session) if getattr(session, 'ask_host_enabled', False) else None
+            return AcpTools(base=base, dsbot=session.dsbot, mcp_bus=bus, authorizer=authorizer,
+                            ask_host=ask, trunk=not (child or race))
 
         return build
 
@@ -942,7 +1184,8 @@ class _Server:
         if not read_only:
             session.save(base_node=branch.head_id, base_tree=tree)
         system_prompt = branch.system_prompt or DEFAULT_SYSTEM_PROMPT
-        sources = ((session.dsbot, _DSBOT_NOTE), (getattr(session, "mcp_bus", None), mcp.MCP_NOTE))
+        sources = ((session.dsbot, _DSBOT_NOTE), (getattr(session, 'mcp_bus', None) is not None, mcp.MCP_NOTE),
+                   (getattr(session, 'ask_host_enabled', False), host.ASK_HOST_NOTE))
         notes = tuple(note for attached, note in sources if attached)
         messages = mcp.missing_context_notes(store, branch_id, system_prompt, notes)
         if branch.state in ("COMPLETE", "FAILED"):
@@ -952,15 +1195,30 @@ class _Server:
             messages[-1]['workspace_observation'] = True
         store.append_node(branch_id, messages, tree_id=tree)
         tools = self.tools(session, tree, policy=policy)
-        allow_probe = (bool(policy.read_roots) or getattr(self.args, 'probe', False)) and self.args.max_worldlines >= 1
-        turn = None if read_only and not allow_probe else worldline.SplitTurn(
-            branch_id, explicit_split=self.args.split, max_worldlines=self.args.max_worldlines,
-            timeout=session.resolved.get("worldline_timeout"),
-            allow_split=not read_only, allow_probe=allow_probe,
-            child_tools=self._tool_factory(session, child=True))
-        return await loop.run_branch(store, branch_id, model, tools, runner, baseline_tree=tree,
-                                     max_steps=self.args.max_steps, default_system_prompt=system_prompt, turn=turn,
-                                     on_event=partial(self.event, session))
+        turn = worldline.SplitTurn(branch_id, explicit_split=getattr(self.args, 'split', False),
+                                   max_worldlines=getattr(self.args, 'max_worldlines', 4),
+                                   timeout=session.resolved.get('worldline_timeout'), allow_split=not read_only)
+
+        def bind_children(view):
+            turn.child_tools = self._tool_factory(session, child=True)
+            turn.allow_probe = turn.max_worldlines >= 1 and (bool(view.read_roots) or getattr(self.args, 'probe', False))
+
+        def safe_point():
+            if getattr(session, 'pending_epoch', None) and self._promote(session):
+                view = self.tools(session, store.tree_id(branch_id))
+                bind_children(view)
+                return view
+
+        bind_children(tools)
+        if getattr(session, 'milestones', None):
+            session.milestones.base_tree = tree
+            session.observe('committed', store, branch_id, self.contract(session, {})['commands'])
+        result = await loop.run_branch(store, branch_id, model, tools, runner, baseline_tree=tree,
+                                       max_steps=self.args.max_steps, default_system_prompt=system_prompt, turn=turn,
+                                       on_event=partial(self.event, session), on_safe_point=safe_point)
+        if getattr(session, 'milestones', None):
+            session.milestones.step, session.milestones.state = result.steps, result.state
+        return result
 
     def start_prompt(self, session: _Session, request: dict, blocks: list) -> None:
         if not isinstance(blocks, list):
@@ -983,6 +1241,13 @@ class _Server:
     def start(self, session, request, operation, *, steerable=False):
         session.turn_request = request
         session.steerable = steerable
+        session.turn_id = uuid.uuid4().hex
+        session.questions.clear()
+        if session.milestones_enabled:
+            session.milestones = host.MilestoneReducer(session.turn_id, partial(self._send_milestone, session),
+                                                       session.store.tree_id(session.branch_id))
+            session.observe('emit', 'turn.started', mode=session.mode,
+                            maxSteps=request['params'].get('maxSteps', self.args.max_steps))
         if request["method"] != "_steward/race":  # run_race owns its lease.
             session.flush_live(True)
         with llm.causal_scope(session=session.sid, branch=session.branch_id, role="trunk", parent_branch=None):
@@ -1011,12 +1276,22 @@ class _Server:
     def finish_prompt(self, session: _Session, task: asyncio.Task) -> None:
         request = session.turn_request
         session.turn = session.turn_request = None
+        cancelled = task.cancelled() or session.preempting or request is None
+        if cancelled or task.exception() is not None:
+            session.discard_pending()
+        else:
+            self._promote(session)
         if task.cancelled() and not session.preempting:
             session.interrupt()
         if not session.preempting:
             session.store.running_here.clear()
         if session.heartbeat is not None:
             session.flush_live(False)
+        if reducer := session.milestones:
+            state = 'INCOMPLETE' if cancelled else 'FAILED' if task.exception() else reducer.state or 'COMPLETE'
+            reason = 'cancelled' if cancelled else reducer.reason or ('error' if state == 'FAILED' else 'end_turn')
+            session.observe('finish', session.store, session.branch_id, self.contract(session, {})['commands'], state, reason)
+            session.milestones = None
         try:
             result = task.result() if not task.cancelled() else {"stopReason": "cancelled"}
         except Exception as exc:
@@ -1026,6 +1301,10 @@ class _Server:
                 self.reply(request, result=result)
 
     def cancel(self, session: _Session) -> list[str]:
+        session.discard_pending()
+        if session.host_wait:
+            session.host_wait.future.cancel()
+            session.host_wait = None
         task = session.turn
         if task is not None and not task.cancelling() and task.cancel():
             recovered = [] if session.preempting else session.interrupt()
@@ -1063,7 +1342,7 @@ class _Server:
             sweep = await _to_daemon_thread(partial(reap.sweep_session_children, session.sid, grace=grace,
                                                     store_root=self.store_root,
                                                     extra_groups=groups, stopped=task is None or task.done()))
-            if session.mcp_bus:
+            if session.mcp_bus is not None:
                 await _to_daemon_thread(session.mcp_bus.stop_stdio)
                 session.approvals.clear()
             fenced = sweep['fenced']
@@ -1100,7 +1379,7 @@ class _Server:
     async def close(self, session: _Session) -> None:
         task = await self.stop_turn(session, 2.0)
         session.approvals.clear()
-        if session.mcp_bus:
+        if session.mcp_bus is not None:
             await _to_daemon_thread(session.mcp_bus.close)
         sweep = await _to_daemon_thread(partial(reap.sweep_session_children, session.sid,
                                                 store_root=self.store_root,
@@ -1137,12 +1416,16 @@ class _Server:
             if not isinstance(params, dict):
                 raise ValueError("params must be an object")
             if method == "initialize":
+                client = _object(_object(_object(params, 'clientCapabilities'), '_meta'), 'steward')
+                self.desk = {key for key in ('askHost', 'milestones') if _flag(client, key, False)}
                 result = {"protocolVersion": 1, "agentInfo": {"name": "steward", "version": VERSION},
                           "agentCapabilities": {"loadSession": True,
                                                 "mcpCapabilities": {"http": True, "sse": False},
                                                 "sessionCapabilities": {k: {} for k in ("list", "resume", "fork", "close")},
                                                 "promptCapabilities": {"image": True},
                                                 "_meta": {"steering": {"supported": True}, "steward": {
+                                                    'hotplug': True, 'deskProtocolVersion': 1,
+                                                    'askHost': True, 'milestones': True,
                                                     "contractVersion": 1, "readMounts": True, "methods": _METHODS, "hostBridge": {
                                                         "server": "dsbot", "tools": [_DSBOT_LIST, _DSBOT_CALL]}}}}}
             elif method == "session/list":
@@ -1160,6 +1443,8 @@ class _Server:
                 session = self.session(params)
                 if method == "_steward/contract":
                     result = self.contract(session, params)
+                elif method == '_steward/reconfigure':
+                    result = self.reconfigure(session, params)
                 elif method == "_steward/reap":
                     result = await self.reap(session, params)
                 else:
@@ -1180,10 +1465,12 @@ class _Server:
                     self.start_prompt(session, request, params.get("prompt"))
                     return
                 if method == "session/cancel":
-                    if session.turn is not None and session.mcp_bus:
-                        await self.stop_turn(session, 0.5)
+                    if session.turn is not None and session.mcp_bus is not None and session.mcp_bus.clients:
+                        await self.stop_turn(session, 2.0)
                         await _to_daemon_thread(session.mcp_bus.stop_stdio)
                         session.approvals.clear()
+                    elif session.host_wait is not None:
+                        await self.stop_turn(session, 0.5)
                     else:
                         self.cancel(session)
                 elif method == "session/close":

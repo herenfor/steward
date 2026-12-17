@@ -143,12 +143,12 @@ def renewed_lease_hint(steps: int, max_steps: int, new_limit: int, note: str) ->
 
 
 def pending_context_note(messages, tools, contract, extra_note=None) -> dict | None:
+    from .mcp import MCP_CATALOG_PREFIX
     from .packs import MOUNT_NOTE_PREFIX
+    from .skills import SKILL_NOTE_PREFIX
     from .worldline import PROBE_CONTEXT_NOTE
 
     verifier = tools.has_verifier()
-    if not verifier and not extra_note and not tools.context_notes:
-        return None
     blocks = [block for msg in messages if msg.get("role") == "context"
               for block in msg["content"].split("\n\n")]
     notes = []
@@ -172,16 +172,23 @@ def pending_context_note(messages, tools, contract, extra_note=None) -> dict | N
             continue
         else:
             paragraphs.append(b)
-    last_mount = next((b for b in reversed(blocks) if b.startswith(MOUNT_NOTE_PREFIX)), None)
+    catalogs = (MOUNT_NOTE_PREFIX, SKILL_NOTE_PREFIX, MCP_CATALOG_PREFIX)
+    for prefix in catalogs:
+        last = next((b for b in reversed(blocks) if b.startswith(prefix)), None)
+        desired = next((b for b in reversed(paragraphs) if b.startswith(prefix)), None)
+        if desired is None and last is not None:
+            desired = prefix + 'none'
+        # Frozen child views inherit the Trunk's combined mount/probe paragraph.
+        if prefix == MOUNT_NOTE_PREFIX and not has_probe and last == f'{desired} {PROBE_CONTEXT_NOTE}':
+            continue
+        if desired != last:
+            notes.append(desired)
     for extra in paragraphs:
-        if extra in notes:
+        if extra in notes or extra.startswith(catalogs):
             continue
         if extra == PROBE_CONTEXT_NOTE and any(PROBE_CONTEXT_NOTE in b for b in blocks + notes):
             continue
-        if extra.startswith(MOUNT_NOTE_PREFIX):
-            if last_mount == extra or (not has_probe and last_mount == f"{extra} {PROBE_CONTEXT_NOTE}"):
-                continue
-        elif extra in blocks:
+        if extra in blocks:
             continue
         notes.append(extra)
     return {"role": "context", "content": "\n\n".join(notes)} if notes else None

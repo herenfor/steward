@@ -31,7 +31,7 @@ except ImportError:  # Non-POSIX terminals use the line prompts.
 
 from agent_runtime.batch import BatchRunner
 
-from . import __version__, acp, auth, config, gc, loop, mcp, packs, reap, session, trace
+from . import __version__, acp, auth, config, gc, loop, mcp, packs, reap, session, skills, trace
 from .bridge import bridge_version, resolve_binary
 from .config import _mount_filesystem, filesystem_type as _state_filesystem
 from .dag import Store
@@ -135,7 +135,7 @@ def _open_session(args, resolved):
     if args.session and not args.cwd and (found := session.find_session_entry(args.session, root)):
         cwd = found[0]
     policy, checks = packs.resolve_execution_policy(
-        workspace=cwd,
+        workspace=cwd, explicit_skills=args.skills, no_skills=args.no_skills,
         explicit_read_dirs=args.read_dirs or (), explicit_packs=args.packs or (),
         ambient_read_dirs=resolved["read_dirs"], ambient_packs=resolved["packs"])
     packs.apply_pack_checks(resolved, checks)
@@ -490,6 +490,45 @@ def _mcp_pairs(values, separator, option):
             raise ValueError(f"invalid {option} assignment")
         pairs[key.strip()] = value.strip() if separator == ":" else value
     return pairs
+
+
+def _cmd_skill(args):
+    cfg = config.load_config()
+    action = args.skill_action
+    if action == 'list':
+        rows = [s.summary() for s in skills.discover_skills(cfg, cwd=args.cwd, discover_external=args.discover_external)]
+        if args.output == 'json':
+            print(json.dumps(dict(schema=skills.SKILL_SCHEMA, skills=rows), ensure_ascii=False))
+        elif not rows:
+            print('No skills found.')
+        else:
+            for row in rows:
+                state = 'invalid' if not row['valid'] else 'enabled' if row['enabled'] else 'disabled'
+                print(f"{row['name']} ({row['scope']}, {state}): {row['description']} [{row['path']}]")
+        return 0
+    entries = cfg.setdefault('skills', {})
+    name = args.name
+    if action == 'add':
+        skill = skills.load_skill(args.dir_path)
+        if not skill.valid:
+            raise ValueError(f'invalid SKILL.md in {args.dir_path}')
+        name = skill.name if name is None else name
+        if name in entries:
+            raise ValueError(f'skill already registered: {name}')
+        entries[name] = dict(path=str(skill.path), enabled=not args.disabled)
+    elif action == 'remove':
+        if entries.pop(name, None) is None:
+            raise ValueError(f'unknown registered skill: {name}')
+    else:
+        if name not in entries:
+            skill = next((s for s in skills.discover_skills(cfg) if s.scope == 'global' and not s.registered
+                          and name in (s.name, s.path.name)), None)
+            if not skill:
+                raise ValueError(f'unknown skill: {name}')
+            entries[name] = dict(path=str(skill.path))
+        entries[name]['enabled'] = action == 'enable'
+    config.save_config(cfg)
+    return 0
 
 
 def _cmd_mcp(args):
@@ -1519,6 +1558,8 @@ def _add_run_args(parser: argparse.ArgumentParser, *, top_level: bool,
 
 
 def _add_model_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument('--skill', dest='skills', action='append', help='Select a skill name or directory. Repeatable.')
+    parser.add_argument('--no-skills', action='store_true', default=argparse.SUPPRESS, help='Disable all skills.')
     parser.add_argument("--read-dir", dest="read_dirs", action="append", default=None,
                         help="Mount a reference directory read-only.")
     parser.add_argument("--pack", dest="packs", action="append", default=None, help="Mount a domain pack (pack.json).")
@@ -1550,7 +1591,7 @@ def _add_model_args(parser: argparse.ArgumentParser) -> None:
 class _Subcommand(argparse._SubParsersAction):
     def __call__(self, parser, namespace, values, option_string=None):
         # argparse overlays the subcommand namespace; mount lists must accumulate instead.
-        leading = {key: vars(namespace).pop(key) for key in ("packs", "read_dirs", "mcp_servers")
+        leading = {key: vars(namespace).pop(key) for key in ("packs", "read_dirs", "mcp_servers", "skills")
                    if getattr(namespace, key, None)}
         timeouts = {key: getattr(namespace, key) for key in config.TIMEOUT_FIELDS}
         super().__call__(parser, namespace, values, option_string)
@@ -1569,6 +1610,20 @@ class _McpSubcommand(argparse._SubParsersAction):
             values, command = values[:stop], values[stop + 1:]
         super().__call__(parser, namespace, values, option_string)
         namespace.mcp_argv = command
+
+
+def _add_skill_commands(parser):
+    sub = parser.add_subparsers(dest='skill_action', required=True)
+    listing = sub.add_parser('list', help='Inventory available SKILL.md bundles.')
+    listing.add_argument('--cwd', default=argparse.SUPPRESS)
+    listing.add_argument('--discover-external', action='store_true')
+    listing.add_argument('--output', choices=('text', 'json'), default=argparse.SUPPRESS)
+    add = sub.add_parser('add', help='Register a skill without copying files.')
+    add.add_argument('name', nargs='?')
+    add.add_argument('dir_path')
+    add.add_argument('--disabled', action='store_true')
+    for action in ('remove', 'enable', 'disable'):
+        sub.add_parser(action).add_argument('name')
 
 
 def _add_mcp_commands(parser):
@@ -1597,10 +1652,13 @@ def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="steward")
     parser.add_argument("-V", "--version", action="version", version=f"%(prog)s {acp.VERSION}")
     _add_run_args(parser, top_level=True)
+    parser.set_defaults(no_skills=False)
     sub = parser.add_subparsers(dest="command", action=_Subcommand)
 
     acp_parser = sub.add_parser("acp", help="Serve the Agent Client Protocol on stdio.")
+    acp_parser.add_argument('--no-mcp', action='store_true', default=argparse.SUPPRESS, help='Disable MCP in ACP.')
     _add_model_args(acp_parser)
+    _add_skill_commands(sub.add_parser('skill', help='Manage passive SKILL.md reference bundles.'))
     _add_mcp_commands(sub.add_parser("mcp", help="Manage MCP servers and OAuth credentials."))
 
     config_parser = sub.add_parser("config", help="Manage OpenAI-compatible profiles.")
@@ -1711,6 +1769,8 @@ def main(argv: list[str] | None = None) -> int:
 def _main(argv: list[str] | None) -> int:
     parser = _parser()
     args = parser.parse_args(argv)
+    if args.skills and args.no_skills:
+        parser.error('--skill and --no-skills cannot be used together')
     if args.mcp_servers and getattr(args, "no_mcp", False):
         parser.error("--mcp and --no-mcp cannot be used together")
     if getattr(args, 'max_worldlines', 0) < 0:
@@ -1726,6 +1786,12 @@ def _main(argv: list[str] | None) -> int:
         return 2
     if args.command == "acp":
         return _run_async(acp.run_acp_stdio(args))
+    if args.command == 'skill':
+        try:
+            return _cmd_skill(args)
+        except (OSError, ValueError) as exc:
+            print(f'steward skill: {exc}', file=sys.stderr)
+            return 1
     if args.command == "mcp":
         if args.mcp_action == "add":
             http = args.url is not None

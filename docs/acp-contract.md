@@ -1,4 +1,4 @@
-# Steward ACP contract · Phase 15
+# Steward ACP contract · Phase 21
 
 `steward acp` serves JSON-RPC 2.0 over stdio: one UTF-8 object per line, one flushed line per response or notification. The host owns presentation, permissions and its external services. Steward owns the turn, causal graph and workspace publication. The protocol does not expose a database or a shell transport.
 
@@ -14,7 +14,8 @@
 | `mcpCapabilities` | `{"http":true,"sse":false}` (`stdio` is unconditional ACP baseline; `http` covers Streamable HTTP + `dsbot`; legacy `sse` disabled) |
 | `_meta.steering` | `{"supported":true}` |
 | `_meta.steward.contractVersion` | `1` |
-| `_meta.steward.methods` | `['_steward/status', '_steward/contract', '_steward/undo', '_steward/review', '_steward/race', '_steward/reap']` (ordered) |
+| `_meta.steward.methods` | `['_steward/status', '_steward/contract', '_steward/undo', '_steward/review', '_steward/race', '_steward/reap', '_steward/reconfigure']` (ordered) |
+| `_meta.steward` extensions | `hotplug: true, deskProtocolVersion: 1, askHost: true, milestones: true` |
 | `_meta.steward.hostBridge` | `{"server":"dsbot","tools":["dsbot_list_tools","dsbot_call_tool"]}` |
 | `_meta.steward.readMounts` | `true` (supports `_meta.steward.{readDirs, packs}` off-Bonsai mounts & diskless probes) |
 
@@ -97,6 +98,22 @@ Opening, loading, resuming, forking and displaying configuration make no network
 
 Unknown idle behavior is invalid. Supersession consumes older *pending* entries in that branch only. Injection acknowledges storage, not model consumption. The loop absorbs the inbox at the next step boundary without cancellation, a second prompt runner or edits to previously sent messages.
 
+## Live capabilities
+
+`steward skill list [--cwd DIR] [--discover-external] --output json` returns `steward.skills.v1`. Use `steward skill add [NAME] DIR [--disabled]`, then `enable NAME`, `disable NAME` or `remove NAME` (registry only). External discovery is inventory only. On new/load/resume, `_meta.steward.skills` replaces default selection: omit for valid enabled workspace, global and registered skills; specify exact names or directories (including disabled ones), or `[]` for none. This corresponds to repeatable `--skill` and `--no-skills`. Skills add only an on-demand SKILL.md catalog and read authority outside the workspace, never checks or PATH.
+
+`_steward/reconfigure` takes `{sessionId, readDirs?, packs?, skills?, noSkills?, mcpServers?}`. Each array replaces its dimension on the latest desired epoch; omission preserves it. Ambient mounts remain in force. Invalid grants, nonempty skills with `noSkills:true`, attempts to change Desk flags or exceed `--no-skills` / `--no-mcp` return `-32602` without changing either epoch. `dsbot` is fixed at open.
+
+The result is `{epoch, status, activeEpoch, pendingEpoch, skills, readDirs, packs, mcpServers}` (names for skills and servers). Idle changes are `applied`; while busy, one `queued` candidate supersedes the previous one. Only Trunk promotes it after a committed step (including parallel collapse), lease checkpoint or normal operation completion. `session/update` → `steward_capabilities_update` reports `{epoch, previousEpoch, status:"applied", changed, skills, readDirs, packs, mcpServers}`. Catalog changes append tail context, including `none` on removal. Cancellation, reap, close and disconnect discard pending grants. `_steward/status.capabilities` returns the active catalog, `epoch`, `pendingEpoch`, `noSkills`, `mcpEnabled`, `askHost`, `milestones`, `hostWait` and only `{name,transport,toolCount}` per MCP server, from cache without discovery or credentials.
+
+## Optional Desk channel
+
+Set `askHost` and/or `milestones` to `true` **both** in `initialize` → `clientCapabilities._meta.steward` and the session open's `_meta.steward` (including fork). Each defaults off and is frozen per session. Replay never generates milestones. A negotiated `ask_host` is exclusive, Trunk-only and must be the sole call; it grants no permission and creates no effect or receipt. Only two distinct questions may be dispatched per turn. `fact`, `convention` and `capability` require prior local investigation; `product` and `irreversible` require two distinct options.
+
+Reverse RPC `_steward/ask_host` (`ask-N`) carries `{sessionId, turnId, toolCallId, epoch, timeoutMs:900000, category, question, evidence, options}`. Supply a nonblank question (≤800 characters), 1–5 `{source,finding}` pairs (≤240/400), 0–4 options (≤300 each). Return `outcome:"answered"` with `source:"secretary"|"human"`, `answer` (retained up to 4096 characters), optional integer `selectedOption`; `"declined"` with optional `reason`; or `"retry"` with optional `epoch,note`. **After queuing a grant, reply retry rather than waiting for application**: the observation commits under the old epoch, then the swap precedes the next model request. Late replies are ignored.
+
+`steward_milestone` updates carry `{schema:"steward.milestone.v1", turnId, sequence, kind, timestampMs, branchId, step, epoch, nodeId, treeId, data}`. Kinds: `turn.started`, `workspace.changed` (first changed commit), `parallel.started` / `parallel.finished` (split, probe, race), `verification.changed` (causal `not_configured`, `unknown`, `failed`, `passed`, including regressions), `host.waiting` / `host.resolved`, `lease.renewed`, `progress.stalled`, and exactly one `turn.finished` including cancellation or failure. These are observations, not control messages.
+
 ## External host boundary
 
 | Surface | Contract |
@@ -105,9 +122,9 @@ Unknown idle behavior is invalid. Supersession consumes older *pending* entries 
 | Generic `mcpServers` | Non-`dsbot` `stdio` (`command, args?, env?`) and Streamable `http` (`url, headers?`) servers mount onto the peripheral MCP Client bus (see [docs/mcp-and-auth-contract.md](mcp-and-auth-contract.md)); `type:"sse"` is rejected with `-32602`. Exposed via exactly two byte-constant meta-tools: `mcp_list(server?, query?, tool?, kind?)` and `mcp_call(server, tool?, arguments?, uri?)` (`kind:"fetch"`, `_meta:{mcpServer:"<server>"}` or `"*"`). |
 | Approval & fencing | In `accept-edits`, external MCP, DS Bot, and approval-gated tool calls require `session/request_permission`. `allow_always` applies only to the same `(authority, operation, scope)` triple—unwrapping routed calls via `Tools.resolve_call` so `operation` is always the real target tool name (never the outer wrapper)—and clears on mode change, fork, rebind or close. Single-shot requests (`scope: null`) never offer `allow_always`. Permission prompts surface target subtool names and unwrapped `rawInput`. Lists, resources and `annotations.readOnlyHint: true` tools need no approval by default. `stdio` MCP subprocesses strip `SENSITIVE_ENV_KEYS`, avoid fd leakage, register in the `reap` process ledger, and are fenced on `session/close`, `_steward/reap`, EOF watchdog, and `steward reap`. |
 | In-process `RoutedTools` | Python embedders passing `acp._Server(..., tools_factory=route_tools(CustomTools, ...))` compose transparently underneath `AcpTools`: core 6 tools plus chosen `hot` (optionally `compact`) tools plus `<prefix>_help`/`<prefix>_call` stay Byte-0 frozen across `STEWARD_PROBE`, `STEWARD_SPLIT`, and `recon -> race`, while target `Effect` (`writes`, `check`, `approval`, `exclusive`) and `resolve_call` propagate end-to-end. |
-| Model tool array | Kernel definitions for the mode plus only the fixed bridge (`dsbot_*`) and/or fixed generic (`mcp_list`, `mcp_call`) definitions when attached. Never expand a mutable remote catalog into model tools. |
+| Model tool array | Kernel definitions for the mode plus the fixed MCP pair even at zero servers unless `--no-mcp`, `dsbot_*` when attached and `ask_host` when negotiated. Never expand a mutable remote catalog into model tools. |
 
-**Byte 0 is immutable.** Only a new root created with attachments includes the bridge and/or MCP notes in its initial system prompt. Load, resume and fork do not retrofit that prompt or rewrite prior messages.
+**Byte 0 is immutable.** Only new roots include enabled peripheral notes in their initial system prompt. Load, resume and fork do not retrofit that prompt or rewrite prior messages.
 
 Before appending a regular user turn on an attached branch, check its system prompt and visible `context` messages for each required note. If any is absent, append `[context(note), ..., user(prompt)]` in **one node**; otherwise append just the user message. Preserve images. The last message is always the unanswered user turn for preflight folding. Internal context is not replayed as a user chunk or considered by task extraction. A subsequent turn restores missing notes if a fold removed them.
 

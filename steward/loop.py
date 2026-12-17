@@ -11,6 +11,7 @@ and folding live in ``context``.
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import re
 import time
@@ -364,6 +365,11 @@ class _ExecutedTools:
 
 async def _execute_segments(store: Store, branch_id: str, base_tree: str | None, tools: Tools,
                             runner: BatchRunner, calls: list[ToolCall], task_prefix: str, on_event) -> _ExecutedTools:
+    sole = getattr(tools, 'requires_sole_call', None)
+    if len(calls) > 1 and sole and (name := next((c.name for c in calls if sole(c.name)), None)):
+        message = f'Error: {name} must be the sole tool call. No tools in this batch ran.'
+        return _ExecutedTools(base_tree, [dict(role='tool', tool_call_id=c.call_id, content=message)
+                                         for c in calls], [], set())
     needs_reads = any(
         call.name == "read" and not (isinstance(call.arguments, dict) and call.arguments.get("outline"))
         for call in calls)
@@ -708,8 +714,10 @@ async def _lease_checkpoint(store: Store, branch_id: str, model, tools: Tools,
         if result:
             if result.state != 'RUNNING':
                 return _LeaseOutcome('stop', state=result.state)
-            return _LeaseOutcome('renew', lease_limit=min(max_steps, steps + result.child_steps + LEASE_RENEWAL_STEPS),
-                                 child_steps=result.child_steps)
+            new_limit = min(max_steps, steps + result.child_steps + LEASE_RENEWAL_STEPS)
+            _emit(on_event, dict(type='lease.renewed', branch_id=branch_id, steps=steps + result.child_steps,
+                                 lease_limit=new_limit, reason='worldline'))
+            return _LeaseOutcome('renew', lease_limit=new_limit, child_steps=result.child_steps)
     tree_id, ledger = await _live_ledger(
         store, branch_id, tools, wrote_workspace, contract, tree_id)
     summary, declared = _split_lease_status(reply.text)
@@ -765,6 +773,7 @@ async def run_branch(store: Store, branch_id: str, model, tools: Tools, runner: 
                      closing_spec: ClosingSpec = AUTHOR_CLOSING,
                      turn: worldline.SplitTurn | None = None, channel=None,
                      soft_deadline: float | None = None,
+                     on_safe_point: Callable | None = None,
                      default_system_prompt: str | None = DEFAULT_SYSTEM_PROMPT,
                      on_event: Callable[[dict], None] | None = None) -> RunResult:
     """Run a branch until the model stops, a failure occurs, or the budget ends."""
@@ -792,14 +801,31 @@ async def run_branch(store: Store, branch_id: str, model, tools: Tools, runner: 
                      and turn.max_worldlines >= 2)
         can_probe = turn.allow_probe and turn.max_worldlines >= 1
         if (tools.read_only_probe or not closing_spec.allow_lease_checkpoints or channel or turn.trunk != branch_id
-                or not (can_split or can_probe)):
+                or not (can_split or can_probe or on_safe_point)):
             turn = None
         else:
             turn.allow_split = can_split
     pending_lease_hint: str | None = None
     role = _ACTIVE_ROLE.set(_ACTIVE_ROLE.get() or "trunk")
+
+    async def safe_point():
+        # No children, pending batches or unaccounted step results at this boundary.
+        nonlocal tools, progress, contract
+        if on_safe_point is None or _ACTIVE_ROLE.get() != 'trunk' or channel or tools.read_only_probe:
+            return
+        replacement = on_safe_point()
+        if inspect.isawaitable(replacement):
+            replacement = await replacement
+        if replacement is not None:
+            tools = replacement
+            progress = _ProgressTracker()
+            if not contract.commands and tools.verification_commands:
+                contract = _turn_contract(store, branch_id, tools, turn_base_tree)
+
     try:
         while steps < max_steps:
+            warned = progress.stall_warned
+            paused = getattr(tools, 'host_wait_seconds', 0)
             result = await step(store, branch_id, model, tools, runner,
                                 default_system_prompt=default_system_prompt,
                                 step_index=steps + 1, max_steps=max_steps,
@@ -818,6 +844,11 @@ async def run_branch(store: Store, branch_id: str, model, tools: Tools, runner: 
                 lease_limit = min(max_steps, lease_limit + EDIT_INITIAL_LEASE_STEPS - EXPLORE_LEASE_STEPS)
             if result.child_steps:
                 lease_limit = min(max_steps, lease_limit + result.child_steps)
+            if soft_deadline is not None:
+                soft_deadline += getattr(tools, 'host_wait_seconds', 0) - paused
+            if not warned and progress.stall_warned:
+                _emit(on_event, dict(type='progress.stalled', branch_id=branch_id, severity='warning'))
+            await safe_point()
             if result.state != "RUNNING":
                 break
             if soft_deadline is not None and time.monotonic() >= soft_deadline:
@@ -830,17 +861,19 @@ async def run_branch(store: Store, branch_id: str, model, tools: Tools, runner: 
                 break
             if progress.stop_requested:
                 stop_reason = "stall_detected"
+                _emit(on_event, dict(type='progress.stalled', branch_id=branch_id, severity='stopped'))
                 break
             if closing_spec.allow_lease_checkpoints and steps >= lease_limit and steps < max_steps:
                 outcome = await _lease_checkpoint(
                     store, branch_id, model, tools, default_system_prompt, on_event,
                     steps=steps, max_steps=max_steps, wrote_workspace=wrote_workspace,
                     contract=contract, turn=turn, runner=runner)
+                steps += outcome.child_steps
+                await safe_point()
                 if outcome.action == "stop":
                     text = outcome.text or text
                     break
                 lease_renewals += 1
-                steps += outcome.child_steps
                 lease_limit = outcome.lease_limit
                 pending_lease_hint = outcome.hint
                 if soft_deadline is not None and time.monotonic() >= soft_deadline:

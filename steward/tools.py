@@ -1438,7 +1438,7 @@ class _ToolView:
 
 
 _UNROUTED = frozenset((*TOOL_NAMES, 'mcp_list', 'mcp_call', 'dsbot_list_tools', 'dsbot_call_tool',
-                       'dsbot_list', 'dsbot_call'))
+                       'dsbot_list', 'dsbot_call', 'ask_host'))
 
 
 def _compact_definition(name, schema, original):

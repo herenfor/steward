@@ -151,6 +151,14 @@ steward run --cwd /path/to/repo \
   --pack /opt/packs/sta-tcl \
   "Update timing constraints and pass sta-lint"
 
+# Inventory passive bundles (external discovery grants nothing); registrations never copy files
+steward skill list --cwd /repo --discover-external --output json  # steward.skills.v1
+steward skill add docs /opt/skills/docs --disabled
+steward skill enable docs
+steward run --cwd /repo --skill docs "Read SKILL.md and check the examples"  # or --no-skills
+steward skill disable docs
+steward skill remove docs
+
 # Attach external MCP servers (stdio or Streamable HTTP + OAuth 2.1) and control per-run mounting
 steward mcp add docs --url https://mcp.example.com/mcp
 steward mcp login docs --no-browser
@@ -197,7 +205,7 @@ cargo test
 
 - [Agent / LLM Machine Contract (`llms.txt`)](llms.txt) — High-density zero-drift specification locked by introspection tests for external agents.
 - [Interactive Operations Manual (`docs/manual.html`)](docs/manual.html) — 100% offline single-file HTML workbench (instant search, live command builder, concurrency selector, and architecture diagrams).
-- [ACP v1 Protocol Contract (`docs/acp-contract.md`)](docs/acp-contract.md) — Session lifecycle, per-model `reasoningEfforts` sync, off-Bonsai `readMounts`, 2-meta-tool bridge & generic `mcpServers` isolation, and 6 `_steward/*` primitives.
+- [ACP v1 Protocol Contract (`docs/acp-contract.md`)](docs/acp-contract.md) — `_steward/reconfigure` swaps mounts, skills and MCP servers at Trunk safe points (`steward_capabilities_update`). ACP keeps MCP definitions stable even with no servers unless `--no-mcp` is set. Desk clients can opt in at both initialization and session open to `ask_host` (reverse `_steward/ask_host`) and `steward_milestone` (`steward.milestone.v1`).
 - [MCP Client & OAuth 2.1 Contract (`docs/mcp-and-auth-contract.md`)](docs/mcp-and-auth-contract.md) — `stdio` & Streamable HTTP transports, `reap` process fencing, fixed `mcp_list`/`mcp_call` Byte-0 invariance, open OAuth 2.1 vault (`<state_dir>/auth.json`), and model gateway OAuth slot.
 - [Domain Pack Contract v1 (`docs/domain-pack-contract.md`)](docs/domain-pack-contract.md) — Four-layer progressive specification for Off-Bonsai read-only mounts, diskless `STEWARD_PROBE`, `llms.txt` routers, `[DOC]` validator pointers, and `pack.json`.
 - [Engineering Notes](docs/engineering-notes.md) · [Benchmarks](docs/benchmarks.md) · [Rust Kernel Contract](docs/rust-kernel-contract.md) · [Process Runtime Semantics](docs/runtime.md).

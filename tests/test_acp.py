@@ -204,7 +204,7 @@ def test_worldline_dsbot_permission_scope_and_stream(workspace, monkeypatch, app
             ids = {u['toolCallId'] for u in starts}
             assert len(ids) == 2 and all(i.endswith(':2:same') for i in ids)
             assert first['params']['toolCall']['toolCallId'] in ids
-            assert all(len(p['tools']) == 8 and p['tools'] == requests[0]['tools'] for p in requests)
+            assert all(len(p['tools']) == 10 and p['tools'] == requests[0]['tools'] for p in requests)
             errors = [m for p in requests for m in p['messages'] if m.get('tool_call_id') == 'same']
             assert errors and all(m['content'] == 'Error: dsbot team tools are trunk-only; complete workspace '
                                   'changes here and defer team actions to trunk.' for m in errors)
@@ -302,9 +302,11 @@ def test_lifecycle_and_exact_causal_resume(workspace, monkeypatch):
                                                   "promptCapabilities": {"image": True}, "_meta": {
                                                       "steering": {"supported": True}, "steward": {
                                                           "readMounts": True,
+                                                          "hotplug": True, "deskProtocolVersion": 1,
+                                                          "askHost": True, "milestones": True,
                                                           "contractVersion": 1, "methods": ["_steward/status", "_steward/contract",
                                                               "_steward/undo", "_steward/review", "_steward/race",
-                                                              "_steward/reap"],
+                                                              "_steward/reap", "_steward/reconfigure"],
                                                           "hostBridge": {"server": "dsbot", "tools": [
                                                               "dsbot_list_tools", "dsbot_call_tool"]}}}}}
             new = await wire.call("session/new", cwd=str(workspace))
@@ -369,7 +371,7 @@ def test_read_only_rejects_even_hallucinated_write_calls(workspace, monkeypatch)
             await wire.call("session/set_mode", sessionId=sid, modeId="plan")
             await wire.call("session/set_model", sessionId=sid, modelId="override")
             await wire.prompt(sid, "Inspect the note")
-            assert tool_names(requests[0][1]) == {"read", "glob", "grep"}
+            assert tool_names(requests[0][1]) == {"read", "glob", "grep", "mcp_list", "mcp_call"}
             assert requests[0][0].model == "override"
             statuses = [u["status"] for u in wire.updates if u["sessionUpdate"] == "tool_call_update"]
             assert statuses == ["failed"] * 3
@@ -436,7 +438,7 @@ def test_loopback_dsbot_fixed_tools(workspace, monkeypatch, mode):
                 assert permission['params']['toolCall']['name'] == 'dsbot_call_tool'
                 wire.select(permission, 'allow_once')
             assert (await wire.reply(prompt))['result']['stopReason'] == 'end_turn'
-            names = {"read", "glob", "grep", "dsbot_list_tools", "dsbot_call_tool"}
+            names = {"read", "glob", "grep", "dsbot_list_tools", "dsbot_call_tool", "mcp_list", "mcp_call"}
             if mode != "read-only":
                 names.update(("edit", "write", "bash"))
             assert tool_names(requests[0][1]) == names
@@ -1113,7 +1115,8 @@ def test_attached_host_note_and_handoff_across_fold(workspace, monkeypatch):
             with Store(config.session_db_path(sid)) as store:
                 notes = [n["messages"] for n in store.raw_chain(bid) if any(m.get("content") == acp._DSBOT_NOTE
                                                                            for m in n["messages"])]
-                assert notes == [[{"role": "context", "content": acp._DSBOT_NOTE}, {"role": "user", "content": task}]
+                assert notes == [[{"role": "context", "content": acp._DSBOT_NOTE},
+                                  {"role": "context", "content": acp.mcp.MCP_NOTE}, {"role": "user", "content": task}]
                                  for task in ("Turn one", "Turn three")]
                 assert store.branch(bid).system_prompt == prefix[0]["content"]
             assert sum(m["content"] == acp._DSBOT_NOTE for m in requests[-1][1]["messages"]) == 1

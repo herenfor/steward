@@ -151,6 +151,14 @@ steward run --cwd /path/to/repo \
   --pack /opt/packs/sta-tcl \
   "更新时序约束并通过 sta-lint 校验"
 
+# 盘点只读技能包，外部目录只列出、不自动授权；注册、启用、停用、移除均不修改源文件
+steward skill list --cwd /repo --discover-external --output json  # steward.skills.v1
+steward skill add docs /opt/skills/docs --disabled
+steward skill enable docs
+steward run --cwd /repo --skill docs "阅读 SKILL.md 并检查示例"  # 或 --no-skills
+steward skill disable docs
+steward skill remove docs
+
 # 接入外部 MCP 服务（stdio 或 Streamable HTTP + 开放 OAuth 2.1）并按需开关挂载
 steward mcp add docs --url https://mcp.example.com/mcp
 steward mcp login docs --no-browser
@@ -197,7 +205,7 @@ cargo test
 
 - [交互式操作手册（`docs/manual.html`）](docs/manual.html)：100% 离线单文件 HTML 工作台，含即时搜索、交互式命令拼装器、并发范式选型表与架构图解。
 - [Agent / LLM 机器契约（`llms.txt`）](llms.txt)：由自省单测锁死零漂移的高密度技术规格，供外部 Agent 直接加载。
-- [ACP v1 协议契约（`docs/acp-contract.md`）](docs/acp-contract.md)：ACP 会话生命周期、每模型思考档位联动、只读参考挂载 `readMounts`、`dsbot` 隔离桥与通用 `mcpServers` 挂载，以及 6 个 `_steward/*` 原语。
+- [ACP v1 协议契约（`docs/acp-contract.md`）](docs/acp-contract.md)：`_steward/reconfigure` 在主干安全点切换挂载、技能和 MCP 服务，发送 `steward_capabilities_update`。除非指定 `--no-mcp`，零服务时也保留 MCP 工具定义。Desk 可在初始化与打开会话时双重协商 `ask_host`（反向 `_steward/ask_host`）及 `steward_milestone`（`steward.milestone.v1`）。
 - [MCP Client 与 OAuth 2.1 契约（`docs/mcp-and-auth-contract.md`）](docs/mcp-and-auth-contract.md)：`stdio` 与 Streamable HTTP 传输、`reap` 进程围栏、固定 `mcp_list`/`mcp_call` Byte-0 不变性、`<state_dir>/auth.json` 凭据金库安全模型与模型网关开放 OAuth 槽位规范。
 - [Domain Pack 领域包契约 v1（`docs/domain-pack-contract.md`）](docs/domain-pack-contract.md)：四层渐进式外部知识挂载、无盘只读查册坍缩 `STEWARD_PROBE`、`llms.txt` 路由、`[DOC]` 校验指针与极薄 `pack.json` 规范。
 - [开发手记：All Context You Need; All Attention You Need](docs/engineering-notes.md)：双水位折叠、无盘盲审与前缀缓存热力学复盘。

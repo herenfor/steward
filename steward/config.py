@@ -446,6 +446,10 @@ def _profile_oauth(profile: dict) -> dict | None:
 
 def _prepare_config(cfg, profiles):
     _reject_dynamic_tokens(cfg)
+    if 'skills' in cfg:
+        from .skills import validate_registry
+
+        validate_registry(cfg['skills'])
     if "mcp_servers" in cfg:
         from .mcp import validate_servers
 
