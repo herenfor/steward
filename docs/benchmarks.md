@@ -132,5 +132,5 @@
 
 仓库 `docs/` 下同时保留了早期原型演进阶段的公开基线对照记录（均已做路径与网关脱敏，不美化原始成败数据）：
 
-- [`benchmark-er0252-results.md`](benchmark-er0252-results.md)：早期 v1 原型与 `mini-swe-agent` 在 `ER-0252` 上的同题对照（该轮暴露了早期“单文件免盲审”启发式漏放未定义符号的问题，促成了后续显式 `--review` 机制）。
-- [`benchmark-selis23-results.md`](benchmark-selis23-results.md) 与 [`v2-verify-results.md`](v2-verify-results.md)：早期原型与 `pi` 在 `selis#23`（`deepseek-flash`）上的同题对照，以及切换为 6 工具微内核后的单边复验记录。
+- [`benchmarks/benchmark-er0252-results.md`](benchmarks/benchmark-er0252-results.md)：早期 v1 原型与 `mini-swe-agent` 在 `ER-0252` 上的同题对照（该轮暴露了早期“单文件免盲审”启发式漏放未定义符号的问题，促成了后续显式 `--review` 机制）。
+- [`benchmarks/benchmark-selis23-results.md`](benchmarks/benchmark-selis23-results.md) 与 [`benchmarks/v2-verify-results.md`](benchmarks/v2-verify-results.md)：早期原型与 `pi` 在 `selis#23`（`deepseek-flash`）上的同题对照，以及切换为 6 工具微内核后的单边复验记录。

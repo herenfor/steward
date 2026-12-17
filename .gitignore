@@ -38,5 +38,6 @@ cargo-tmp/
 target/
 benchmarks/results/*.tmp
 
-# 本机设置
+# 本机设置与本地历史暂存
 .claude/
+.local-archive/

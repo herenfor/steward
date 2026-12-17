@@ -3,7 +3,7 @@
 - 运行：`20261128-v2-real-5`；模式：`real`；基线：`cc1c9e7`；基线文件数：1638
 - 模型：`deepseek-flash`；BASE_URL：`https://api.example.com/v1`
 - 运行目录：`/tmp/steward-v2-runs/20261128-v2-real-5`
-- 原始 JSON：[`/workspace/steward/benchmarks/results/selis23-steward-v2-20261128-v2-real-5.json`](../benchmarks/results/selis23-steward-v2-20261128-v2-real-5.json)
+- 原始 JSON：[`/workspace/steward/benchmarks/results/selis23-steward-v2-20261128-v2-real-5.json`](../../benchmarks/results/selis23-steward-v2-20261128-v2-real-5.json)
 - 总耗时：437.899s
 
 ## 0. 本轮修复

@@ -6,8 +6,8 @@
 
 - [README](../README.md)
 - [v2 微内核蓝图](v2-microkernel-blueprint.md)（锁定）
-- [v2 验证结果](v2-verify-results.md)
-- [执行层语义](runtime.md)
+- [v2 验证结果](../benchmarks/v2-verify-results.md)
+- [执行层语义](../runtime.md)
 
 > 注：`v2-microkernel-blueprint.md` 中“保留旧 `agent/` 暂不删除”的过渡说明已被 2026-11-28 的 v1 剥离取代；蓝图其余设计仍为当前依据。
 
@@ -43,8 +43,8 @@
 
 ## Benchmark 证据
 
-- [benchmark-er0252-results.md](benchmark-er0252-results.md)（v1 历史）
-- [benchmark-selis23-results.md](benchmark-selis23-results.md)（v1 历史）
-- [benchmark-er0252-miniswe-vs-steward.md](benchmark-er0252-miniswe-vs-steward.md)（锁定）
-- [benchmark-selis23-pi-vs-steward.md](benchmark-selis23-pi-vs-steward.md)（锁定）
+- [benchmark-er0252-results.md](../benchmarks/benchmark-er0252-results.md)（v1 历史）
+- [benchmark-selis23-results.md](../benchmarks/benchmark-selis23-results.md)（v1 历史）
+- [benchmark-er0252-miniswe-vs-steward.md](../benchmarks/benchmark-er0252-miniswe-vs-steward.md)（锁定）
+- [benchmark-selis23-pi-vs-steward.md](../benchmarks/benchmark-selis23-pi-vs-steward.md)（锁定）
 - [stage-6.3-steward-verify.md](stage-6.3-steward-verify.md)（v1 Stage 6.3 验证）

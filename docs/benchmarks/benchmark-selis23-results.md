@@ -1,4 +1,4 @@
-> **历史 benchmark 证据（v1）**：本文记录旧 `agent/` 时代的对照结果，保留作证据，不代表当前 v2 实现；当前实现请以 [`README.md`](../README.md) 和 [`v2 微内核蓝图`](v2-microkernel-blueprint.md) 为准。
+> **历史 benchmark 证据（v1）**：本文记录旧 `agent/` 时代的对照结果，保留作证据，不代表当前 v2 实现；当前实现请以 [`README.md`](../README.md) 和 [`v2 微内核蓝图`](../archive/v2-microkernel-blueprint.md) 为准。
 
 # selis#23 实网对比结果：官方 pi vs Steward
 
