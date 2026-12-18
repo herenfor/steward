@@ -7,8 +7,12 @@ from pathlib import Path
 
 DIRECTORY_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
 READ_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
-VALID_PERMISSIONS = ("read-only", "workspace-write", "full-access")
+VALID_PERMISSIONS = ("read-only", "read-only-exec", "workspace-write", "full-access")
 DEFAULT_PERMISSIONS = "workspace-write"
+
+
+def is_read_only_permission(value: str) -> bool:
+    return value in ("read-only", "read-only-exec")
 
 
 def normalise_permissions(value, *, default=DEFAULT_PERMISSIONS):

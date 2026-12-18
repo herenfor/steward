@@ -301,7 +301,7 @@ def test_lifecycle_and_exact_causal_resume(workspace, monkeypatch):
                                                   "sessionCapabilities": {"list": {}, "resume": {}, "fork": {}, "close": {}},
                                                   "promptCapabilities": {"image": True}, "_meta": {
                                                       "steering": {"supported": True}, "steward": {
-                                                          "readMounts": True,
+                                                          "readMounts": True, "readOnlyExec": True,
                                                           "hotplug": True, "deskProtocolVersion": 1,
                                                           "writeDirs": True, "foldTokens": True,
                                                           "askHost": True, "milestones": True,
@@ -887,6 +887,7 @@ def test_invalid_rpc_and_workspace_change_on_load(workspace, tmp_path):
 
 
 @pytest.mark.parametrize(("permissions", "initial"), [("read-only", "read-only"),
+                                                      ("read-only-exec", "read-only-exec"),
                                                       ("workspace-write", "accept-edits"),
                                                       ("full-access", "bypass")])
 def test_acp_permissions_reach_kernel_and_workspace_alias(workspace, tmp_path, monkeypatch, permissions, initial):

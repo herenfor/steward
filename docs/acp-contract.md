@@ -15,7 +15,7 @@
 | `_meta.steering` | `{"supported":true}` |
 | `_meta.steward.contractVersion` | `1` |
 | `_meta.steward.methods` | `['_steward/status', '_steward/contract', '_steward/undo', '_steward/review', '_steward/race', '_steward/reap', '_steward/reconfigure']` (ordered) |
-| `_meta.steward` extensions | `hotplug: true, deskProtocolVersion: 1, writeDirs: true, foldTokens: true, askHost: true, milestones: true` |
+| `_meta.steward` extensions | `hotplug: true, deskProtocolVersion: 1, writeDirs: true, foldTokens: true, readOnlyExec: true, askHost: true, milestones: true` |
 | `_meta.steward.hostBridge` | `{"server":"dsbot","tools":["dsbot_list_tools","dsbot_call_tool"]}` |
 | `_meta.steward.readMounts` | `true` (supports `_meta.steward.{readDirs, packs}` off-Bonsai mounts & diskless probes) |
 
@@ -63,7 +63,7 @@ Opening, loading, resuming, forking and displaying configuration make no network
 
 | Option | Invariant |
 | --- | --- |
-| `mode` | `read-only`, `accept-edits`, `bypass` map to kernel permissions. A regular workspace-write turn requests host approval before dispatching bash; leaving that mode clears the session approval. |
+| `mode` | `read-only` uses snapshot tools. `read-only-exec` adds [per-command shell approval](acp-integration.md#read-only-diagnostics) in the physical workspace. `accept-edits` permits workspace edits and offers session approval for bash. `bypass` grants full access. Mode changes clear cached approvals. |
 | `model` | A profile switch changes endpoint, credentials and model settings together. Per-model settings override the profile; CLI effort/output defaults apply when neither sets the field. A raw ID stays on the current connection. Switching applies the target default or carries the current effort to the nearest supported level (ties prefer non-disabled, then lower effort). |
 | `thought_level` | Options refresh immediately on model switch: model `reasoning_efforts`, then profile `reasoning_efforts`, then the model family. Disabled is `none` (`off` accepted on input). Unsupported levels return `-32602`; an empty list rejects every level. Moving the slider never changes its options. |
 

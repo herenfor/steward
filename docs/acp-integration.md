@@ -1,8 +1,24 @@
-# ACP integration: external outputs and live fold windows
+# ACP integration
 
-See the [ACP wire contract](acp-contract.md) for transport, session lifecycle and errors. Feature-detect `agentCapabilities._meta.steward.writeDirs` and `.foldTokens` from `initialize` before sending these fields.
+See the [ACP wire contract](acp-contract.md) for transport, session lifecycle and errors. Check the feature flags in `initialize` under `agentCapabilities._meta.steward` before using an extension.
 
-Open a session with an existing output directory outside the workspace:
+## Read-only diagnostics
+
+Use `read-only` for snapshot inspection with `read`, `glob` and `grep`. When `readOnlyExec` is `true`, an idle session can switch to **Read only (gated shell)** with `session/set_mode`.
+
+```json
+{"jsonrpc":"2.0","id":4,"method":"session/set_mode","params":{"sessionId":"<id>","modeId":"read-only-exec"}}
+```
+
+`read_only_exec` and `readOnlyExec` are aliases. The server reports `read-only-exec` as the canonical mode. Each `bash` call triggers a separate `session/request_permission`, even for repeated commands in the same batch. Show the full `toolCall.rawInput.command` and return `allow_once` or `reject_once`. The server never offers or accepts `allow_always` for these calls.
+
+Approved commands run in the physical `cwd` with the host user's privileges. A command can modify files or access paths outside the workspace. Approve only trusted diagnostics and use an OS sandbox when isolation is required. With `--permissions read-only-exec`, the CLI prompts for each command and denies execution without an interactive terminal.
+
+Both modes confine file tools to the workspace, authorized mounts and published session logs. They disable `edit`, `write`, verification requirements, writable splits, race and undo in ACP. Inspection preserves the last writable turn's baseline. Switch back to `read-only` to disable shell access. Diskless probes always run with only `read`, `glob` and `grep`.
+
+## External outputs and live fold windows
+
+Check `writeDirs` and `foldTokens` before opening a session with an existing output directory outside the workspace.
 
 ```json
 {"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/work/project","_meta":{"steward":{"writeDirs":["/work/exports"],"foldTokens":"512k"}}}}

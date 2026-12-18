@@ -728,6 +728,7 @@ steward config --show   # 安全查看配置（自动脱敏 api_key）</pre>
               <select id="bPerms">
                 <option value="workspace-write">workspace-write（默认：写锁在工作区）</option>
                 <option value="read-only">read-only（只读：read / glob / grep）</option>
+                <option value="read-only-exec">read-only-exec（只读，逐条审批 bash 命令）</option>
                 <option value="full-access">full-access（允许显式写外部普通文件）</option>
               </select>
             </div>
@@ -932,7 +933,12 @@ steward config --show   # 安全查看配置（自动脱敏 api_key）</pre>
               <tr>
                 <td><code>read-only</code></td>
                 <td><code>read</code> · <code>glob</code> · <code>grep</code></td>
-                <td>严格锁定在工作区非符号链接文件与会话 spill 目录内，适合审计与只读探查。</td>
+                <td>仅允许读取工作区、已授权的挂载目录及已发布的会话日志，适合审计与只读探查。</td>
+              </tr>
+              <tr>
+                <td><code>read-only-exec</code></td>
+                <td><code>read</code> · <code>glob</code> · <code>grep</code> · <code>bash</code></td>
+                <td>文件工具沿用只读边界。每条 shell 命令均须通过终端或 ACP 单独批准，不能授予会话级权限。无盘探查仍禁用 shell。</td>
               </tr>
               <tr>
                 <td><code>workspace-write</code> <span class="badge b-sky">默认</span></td>
@@ -949,7 +955,7 @@ steward config --show   # 安全查看配置（自动脱敏 api_key）</pre>
         </div>
         <div class="callout warn">
           <strong>安全边界提醒：</strong>无盘审查（<code>review</code>）与共享探路（<code>--recon</code>）永远只读快照树与 spill 目录；
-          可写模式下的 <code>bash</code> 直接以当前宿主进程权限运行，文件工具的路径检查不是 OS 沙箱。如需限制 Shell 命令的文件或网络访问，请在外层套用容器或 OS 沙箱。
+          <code>bash</code> 直接以当前宿主进程权限运行，获批的诊断命令也可能修改文件。如需限制 Shell 命令的文件或网络访问，请在外层套用容器或 OS 沙箱。
         </div>
       </section>
 

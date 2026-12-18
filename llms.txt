@@ -25,7 +25,7 @@ Prebuilt Steward release archives and wheels run on Linux x86_64/aarch64, macOS 
 - `--profile <name>` — named profile from `config.json` (also accepts `<profile>/<model>` when `--model` is omitted).
 - `--model <id>` — model ID or `<profile>/<model>` selector (splits on first `/` when `--profile` is unset and prefix matches a configured profile; preserves provider-slashed IDs like `openrouter/anthropic/claude-sonnet-4`).
 - `--effort <level>` — reasoning effort: `none | minimal | low | medium | high | xhigh | max | ultra | persistent` (`off` accepted as `none`).
-- `--permissions <mode>` — `read-only | workspace-write | full-access`.
+- `--permissions <mode>` — `read-only | read-only-exec | workspace-write | full-access`.
 - `--base-url <url>` — OpenAI-compatible base URL (trailing `/responses` auto-selects `responses` API).
 - `--api <proto>` — `chat` (`chat-completions`, `openai-completions`) or `responses` (`openai-responses`).
 - `--service-tier <tier>` — provider service tier (e.g. `fast`, `priority`, `flex`, or `none` to clear).
@@ -118,7 +118,8 @@ Prebuilt Steward release archives and wheels run on Linux x86_64/aarch64, macOS 
 ### Permissions (`--permissions`)
 | Mode | Tools | File & Execution Boundary |
 | :--- | :--- | :--- |
-| `read-only` | `read`, `glob`, `grep` | Workspace non-symlink files, mounted `read_roots`, & session spill only. |
+| `read-only` | `read`, `glob`, `grep` | Workspace non-symlink files, authorized mounts and published session logs only. |
+| `read-only-exec` | `read`, `glob`, `grep`, `bash` | Same file boundaries. Each command needs a fresh terminal or ACP approval. Probes have no shell access. |
 | `workspace-write` (default) | All 6 tools | Explicit `read`/`glob`/`grep` may read host paths and mounts; `edit`/`write` stay inside the workspace or an authorized trunk `--write-dir` (reject symlinks and read-only mounts). |
 | `full-access` | All 6 tools | Also allows explicit non-symlink writes outside workspace (`race` candidates clamp to `workspace-write`; `read_roots` remain hard read-only). |
 
@@ -172,7 +173,7 @@ Prebuilt Steward release archives and wheels run on Linux x86_64/aarch64, macOS 
 ## 5. ACP v1 Server (`steward acp`)
 
 - **Transport**: JSON-RPC 2.0 over stdio (one UTF-8 JSON object per line; errors: `-32700` parse, `-32600` invalid request, `-32601` unknown method, `-32602` invalid params/mode/busy/unsupported effort). For remote launches via `ssh -T`, redirect any login shell/profile output to `stderr` so `stdout`/`stdin` carry only pure JSON-RPC frames.
-- **Handshake (`initialize`)**: `protocolVersion: 1`, `agentInfo: {name: "steward", version: "2.8.0"}`, `loadSession: true`, `sessionCapabilities: {list, resume, fork, close}`, `promptCapabilities: {image: true}`, `mcpCapabilities: {http: true, sse: false}`, `_meta.steering.supported: true`, `_meta.steward: {contractVersion: 1, methods: [...], hostBridge: {server: "dsbot", tools: ["dsbot_list_tools", "dsbot_call_tool"]}, readMounts: true}`.
+- **Handshake (`initialize`)** includes `protocolVersion: 1`, `agentInfo: {name: "steward", version: "2.8.0"}`, `loadSession: true`, `sessionCapabilities: {list, resume, fork, close}`, `promptCapabilities: {image: true}`, `mcpCapabilities: {http: true, sse: false}`, `_meta.steering.supported: true`, `_meta.steward: {contractVersion: 1, methods: [...], hostBridge: {server: "dsbot", tools: ["dsbot_list_tools", "dsbot_call_tool"]}, readMounts: true, readOnlyExec: true}`.
 - **Standard session methods**:
   - `session/new(cwd, mcpServers?, _meta.steward.{readDirs?, packs?}?)` — open fresh root; returns `{sessionId, modes, models, configOptions}`.
   - `session/load(sessionId, cwd?, mcpServers?, _meta.steward.{readDirs?, packs?}?)` — open, re-authorize mounts & replay raw user/assistant history (including images).
@@ -184,7 +185,7 @@ Prebuilt Steward release archives and wheels run on Linux x86_64/aarch64, macOS 
   - `session/set_config_option(sessionId, configId, value)` / `session/set_mode(sessionId, modeId)` / `session/set_model(sessionId, modelId)` — idle only.
 - **Model & per-model thinking sync**:
   - `models.availableModels[]` carries `{modelId, name, _meta: {reasoningEfforts: [{id, name}, ...]}}` (`[]` hides host slider).
-  - `configOptions` exposes `mode` (`read-only | accept-edits | bypass`), `model` (matching `availableModels`), and dynamic `thought_level` (strictly aligned with active model's allowed efforts; unsupported levels return `-32602`; switching models converges effort deterministically).
+  - `configOptions` exposes `mode` (`read-only | read-only-exec | accept-edits | bypass`), `model` (matching `availableModels`), and dynamic `thought_level`. Unsupported levels return `-32602`. Switching models converges effort deterministically to a supported level.
 - **Mid-turn steering (`_session/steering`)**: accepts text-only `prompt` + `_meta.steering.{idleBehavior: "promptRequired"|"enqueue", supersedes?: bool}`; appends to branch inbox absorbed at next step boundary without cancelling or breaking prefix cache.
 - **Host bridge & generic MCP Client isolation (`dsbot` + `mcp_list` / `mcp_call`)**: loopback HTTP server `dsbot` stays on its dedicated 2 fixed meta-tools `dsbot_list_tools(query?, name?)` and `dsbot_call_tool(name, arguments?)` (`kind: "fetch"`, `_meta.mcpServer: "dsbot"`). All other `http` (Streamable HTTP) and `stdio` entries in `mcpServers` mount onto the peripheral MCP Client bus via exactly 2 byte-constant meta-tools `mcp_list(server?, query?, tool?, kind?)` and `mcp_call(server, tool?, arguments?, uri?)` (`kind: "fetch"`, `_meta.mcpServer: "<server>"`); `type: "sse"` is rejected (`-32602`). Byte-0 immutability is preserved on `-c`/`load`/`resume`/`fork` via one-node `[context, user]` injection, and `:handoff` / `write-split` / `STEWARD_PROBE` keep identical wire tool schemas (`write-split` rejects `dsbot_call_tool` and external MCP writes as trunk-only; `STEWARD_PROBE` denies all except `read`/`glob`/`grep`; `blind_review` mounts zero MCP). In `accept-edits`, external MCP and DS Bot calls request host approval (`allow_always` is scoped by authority, operation and scope, and omitted for single-shot requests); `stdio` MCP children strip `SENSITIVE_ENV_KEYS`, close internal fds (`storage.lock`), and register in the `reap` process ledger. Dynamic OAuth 2.1 tokens live exclusively in `auth.json` (`<state_dir>/auth.json`, `0600`, `auth.lock`, `sensitive_paths()`-protected; never in `config.json`), shared by MCP HTTP servers and optional open-standard `profiles.<name>.oauth` model gateway slots (static `api_key` / env vars always take priority).
 - **Live capabilities** (`hotplug: true`): `skills` and `noSkills` are also accepted in new/load/resume `_meta.steward`. ACP keeps MCP declarations even at zero servers unless `--no-mcp`; HTTP clients recheck auth.json and renegotiate on change.

@@ -25,7 +25,7 @@ from agent_runtime.batch import BatchRunner
 from . import config, context, llm, loop, mcp, snapshots
 from .context import RECON_READ_PROMPT
 from .dag import Store, effect_history
-from .paths import DEFAULT_PERMISSIONS, ExecutionPolicy, normalise_permissions
+from .paths import DEFAULT_PERMISSIONS, ExecutionPolicy, is_read_only_permission, normalise_permissions
 from .tools import DEFAULT_SYSTEM_PROMPT, Tools, Write
 
 PROBE_SYSTEM_PROMPT = """You are a read-only investigator. Explore the repository snapshot and answer the investigation goal concisely. Do not modify files. Use `read`, `glob`, and `grep` only."""
@@ -583,7 +583,8 @@ async def speculative_race(store: Store, base_node: str, task: str, model,
     permissions = normalise_permissions(permissions)
     if permissions == "full-access":
         permissions = "workspace-write"
-    elif permissions == "read-only":
+    read_only = is_read_only_permission(permissions)
+    if read_only:
         verification_commands = ()
     paths = [Path(workspace) for workspace in workspaces]
     if len(paths) < 2:
@@ -705,7 +706,7 @@ async def speculative_race(store: Store, base_node: str, task: str, model,
                 ver_status, _ = loop._tree_verification_state(
                     store, branch, result.tree_id, verification_commands, local=True)
                 verification[branch] = ver_status
-                if result.state == "COMPLETE" and result.tree_id:
+                if not read_only and result.state == "COMPLETE" and result.tree_id:
                     changed = (
                         snapshots.changed_files(store.db, resolved_base_tree, result.tree_id)
                         if resolved_base_tree else []
@@ -719,7 +720,7 @@ async def speculative_race(store: Store, base_node: str, task: str, model,
         await asyncio.gather(*tasks.keys(), return_exceptions=True)
         raise
 
-    if winner is None and not verification_commands:
+    if not read_only and winner is None and not verification_commands:
         ranked: list[tuple[int, str]] = []
         for branch, result in results.items():
             if result.state != "COMPLETE" or not result.tree_id or not resolved_base_tree:

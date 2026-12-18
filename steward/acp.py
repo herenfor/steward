@@ -24,13 +24,16 @@ from . import (__version__, config, context, host, llm, loop, mcp, packs, reap, 
                skills, snapshots, workflows, worldline)
 from .dag import Store, VerificationContract
 from .llm import SOFT_FOLD_TOKENS, OpenAIStreamClient, Telemetry, _ACTIVE_BRANCH, _to_daemon_thread
-from .paths import ExecutionPolicy, ReadMount
+from .paths import ExecutionPolicy, ReadMount, is_read_only_permission
 from .tools import DEFAULT_SYSTEM_PROMPT, ApprovalRequest, Effect, Invocation, Tools, Write, _definition, _opt_str, _req_str
 
 VERSION = __version__
-_MODES = {"read-only": "Read only", "accept-edits": "Workspace", "bypass": "Full access"}
-_PERMISSIONS = {"read-only": "read-only", "accept-edits": "workspace-write", "bypass": "full-access"}
+_MODES = {"read-only": "Read only", "read-only-exec": "Read only (gated shell)",
+          "accept-edits": "Workspace", "bypass": "Full access"}
+_PERMISSIONS = {"read-only": "read-only", "read-only-exec": "read-only-exec",
+                "accept-edits": "workspace-write", "bypass": "full-access"}
 _MODE_ALIASES = dict.fromkeys(("plan", "ask", "readonly"), "read-only") | dict.fromkeys(
+    ("read_only_exec", "readOnlyExec"), "read-only-exec") | dict.fromkeys(
     ("accept_edits", "acceptEdits"), "accept-edits") | dict.fromkeys(
     ("yolo", "bypassPermissions"), "bypass") | {value: mode for mode, value in _PERMISSIONS.items()}
 _DSBOT_LIST = "dsbot_list_tools"
@@ -389,7 +392,7 @@ class _Session:
                 logging.getLogger(__name__).debug('milestone unavailable', exc_info=True)
 
     def writable(self) -> None:
-        if self.mode == "read-only":
+        if is_read_only_permission(self.mode):
             raise ValueError("operation requires a writable mode")
 
     def model(self, *, main: bool) -> OpenAIStreamClient:
@@ -669,7 +672,7 @@ class _Server:
         if model is not None:
             model.fold_tokens = new.fold_tokens
         if not session.resolved['checks_configured']:
-            session.resolved['verification_commands'] = new.checks if session.mode != 'read-only' else ()
+            session.resolved['verification_commands'] = () if is_read_only_permission(session.mode) else new.checks
         if old.bus is not None and old.bus.clients:
             threading.Thread(target=old.bus.close, daemon=True).start()
         self.update(session.sid, 'steward_capabilities_update', epoch=new.number, previousEpoch=old.number,
@@ -1122,8 +1125,9 @@ class _Server:
 
     def tools(self, session, tree, *, policy: ExecutionPolicy | None = None, tools_factory=None):
         factory = self._tool_factory(session, tools_factory)
-        return factory(db=session.store.db, workspace=None if session.mode == "read-only" else session.cwd,
-                       snapshot_root=session.cwd if session.mode == "read-only" else None,
+        snapshot_only = session.mode == "read-only"
+        return factory(db=session.store.db, workspace=None if snapshot_only else session.cwd,
+                       snapshot_root=session.cwd if snapshot_only else None,
                        tree_id=tree, spill_dir=session.spill, permissions=session.resolved["permissions"],
                        verification_commands=session.resolved["verification_commands"],
                        policy=policy or session.policy or self.policy)
@@ -1231,7 +1235,7 @@ class _Server:
 
     async def run_turn(self, session: _Session, text: str, images: list[dict[str, str]], branch, model, runner):
         store, branch_id = session.store, session.branch_id
-        read_only = session.mode == "read-only"
+        read_only = is_read_only_permission(session.mode)
         policy = getattr(session, 'policy', None) or self.policy
         tree = snapshots.capture(store.db, session.cwd, base_tree_id=branch.tree_id,
                                  protected=policy.protected_for(session.cwd))
@@ -1479,8 +1483,8 @@ class _Server:
                                                 "sessionCapabilities": {k: {} for k in ("list", "resume", "fork", "close")},
                                                 "promptCapabilities": {"image": True},
                                                 "_meta": {"steering": {"supported": True}, "steward": {
-                                                     'hotplug': True, 'deskProtocolVersion': 1,
-                                                     'writeDirs': True, 'foldTokens': True,
+                                                    'hotplug': True, 'deskProtocolVersion': 1,
+                                                    'writeDirs': True, 'foldTokens': True, 'readOnlyExec': True,
                                                     'askHost': True, 'milestones': True,
                                                     "contractVersion": 1, "readMounts": True, "methods": _METHODS, "hostBridge": {
                                                         "server": "dsbot", "tools": [_DSBOT_LIST, _DSBOT_CALL]}}}}}
