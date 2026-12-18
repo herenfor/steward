@@ -1090,9 +1090,13 @@ class _Server:
         chain = store.raw_chain(branch_id)
         receipts = store.receipts(branch_id)
         history = effect_history(chain)
-        checks = context.tree_checks(receipts, tree, contract['commands'], context.receipt_floor(chain, receipts) or 0,
-                                     pending=history.pending)
-        status, code = context.check_status(checks)
+        if contract['commands']:
+            checks = context.tree_checks(receipts, tree, contract['commands'],
+                                         context.receipt_floor(chain, receipts) or 0,
+                                         pending=history.pending)
+            status, code = context.check_status(checks)
+        else:
+            status, code = 'not_configured', None
         result = {"sessionId": session.sid, "branchId": branch_id, "headId": branch.head_id, "treeId": tree,
                   "effectId": history.effect_id, "externalEffects": len(history.operations), "pendingEffects": len(history.pending),
                   "baseNode": session.entry["base_node"], "baseTree": base, "state": branch.state, "mode": session.mode,
@@ -1182,15 +1186,17 @@ class _Server:
         steps = _integer(params, "maxSteps", min(self.args.max_steps, workflows.DEFAULT_REVIEW_MAX_STEPS), 1)
         return await workflows.blind_review(session.store, branch.head_id, task, model,
                                             reap.TrackedBatchRunner(4, session_id=session.sid, store_root=self.store_root),
-                                            policy=session.policy, tools_factory=self.tools_factory,
-                                            snapshot_root=session.cwd,
-                                            baseline_tree=baseline, spill_dir=session.spill, max_steps=steps)
+                                             policy=session.policy, tools_factory=self.tools_factory,
+                                             snapshot_root=session.cwd,
+                                             verification_commands=session.resolved["verification_commands"],
+                                             baseline_tree=baseline, spill_dir=session.spill, max_steps=steps)
 
     async def review_result(self, session, params):
         with closing(session.model(main=False)) as model:
             result = await self.review(session, params, model)
             return {"verdict": result.verdict, "reason": result.reason, "branchId": result.branch_id,
-                    "steps": result.steps, "usage": _usage(model.telemetry.summary())}
+                    "steps": result.steps, "coverageComplete": result.coverage_complete,
+                    "usage": _usage(model.telemetry.summary())}
 
     async def prompt(self, session: _Session, text: str, images: list[dict[str, str]]) -> dict:
         sid, store, branch_id = session.sid, session.store, session.branch_id

@@ -118,6 +118,9 @@ def bridge_version(binary: Path | None = None) -> str:
 def _mapped_error(message: str) -> Exception:
     if "path not in snapshot:" in message:
         return FileNotFoundError(message)
+    budget_marker = "workspace snapshot budget exceeded:"
+    if budget_marker in message:
+        return ValueError(message[message.index(budget_marker):])
     if any(marker in message for marker in (
         "unknown node:",
         "unknown branch:",

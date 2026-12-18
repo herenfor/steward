@@ -1067,7 +1067,9 @@ def test_steering_and_live_causal_reads(workspace, monkeypatch):
             assert config.read_runs()[-1]["telemetry"]["append_only_rate"] == 1.0
             status = await wire.call("_steward/status", **p)
             assert status["state"] == "COMPLETE" and status["receipts"][0]["command"] == "true"
-            assert status["verification"] == {"commands": [], "status": "passed", "locked": False, "exitCode": 0}
+            assert status["verification"] == {"commands": [], "status": "not_configured", "locked": False,
+                                               "exitCode": None}
+            assert status["receipts"][0]["command"] == "true" and status["receipts"][0]["exit_code"] == 0
 
     asyncio.run(exercise())
 
@@ -1200,6 +1202,7 @@ def test_contract_status_review_and_explicit_undo(workspace, monkeypatch):
                                               ({"task": "Check coverage", "baseTree": early_tree}, "Check coverage", "NEEDS_FIX")):
                     review = await wire.call("_steward/review", **p, maxSteps=2, **kwargs)
                     assert review["verdict"] == verdict and review["reason"] and review["steps"] == review["usage"]["calls"] == 1
+                    assert review["coverageComplete"] is True
                     assert store.branch(review["branchId"]).workspace is None
                     payload = requests[-1][1]
                     assert tool_names(payload) == {"read", "glob", "grep"}

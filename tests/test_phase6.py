@@ -510,7 +510,7 @@ def test_missing_conclusion_preserves_responses_items(repo, monkeypatch):
 
 @pytest.mark.parametrize('review_replies,verdict,state', [
     ([FAIL], 'ERROR', 'FAILED'), ([ModelReply(text='unsure'), FAIL], 'ERROR', 'FAILED'),
-    ([ModelReply(text='unsure'), ModelReply(text='no conclusion')], 'NO_VERDICT', 'INCOMPLETE'),
+     ([ModelReply(text='unsure'), ModelReply(text='no conclusion')], 'ERROR', 'INCOMPLETE'),
 ])
 def test_no_review_evidence_never_triggers_repair(repo, review_replies, verdict, state, capsys):
     store, ws = repo
@@ -520,7 +520,9 @@ def test_no_review_evidence_never_triggers_repair(repo, review_replies, verdict,
     review = result.review
     assert (review.verdict, review.state) == (verdict, state)
     assert store.branch(review.branch_id).state == state
-    assert session.review_payload(review)['error'] == ('ModelHTTPError: model HTTP 503: busy' if verdict == 'ERROR' else None)
+    expected_error = ('reviewer did not return a valid verdict' if state == 'INCOMPLETE' else
+                      'ModelHTTPError: model HTTP 503: busy' if verdict == 'ERROR' else None)
+    assert session.review_payload(review)['error'] == expected_error
     assert result.state == store.branch(branch).state == 'COMPLETE'
     projection = store.projection(branch)
     assert [m['content'] for m in projection if m['role'] == 'user'] == ['change file']
@@ -562,8 +564,7 @@ def test_failed_author_and_probe(repo, tmp_path):
     result = asyncio.run(workflows.solve_with_review(store, store.branch(branch).head_id, 'inspect', model,
                                                     BatchRunner(2), workspace=tmp_path / 'author', probe_goal='look'))
     assert result.author_state == 'FAILED'
-    assert result.review.skipped and result.review.state == 'SKIPPED' and result.review.verdict == 'SKIPPED'
-    assert result.review.branch_id is None
+    assert result.review is None
     assert '503' in result.author_error and len(model.requests) == 4
     assert 'partial probe' not in str(store.projection(result.author_branch))
 

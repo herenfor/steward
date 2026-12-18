@@ -12,13 +12,14 @@ candidate with a non-empty diff.
 from __future__ import annotations
 
 import asyncio
+import json
 import re
 import shutil
 import tempfile
 from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Literal
 
 from agent_runtime.batch import BatchRunner
 
@@ -30,11 +31,18 @@ from .tools import DEFAULT_SYSTEM_PROMPT, Tools, Write
 
 PROBE_SYSTEM_PROMPT = """You are a read-only investigator. Explore the repository snapshot and answer the investigation goal concisely. Do not modify files. Use `read`, `glob`, and `grep` only."""
 
-REVIEW_SYSTEM_PROMPT = """You are an independent code reviewer. Inspect the unified diff and read-only candidate snapshot against the original task. Default to APPROVED. Reserve NEEDS_FIX for confirmed functional bugs, verified regressions or broken invariants, concrete data loss, crash, race or security risks, or missing tests for critical changed behavior. Do not block on nitpicks, style preferences or unverified speculation. Finish with `VERDICT: APPROVED` or `VERDICT: NEEDS_FIX` on its own line, followed by a short technical reason."""
+REVIEW_SYSTEM_PROMPT = """You are an independent code reviewer. Inspect the unified diff for the stated snapshot workspace root and the read-only candidate snapshot against the original task. The evidence bundle lists authorized mounted roots separately; inspect relevant mounted roots when validating changes outside the Bonsai diff. External effects are not represented by that diff. Default to APPROVED. Reserve NEEDS_FIX for confirmed functional bugs, verified regressions or broken invariants, concrete data loss, crash, race or security risks, or missing tests for critical changed behavior. Do not block on nitpicks, style preferences or unverified speculation. Finish with `VERDICT: APPROVED` or `VERDICT: NEEDS_FIX` on its own line, followed by a short technical reason."""
 
 DEFAULT_REVIEW_MAX_STEPS = 16
 MAX_REVIEW_DIFF_BYTES = 120_000
 MAX_REVIEW_FILE_DIFF_BYTES = 20_000
+MAX_REVIEW_FILE_LIST_BYTES = 16 * 1024
+MAX_REVIEW_MOUNT_BYTES = 8 * 1024
+MAX_REVIEW_TASK_BYTES = 16 * 1024
+MAX_REVIEW_RECEIPTS = 12
+MAX_REVIEW_RECEIPT_BYTES = 4 * 1024
+MAX_REVIEW_EFFECT_BYTES = 8 * 1024
+ReviewVerdict = Literal["APPROVED", "NEEDS_FIX", "NO_DIFF", "INCOMPLETE_COVERAGE", "ERROR"]
 
 
 @dataclass
@@ -50,7 +58,7 @@ class ProbeResult:
 @dataclass
 class ReviewResult:
     branch_id: str | None
-    verdict: str
+    verdict: ReviewVerdict
     reason: str
     text: str
     steps: int
@@ -58,6 +66,7 @@ class ReviewResult:
     error: str | None
     skipped: bool = False
     tool_counts: dict[str, int] = field(default_factory=dict)
+    coverage_complete: bool = True
 
 
 @dataclass
@@ -72,7 +81,7 @@ class SolveResult:
     author_text: str
     author_error: str | None
     author_tools: dict[str, int]
-    review: ReviewResult
+    review: ReviewResult | None
     repair_branch: str | None
     repair_head: str | None
     repair_tree: str | None
@@ -152,6 +161,67 @@ def _stage_model(model, effort: str | None):
     return model
 
 
+def _bounded_review_text(text: str, limit: int) -> str:
+    encoded = text.encode('utf-8')
+    marker = b'\n...[truncated]\n'
+    if len(encoded) <= limit:
+        return text
+    return encoded[:max(0, limit - len(marker))].decode('utf-8', errors='ignore') + marker.decode()
+
+
+def _review_receipt_summary(store, branch_id, chain, tree_id, verification_commands=()) -> str:
+    contract = store.verification_contract(branch_id)
+    commands = contract.commands if contract and contract.commands else ()
+    if not commands:
+        commands = verification_commands
+    if commands:
+        command_text = _bounded_review_text(json.dumps(list(commands), ensure_ascii=False), 4096)
+        locked = bool(contract and contract.commands)
+        baseline = contract.baseline if contract else store.root_tree(branch_id)
+        contract_text = f'Verification contract: commands={command_text}; locked={str(locked).lower()}; baseline={baseline}'
+    else:
+        contract_text = 'Verification contract: not configured'
+
+    node_ids = {node['id'] for node in chain}
+    receipts = sorted((receipt for receipt in store.receipts(branch_id)
+                       if receipt['node_id'] in node_ids), key=lambda receipt: receipt['id'])
+    recent = receipts[-MAX_REVIEW_RECEIPTS:][::-1]
+    lines = [f'Current-tree command receipts (latest {len(recent)} of {len(receipts)}; '
+             'command | exit_code | tree_match):']
+    if recent:
+        lines.extend(
+            f"- {' '.join(receipt['command'].split())[:500]} | {receipt['exit_code']} | "
+            f"{'yes' if receipt['tree_id'] == tree_id else 'no'}"
+            for receipt in recent
+        )
+    else:
+        lines.append('- none')
+    return contract_text + '\n' + _bounded_review_text('\n'.join(lines), MAX_REVIEW_RECEIPT_BYTES)
+
+
+def _review_effect_summary(history) -> str:
+    operations = history.operations
+    pending_ids = {op['operation_id'] for op in history.pending}
+    settled = len(operations) - len(history.pending)
+    lines = [f'External operations: settled={settled}, pending={len(history.pending)}',
+             f'external_files_changed ({len(history.external_files_changed)}):']
+    paths = history.external_files_changed
+    lines.extend(f'- {path[:500]}' for path in paths[:20])
+    if len(paths) > 20:
+        lines.append(f'- ... {len(paths) - 20} more paths')
+    lines.append('External operation labels:')
+    labels = []
+    for operation in operations[:12]:
+        title = ' '.join((operation.get('title') or operation.get('tool') or 'external operation').split())[:160]
+        state = ('pending' if operation['operation_id'] in pending_ids else
+                 'failed' if operation.get('failed') else 'settled')
+        labels.append(f'- {title} ({state})')
+    lines.extend(labels or ['- none'])
+    if len(operations) > 12:
+        lines.append(f'- ... {len(operations) - 12} more operations')
+    return _bounded_review_text('\n'.join(lines), MAX_REVIEW_EFFECT_BYTES)
+
+
 async def run_probe(store: Store, node_id: str, goal: str, model, runner: BatchRunner, *,
                     policy: ExecutionPolicy | None = None, tools_factory=None,
                     source_branch: str | None = None,
@@ -183,6 +253,7 @@ async def blind_review(store: Store, candidate_head: str, task: str, model,
                        runner: BatchRunner, *, baseline_tree: str | None = None,
                        policy: ExecutionPolicy | None = None, tools_factory=None,
                        snapshot_root: str | Path | None = None,
+                       verification_commands: tuple[str, ...] = (),
                        max_steps: int = DEFAULT_REVIEW_MAX_STEPS, spill_dir: str | Path | None = None,
                        env: dict[str, str] | None = None,
                        reasoning_effort: str | None = None) -> ReviewResult:
@@ -193,19 +264,25 @@ async def blind_review(store: Store, candidate_head: str, task: str, model,
     candidate_branch = store.branch_at(candidate_head)
     if baseline_tree is None:
         baseline_tree = store.root_tree(candidate_branch.branch_id)
+    chain = store.raw_chain(candidate_branch.branch_id)
+    end = next(i for i, node in enumerate(chain, 1) if node['id'] == candidate_head)
+    chain = chain[:end]
+    history = effect_history(chain)
+    workspace_root = snapshot_root if snapshot_root is not None else candidate_branch.workspace
+    workspace_root_text = str(workspace_root) if workspace_root is not None else '(unknown)'
     batch = snapshots.diff_batch(
         store.db, baseline_tree, candidate_tree, max_file_bytes=MAX_REVIEW_FILE_DIFF_BYTES,
         max_bytes=MAX_REVIEW_DIFF_BYTES) if baseline_tree and candidate_tree else None
     if not batch or not batch['changed_files']:
-        reason = 'no file changes' if candidate_tree else 'candidate has no file snapshot'
-        chain = store.raw_chain(candidate_branch.branch_id)
-        end = next(i for i, node in enumerate(chain, 1) if node['id'] == candidate_head)
-        history = effect_history(chain[:end])
         if history.operations:
-            reason += (f'; external effects occurred ({len(history.operations)}, pending={len(history.pending)})'
-                       ' and are not covered by file-only diff review')
-        return ReviewResult(None, "NO_DIFF", reason, "", 0,
-                            "SKIPPED", None, True)
+            reason = (f'no Bonsai file changes in primary snapshot workspace root {workspace_root_text}, '
+                      f'but {len(history.operations)} external effects occurred outside that root '
+                      f'(settled={len(history.operations) - len(history.pending)}, pending={len(history.pending)}); '
+                      'these off-Bonsai changes are not represented by the snapshot diff and require human/host verification')
+            return ReviewResult(None, "INCOMPLETE_COVERAGE", reason, "", 0,
+                                "SKIPPED", None, True, coverage_complete=False)
+        reason = 'no file changes' if candidate_tree else 'candidate has no file snapshot'
+        return ReviewResult(None, "NO_DIFF", reason, "", 0, "SKIPPED", None, True)
 
     changed = batch['changed_files']
     chunks: list[str] = []
@@ -222,28 +299,59 @@ async def blind_review(store: Store, candidate_head: str, task: str, model,
         limit = MAX_REVIEW_DIFF_BYTES - len(notice.encode('utf-8'))
         diff = encoded[:limit].decode('utf-8', errors='ignore') + notice
 
+    shown_files = changed[:200]
+    omitted = f', ... {len(changed) - len(shown_files)} more files' if len(changed) > len(shown_files) else ''
+    changed_text = (_bounded_review_text(', '.join(shown_files),
+                                         MAX_REVIEW_FILE_LIST_BYTES - len(omitted.encode('utf-8')))
+                    + omitted)
+    policy = policy or ExecutionPolicy()
+    mounted_roots = []
+    for label, roots in (('read-only', policy.read_roots), ('writable', policy.write_roots)):
+        for mount in roots:
+            location = str(mount.canon)
+            if mount.alias != mount.canon:
+                location += f' (alias {mount.alias})'
+            mounted_roots.append(f'- {label}: {location}')
+    mount_summary = _bounded_review_text('\n'.join(mounted_roots) if mounted_roots else '- none',
+                                         MAX_REVIEW_MOUNT_BYTES)
+    receipt_summary = _review_receipt_summary(
+        store, candidate_branch.branch_id, chain, candidate_tree, verification_commands)
+    effect_summary = _review_effect_summary(history)
+    coverage_complete = not history.operations
+
     branch_id = store.fork(candidate_head, workspace=None,
                            system_prompt=REVIEW_SYSTEM_PROMPT, carry_history=False)
-    changed_list = ", ".join(changed)
+    changed_list = f'Changed files ({len(changed)}): {changed_text}'
     store.append_user(branch_id,
-                      f"Changed files ({len(changed)}): {changed_list}\n\n"
-                      f"Original task:\n{task}\n\nCandidate unified diff:\n{diff}\n\n"
+                      f"Snapshot workspace root: {workspace_root_text}\n"
+                      f"Mounted roots available for read-only review:\n{mount_summary}\n\n"
+                      f"{receipt_summary}\n\nExternal effects and off-Bonsai files:\n{effect_summary}\n\n"
+                      f"Bonsai changed files for primary snapshot root: {changed_list}\n\n"
+                      f"Original task:\n{_bounded_review_text(task, MAX_REVIEW_TASK_BYTES)}\n\n"
+                      f"Bonsai unified diff for primary snapshot root: {workspace_root_text}\n"
+                      f"Candidate unified diff:\n{diff}\n\n"
                       "Inspect the snapshot with read/glob/grep, then output "
                       "VERDICT: APPROVED or VERDICT: NEEDS_FIX with a short reason.")
     tools = (tools_factory or Tools)(db=store.db, tree_id=candidate_tree,
-                                     snapshot_root=snapshot_root or candidate_branch.workspace,
+                                     snapshot_root=workspace_root,
                                      permissions="read-only", read_only_probe=True, spill_dir=_spill_dir(spill_dir, store),
-                                     policy=(policy or ExecutionPolicy()).with_env(env))
+                                     policy=policy.with_env(env))
     with llm.causal_scope(role="review", branch=branch_id, parent_branch=candidate_branch.branch_id):
         result = await loop.run_branch(store, branch_id, model, tools, runner,
                                        max_steps=max_steps, closing_spec=REVIEW_CLOSING,
                                        default_system_prompt=REVIEW_SYSTEM_PROMPT)
     if result.error is not None or result.state == "FAILED":
         return ReviewResult(branch_id, "ERROR", result.error or "review failed", result.text,
-                            result.steps, "FAILED", result.error, False, result.tool_counts)
+                            result.steps, "FAILED", result.error, False, result.tool_counts,
+                            coverage_complete)
     verdict, reason = _parse_verdict(result.text)
+    review_error = result.error
+    if verdict not in {"APPROVED", "NEEDS_FIX"}:
+        verdict = "ERROR"
+        reason = "reviewer did not return a valid verdict"
+        review_error = reason
     return ReviewResult(branch_id, verdict, reason, result.text, result.steps, result.state,
-                        result.error, False, result.tool_counts)
+                        review_error, False, result.tool_counts, coverage_complete)
 
 
 async def _reviewed_turn(store, branch_id, task, model, runner, *, baseline, spill, env,
@@ -273,6 +381,7 @@ async def _reviewed_turn(store, branch_id, task, model, runner, *, baseline, spi
     verdict = await blind_review(store, head.head_id, task, model, runner, baseline_tree=baseline,
                                  max_steps=review_max_steps, spill_dir=spill,
                                  policy=policy, tools_factory=tools_factory,
+                                 verification_commands=verification_commands,
                                  reasoning_effort=review_effort)
     if verdict.verdict != "NEEDS_FIX":
         return author, verdict, None
@@ -355,8 +464,7 @@ async def solve_with_review(store: Store, base_node: str, task: str, model,
         author_text=author.text,
         author_error=author.error,
         author_tools=author.tool_counts,
-        review=review or ReviewResult(None, "SKIPPED", author.error or "author did not complete",
-                                      "", 0, "SKIPPED", None, True),
+        review=review,
         repair_branch=repair.branch_id if repair else None,
         repair_head=store.branch(repair.branch_id).head_id if repair else None,
         repair_tree=repair.tree_id if repair else None,

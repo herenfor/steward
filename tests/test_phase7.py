@@ -195,7 +195,7 @@ def test_step_limit_without_declared_completion_skips_blind_review(repo, tmp_pat
     else:
         result = asyncio.run(workflows.solve_with_review(store, store.branch(branch).head_id, 'write', client, runner,
                                                          workspace=tmp_path / 'author', author_max_steps=1))
-        assert result.author_state == 'INCOMPLETE' and result.review.skipped
+        assert result.author_state == 'INCOMPLETE' and result.review is None
     blind.assert_not_called()
     _, closing = payloads(client)
     prompt = closing['messages'][-1]['content']

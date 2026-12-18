@@ -314,7 +314,8 @@ def review_payload(review: ReviewResult | None) -> dict | None:
         return None
     return {"branch_id": review.branch_id, "verdict": review.verdict, "reason": review.reason,
             "text": review.text, "steps": review.steps, "state": review.state, "error": review.error,
-            "skipped": review.skipped, "tool_counts": review.tool_counts}
+            "skipped": review.skipped, "tool_counts": review.tool_counts,
+            "coverage_complete": review.coverage_complete}
 
 
 def telemetry_payload(telemetry: Telemetry) -> dict:
@@ -959,4 +960,5 @@ async def review_in_store(store: Store, branch_id: str, entry: dict, resolved: d
             spill_dir=config.session_spill_dir(sid, store.store_root) if sid else None,
             policy=session_policy(entry, policy), tools_factory=tools_factory,
             snapshot_root=entry.get("workspace") or branch.workspace,
+            verification_commands=resolved.get("verification_commands", ()),
         )

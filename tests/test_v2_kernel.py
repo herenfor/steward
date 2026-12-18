@@ -475,7 +475,7 @@ def test_fold_receipt_density_and_reasoning_fallback(tmp_path):
 
         receipt = _fold_receipt(store, branch, head, [(head, message)], None)
 
-        assert 'verification=passed' in receipt
+        assert 'verification=not_configured' in receipt
         assert len(receipt) <= 2000
         assert "cmd-0" not in receipt
         assert "cmd-6" in receipt
@@ -532,7 +532,7 @@ def test_soft_fold_waits_for_check_and_anchors_verified_claims(tmp_path):
         receipt = store.folds(branch)[0]["receipt"]
         assert 'changed_files=1 (+2/-1): app.py (+2/-1)' in receipt
         assert 'SUMMARY: Check passed; review the input next.' in receipt
-        assert 'verification=missing' in receipt
+        assert 'verification=not_configured' in receipt
         assert "CLAIM:" not in str(store.raw_chain(branch))
         assert 'test -s app.py' not in receipt
         assert store.young_messages(branch)[-1][1]["tool_call_id"] == "check"

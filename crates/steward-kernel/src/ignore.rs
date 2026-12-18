@@ -67,12 +67,31 @@ pub fn is_ignored(relative: &str, rules: &[IgnoreRule], is_dir: bool) -> bool {
     }
     candidates.any(|(candidate, directory)| {
         directory
-            && (candidate == "target"
+            && (is_generated_dir(candidate)
                 || matches!(
                     candidate.rsplit('/').next(),
-                    Some("node_modules" | ".venv" | "__pycache__" | ".vite-temp")
+                    Some(
+                        ".android-toolchain" | ".pnpm-store" | ".cargo" | ".npm-cache" | ".rustup"
+                    )
                 ))
     })
+}
+
+fn is_generated_dir(path: &str) -> bool {
+    path == "target"
+        || matches!(
+            path.rsplit('/').next(),
+            Some("node_modules" | ".venv" | "__pycache__" | ".vite-temp")
+        )
+}
+
+/// A base-tree entry can override toolchain and cache defaults. Generated
+/// directories still require an explicit negation. Hard exclusions always win.
+pub fn can_keep_tracked(relative: &str) -> bool {
+    !hard_excluded(relative)
+        && !relative
+            .match_indices('/')
+            .any(|(i, _)| is_generated_dir(&relative[..i]))
 }
 
 pub fn hard_excluded(relative: &str) -> bool {
@@ -273,11 +292,25 @@ mod tests {
             "src/target/x86.rs",
             "node_modules",
             ".venv",
+            ".android-toolchain",
+            ".pnpm-store",
+            ".cargo",
+            ".npm-cache",
+            ".rustup",
             "src/.steward-race-apply-a",
         ] {
             assert!(!is_ignored(path, &[], false), "{path}");
         }
-        for path in ["target/bin", "src/node_modules/dep", "sub/.venv/bin/python"] {
+        for path in [
+            "target/bin",
+            "src/node_modules/dep",
+            "sub/.venv/bin/python",
+            "sub/.pnpm-store/pkg/file",
+            "sub/.android-toolchain/sdk/file",
+            "sub/.cargo/registry/file",
+            "sub/.npm-cache/pkg/file",
+            "sub/.rustup/toolchains/file",
+        ] {
             assert!(is_ignored(path, &[], false), "{path}");
             assert!(!is_ignored(path, &parse_rules(["!**"]), false));
         }

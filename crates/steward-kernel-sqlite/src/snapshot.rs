@@ -9,11 +9,14 @@ use crate::SnapshotSource;
 use crate::blobs::{self, Blob, BlobBatch, BlobReader, blob_exists, load_blob};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use steward_kernel::{
-    IgnoreRule, Sha256, StoreError, directory_patterns, is_ignored, may_reinclude, merge_text_kway,
-    normalise_path, parse_rules, sha256_hex, unified_diff,
+    IgnoreRule, Sha256, StoreError, can_keep_tracked, directory_patterns, is_ignored, may_reinclude,
+    merge_text_kway, normalise_path, parse_rules, sha256_hex, unified_diff,
 };
 
 pub const MAX_BLOB_BYTES: u64 = 2 * 1024 * 1024;
+pub const MAX_WORKSPACE_FILES: u64 = 50_000;
+pub const MAX_WORKSPACE_INLINE_BYTES: u64 = 1_073_741_824;
+pub const MAX_WORKSPACE_TOTAL_BYTES: u64 = 16 * 1_073_741_824;
 pub const COMPRESS_THRESHOLD: usize = 4 * 1024;
 pub const CHECKPOINT_INTERVAL: u32 = 32;
 const RACY_WINDOW_NS: u64 = 1_000_000_000;
@@ -186,10 +189,9 @@ fn capture_once(
         Some(id) => load_entries(connection, id)?,
         None => BTreeMap::new(),
     };
-    // Keep tracked files through user ignore changes, but not through kernel exclusions.
     let tracked = base_entries
         .keys()
-        .filter(|p| !is_ignored(p, &[], false))
+        .filter(|p| can_keep_tracked(p))
         .cloned()
         .collect();
     let captured_ns = now_ns();
@@ -1346,13 +1348,21 @@ fn file_matches_cached(file: &FileMeta, cached: &CachedStat) -> bool {
         && file.ctime_ns == cached.ctime_ns
 }
 
-#[derive(Default)]
 struct Scan {
     files: Vec<FileMeta>,
     patterns: Vec<String>,
+    budget: WorkspaceScanBudget,
 }
 
 impl Scan {
+    fn new() -> Self {
+        Self {
+            files: Vec::new(),
+            patterns: Vec::new(),
+            budget: WorkspaceScanBudget::new(),
+        }
+    }
+
     fn load_rules(&mut self, rules: &mut Vec<IgnoreRule>, dir: &Path, scope: &str) {
         let local = directory_patterns(dir, scope);
         rules.extend(parse_rules(&local));
@@ -1360,12 +1370,66 @@ impl Scan {
     }
 }
 
+struct WorkspaceScanBudget {
+    max_files: u64,
+    max_inline_bytes: u64,
+    files: u64,
+    inline_bytes: u64,
+    total_bytes: u64,
+}
+
+impl WorkspaceScanBudget {
+    fn new() -> Self {
+        Self {
+            max_files: positive_env_limit("STEWARD_MAX_WORKSPACE_FILES", MAX_WORKSPACE_FILES),
+            max_inline_bytes: positive_env_limit(
+                "STEWARD_MAX_WORKSPACE_INLINE_BYTES",
+                MAX_WORKSPACE_INLINE_BYTES,
+            ),
+            files: 0,
+            inline_bytes: 0,
+            total_bytes: 0,
+        }
+    }
+
+    fn include(&mut self, directory: &Path, relative: &str, size: u64) -> Result<(), StoreError> {
+        let files = self.files.saturating_add(1);
+        let total_bytes = self.total_bytes.saturating_add(size);
+        let inline_bytes = if size <= MAX_BLOB_BYTES {
+            self.inline_bytes.saturating_add(size)
+        } else {
+            self.inline_bytes
+        };
+        if files > self.max_files
+            || inline_bytes > self.max_inline_bytes
+            || total_bytes > MAX_WORKSPACE_TOTAL_BYTES
+        {
+            return Err(StoreError::InvalidPath(format!(
+                "workspace snapshot budget exceeded: directory {} while scanning {} ({} non-ignored files, {} inline bytes, {} total bytes); select a specific sub-workspace/worktree or configure STEWARD_MAX_WORKSPACE_FILES (and STEWARD_MAX_WORKSPACE_INLINE_BYTES for inline bytes) for an explicit large-monorepo opt-in",
+                directory.display(), relative, files, inline_bytes, total_bytes,
+            )));
+        }
+        self.files = files;
+        self.inline_bytes = inline_bytes;
+        self.total_bytes = total_bytes;
+        Ok(())
+    }
+}
+
+fn positive_env_limit(name: &str, default: u64) -> u64 {
+    std::env::var(name)
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|value| *value > 0)
+        .unwrap_or(default)
+}
+
 fn scan(
     root: &Path,
     excluded: &HashSet<PathBuf>,
     tracked: &HashSet<String>,
 ) -> Result<Scan, StoreError> {
-    let mut result = Scan::default();
+    let mut result = Scan::new();
     if root.ancestors().any(|p| excluded.contains(p)) {
         return Err(StoreError::InvalidPath(format!("protected workspace: {}", root.display())));
     }
@@ -1386,12 +1450,8 @@ fn scan_dir(
     tracked: &HashSet<String>,
     result: &mut Scan,
 ) -> Result<(), StoreError> {
-    let mut children: Vec<_> = fs::read_dir(current)
-        .map_err(scan_error)?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(scan_error)?;
-    children.sort_by_key(|entry| entry.file_name());
-    for child in children {
+    for child in fs::read_dir(current).map_err(scan_error)? {
+        let child = child.map_err(scan_error)?;
         let path = child.path();
         if excluded.contains(&path) {
             continue;
@@ -1431,6 +1491,7 @@ fn scan_dir(
                 }
                 continue;
             }
+            result.budget.include(current, &relative, metadata.len())?;
             result.files.push(file_meta(&path, relative, &metadata)?);
         }
     }

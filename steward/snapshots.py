@@ -89,7 +89,11 @@ def workspace_files(workspace: str | os.PathLike[str], *,
 def capture(db: KernelBridge, workspace: str | os.PathLike[str], *,
             base_tree_id: str | None = None,
             protected: Iterable[str | os.PathLike[str]] = ()) -> str:
-    """Capture an immutable tree. The kernel also excludes the DB, sidecars and pool."""
+    """Capture an immutable tree subject to the kernel's all-or-nothing workspace budget.
+
+    The kernel also excludes the DB, sidecars and pool. Large repositories may
+    opt in to higher file and inline-byte limits through Steward's environment.
+    """
     result = db.request(
         "capture",
         workspace_dir=str(Path(workspace)),

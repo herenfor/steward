@@ -730,8 +730,12 @@ def _prepare_receipt(store, branch_id, checkpoint_node_id, young, kept_task, *, 
     # Never fold a stale PASS into the ledger while an external operation is outstanding.
     history = effect_history(chain)
     floor = receipt_floor(chain, receipts) or 0
-    status, code = check_status(tree_checks(receipts, tree_id, contract.commands, floor, pending=history.pending))
-    verification = f'failed({code})' if status == 'failed' else 'missing' if status == 'unknown' else status
+    if contract.commands:
+        status, code = check_status(tree_checks(receipts, tree_id, contract.commands, floor,
+                                                pending=history.pending))
+        verification = f'failed({code})' if status == 'failed' else 'missing' if status == 'unknown' else status
+    else:
+        verification = 'not_configured'
     tasks = [m['content'] for n in prefix for m in n['messages'] if m['role'] == 'user']
     active = next((t for t in reversed(tasks) if is_genuine_user_task(t)), '')
     folds = store.folds(branch_id)
