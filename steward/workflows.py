@@ -193,9 +193,10 @@ async def blind_review(store: Store, candidate_head: str, task: str, model,
     candidate_branch = store.branch_at(candidate_head)
     if baseline_tree is None:
         baseline_tree = store.root_tree(candidate_branch.branch_id)
-    changed = (snapshots.changed_files(store.db, baseline_tree, candidate_tree)
-               if baseline_tree and candidate_tree else [])
-    if not changed:
+    batch = snapshots.diff_batch(
+        store.db, baseline_tree, candidate_tree, max_file_bytes=MAX_REVIEW_FILE_DIFF_BYTES,
+        max_bytes=MAX_REVIEW_DIFF_BYTES) if baseline_tree and candidate_tree else None
+    if not batch or not batch['changed_files']:
         reason = 'no file changes' if candidate_tree else 'candidate has no file snapshot'
         chain = store.raw_chain(candidate_branch.branch_id)
         end = next(i for i, node in enumerate(chain, 1) if node['id'] == candidate_head)
@@ -206,26 +207,20 @@ async def blind_review(store: Store, candidate_head: str, task: str, model,
         return ReviewResult(None, "NO_DIFF", reason, "", 0,
                             "SKIPPED", None, True)
 
+    changed = batch['changed_files']
     chunks: list[str] = []
-    total_bytes = 0
-    for path in changed:
-        chunk = snapshots.file_diff(store.db, baseline_tree, candidate_tree, path)
-        if not chunk:
-            continue
-        encoded = chunk.encode("utf-8")
-        if len(encoded) > MAX_REVIEW_FILE_DIFF_BYTES:
-            chunk = encoded[:MAX_REVIEW_FILE_DIFF_BYTES].decode("utf-8", errors="replace")
+    for entry in batch['entries']:
+        path, chunk = entry['path'], entry['diff']
+        if entry['truncated']:
             chunk = chunk.rstrip() + f"\n... [file diff truncated; use read on {path} if needed]\n"
-            encoded = chunk.encode("utf-8")
-        if total_bytes + len(encoded) > MAX_REVIEW_DIFF_BYTES:
-            remaining = MAX_REVIEW_DIFF_BYTES - total_bytes
-            if remaining > 0:
-                chunks.append(encoded[:remaining].decode("utf-8", errors="replace"))
-            chunks.append("\n... [diff truncated at 120 KB]\n")
-            break
         chunks.append(chunk)
-        total_bytes += len(encoded)
     diff = "".join(chunks)
+    # The batch budget covers patches only. Count the review notices too.
+    encoded = diff.encode('utf-8')
+    if batch['truncated'] or len(encoded) > MAX_REVIEW_DIFF_BYTES:
+        notice = "\n... [diff truncated at 120 KB]\n"
+        limit = MAX_REVIEW_DIFF_BYTES - len(notice.encode('utf-8'))
+        diff = encoded[:limit].decode('utf-8', errors='ignore') + notice
 
     branch_id = store.fork(candidate_head, workspace=None,
                            system_prompt=REVIEW_SYSTEM_PROMPT, carry_history=False)

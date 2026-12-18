@@ -2,6 +2,20 @@
 
 See the [ACP wire contract](acp-contract.md) for transport, session lifecycle and errors. Check the feature flags in `initialize` under `agentCapabilities._meta.steward` before using an extension.
 
+## Inspecting changes
+
+Poll `_steward/status` or its alias `_session/status` with `sessionId` to get the sorted `filesChanged` list and `blastRadius`. The comparison uses the saved baseline unless you pass `baseTree`. For more than 32 changed files, polling shows the first 24 paths and the remaining count without generating patches. Smaller changes include line counts when the bounded patches are complete.
+
+Set `includeDiff` to `true` to inspect the committed snapshots. This request limits the response to 8192 UTF-8 bytes of patch text for two paths.
+
+```json
+{"jsonrpc":"2.0","id":5,"method":"_steward/status","params":{"sessionId":"<id>","includeDiff":true,"maxDiffBytes":8192,"diffPaths":["src/main.py","tests/test_main.py"]}}
+```
+
+`maxDiffBytes` must be a positive integer. It also caps each patch at the smaller of that value and 262144 bytes. Large files may get an omission notice. `diffPaths` accepts workspace-relative strings in display order and skips unchanged paths. An empty list selects all changes. Filtering leaves `filesChanged` complete. `diffTruncated` is true when a byte limit or large-file omission shortened the requested diff. Selecting paths alone does not count as truncation.
+
+For an exact full patch, send `includeDiff: true` and omit both options. The server reads the captured trees on a separate read-only connection and returns `diffTruncated: false`. Without `includeDiff`, the response omits `diff` and reports `diffTruncated: false`.
+
 ## Read-only diagnostics
 
 Use `read-only` for snapshot inspection with `read`, `glob` and `grep`. When `readOnlyExec` is `true`, an idle session can switch to **Read only (gated shell)** with `session/set_mode`.

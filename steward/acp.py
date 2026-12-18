@@ -22,7 +22,7 @@ from agent_runtime.batch import TaskSpec
 
 from . import (__version__, config, context, host, llm, loop, mcp, packs, reap, session as lifecycle,
                skills, snapshots, workflows, worldline)
-from .dag import Store, VerificationContract
+from .dag import Store, VerificationContract, effect_history
 from .llm import SOFT_FOLD_TOKENS, OpenAIStreamClient, Telemetry, _ACTIVE_BRANCH, _to_daemon_thread
 from .paths import ExecutionPolicy, ReadMount, is_read_only_permission
 from .tools import DEFAULT_SYSTEM_PROMPT, ApprovalRequest, Effect, Invocation, Tools, Write, _definition, _opt_str, _req_str
@@ -265,6 +265,28 @@ def _integer(params, key, default, minimum):
     if type(value) is not int or value < minimum:
         raise ValueError(f"{key} must be an integer >= {minimum}")
     return value
+
+
+def _status_diff(path, store_root, base, tree, paths, max_bytes):
+    """Inspect the captured trees without holding the session bridge's I/O lock."""
+    with Store(path, read_only=True, store_root=store_root) as store:
+        try:
+            if paths is None and max_bytes is None:
+                files = snapshots.changed_files(store.db, base, tree)
+                diff = snapshots.tree_diff(store.db, base, tree)
+                truncated = False
+                diffs = None
+            else:
+                batch = snapshots.diff_batch(store.db, base, tree, paths=paths or (), max_bytes=max_bytes,
+                                             max_file_bytes=min(max_bytes, 262_144) if max_bytes else None)
+                files, entries = batch['changed_files'], batch['entries']
+                diff = ''.join(entry['diff'] for entry in entries)
+                truncated = batch['truncated'] or any(entry['truncated'] for entry in entries)
+                diffs = {} if truncated else {entry['path']: entry['diff'] for entry in entries}
+        except KeyError as exc:
+            raise ValueError("unknown baseTree") from exc
+        radius = context.tree_blast_radius(store, base, tree, files=files, diffs=diffs, lightweight=True)
+        return {'filesChanged': files, 'blastRadius': radius, 'diff': diff, 'diffTruncated': truncated}
 
 
 def _ancestor(store, branch_id, params):
@@ -1044,28 +1066,48 @@ class _Server:
                 "locked": lock is not None, "baseline": lock.baseline if lock else session.entry["base_tree"]}
 
     def status(self, session, params):
+        result, diff = self._prepare_status(session, params)
+        if diff is not None:
+            result.update(diff())
+        return result
+
+    def _prepare_status(self, session, params):
+        """Capture session state and leave only immutable snapshot reads for the worker."""
+        include_diff = _flag(params, 'includeDiff', False)
+        paths = max_bytes = None
+        if include_diff and 'maxDiffBytes' in params:
+            max_bytes = _integer(params, 'maxDiffBytes', None, 1)
+        if include_diff and 'diffPaths' in params:
+            if not isinstance(params['diffPaths'], list):
+                raise ValueError('diffPaths must be a list of relative paths')
+            paths = tuple(snapshots.normalise_path(path) for path in params['diffPaths'])
         store, branch_id = session.store, session.branch_id
         branch = store.branch(branch_id)
         tree = branch.tree_id
         base = (_required_str(params, "baseTree") if params.get("baseTree") is not None
                 else session.entry["base_tree"])
+        contract = self.contract(session, {})
+        chain = store.raw_chain(branch_id)
+        receipts = store.receipts(branch_id)
+        history = effect_history(chain)
+        checks = context.tree_checks(receipts, tree, contract['commands'], context.receipt_floor(chain, receipts) or 0,
+                                     pending=history.pending)
+        status, code = context.check_status(checks)
+        result = {"sessionId": session.sid, "branchId": branch_id, "headId": branch.head_id, "treeId": tree,
+                  "effectId": history.effect_id, "externalEffects": len(history.operations), "pendingEffects": len(history.pending),
+                  "baseNode": session.entry["base_node"], "baseTree": base, "state": branch.state, "mode": session.mode,
+                  'externalFilesChanged': history.external_files_changed, 'capabilities': self.capabilities(session),
+                  "verification": {"commands": contract["commands"], "status": status, "exitCode": code,
+                                   "locked": contract["locked"]}, "folds": store.folds(branch_id), "receipts": receipts}
+        if include_diff:
+            return result, partial(_status_diff, store.path, store.store_root, base, tree, paths, max_bytes)
         try:
             files = snapshots.changed_files(store.db, base, tree)
         except KeyError as exc:
             raise ValueError("unknown baseTree") from exc
-        contract = self.contract(session, {})
-        receipts = store.receipts(branch_id)
-        history = store.effects(branch_id)
-        status, code = context.check_status(context.branch_checks(store, branch_id, tree, contract['commands']))
-        return {"sessionId": session.sid, "branchId": branch_id, "headId": branch.head_id, "treeId": tree,
-                "effectId": history.effect_id, "externalEffects": len(history.operations), "pendingEffects": len(history.pending),
-                "baseNode": session.entry["base_node"], "baseTree": base, "state": branch.state, "mode": session.mode,
-                "blastRadius": context.tree_blast_radius(store, base, tree),
-                "filesChanged": files, 'externalFilesChanged': history.external_files_changed,
-                'capabilities': self.capabilities(session),
-                "verification": {"commands": contract["commands"], "status": status, "exitCode": code,
-                                 "locked": contract["locked"]}, "folds": store.folds(branch_id), "receipts": receipts,
-                **({"diff": snapshots.tree_diff(store.db, base, tree)} if _flag(params, "includeDiff", False) else {})}
+        result.update(filesChanged=files, diffTruncated=False,
+                      blastRadius=context.tree_blast_radius(store, base, tree, files=files, lightweight=True))
+        return result, None
 
     async def race(self, session, params):
         session.writable()
@@ -1498,7 +1540,9 @@ class _Server:
             elif method == "_session/steering":
                 result = self.steer(self.session(params), params)
             elif method in ("_session/status", "_steward/status"):
-                result = self.status(self.session(params), params)
+                result, diff = self._prepare_status(self.session(params), params)
+                if diff is not None:
+                    result.update(await asyncio.to_thread(diff))
             elif method in _METHODS:
                 session = self.session(params)
                 if method == "_steward/contract":

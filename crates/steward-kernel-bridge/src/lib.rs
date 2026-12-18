@@ -8,8 +8,8 @@ use serde::{Deserialize, Serialize};
 use steward_kernel::{BranchState, Event, EventKind, EventStore, WorkspaceRef};
 use steward_kernel_sqlite::{
     AppendExtras, ConflictKind, MergeConflict, ReceiptInput, SqliteStore, SqliteStoreError, TreeEntry,
-    changed_files, entries, file_diff, list_files, materialize, materialize_strict, read_bytes, read_text,
-    tree_diff, tree_stats,
+    changed_files, diff_batch, entries, file_diff, list_files, materialize, materialize_strict,
+    read_bytes, read_text, tree_diff, tree_stats,
 };
 
 #[derive(Debug, Deserialize)]
@@ -192,6 +192,15 @@ pub enum Request {
     ChangedFiles {
         base_tree: Option<String>,
         head_tree: Option<String>,
+    },
+    DiffBatch {
+        base_tree: Option<String>,
+        head_tree: Option<String>,
+        #[serde(default)]
+        paths: Vec<String>,
+        max_files: Option<usize>,
+        max_bytes: Option<usize>,
+        max_file_bytes: Option<usize>,
     },
     FileDiff {
         base_tree: Option<String>,
@@ -605,6 +614,32 @@ impl Bridge {
             } => Ok(
                 serde_json::json!({"files": changed_files(self.store.connection(), base_tree.as_deref(), head_tree.as_deref()).map_err(display_error)?}),
             ),
+            Request::DiffBatch {
+                base_tree,
+                head_tree,
+                paths,
+                max_files,
+                max_bytes,
+                max_file_bytes,
+            } => {
+                let batch = diff_batch(
+                    &self.store,
+                    base_tree.as_deref(),
+                    head_tree.as_deref(),
+                    &paths,
+                    max_files,
+                    max_bytes,
+                    max_file_bytes,
+                )
+                .map_err(display_error)?;
+                let mut result = serde_json::json!({
+                    "changed_files": batch.changed_files, "truncated": batch.truncated,
+                });
+                result["entries"] = batch.entries.into_iter().map(|entry| {
+                    serde_json::json!({"path": entry.path, "diff": entry.diff, "truncated": entry.truncated})
+                }).collect();
+                Ok(result)
+            }
             Request::FileDiff {
                 base_tree,
                 head_tree,

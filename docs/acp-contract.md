@@ -139,7 +139,7 @@ All methods below require an open `sessionId`. IDs and tree references are opaqu
 
 | Method | Additional parameters | Result fields |
 | --- | --- | --- |
-| `_steward/status` (alias `_session/status`) | `baseTree?: string, includeDiff?: bool` | `sessionId, branchId, headId, treeId, effectId, externalEffects, pendingEffects, baseNode, baseTree, state, mode, blastRadius, filesChanged, externalFilesChanged, capabilities, verification, folds, receipts, diff?` |
+| `_steward/status` (alias `_session/status`) | `baseTree?: string, includeDiff?: bool, maxDiffBytes?: integer, diffPaths?: string[]` | `sessionId, branchId, headId, treeId, effectId, externalEffects, pendingEffects, baseNode, baseTree, state, mode, blastRadius, filesChanged, externalFilesChanged, capabilities, verification, folds, receipts, diffTruncated, diff?` |
 | `_steward/contract` | `commands?: string[]` | `commands, locked, baseline` |
 | `_steward/undo` | `nodeId?, workspaceOnly?: bool` | `changed, undoneToNodeId, branchId, headId, treeId` |
 | `_steward/review` | `task?, baseTree?, maxSteps?` | `verdict, reason, branchId, steps, usage` |
