@@ -50,7 +50,7 @@
 
 ## 实测开销与系统足迹
 
-深度工程复盘见 [Steward 开发手记：All Context You Need; All Attention You Need](docs/engineering-notes.md)，完整账单见 [实测与基准报告](docs/benchmarks.md) 与 [跨模型×跨底座受控评测](docs/benchmark-cross-harness-3051c4d.md)。
+完整系统与实证研究见 [Steward v2.8.0 实证研究报告](docs/empirical-study-v2.8.zh.md)（[English](docs/empirical-study-v2.8.md)）；工程复盘见 [Steward 开发手记：All Context You Need; All Attention You Need](docs/engineering-notes.md)，完整账单见 [实测与基准报告](docs/benchmarks.md) 与 [跨模型×跨底座受控评测](docs/benchmark-cross-harness-3051c4d.md)。
 
 ### 1. 同模型同仓库实战账单：Steward 自举（含无盘盲审）vs 通用单流 Shell Agent
 

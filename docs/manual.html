@@ -728,6 +728,7 @@ steward config --show   # 安全查看配置（自动脱敏 api_key）</pre>
               <select id="bPerms">
                 <option value="workspace-write">workspace-write（默认：写锁在工作区）</option>
                 <option value="read-only">read-only（只读：read / glob / grep）</option>
+                <option value="read-only-exec">read-only-exec（只读，逐条审批 bash 命令）</option>
                 <option value="full-access">full-access（允许显式写外部普通文件）</option>
               </select>
             </div>
@@ -932,7 +933,12 @@ steward config --show   # 安全查看配置（自动脱敏 api_key）</pre>
               <tr>
                 <td><code>read-only</code></td>
                 <td><code>read</code> · <code>glob</code> · <code>grep</code></td>
-                <td>严格锁定在工作区非符号链接文件与会话 spill 目录内，适合审计与只读探查。</td>
+                <td>仅允许读取工作区、已授权的挂载目录及已发布的会话日志，适合审计与只读探查。</td>
+              </tr>
+              <tr>
+                <td><code>read-only-exec</code></td>
+                <td><code>read</code> · <code>glob</code> · <code>grep</code> · <code>bash</code></td>
+                <td>文件工具沿用只读边界。每条 shell 命令均须通过终端或 ACP 单独批准，不能授予会话级权限。无盘探查仍禁用 shell。</td>
               </tr>
               <tr>
                 <td><code>workspace-write</code> <span class="badge b-sky">默认</span></td>
@@ -949,7 +955,7 @@ steward config --show   # 安全查看配置（自动脱敏 api_key）</pre>
         </div>
         <div class="callout warn">
           <strong>安全边界提醒：</strong>无盘审查（<code>review</code>）与共享探路（<code>--recon</code>）永远只读快照树与 spill 目录；
-          可写模式下的 <code>bash</code> 直接以当前宿主进程权限运行，文件工具的路径检查不是 OS 沙箱。如需限制 Shell 命令的文件或网络访问，请在外层套用容器或 OS 沙箱。
+          <code>bash</code> 直接以当前宿主进程权限运行，获批的诊断命令也可能修改文件。如需限制 Shell 命令的文件或网络访问，请在外层套用容器或 OS 沙箱。
         </div>
       </section>
 
@@ -1388,8 +1394,8 @@ steward config --show   # 安全查看配置（自动脱敏 api_key）</pre>
               </tr>
               <tr>
                 <td>运行时环境变量</td>
-                <td><code>STEWARD_HOME</code> · <code>STEWARD_STORE_DIR</code> · <code>STEWARD_BLOB_STORAGE</code> · <code>STEWARD_SQLITE_JOURNAL</code> · <code>STEWARD_STAT_CACHE</code> · <code>STEWARD_KERNEL_BIN</code> · <code>STEWARD_BASH_LOGIN</code> · <code>STEWARD_CAUSAL_HEADERS</code> · <code>STEWARD_NO_PROGRESS</code> · <code>STEWARD_BASE_URL</code> · <code>STEWARD_MODEL</code> · <code>STEWARD_API_KEY</code> · <code>STEWARD_API</code> · <code>STEWARD_SERVICE_TIER</code> · <code>STEWARD_EFFORT</code> · <code>STEWARD_MAX_TOKENS</code> · <code>STEWARD_FOLD_TOKENS</code> · <code>STEWARD_TIMEOUT</code> · <code>STEWARD_IDLE_TIMEOUT</code> · <code>STEWARD_WORLDLINE_TIMEOUT</code> · <code>STEWARD_PERMISSIONS</code></td>
-                <td>覆盖目录拓扑（<code>STEWARD_STORE_DIR</code> 分离热存储域）、存储与缓存策略（<code>auto|pool|inline</code>、<code>WAL|DELETE|TRUNCATE|MEMORY</code>、<code>auto|on|off</code>）、桥接二进制定位、集群登录 Shell 继承与单次模型参数覆盖。</td>
+                <td><code>STEWARD_HOME</code> · <code>STEWARD_STORE_DIR</code> · <code>STEWARD_BLOB_STORAGE</code> · <code>STEWARD_SQLITE_JOURNAL</code> · <code>STEWARD_STAT_CACHE</code> · <code>STEWARD_KERNEL_BIN</code> · <code>STEWARD_BASH_LOGIN</code> · <code>STEWARD_CAUSAL_HEADERS</code> · <code>STEWARD_NO_PROGRESS</code> · <code>STEWARD_BASE_URL</code> · <code>STEWARD_MODEL</code> · <code>STEWARD_API_KEY</code> · <code>STEWARD_API</code> · <code>STEWARD_SERVICE_TIER</code> · <code>STEWARD_EFFORT</code> · <code>STEWARD_MAX_TOKENS</code> · <code>STEWARD_FOLD_TOKENS</code> · <code>STEWARD_TIMEOUT</code> · <code>STEWARD_IDLE_TIMEOUT</code> · <code>STEWARD_WORLDLINE_TIMEOUT</code> · <code>STEWARD_MAX_WORKSPACE_FILES</code> · <code>STEWARD_MAX_WORKSPACE_INLINE_BYTES</code> · <code>STEWARD_PERMISSIONS</code></td>
+                <td>覆盖目录拓扑（<code>STEWARD_STORE_DIR</code> 分离热存储域）、存储与缓存策略（<code>auto|pool|inline</code>、<code>WAL|DELETE|TRUNCATE|MEMORY</code>、<code>auto|on|off</code>）、快照扫描预算（默认 50,000 个非忽略文件、1 GiB 内联内容和 16 GiB 总大小；两个正整数环境变量仅在显式扩容时覆盖）、桥接二进制定位、集群登录 Shell 继承与单次模型参数覆盖。</td>
               </tr>
             </tbody>
           </table>

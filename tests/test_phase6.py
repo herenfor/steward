@@ -15,7 +15,7 @@ import pytest
 from agent_runtime.batch import BatchRunner
 from steward import Store, Tools, acp, cli, config, context, llm, loop, session, snapshots, workflows
 from steward.llm import ModelHTTPError, ModelReply, OpenAIStreamClient, ToolCall
-from steward.paths import DEFAULT_PERMISSIONS, VALID_PERMISSIONS, normalise_permissions
+from steward.paths import DEFAULT_PERMISSIONS, VALID_PERMISSIONS, is_read_only_permission, normalise_permissions
 
 
 @pytest.fixture
@@ -184,12 +184,15 @@ def test_permissions_and_sensitive_files(repo, tmp_path, mode):
             assert call(tools, 'read', file_path=target).startswith('Error:')
             assert call(tools, 'grep', path=target, pattern='.').startswith('Error:')
             assert call(tools, 'glob', path=target).startswith('Error:')
-            if mode != 'read-only':
+            if not is_read_only_permission(mode):
                 assert call(tools, 'write', file_path=target, content='changed').startswith('Error:')
                 assert patch(tools, f'*** Delete File: {target}').startswith('Error:')
-    if mode == 'read-only':
-        assert tools.allowed == {'read', 'glob', 'grep'}
-        for name in ('bash', 'edit', 'write'):
+    if is_read_only_permission(mode):
+        expected = {'read', 'glob', 'grep'}
+        if mode == 'read-only-exec':
+            expected.add('bash')
+        assert tools.allowed == expected
+        for name in {'bash', 'edit', 'write'} - expected:
             with pytest.raises(ValueError, match='not available'):
                 tools.invocation(name, {}, 'x')
     # A physical root captured for a later diskless reviewer must be clean too.
@@ -207,7 +210,7 @@ def test_fifo_and_diskless(repo, tmp_path, mode):
     tools = Tools(db=store.db, workspace=ws, spill_dir=spill, permissions=mode)
     assert 'not a regular file' in call(tools, 'read', file_path='fifo')
     assert 'not a regular file' in call(tools, 'grep', path='fifo', pattern='.')
-    if mode != 'read-only':
+    if not is_read_only_permission(mode):
         assert 'not a regular file' in call(tools, 'write', file_path='fifo', content='bad')
         assert 'not a regular file' in patch(tools, '*** Delete File: fifo')
     assert fifo.is_fifo()
@@ -222,9 +225,10 @@ def test_fifo_and_diskless(repo, tmp_path, mode):
         assert 'changed' not in call(diskless, 'read', file_path=raw)
         assert 'changed' not in call(diskless, 'grep', path=raw, pattern='changed')
         assert str(ws / 'file') not in call(diskless, 'glob', pattern=raw).splitlines()
-    if mode != 'read-only':
+    if not is_read_only_permission(mode):
         assert call(diskless, 'write', file_path=str(ws / 'file'), content='bad').startswith('Error:')
         assert patch(diskless, f'*** Delete File: {ws}/file').startswith('Error:')
+    if mode != 'read-only':
         assert 'physical workspace' in call(diskless, 'bash', command='exit 42')
     assert (ws / 'file').read_text() == 'changed'
 
@@ -252,7 +256,7 @@ def test_host_search_and_strict_audit(repo, tmp_path):
             assert call(tools, 'grep', pattern='needle', **base) == '(no matches)'
         for raw in ('node_modules/package', str(host), '~/registry/pkg', '../registry/pkg'):
             args = {'path': raw}
-            if mode == 'read-only':
+            if is_read_only_permission(mode):
                 assert 'needle' not in call(tools, 'grep', **args, pattern='needle')
                 assert 'needle' not in call(tools, 'read', file_path=f'{raw}/lib.py')
                 continue
@@ -261,7 +265,7 @@ def test_host_search_and_strict_audit(repo, tmp_path):
             assert 'needle' in call(tools, 'read', file_path=listed[0])
             assert call(tools, 'grep', **args, pattern='needle') == f'{listed[0]}:1: needle'
             assert 'needle' in call(tools, 'read', file_path=f'{raw}/lib.py')
-        if mode != 'read-only':
+        if not is_read_only_permission(mode):
             assert call(tools, 'glob', pattern='~/registry/**/*.py') == str(host / 'lib.py')
             assert call(tools, 'glob', pattern=f'{host}/*.py') == str(host / 'lib.py')
             assert call(tools, 'glob', path='hidden') == 'hidden/f'
@@ -506,7 +510,7 @@ def test_missing_conclusion_preserves_responses_items(repo, monkeypatch):
 
 @pytest.mark.parametrize('review_replies,verdict,state', [
     ([FAIL], 'ERROR', 'FAILED'), ([ModelReply(text='unsure'), FAIL], 'ERROR', 'FAILED'),
-    ([ModelReply(text='unsure'), ModelReply(text='no conclusion')], 'NO_VERDICT', 'INCOMPLETE'),
+     ([ModelReply(text='unsure'), ModelReply(text='no conclusion')], 'ERROR', 'INCOMPLETE'),
 ])
 def test_no_review_evidence_never_triggers_repair(repo, review_replies, verdict, state, capsys):
     store, ws = repo
@@ -516,7 +520,9 @@ def test_no_review_evidence_never_triggers_repair(repo, review_replies, verdict,
     review = result.review
     assert (review.verdict, review.state) == (verdict, state)
     assert store.branch(review.branch_id).state == state
-    assert session.review_payload(review)['error'] == ('ModelHTTPError: model HTTP 503: busy' if verdict == 'ERROR' else None)
+    expected_error = ('reviewer did not return a valid verdict' if state == 'INCOMPLETE' else
+                      'ModelHTTPError: model HTTP 503: busy' if verdict == 'ERROR' else None)
+    assert session.review_payload(review)['error'] == expected_error
     assert result.state == store.branch(branch).state == 'COMPLETE'
     projection = store.projection(branch)
     assert [m['content'] for m in projection if m['role'] == 'user'] == ['change file']
@@ -558,8 +564,7 @@ def test_failed_author_and_probe(repo, tmp_path):
     result = asyncio.run(workflows.solve_with_review(store, store.branch(branch).head_id, 'inspect', model,
                                                     BatchRunner(2), workspace=tmp_path / 'author', probe_goal='look'))
     assert result.author_state == 'FAILED'
-    assert result.review.skipped and result.review.state == 'SKIPPED' and result.review.verdict == 'SKIPPED'
-    assert result.review.branch_id is None
+    assert result.review is None
     assert '503' in result.author_error and len(model.requests) == 4
     assert 'partial probe' not in str(store.projection(result.author_branch))
 
@@ -668,10 +673,10 @@ def test_session_race_caps_candidate_writes(repo, tmp_path, mode):
             return ModelReply(tool_calls=[ToolCall('candidate', 'write', {'file_path': str(external), 'content': branch_id})])
 
     with session.open_session(cwd=ws) as handle:
-        if mode == 'read-only':
+        if is_read_only_permission(mode):
             handle.store.require_verification(handle.branch_id, handle.entry['base_tree'], ())
         result = asyncio.run(session.run_race(handle, 'inspect', {'permissions': mode}, strategies=['a', 'b'],
                                               model_factory=lambda *_: Candidate()))
     assert result.winner_branch is None and not external.exists()
-    reason = 'not available' if mode == 'read-only' else 'outside workspace'
+    reason = 'not available' if is_read_only_permission(mode) else 'outside workspace'
     assert len(observations) == 2 and all(reason in text for text in observations)

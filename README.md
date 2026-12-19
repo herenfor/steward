@@ -50,7 +50,7 @@ Use Python 3.12+ and Bash with a [prebuilt release](https://github.com/herenfor/
 
 ## Empirical Efficiency & System Footprint
 
-See [Engineering Notes: All Context You Need; All Attention You Need](docs/engineering-notes.md), [Benchmark Report](docs/benchmarks.md), and [Cross-Harness Controlled Evaluation](docs/benchmark-cross-harness-3051c4d.md) for full wire ledgers.
+See [Empirical Study (v2.8.0)](docs/empirical-study-v2.8.md) ([简体中文](docs/empirical-study-v2.8.zh.md)), [Engineering Notes: All Context You Need; All Attention You Need](docs/engineering-notes.md), [Benchmark Report](docs/benchmarks.md), and [Cross-Harness Controlled Evaluation](docs/benchmark-cross-harness-3051c4d.md) for full wire ledgers.
 
 ### 1. Controlled Self-Hosting Token Ledger (Same Model, Same Repository)
 

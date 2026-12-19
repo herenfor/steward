@@ -528,17 +528,30 @@ def branch_checks(store, branch_id, tree, commands, min_receipt_id=0, *, local=F
     return tree_checks(receipts, tree, commands, floor, pending=effect_history(chain).pending)
 
 
-def _diffs(store, base_tree, tree_id):
-    return {path: snapshots.file_diff(store.db, base_tree, tree_id, path)
-            for path in snapshots.changed_files(store.db, base_tree, tree_id)} if tree_id != base_tree else {}
+def _diffs(store, base_tree, tree_id, **limits):
+    if tree_id == base_tree:
+        return {}
+    batch = snapshots.diff_batch(store.db, base_tree, tree_id, **limits)
+    return {entry['path']: entry['diff'] for entry in batch['entries'] if not entry['truncated']}
 
 
-def tree_blast_radius(store, base_tree, tree_id, *, diffs=None):
-    if diffs is None:
-        diffs = _diffs(store, base_tree, tree_id)
-    files = []
+def tree_blast_radius(store, base_tree, tree_id, *, diffs=None, files=None, lightweight=False):
+    if files is None:
+        files = list(diffs) if diffs is not None else snapshots.changed_files(store.db, base_tree, tree_id)
+    if not files:
+        return 'changed_files=0 (+0/-0)'
+    if diffs is None and len(files) <= 32:
+        limits = dict(max_files=32, max_file_bytes=65_536) if lightweight else {}
+        diffs = _diffs(store, base_tree, tree_id, **limits)
+    # Partial patches cannot give accurate line counts for the whole tree.
+    if diffs is None or len(diffs) != len(files) or (lightweight and len(files) > 32):
+        names = ', '.join(files[:24])
+        more = f', ... (+{len(files) - 24} more)' if len(files) > 24 else ''
+        return f'changed_files={len(files)}: {names}{more}'
+    details = []
     added = removed = 0
-    for path, diff in diffs.items():
+    for path in files:
+        diff = diffs[path]
         if diff.startswith('Binary files '):
             delta = '[binary]'
         elif diff.startswith('External file '):
@@ -551,11 +564,11 @@ def tree_blast_radius(store, base_tree, tree_id, *, diffs=None):
             added += a
             removed += r
             delta = f'(+{a}/-{r})'
-        if len(files) < 24:
-            files.append(f'{path} {delta}')
-    if len(diffs) > len(files):
-        files.append(f'... (+{len(diffs) - len(files)} more)')
-    return f'changed_files={len(diffs)} (+{added}/-{removed})' + (': ' + ', '.join(files) if files else '')
+        if len(details) < 24:
+            details.append(f'{path} {delta}')
+    if len(files) > len(details):
+        details.append(f'... (+{len(files) - len(details)} more)')
+    return f'changed_files={len(files)} (+{added}/-{removed}): ' + ', '.join(details)
 
 
 def _text_bytes(text):
@@ -717,8 +730,12 @@ def _prepare_receipt(store, branch_id, checkpoint_node_id, young, kept_task, *, 
     # Never fold a stale PASS into the ledger while an external operation is outstanding.
     history = effect_history(chain)
     floor = receipt_floor(chain, receipts) or 0
-    status, code = check_status(tree_checks(receipts, tree_id, contract.commands, floor, pending=history.pending))
-    verification = f'failed({code})' if status == 'failed' else 'missing' if status == 'unknown' else status
+    if contract.commands:
+        status, code = check_status(tree_checks(receipts, tree_id, contract.commands, floor,
+                                                pending=history.pending))
+        verification = f'failed({code})' if status == 'failed' else 'missing' if status == 'unknown' else status
+    else:
+        verification = 'not_configured'
     tasks = [m['content'] for n in prefix for m in n['messages'] if m['role'] == 'user']
     active = next((t for t in reversed(tasks) if is_genuine_user_task(t)), '')
     folds = store.folds(branch_id)

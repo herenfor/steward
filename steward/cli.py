@@ -20,6 +20,7 @@ import threading
 import time
 import unicodedata
 from collections.abc import Callable
+from functools import partial
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -42,6 +43,7 @@ from .session import (
     reconcile_session_liveness as _reconcile_session_liveness, status_payload as _status_payload,
     undo_in_store as _undo_in_store,
 )
+from .tools import Tools
 
 _TEXT_PREVIEW = 160
 _BUILTIN_INPUT = builtins.input
@@ -357,6 +359,31 @@ def _resolve_prompt(args, command_name: str) -> tuple[str | None, int]:
     return prompt, 0
 
 
+def _cli_tools_factory(permissions):
+    if permissions != 'read-only-exec' or not (sys.stdin.isatty() and sys.stderr.isatty()):
+        return None
+
+    # Keep concurrent candidates from sharing an answer. Never read approvals from a pipe.
+    lock = asyncio.Lock()
+
+    async def authorize(task_id, call, request):
+        if call.name != 'bash':
+            return False
+        async with lock:
+            print(f"Allow bash to run {call.arguments.get('command')!r} once? [y/N] ",
+                  file=sys.stderr, end='', flush=True)
+            loop = asyncio.get_running_loop()
+            ready = asyncio.Event()
+            loop.add_reader(sys.stdin, ready.set)
+            try:
+                await ready.wait()
+                return sys.stdin.readline().strip().lower() in ('y', 'yes')
+            finally:
+                loop.remove_reader(sys.stdin)
+
+    return partial(Tools, authorizer=authorize)
+
+
 def _cmd_run(args) -> int:
     prompt, code = _resolve_prompt(args, "steward run")
     if prompt is None:
@@ -406,6 +433,7 @@ def _run_command(args, prompt, run, **options) -> int:
             try:
                 outcome = _run_async(run(
                     handle, prompt, resolved, **options, policy=handle.policy, max_steps=args.max_steps,
+                    tools_factory=_cli_tools_factory(resolved['permissions']),
                     on_event=_make_sink(args, progress), model_factory=_make_model,
                     attach_client=lambda client: _attach_progress(client, progress),
                     interrupted_reason=interrupted_reason,
@@ -1483,6 +1511,7 @@ def _cmd_repl(args) -> int:
             try:
                 result = _run_async(session.execute_turn(
                     handle, text, resolved, telemetry, review=args.review, max_steps=args.max_steps,
+                    tools_factory=_cli_tools_factory(resolved['permissions']),
                     on_event=sink, new_turn=new_turn, model_factory=_make_model, policy=handle.policy,
                     attach_client=lambda client: _attach_progress(client, progress)))
                 progress.clear()

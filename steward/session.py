@@ -18,7 +18,7 @@ from . import auth, config, llm, loop, mcp, reap, snapshots, trace, worldline
 from .context import is_genuine_user_task
 from .dag import Store, effect_history
 from .llm import OpenAIStreamClient, RequestRecord, Telemetry
-from .paths import DEFAULT_PERMISSIONS, ExecutionPolicy
+from .paths import DEFAULT_PERMISSIONS, ExecutionPolicy, is_read_only_permission
 from .race_apply import apply_tree_delta
 from .tools import DEFAULT_SYSTEM_PROMPT, Write
 from .workflows import (
@@ -314,7 +314,8 @@ def review_payload(review: ReviewResult | None) -> dict | None:
         return None
     return {"branch_id": review.branch_id, "verdict": review.verdict, "reason": review.reason,
             "text": review.text, "steps": review.steps, "state": review.state, "error": review.error,
-            "skipped": review.skipped, "tool_counts": review.tool_counts}
+            "skipped": review.skipped, "tool_counts": review.tool_counts,
+            "coverage_complete": review.coverage_complete}
 
 
 def telemetry_payload(telemetry: Telemetry) -> dict:
@@ -509,8 +510,8 @@ async def execute_turn(handle: SessionHandle, prompt: str, resolved: dict, telem
     specs = resolved.get('mcp_servers')
     bus = mcp.McpBus(specs, session_id=sid, store_root=handle.store_root) if specs else None
     turn = worldline.SplitTurn(handle.branch_id, explicit_split=resolved.get('explicit_split', False),
-                               allow_split=permissions != 'read-only',
-                                allow_probe=bool(policy.read_roots or policy.write_roots) or resolved.get('explicit_probe', False),
+                               allow_split=not is_read_only_permission(permissions),
+                               allow_probe=bool(policy.read_roots or policy.write_roots) or resolved.get('explicit_probe', False),
                                max_worldlines=resolved.get('max_worldlines', 4),
                                timeout=resolved.get('worldline_timeout'),
                                child_tools=mcp.bind_tools(tools_factory, bus))
@@ -630,7 +631,7 @@ async def run_race(handle: SessionHandle, prompt: str, resolved: dict, *, strate
         checks = resolved.get("verification_commands", ())
         locked = store.verification_contract(initial_branch_id)
         permissions = resolved.get("permissions", DEFAULT_PERMISSIONS)
-        if permissions == "read-only":
+        if is_read_only_permission(permissions):
             checks = ()
         elif locked is not None:
             checks = locked.commands or checks
@@ -959,4 +960,5 @@ async def review_in_store(store: Store, branch_id: str, entry: dict, resolved: d
             spill_dir=config.session_spill_dir(sid, store.store_root) if sid else None,
             policy=session_policy(entry, policy), tools_factory=tools_factory,
             snapshot_root=entry.get("workspace") or branch.workspace,
+            verification_commands=resolved.get("verification_commands", ()),
         )

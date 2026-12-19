@@ -89,7 +89,11 @@ def workspace_files(workspace: str | os.PathLike[str], *,
 def capture(db: KernelBridge, workspace: str | os.PathLike[str], *,
             base_tree_id: str | None = None,
             protected: Iterable[str | os.PathLike[str]] = ()) -> str:
-    """Capture an immutable tree. The kernel also excludes the DB, sidecars and pool."""
+    """Capture an immutable tree subject to the kernel's all-or-nothing workspace budget.
+
+    The kernel also excludes the DB, sidecars and pool. Large repositories may
+    opt in to higher file and inline-byte limits through Steward's environment.
+    """
     result = db.request(
         "capture",
         workspace_dir=str(Path(workspace)),
@@ -146,6 +150,14 @@ def changed_files(db: KernelBridge, base_tree: str | None,
                   head_tree: str | None) -> list[str]:
     """Sorted relative paths whose content or mode differs between two trees."""
     return db.request("changed_files", base_tree=base_tree, head_tree=head_tree)["files"]
+
+
+def diff_batch(db: KernelBridge, base_tree: str | None, head_tree: str | None, *,
+               paths: Sequence[str] = (), max_files: int | None = None,
+               max_bytes: int | None = None, max_file_bytes: int | None = None) -> dict:
+    """Return all changed paths and optionally bounded patches in requested order."""
+    return db.request("diff_batch", base_tree=base_tree, head_tree=head_tree, paths=paths,
+                      max_files=max_files, max_bytes=max_bytes, max_file_bytes=max_file_bytes)
 
 
 def file_diff(db: KernelBridge, base_tree: str | None, head_tree: str | None,

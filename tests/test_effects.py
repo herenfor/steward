@@ -240,7 +240,8 @@ def test_interrupted_intent_persists_and_is_pinned_in_cwsp(workspace):
         assert '## Command Receipts\n[pending] Change' in receipt and 'verify -> 0 [stale]' in receipt
         assert 'verification=passed' not in receipt
         review = asyncio.run(workflows.blind_review(store, head, 'Work', None, BatchRunner(1)))
-        assert review.verdict == 'NO_DIFF' and 'external effects' in review.reason and 'pending=1' in review.reason
+        assert review.verdict == 'INCOMPLETE_COVERAGE' and not review.coverage_complete
+        assert 'external effects' in review.reason and 'pending=1' in review.reason
         with pytest.raises(ValueError, match='pending=1'):
             session.undo_in_store(store, bid, h.entry, None, workspace)
     data = reap.reap_session(h.session_id, undo=True)
@@ -262,7 +263,7 @@ def test_workspace_only_undo_keeps_receipts_stale(workspace, mixed, capsys):
         if not mixed:
             head = h.store.branch(old).head_id
             review = asyncio.run(workflows.blind_review(h.store, head, 'Task', None, BatchRunner(1)))
-            assert 'not covered' in review.reason
+            assert 'not represented by the snapshot diff' in review.reason
     args = ['undo', '--cwd', str(workspace)]
     assert cli.main(args) == 1
     assert '--workspace-only' in capsys.readouterr().err

@@ -9,11 +9,14 @@ use crate::SnapshotSource;
 use crate::blobs::{self, Blob, BlobBatch, BlobReader, blob_exists, load_blob};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use steward_kernel::{
-    IgnoreRule, Sha256, StoreError, directory_patterns, is_ignored, may_reinclude, merge_text_kway,
-    normalise_path, parse_rules, sha256_hex, unified_diff,
+    IgnoreRule, Sha256, StoreError, can_keep_tracked, directory_patterns, is_ignored, may_reinclude,
+    merge_text_kway, normalise_path, parse_rules, sha256_hex, unified_diff,
 };
 
 pub const MAX_BLOB_BYTES: u64 = 2 * 1024 * 1024;
+pub const MAX_WORKSPACE_FILES: u64 = 50_000;
+pub const MAX_WORKSPACE_INLINE_BYTES: u64 = 1_073_741_824;
+pub const MAX_WORKSPACE_TOTAL_BYTES: u64 = 16 * 1_073_741_824;
 pub const COMPRESS_THRESHOLD: usize = 4 * 1024;
 pub const CHECKPOINT_INTERVAL: u32 = 32;
 const RACY_WINDOW_NS: u64 = 1_000_000_000;
@@ -26,6 +29,22 @@ pub struct TreeEntry {
     pub size: u64,
     pub mode: u32,
     pub external: bool,
+}
+
+#[derive(Debug)]
+pub struct DiffEntry {
+    pub path: String,
+    pub diff: String,
+    /// The per-file limit shortened or replaced this patch.
+    pub truncated: bool,
+}
+
+#[derive(Debug)]
+pub struct DiffBatch {
+    pub changed_files: Vec<String>,
+    pub entries: Vec<DiffEntry>,
+    /// The file count or total byte limit cut the requested output short.
+    pub truncated: bool,
 }
 
 #[derive(Debug)]
@@ -170,10 +189,9 @@ fn capture_once(
         Some(id) => load_entries(connection, id)?,
         None => BTreeMap::new(),
     };
-    // Keep tracked files through user ignore changes, but not through kernel exclusions.
     let tracked = base_entries
         .keys()
-        .filter(|p| !is_ignored(p, &[], false))
+        .filter(|p| can_keep_tracked(p))
         .cloned()
         .collect();
     let captured_ns = now_ns();
@@ -741,13 +759,13 @@ pub fn grep_candidates(
     Ok(GrepCandidates { blobs, files })
 }
 
-pub fn changed_files(
+fn tree_changes(
     connection: &Connection,
     base: Option<&str>,
     head: Option<&str>,
-) -> Result<Vec<String>, StoreError> {
+) -> Result<(EntryMap, EntryMap, Vec<String>), StoreError> {
     if base == head {
-        return Ok(Vec::new());
+        return Ok(Default::default());
     }
     let before = match base {
         Some(id) => load_entries(connection, id)?,
@@ -757,14 +775,105 @@ pub fn changed_files(
         Some(id) => load_entries(connection, id)?,
         None => BTreeMap::new(),
     };
-    Ok(before
+    let changed = before
         .keys()
         .chain(after.keys())
         .collect::<BTreeSet<_>>()
         .into_iter()
         .filter(|path| before.get(*path) != after.get(*path))
         .cloned()
-        .collect())
+        .collect();
+    Ok((before, after, changed))
+}
+
+pub fn changed_files(
+    connection: &Connection,
+    base: Option<&str>,
+    head: Option<&str>,
+) -> Result<Vec<String>, StoreError> {
+    let (_, _, changed) = tree_changes(connection, base, head)?;
+    Ok(changed)
+}
+
+fn truncate_utf8(diff: &mut String, mut limit: usize) -> bool {
+    if diff.len() <= limit {
+        return false;
+    }
+    while !diff.is_char_boundary(limit) {
+        limit -= 1;
+    }
+    diff.truncate(limit);
+    diff.shrink_to_fit();
+    true
+}
+
+/// Compare once, then render changed paths in request order (all in tree order by default).
+pub fn diff_batch(
+    db: &impl SnapshotSource,
+    base: Option<&str>,
+    head: Option<&str>,
+    paths: &[String],
+    max_files: Option<usize>,
+    max_bytes: Option<usize>,
+    max_file_bytes: Option<usize>,
+) -> Result<DiffBatch, StoreError> {
+    let (before, after, changed_files) = tree_changes(db.session(), base, head)?;
+    let mut requested = Vec::new();
+    for path in paths {
+        let path = normalise_path(path).map_err(StoreError::InvalidPath)?;
+        if changed_files.binary_search(&path).is_ok() {
+            requested.push(path);
+        }
+    }
+    let targets = if paths.is_empty() {
+        &changed_files
+    } else {
+        &requested
+    };
+    let mut entries = Vec::new();
+    let mut remaining = max_bytes.unwrap_or(usize::MAX);
+    let mut truncated = false;
+    for path in targets {
+        if max_files == Some(entries.len()) || remaining == 0 {
+            truncated = true;
+            break;
+        }
+        let left = before.get(path);
+        let right = after.get(path);
+        let old_size = left.map_or(0, |entry| entry.size);
+        let new_size = right.map_or(0, |entry| entry.size);
+        // Avoid the quadratic edit script before loading either large blob.
+        let omit = max_file_bytes.is_some_and(|limit| {
+            old_size.max(new_size) > (limit as u64).saturating_mul(8).max(524_288)
+                && !left.is_some_and(|entry| entry.external)
+                && !right.is_some_and(|entry| entry.external)
+        });
+        let mut diff = if omit {
+            format!(
+                "--- base/{path}\n+++ head/{path}\n\
+                 ... [large file diff omitted ({old_size} -> {new_size} bytes); read file directly if needed]\n"
+            )
+        } else {
+            diff_entry(db.blobs(), path, left, right)?
+        };
+        let file_truncated =
+            omit || max_file_bytes.is_some_and(|limit| truncate_utf8(&mut diff, limit));
+        truncated = truncate_utf8(&mut diff, remaining);
+        remaining -= diff.len();
+        entries.push(DiffEntry {
+            path: path.clone(),
+            diff,
+            truncated: file_truncated,
+        });
+        if truncated {
+            break;
+        }
+    }
+    Ok(DiffBatch {
+        changed_files,
+        entries,
+        truncated,
+    })
 }
 
 pub fn file_diff(
@@ -791,29 +900,15 @@ pub fn tree_diff(
     base: Option<&str>,
     head: Option<&str>,
 ) -> Result<String, StoreError> {
-    let connection = db.session();
-    if base == head {
-        return Ok(String::new());
-    }
-    let before = match base {
-        Some(id) => load_entries(connection, id)?,
-        None => BTreeMap::new(),
-    };
-    let after = match head {
-        Some(id) => load_entries(connection, id)?,
-        None => BTreeMap::new(),
-    };
-    let paths: BTreeSet<String> = before.keys().chain(after.keys()).cloned().collect();
+    let (before, after, paths) = tree_changes(db.session(), base, head)?;
     let mut output = String::new();
     for path in paths {
-        if before.get(&path) != after.get(&path) {
-            output.push_str(&diff_entry(
-                db.blobs(),
-                &path,
-                before.get(&path),
-                after.get(&path),
-            )?);
-        }
+        output.push_str(&diff_entry(
+            db.blobs(),
+            &path,
+            before.get(&path),
+            after.get(&path),
+        )?);
     }
     Ok(output)
 }
@@ -1253,13 +1348,21 @@ fn file_matches_cached(file: &FileMeta, cached: &CachedStat) -> bool {
         && file.ctime_ns == cached.ctime_ns
 }
 
-#[derive(Default)]
 struct Scan {
     files: Vec<FileMeta>,
     patterns: Vec<String>,
+    budget: WorkspaceScanBudget,
 }
 
 impl Scan {
+    fn new() -> Self {
+        Self {
+            files: Vec::new(),
+            patterns: Vec::new(),
+            budget: WorkspaceScanBudget::new(),
+        }
+    }
+
     fn load_rules(&mut self, rules: &mut Vec<IgnoreRule>, dir: &Path, scope: &str) {
         let local = directory_patterns(dir, scope);
         rules.extend(parse_rules(&local));
@@ -1267,12 +1370,66 @@ impl Scan {
     }
 }
 
+struct WorkspaceScanBudget {
+    max_files: u64,
+    max_inline_bytes: u64,
+    files: u64,
+    inline_bytes: u64,
+    total_bytes: u64,
+}
+
+impl WorkspaceScanBudget {
+    fn new() -> Self {
+        Self {
+            max_files: positive_env_limit("STEWARD_MAX_WORKSPACE_FILES", MAX_WORKSPACE_FILES),
+            max_inline_bytes: positive_env_limit(
+                "STEWARD_MAX_WORKSPACE_INLINE_BYTES",
+                MAX_WORKSPACE_INLINE_BYTES,
+            ),
+            files: 0,
+            inline_bytes: 0,
+            total_bytes: 0,
+        }
+    }
+
+    fn include(&mut self, directory: &Path, relative: &str, size: u64) -> Result<(), StoreError> {
+        let files = self.files.saturating_add(1);
+        let total_bytes = self.total_bytes.saturating_add(size);
+        let inline_bytes = if size <= MAX_BLOB_BYTES {
+            self.inline_bytes.saturating_add(size)
+        } else {
+            self.inline_bytes
+        };
+        if files > self.max_files
+            || inline_bytes > self.max_inline_bytes
+            || total_bytes > MAX_WORKSPACE_TOTAL_BYTES
+        {
+            return Err(StoreError::InvalidPath(format!(
+                "workspace snapshot budget exceeded: directory {} while scanning {} ({} non-ignored files, {} inline bytes, {} total bytes); select a specific sub-workspace/worktree or configure STEWARD_MAX_WORKSPACE_FILES (and STEWARD_MAX_WORKSPACE_INLINE_BYTES for inline bytes) for an explicit large-monorepo opt-in",
+                directory.display(), relative, files, inline_bytes, total_bytes,
+            )));
+        }
+        self.files = files;
+        self.inline_bytes = inline_bytes;
+        self.total_bytes = total_bytes;
+        Ok(())
+    }
+}
+
+fn positive_env_limit(name: &str, default: u64) -> u64 {
+    std::env::var(name)
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|value| *value > 0)
+        .unwrap_or(default)
+}
+
 fn scan(
     root: &Path,
     excluded: &HashSet<PathBuf>,
     tracked: &HashSet<String>,
 ) -> Result<Scan, StoreError> {
-    let mut result = Scan::default();
+    let mut result = Scan::new();
     if root.ancestors().any(|p| excluded.contains(p)) {
         return Err(StoreError::InvalidPath(format!("protected workspace: {}", root.display())));
     }
@@ -1293,12 +1450,8 @@ fn scan_dir(
     tracked: &HashSet<String>,
     result: &mut Scan,
 ) -> Result<(), StoreError> {
-    let mut children: Vec<_> = fs::read_dir(current)
-        .map_err(scan_error)?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(scan_error)?;
-    children.sort_by_key(|entry| entry.file_name());
-    for child in children {
+    for child in fs::read_dir(current).map_err(scan_error)? {
+        let child = child.map_err(scan_error)?;
         let path = child.path();
         if excluded.contains(&path) {
             continue;
@@ -1338,6 +1491,7 @@ fn scan_dir(
                 }
                 continue;
             }
+            result.budget.include(current, &relative, metadata.len())?;
             result.files.push(file_meta(&path, relative, &metadata)?);
         }
     }

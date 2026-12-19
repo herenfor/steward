@@ -32,6 +32,7 @@ from .context import (
 )
 from .dag import EFFECT_INTENT, CausalState, Store, VerificationContract, effect_history
 from .llm import ToolCall, _ACTIVE_ROLE, _serialized_bytes, complete_with_recovery, request_with_recovery
+from .paths import is_read_only_permission
 from .tools import DEFAULT_SYSTEM_PROMPT, Effect, Invocation, Tools, Write, _PROBE_ERROR
 
 FOLD_HIGH_WATER_BYTES = context.DEFAULT_FOLD_LIMITS.high_water_bytes
@@ -254,8 +255,8 @@ def _absorb_boundary(store: Store, branch_id: str) -> None:
 
 
 async def _capture_workspace(store: Store, tools: Tools,
-                             base_tree: str | None) -> str | None:
-    if tools.workspace is None:
+                             base_tree: str | None, *, for_receipt: bool = False) -> str | None:
+    if tools.workspace is None or (not for_receipt and is_read_only_permission(tools.permissions)):
         return base_tree
     try:
         return snapshots.capture(store.db, tools.workspace, base_tree_id=base_tree,
@@ -270,7 +271,7 @@ async def _capture_workspace(store: Store, tools: Tools,
 
 def _turn_contract(store: Store, branch_id: str, tools: Tools,
                     baseline: str | None) -> VerificationContract:
-    if tools.permissions == "read-only" or tools.read_only_probe:
+    if is_read_only_permission(tools.permissions) or tools.read_only_probe:
         return VerificationContract(baseline, ())
     contract = store.verification_contract(branch_id)
     if contract is None:
@@ -304,6 +305,9 @@ class _Dispatch:
         if self.error:
             return
         request = self.effect.approval
+        if self.call.name == 'bash' and tools.permissions == 'read-only-exec' and not tools.authorizer:
+            self.error = 'Error: bash requires per-command approval in read-only-exec mode'
+            return
         if request and tools.authorizer and not await tools.authorizer(task_id, self.call, request):
             label = 'bash command' if self.call.name == 'bash' else request.title
             self.error = f'Error: permission denied by user for {label}'
@@ -452,9 +456,12 @@ async def _execute_segments(store: Store, branch_id: str, base_tree: str | None,
             tool_messages.append({'role': 'context', 'tool_media': True, 'images': images,
                                   'content': f"[Visual media attached for tool call(s) {', '.join(media_calls)}]"})
         if segment_receipts:
-            tree = await _capture_workspace(store, tools, tree)
+            # Diagnostics observe the live workspace without advancing the read-only turn's tree.
+            receipt_tree = await _capture_workspace(store, tools, tree, for_receipt=True)
+            if not is_read_only_permission(tools.permissions):
+                tree = receipt_tree
             needs_capture = False
-            receipts.extend((*receipt, tree) for receipt in segment_receipts)
+            receipts.extend((*receipt, receipt_tree) for receipt in segment_receipts)
 
     if needs_capture:
         tree = await _capture_workspace(store, tools, tree)
@@ -797,8 +804,8 @@ async def run_branch(store: Store, branch_id: str, model, tools: Tools, runner: 
     lease_renewals = 0
     turn = turn or worldline.current_turn(branch_id)
     if turn:
-        can_split = (turn.allow_split and tools.workspace is not None and tools.permissions != 'read-only'
-                     and turn.max_worldlines >= 2)
+        can_split = (turn.allow_split and tools.workspace is not None and turn.max_worldlines >= 2
+                     and not is_read_only_permission(tools.permissions))
         can_probe = turn.allow_probe and turn.max_worldlines >= 1
         if (tools.read_only_probe or not closing_spec.allow_lease_checkpoints or channel or turn.trunk != branch_id
                 or not (can_split or can_probe or on_safe_point)):

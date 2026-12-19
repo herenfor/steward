@@ -12,8 +12,8 @@ pub use diff::{ByteSpan, TextConflict, TextMerge, diff_spans, merge_text_kway, u
 pub use hash::{Sha256, sha256, sha256_hex};
 pub use ids::new_id;
 pub use ignore::{
-    IgnoreRule, directory_patterns, hard_excluded, is_ignored, may_reinclude, parse_rule,
-    parse_rules, read_ignore_rules,
+    IgnoreRule, can_keep_tracked, directory_patterns, hard_excluded, is_ignored, may_reinclude,
+    parse_rule, parse_rules, read_ignore_rules,
 };
 pub use model::{
     Anchor, Branch, BranchId, BranchState, Claim, ClaimId, Event, EventKind, Fold, FoldId,

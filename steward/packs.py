@@ -9,8 +9,8 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 
 from . import config, skills
-from .paths import (READ_FLAGS, ExecutionPolicy, ReadMount, _mount_index, file_parent, mount_read_roots,
-                    mount_write_roots, open_directory, validate_path_prepend)
+from .paths import (READ_FLAGS, ExecutionPolicy, ReadMount, _mount_index, file_parent, is_read_only_permission,
+                    mount_read_roots, mount_write_roots, open_directory, validate_path_prepend)
 
 PACK_SCHEMA = "steward.pack.v1"
 MOUNT_NOTE_PREFIX = "Reference mounts (read-only): "
@@ -142,4 +142,4 @@ def resolve_execution_policy(*, explicit_read_dirs=(), explicit_packs=(), ambien
 
 def apply_pack_checks(resolved, checks):
     if checks and not resolved.get("checks_configured"):
-        resolved["verification_commands"] = checks if resolved["permissions"] != "read-only" else ()
+        resolved["verification_commands"] = () if is_read_only_permission(resolved["permissions"]) else checks

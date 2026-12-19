@@ -192,7 +192,7 @@ def test_contraction_tail_cap_and_oversize_pinned_prefix(repo):
     note(store, branch, 'a' * 12_000)
     assert cut(store, branch, min_reclaim=1000, low_water_bytes=3456 * 4)
     receipt = store.folds(branch)[0]['receipt']
-    assert 'SUMMARY:' not in receipt and 'verification=missing' in receipt
+    assert 'SUMMARY:' not in receipt and 'verification=not_configured' in receipt
     assert not store.young_messages(branch)
 
 

@@ -36,7 +36,7 @@ from agent_runtime.task_state import Cleanup, TaskRecord, TaskState
 from . import config, media, snapshots
 from .llm import ToolCall
 from .paths import (DEFAULT_PERMISSIONS, READ_FLAGS, ExecutionPolicy, ReadMount, absolute_parent, file_parent,
-                     mount_read_roots, mount_write_roots, normalise_permissions, open_directory,
+                     is_read_only_permission, mount_read_roots, mount_write_roots, normalise_permissions, open_directory,
                      validate_path_prepend, workspace_relative)
 
 DEFAULT_SYSTEM_PROMPT = """You are a pragmatic software engineer working in the repository at the current working directory.
@@ -395,7 +395,8 @@ class Tools:
             with absolute_parent(self.spill_dir / 'logs' / 'entry', create=True, mode=0o700):
                 pass  # Pin each component with O_NOFOLLOW, including the session namespace.
         self.read_only_probe = read_only_probe
-        self.writable = Write(0) if read_only_probe or self.permissions == 'read-only' else writable
+        read_only = is_read_only_permission(self.permissions)
+        self.writable = Write(0) if read_only_probe or read_only else writable
         self.authorizer = authorizer
         self._wire_definitions = wire_definitions
         self.allowed = frozenset(allowed) if allowed is not None else frozenset(TOOL_NAMES)
@@ -408,8 +409,8 @@ class Tools:
             unknown -= {d['function']['name'] for d in wire_definitions}
         if unknown:
             raise ValueError(f"unknown tools: {sorted(unknown)}")
-        if self.permissions == "read-only":
-            self.allowed -= EXCLUSIVE_TOOLS
+        if read_only:
+            self.allowed -= EXCLUSIVE_TOOLS if read_only_probe or self.permissions == 'read-only' else {'edit', 'write'}
             self.verification_commands = ()
 
     @property
@@ -546,7 +547,8 @@ class Tools:
     def effect(self, name: str, arguments: dict) -> Effect:
         exclusive = self.is_exclusive(name)
         if name == 'bash' and name in self.allowed and not self.read_only_probe:
-            return Effect(check=arguments.get('command'), approval=ApprovalRequest('bash', scope='bash'),
+            scope = None if self.permissions == 'read-only-exec' else 'bash'
+            return Effect(check=arguments.get('command'), approval=ApprovalRequest('bash', scope=scope),
                           exclusive=exclusive)
         writes = Write(0)
         if name in ('edit', 'write') and (self.write_roots or self.permissions == 'full-access'):
@@ -565,7 +567,7 @@ class Tools:
         return 'read-only mode forbids this write; external actions are trunk-only'
 
     def has_verifier(self) -> bool:
-        return False if self.read_only_probe else "bash" in self.allowed
+        return not self.read_only_probe and not is_read_only_permission(self.permissions) and 'bash' in self.allowed
 
     def extract_receipt(self, call, text: str) -> tuple[str, int] | None:
         from .context import exit_code
@@ -894,7 +896,7 @@ class Tools:
     def _physical_path(self, raw: str) -> Path:
         if self.workspace is None:
             raise ValueError("editing requires a physical workspace")
-        if self.permissions == "read-only":
+        if is_read_only_permission(self.permissions):
             return self._checked(self.workspace / workspace_relative(raw, self.workspace))
         path = self._checked(self.workspace / Path(raw.strip().replace("\\", "/")).expanduser())
         resolved = path.resolve()
@@ -993,12 +995,13 @@ class Tools:
                 return prefix, [p for p in matched if not self._is_protected(Path(p))]
             return prefix, (p for p in all_files if not self._is_protected(Path(p)))
         raw = raw.strip().replace("\\", "/")
-        if self.permissions != "read-only":
+        read_only = is_read_only_permission(self.permissions)
+        if not read_only:
             raw = str(Path(raw).expanduser())
         try:
             prefix = workspace_relative(raw, self.workspace)
         except ValueError:
-            if self.permissions == "read-only":
+            if read_only:
                 raise
             root = self._physical_path(raw)
             prefix = None  # An explicit host path, outside the workspace index.
@@ -1018,7 +1021,7 @@ class Tools:
         if prefix == ".":
             return prefix, files
         selected = [p for p in files if p == prefix or p.startswith(prefix + "/")]
-        if not selected and self.permissions != "read-only":
+        if not selected and not read_only:
             return prefix, self._walk_files(root)
         return prefix, selected
 
@@ -1037,7 +1040,7 @@ class Tools:
             if self.tree_id is None:
                 raise ValueError('no snapshot is available for this view')
             return snapshots.read_bytes(self.db, self.tree_id, self._snapshot_path(raw), media.MAX_BYTES)
-        elif self.permissions != 'read-only':
+        elif not is_read_only_permission(self.permissions):
             path = self._checked(Path(os.path.normpath(
                 self.workspace.resolve() / Path(raw.strip().replace('\\', '/')).expanduser())))
             if path.exists() and path.resolve(strict=True) != path or path.is_symlink():
@@ -1536,7 +1539,7 @@ class RoutedTools(_ToolView):
 
         # Read-only factories may omit some of the configured write tools.
         unknown = configured - self._catalog.keys()
-        if unknown and not frozen and self.permissions != 'read-only':
+        if unknown and not frozen and not is_read_only_permission(self.permissions):
             raise ValueError(f'unknown domain tools: {sorted(unknown)}')
         if any(not isinstance(group, str) or not group.strip() for group in groups.values()):
             raise ValueError('tool groups must be non-empty strings')
