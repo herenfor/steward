@@ -1,0 +1,47 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="980" height="470" viewBox="0 0 980 470" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, Helvetica Neue, Arial, sans-serif">
+<defs><marker id="arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#64748b"/></marker><marker id="arr-teal" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#0d9488"/></marker></defs>
+<rect width="980" height="470" fill="#ffffff" rx="12"/>
+<rect x="1" y="1" width="978" height="468" fill="none" stroke="#e2e8f0" stroke-width="1.5" rx="12"/>
+<text x="36" y="40" font-size="20" font-weight="700" fill="#0f172a">Steward Three-Layer Microkernel Architecture</text>
+<text x="36" y="63" font-size="12.5" fill="#475569">Fixed 6 core tools above the boundary; deterministic snapshots, Byte-0 framing, worldlines, and rollback beneath</text>
+<rect x="36" y="82" width="908" height="122" rx="10" fill="#f0fdfa" stroke="#99f6e4" stroke-width="1.5"/>
+<text x="52" y="104" font-size="13" font-weight="700" fill="#0d9488">Layer 1 · Python &gt;= 3.12 Zero-Third-Party-Dependency Microkernel (~580 KB)</text>
+<rect x="52" y="116" width="286" height="74" rx="7" fill="#ffffff" stroke="#99f6e4"/>
+<text x="64" y="138" font-size="11.5" font-weight="700" fill="#0f172a">Fixed 6 Core Tools ABI (TOOL_NAMES)</text>
+<text x="64" y="158" font-size="10.5" fill="#475569">read · edit · write · glob · grep · bash</text>
+<text x="64" y="175" font-size="10" fill="#475569">+ MCP meta-tools (mcp_list / mcp_call) &amp; RoutedTools</text>
+<rect x="354" y="116" width="276" height="74" rx="7" fill="#ffffff" stroke="#99f6e4"/>
+<text x="366" y="138" font-size="11.5" font-weight="700" fill="#0f172a">Execution Loop &amp; Concurrency Primitives</text>
+<text x="366" y="158" font-size="10.5" fill="#475569">STEWARD_SPLIT (depth &lt;= 1) · STEWARD_PROBE</text>
+<text x="366" y="175" font-size="10" fill="#475569">race --recon · blind_review · --check gates</text>
+<rect x="646" y="116" width="282" height="74" rx="7" fill="#ffffff" stroke="#99f6e4"/>
+<text x="658" y="138" font-size="11.5" font-weight="700" fill="#0f172a">Byte-0 Projection &amp; Causal Barriers</text>
+<text x="658" y="158" font-size="10.5" fill="#475569">Pinned prompt/tool prefix · 180K/250K fold</text>
+<text x="658" y="175" font-size="10" fill="#475569">4-section receipt · SHA-256 CLAIM · receipt_floor</text>
+<line x1="490" y1="204" x2="490" y2="238" stroke="#0d9488" stroke-width="2" marker-start="url(#arr-teal)" marker-end="url(#arr-teal)"/>
+<rect x="502" y="210" width="212" height="20" rx="4" fill="#ffffff" stroke="#e2e8f0"/>
+<text x="608" y="224" font-size="10.5" font-weight="600" text-anchor="middle" fill="#0d9488">Persistent JSONL Pipe (RPC Bridge)</text>
+<rect x="36" y="240" width="908" height="100" rx="10" fill="#eff6ff" stroke="#bfdbfe" stroke-width="1.5"/>
+<text x="52" y="262" font-size="13" font-weight="700" fill="#2563eb">Layer 2 · Rust Static musl Kernel Bridge (~3.25 MB stripped, zero runtime deps)</text>
+<rect x="52" y="274" width="428" height="54" rx="7" fill="#ffffff" stroke="#bfdbfe"/>
+<text x="64" y="296" font-size="11.5" font-weight="700" fill="#0f172a">steward-kernel (Pure Semantic Engine)</text>
+<text x="64" y="315" font-size="10.5" fill="#475569">K-way Myers line diff/merge · prefix-free topo repair · ignore rules · SHA-256</text>
+<rect x="496" y="274" width="432" height="54" rx="7" fill="#ffffff" stroke="#bfdbfe"/>
+<text x="508" y="296" font-size="11.5" font-weight="700" fill="#0f172a">steward-kernel-sqlite (Bonsai Persistence Engine)</text>
+<text x="508" y="315" font-size="10.5" fill="#475569">32-step keyframe trees · 2 MiB Zlib CAS · diff_batch · grep_candidates · scan budget</text>
+<line x1="195" y1="340" x2="195" y2="368" stroke="#64748b" stroke-width="1.6" marker-start="url(#arr)" marker-end="url(#arr)"/>
+<line x1="490" y1="340" x2="490" y2="368" stroke="#64748b" stroke-width="1.6" marker-start="url(#arr)" marker-end="url(#arr)"/>
+<path d="M 944 153 L 964 153 L 964 414 L 932 414" fill="none" stroke="#b45309" stroke-width="1.6" stroke-dasharray="4 3" marker-end="url(#arr)"/>
+<rect x="36" y="368" width="908" height="74" rx="10" fill="#f1f5f9" stroke="#cbd5e1" stroke-width="1.5"/>
+<text x="52" y="388" font-size="12.5" font-weight="700" fill="#0f172a">Layer 3 · Orthogonal Storage &amp; Isolation Boundaries</text>
+<rect x="52" y="396" width="286" height="36" rx="6" fill="#ffffff" stroke="#cbd5e1"/>
+<text x="62" y="411" font-size="11" font-weight="700" fill="#0f172a">sessions/&lt;sid&gt;.db</text>
+<text x="62" y="425" font-size="10" fill="#475569">Causal DAG · receipts · folds · intents</text>
+<rect x="354" y="396" width="276" height="36" rx="6" fill="#ffffff" stroke="#cbd5e1"/>
+<text x="364" y="411" font-size="11" font-weight="700" fill="#0f172a">blobs/blobs.db</text>
+<text x="364" y="425" font-size="10" fill="#475569">Cross-session Zlib CAS pool (0.597 ratio)</text>
+<rect x="646" y="396" width="282" height="36" rx="6" fill="#fffbeb" stroke="#fde68a"/>
+<text x="656" y="411" font-size="11" font-weight="700" fill="#0f172a">Off-Bonsai Mounts (O_NOFOLLOW)</text>
+<text x="656" y="425" font-size="10" fill="#475569">--read-dir / --pack / --write-dir (0 DB bloat)</text>
+<text x="36" y="459" font-size="10.5" fill="#475569">Three-tree undo (B, M, P) reverses authored deltas only; external effects advance S = (T, E) via write-ahead steward.effect.intent records.</text>
+</svg>
