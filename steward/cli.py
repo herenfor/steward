@@ -5,7 +5,6 @@ import argparse
 import asyncio
 import builtins
 import codecs
-import fcntl
 import getpass
 import json
 import math
@@ -30,20 +29,31 @@ try:
 except ImportError:  # Non-POSIX terminals use the line prompts.
     termios = tty = None
 
-from agent_runtime.batch import BatchRunner
+from . import __version__, _platform
 
-from . import __version__, acp, auth, config, gc, loop, mcp, packs, reap, session, skills, trace
-from .bridge import bridge_version, resolve_binary
-from .config import _mount_filesystem, filesystem_type as _state_filesystem
-from .dag import Store
-from .llm import Telemetry
-from .paths import VALID_PERMISSIONS, normalise_permissions
-from .session import (
-    _LeaseHeartbeat, last_user_task as _last_user_task, mark_running_incomplete as _mark_running_incomplete,
-    reconcile_session_liveness as _reconcile_session_liveness, status_payload as _status_payload,
-    undo_in_store as _undo_in_store,
-)
-from .tools import Tools
+# Keep the unsupported-platform path stdlib-only.  Several normal imports below
+# transitively require fcntl and POSIX open flags, so they must not run before
+# the capability preflight has had a chance to produce a useful diagnosis.
+_PLATFORM = _platform.preflight()
+if _PLATFORM["ok"]:
+    import fcntl
+
+    from agent_runtime.batch import BatchRunner
+
+    from . import acp, auth, config, gc, loop, mcp, packs, reap, session, skills, trace
+    from .bridge import bridge_version, resolve_binary
+    from .config import _mount_filesystem, filesystem_type as _state_filesystem
+    from .dag import Store
+    from .llm import Telemetry
+    from .paths import VALID_PERMISSIONS, normalise_permissions
+    from .session import (
+        _LeaseHeartbeat, last_user_task as _last_user_task, mark_running_incomplete as _mark_running_incomplete,
+        reconcile_session_liveness as _reconcile_session_liveness, status_payload as _status_payload,
+        undo_in_store as _undo_in_store,
+    )
+    from .tools import Tools
+else:
+    fcntl = None
 
 _TEXT_PREVIEW = 160
 _BUILTIN_INPUT = builtins.input
@@ -1309,6 +1319,7 @@ def _location(path: Path) -> dict:
 
 
 def _cmd_doctor(args) -> int:
+    platform_info = _platform.preflight()
     bash_path = shutil.which("bash")
     python = {"executable": sys.executable, "version": platform.python_version(),
               "ok": sys.version_info >= (3, 12)}
@@ -1372,15 +1383,15 @@ def _cmd_doctor(args) -> int:
         if not cfg["ready"]:
             cfg["hint"] = "Run steward config to set the base URL, model, and API key."
     bash = {"path": bash_path, "ok": bool(bash_path)}
-    payload = {"schema": "steward.doctor.v1", "version": __version__, "python": python,
-               "bash": bash, "kernel_bridge": kernel, "state_dir": state, "config": cfg,
+    payload = {"schema": "steward.doctor.v1", "version": __version__, "platform": platform_info,
+               "python": python, "bash": bash, "kernel_bridge": kernel, "state_dir": state, "config": cfg,
                'config_file': _location(cfg_path), 'auth': vault, 'store': state, 'blob_pool': pool,
                'cwd': _location(Path.cwd())}
     if args.output in {"json", "jsonl"}:
         print(json.dumps(payload, ensure_ascii=False))
     else:
         print(f"Steward {__version__}")
-        for name in ('python', 'bash', 'kernel_bridge', 'config', 'auth', 'store', 'blob_pool', 'cwd'):
+        for name in ('platform', 'python', 'bash', 'kernel_bridge', 'config', 'auth', 'store', 'blob_pool', 'cwd'):
             check = payload[name]
             if name == "config":
                 status = "ready" if check["ready"] else "not ready"
@@ -1393,7 +1404,7 @@ def _cmd_doctor(args) -> int:
         for check in (state, cfg):
             if hint := check.get("hint"):
                 print(hint)
-    return 0 if all(check["ok"] for check in (python, bash, kernel, state)) else 1
+    return 0 if platform_info["ok"] and all(check["ok"] for check in (python, bash, kernel, state)) else 1
 
 
 def _cmd_trace(args) -> int:
@@ -1786,7 +1797,7 @@ def _parser() -> argparse.ArgumentParser:
     return parser
 
 
-def main(argv: list[str] | None = None) -> int:
+def _supported_main(argv: list[str] | None = None) -> int:
     if threading.current_thread() is not threading.main_thread():
         return _main(argv)
     previous = signal.signal(signal.SIGTERM, _SigtermHandler())
@@ -1868,6 +1879,44 @@ def _main(argv: list[str] | None) -> int:
         return _cmd_stats(args)
     parser.error(f"unknown command: {args.command}")
     return 2
+
+
+def _unsupported_main(argv: list[str] | None = None) -> int:
+    """Serve only the diagnostic command when POSIX support is unavailable."""
+    values = list(sys.argv[1:] if argv is None else argv)
+    if "doctor" in values:
+        output = "text"
+        for index, value in enumerate(values):
+            if value == "--output" and index + 1 < len(values):
+                output = values[index + 1]
+                break
+            if value.startswith("--output="):
+                output = value.partition("=")[2]
+                break
+        report = _platform.preflight()
+        payload = {"schema": "steward.doctor.v1", "version": __version__, "platform": report}
+        if output in {"json", "jsonl"}:
+            print(json.dumps(payload, ensure_ascii=False))
+        else:
+            print(f"Steward {__version__}")
+            status = "ok" if report["ok"] else "failed"
+            fields = ", ".join(f"{key}={value}" for key, value in report.items() if key != "ok")
+            print(f"platform: {status} ({fields})")
+            if hint := report.get("hint"):
+                print(hint)
+        return 0 if report["ok"] else 1
+    print(
+        "steward: unsupported platform; Steward requires POSIX filesystem and "
+        "process-group primitives. Windows users should run the Linux build inside WSL2.",
+        file=sys.stderr,
+    )
+    return 1
+
+
+def main(argv: list[str] | None = None) -> int:
+    if not _PLATFORM["ok"]:
+        return _unsupported_main(argv)
+    return _supported_main(argv)
 
 
 if __name__ == "__main__":

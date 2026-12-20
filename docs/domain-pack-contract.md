@@ -13,7 +13,17 @@ Steward separates domain knowledge, cross-process tool protocols, and in-process
 | --- | --- | --- |
 | **Tier 1 · Static Knowledge + Unix CLI Validators** | **Domain Pack (`steward.pack.v1`, `--pack` / `--read-dir`)** | Reference manuals, SDK headers, and deterministic shell/binary validators (`--check` + `[DOC]` pointers). Purely declarative—never embeds executable JSON tool catalogs. |
 | **Tier 2 · Cross-Process / Cross-Language Tools** | **Peripheral MCP Server (`steward mcp` / ACP `mcpServers`)** | External `stdio` or Streamable HTTP services accessed through fixed `mcp_list` / `mcp_call` meta-tools with OAuth 2.1, `reap` fencing, and host approval. |
-| **Tier 3 · Deep In-Process Python `Tools` Embedders** | **`RoutedTools` / `route_tools` + `Effect.exclusive`** | Embedded Python `Tools` subclasses exposing 20+ domain tools: keep core 6 tools + chosen `hot` tools (with optional `compact` schemas) at Byte-0, route cold/full schemas through `<prefix>_help` / `<prefix>_call`, preserve per-call `Effect.exclusive` parallelism, `Tools.resolve_call` target-scoped ACP approval, external causal barriers, and verification receipts. |
+| **Tier 3 · In-process Python tools** | **`RoutedTools` / `route_tools`** | Keep selected `hot` tools visible (optionally with `compact` schemas); discover full schemas on demand. The target's `Effect` governs scheduling, approval and verification. |
+
+### Tier 3: routing by effect
+
+`route_tools(CustomTools, prefix="lab", split_writes=True)` binds the same policy as `RoutedTools(base, prefix="lab", split_writes=True)` for every branch. A nonempty domain catalog adds `lab_help` and `lab_call` by default (`split_writes=False`). Opting in reserves and declares all three names, including `lab_write`, regardless of write access. Frozen declarations pass through unchanged across `STEWARD_PROBE`, `STEWARD_SPLIT` and `recon -> race`.
+
+- Both routes take `tool` and optional `arguments`. Use `lab_write` when `effect.writes` is nonzero **or** `effect.approval is not None`, even for an approval-only operation. `lab_call` rejects either; `check` or `exclusive` alone does not require `lab_write`. The `[write]` tag in `lab_help` is a best-effort check with empty arguments, not authorization.
+- If you override `resolve_effect`, use a `TaskSpec` in the target's `Invocation` so `lab_call` can await the actual effect before execution. A `CommandSpec` cannot perform this check and is rejected on that route. Both routes preserve `Tools.resolve_call` target identity for ACP approval, write barriers and read invalidation. Probes run only `read`/`glob`/`grep`; external writes remain Trunk-only.
+- Routed calls and `bash` budget **8 KiB of UTF-8** including the spill locator and trailing `[exit code: N]`. To suggest a repair, override `Tools.bash_hint(command, output, exit_code)` (default `None`). Outside probes, up to three nonempty suggestions per step appear as separate single-line `role="context"` messages (240 characters per suggestion), never edits to tool results, receipts or logs.
+
+**Choose a lifetime:** run a foreground validator with `bash`, use session-owned `stdio` MCP for a reusable helper, or let an independent supervisor own a persistent service. For the last case, wrap a bounded request in a `TaskSpec` and declare mutations with `Effect(writes=Write.EXTERNAL)`. Backgrounding a shell command does not extend its process group's lifetime.
 
 ---
 
@@ -24,7 +34,7 @@ Every layer works independently; a bare directory of Markdown or header files ne
 | Layer | Mechanism | Scope & Guarantee |
 | --- | --- | --- |
 | **Layer 1 · Off-Bonsai Read Roots** | `--read-dir <dir>` / `config.json` `read_dirs` / ACP `readDirs` | Read-only reference space visible uniformly across `workspace-write`, `read-only`, `workspace=None` (diskless), `Worldline Split-Fold`, and `race`. Hard-denies `edit`/`write`/`patch` even in `full-access`. |
-| **Layer 2 · Diskless Epistemic Probe-Fold** | `STEWARD_PROBE: ["topic", ...]` (`1 <= K <= max_worldlines`, `depth <= 1`) | Diskless (`workspace=None`) probes reuse Trunk’s `system_prompt` and 3/5/6/8 tool definitions. Each probe derives its own `prompt_cache_key` from its `branch_id`. `X-Steward-Parent-Branch` signals parent affinity to local proxies. Only a bounded `role="context"` contract card returns to Trunk. |
+| **Layer 2 · Diskless Epistemic Probe-Fold** | `STEWARD_PROBE: ["topic", ...]` (`1 <= K <= max_worldlines`, `depth <= 1`) | Diskless (`workspace=None`) probes reuse Trunk’s `system_prompt` and exact tool definitions. Each probe derives its own `prompt_cache_key` from its `branch_id`. `X-Steward-Parent-Branch` signals parent affinity to local proxies. Only a bounded `role="context"` contract card returns to Trunk. |
 | **Layer 3 · Knowledge Tree & Oracle Convention** | `llms.txt` router + outline-friendly `.md` + Unix `--check` validator | Plain UTF-8 files + ordinary executables emitting `[DOC] <canon_path>#L<start>-L<end>` pointers for 1-hop `read(offset, limit)` repair loops. |
 | **Layer 4 · `pack.json` Macro** | `--pack <dir>` / `config.json` `packs` / ACP `packs` | Pure declarative macro expanding to Layer 1 mount + safe `<pack>/bin` `PATH` prepend + optional default `--check` + single-paragraph `role="context"` index route. |
 

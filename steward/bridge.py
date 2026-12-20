@@ -7,6 +7,7 @@ and deterministic; no model, network, or subprocess execution happens here.
 """
 from __future__ import annotations
 
+import errno
 import json
 import os
 import selectors
@@ -20,6 +21,22 @@ from typing import Any
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 _BINARY_LOCK = threading.Lock()
 _BINARY_PATH: Path | None = None
+
+
+def _bridge_execution_error(binary: Path, exc: OSError) -> OSError:
+    """Add a useful cross-platform diagnosis without inventing executable shims."""
+    if exc.errno not in (errno.ENOEXEC, errno.EACCES):
+        return exc
+    if exc.errno == errno.ENOEXEC:
+        reason = "it is not a native executable for this operating system or architecture"
+    else:
+        reason = "the file is not executable or its permissions deny execution"
+    message = (
+        f"cannot execute steward-kernel-bridge at {binary}: {reason} ({exc}). "
+        "Install a bridge built for this platform, or run the Linux build inside WSL2 "
+        "on Windows; this may be a cross-OS binary in a shared checkout."
+    )
+    return OSError(exc.errno, message, str(binary))
 
 
 def _find_cargo() -> Path | None:
@@ -110,9 +127,13 @@ def resolve_binary() -> Path:
 
 
 def bridge_version(binary: Path | None = None) -> str:
-    return subprocess.check_output(
-        [str(binary or resolve_binary()), "--version"], text=True, timeout=5
-    ).strip()
+    binary = Path(binary or resolve_binary())
+    try:
+        return subprocess.check_output(
+            [str(binary), "--version"], text=True, timeout=5
+        ).strip()
+    except OSError as exc:
+        raise _bridge_execution_error(binary, exc) from exc
 
 
 def _mapped_error(message: str) -> Exception:
@@ -143,22 +164,26 @@ class KernelBridge:
         self._lock = threading.Lock()
         self._closed = False
         self._initializing = True
-        args = [str(resolve_binary()), self.db_path]
+        binary = resolve_binary()
+        args = [str(binary), self.db_path]
         if blob_pool is not None:
             args.extend(["--blob-pool", str(blob_pool)])
         if read_only:
             args.append("--read-only")
-        self._process = subprocess.Popen(
-            args,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            bufsize=1,
-            start_new_session=True,
-            pass_fds=pass_fds,
-        )
+        try:
+            self._process = subprocess.Popen(
+                args,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                bufsize=1,
+                start_new_session=True,
+                pass_fds=pass_fds,
+            )
+        except OSError as exc:
+            raise _bridge_execution_error(binary, exc) from exc
 
     @property
     def pid(self) -> int | None:

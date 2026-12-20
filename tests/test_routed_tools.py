@@ -5,7 +5,7 @@ from collections import defaultdict
 from pathlib import Path
 
 import pytest
-from agent_runtime.batch import BatchRunner, TaskSpec
+from agent_runtime.batch import BatchRunner, CommandSpec, TaskSpec
 
 from steward import (ApprovalRequest, Effect, Invocation, ModelReply, RoutedTools, ToolCall, Tools, Write,
                      acp, cli, context, llm, loop, mcp, route_tools, session, workflows)
@@ -70,8 +70,8 @@ class Domain(Tools):
         return Invocation(TaskSpec(task_id, run, 5), self._finish_task)
 
 
-def routed(cid, tool, **args):
-    return ToolCall(cid, 'lab_call', {'tool': tool, 'arguments': args})
+def routed(cid, tool, *, via='lab_call', **args):
+    return ToolCall(cid, via, {'tool': tool, 'arguments': args})
 
 
 @pytest.fixture
@@ -151,6 +151,112 @@ def test_pure_core_and_restricted_views(handle, base):
         assert 'read-only mode' in handle.store.node(result.head_id)['messages'][-1]['content']
 
 
+def test_split_write_surface_is_factory_fixed(base, monkeypatch):
+    opts = dict(db=base.db, spill_dir=None)
+    plain = Tools(**opts)
+    assert wire(RoutedTools(plain, split_writes=True).definitions()) == wire(plain.definitions())
+    original = RoutedTools(base, prefix='lab').definitions()
+    assert wire(route_tools(Domain, prefix='lab', split_writes=False)(**opts).definitions()) == wire(original)
+    factory = route_tools(Domain, prefix='lab', split_writes=True)
+    view = factory(**opts)
+    definitions = view.definitions()
+    assert [d['function']['name'] for d in definitions] == [*TOOL_NAMES, 'lab_help', 'lab_call', 'lab_write']
+    assert definitions[-1]['function']['parameters'] == definitions[-2]['function']['parameters']
+    for options in ({'writable': Write(0)}, {'writable': Write.TREE}, {'read_only_probe': True},
+                    {'read_only_probe': True, 'wire_definitions': definitions}):
+        assert wire(factory(**opts, **options).definitions()) == wire(definitions)
+    assert wire(factory(**opts, wire_definitions=original).definitions()) == wire(original)
+    composed = mcp.McpTools(base=view, mcp_bus=object())
+    assert [d['function']['name'] for d in composed.definitions()[len(definitions):]] == ['mcp_list', 'mcp_call']
+
+    for name in ('lab_help', 'lab_call', 'lab_write'):
+        with pytest.raises(ValueError, match='reserved'):
+            RoutedTools(base, prefix='lab', split_writes=True, hot=[name])
+        monkeypatch.setattr(plain, 'definitions', lambda: [_definition(name, '', {}, [])])
+        with pytest.raises(ValueError, match='collision'):
+            RoutedTools(plain, prefix='lab', split_writes=True)
+    # A domain named lab_write is not reserved in the default two-router mode.
+    assert RoutedTools(plain, prefix='lab').resolve_call('lab_call', {'tool': 'lab_write'}) == ('lab_write', {})
+
+
+def test_split_write_classifies_effects_not_names(handle, base, monkeypatch):
+    effect = base.effect
+
+    def dynamic(name, arguments):
+        if name == 'legacy':
+            return Effect(Write.TREE) if arguments['commit'] else Effect(exclusive=True)
+        return effect(name, arguments)
+
+    monkeypatch.setattr(base, 'effect', dynamic)
+    view = RoutedTools(base, prefix='lab', split_writes=True)
+    calls = []
+    with monkeypatch.context() as m:
+        m.setattr(base, 'invocation', lambda *_: pytest.fail('prepared a forbidden call'))
+        for target in ('save', 'publish', 'tool_a', 'legacy'):
+            call = routed(target, target, commit=True)
+            calls.append(call)
+            message = f'{target} mutates state or requires approval; call it via lab_write'
+            with pytest.raises(ValueError, match=message):
+                view.effect(call.name, call.arguments)
+            with pytest.raises(ValueError, match=message):
+                asyncio.run(view.resolve_effect(call.name, call.arguments))
+            with pytest.raises(ValueError, match=message):
+                view.invocation(call.name, call.arguments, target)
+            assert view.resolve_call('lab_write', call.arguments) == (target, {'commit': True})
+            assert view.effect('lab_write', call.arguments) == dynamic(target, {'commit': True})
+            listing = view._help({'query': target})
+            assert target in listing and ('[write]' in listing) == (target != 'legacy')
+        result = advance(handle, *calls, tools=view)
+        outputs = [m['content'] for m in handle.store.node(result.head_id)['messages'] if m['role'] == 'tool']
+        assert len(outputs) == len(calls) and all('call it via lab_write' in text for text in outputs)
+        assert not handle.store.effects(handle.branch_id).operations
+    assert view.effect('lab_call', {'tool': 'legacy', 'arguments': {'commit': False}}) == Effect(exclusive=True)
+    assert view.effect('lab_call', {'tool': 'verify'}) == Effect(check='verify')
+    assert '[write]' not in view._help({'query': 'verify'})
+    view.writable = Write(0)
+    result = advance(handle, routed('blocked', 'save', via='lab_write', file_path='blocked', content='no'), tools=view)
+    assert 'read-only mode' in handle.store.node(result.head_id)['messages'][-1]['content']
+    assert not (handle.cwd / 'blocked').exists()
+
+
+def test_split_write_async_effect_guards_even_direct_invocations(base, monkeypatch):
+    view = RoutedTools(base, prefix='lab', split_writes=True)
+    base.events = []
+
+    async def dynamic(name, arguments):
+        if arguments.get('key') == 'mutate':
+            return Effect(Write.EXTERNAL)
+        if arguments.get('key') == 'prompt':
+            return Effect(approval=ApprovalRequest('approve'))
+        return base.effect(name, arguments)
+
+    monkeypatch.setattr(base, 'resolve_effect', dynamic)
+    for key in ('mutate', 'prompt'):
+        args = routed('id', 'lookup', key=key).arguments
+        assert view.effect('lab_call', args) == Effect()
+        with pytest.raises(ValueError, match='lookup mutates state or requires approval; call it via lab_write'):
+            asyncio.run(view.resolve_effect('lab_call', args))
+        invocation_args = routed('id', 'lookup', key=key).arguments
+        invocation = view.invocation('lab_call', invocation_args, 'id')
+        if key == 'mutate':
+            invocation_args['arguments'] = {'key': 'safe'}
+        else:
+            invocation_args['arguments']['key'] = 'safe'
+        with pytest.raises(ValueError, match='call it via lab_write'):
+            asyncio.run(invocation.spec.tool())
+        assert asyncio.run(view.resolve_effect('lab_write', args)) == asyncio.run(dynamic('lookup', args['arguments']))
+    assert not base.events
+    read = view.invocation('lab_call', routed('id', 'lookup', key='safe').arguments, 'id')
+    assert asyncio.run(read.spec.tool()) == 'lookup' and base.events == ['start safe', 'end safe']
+
+    spec = CommandSpec('cmd', ['true'], 2)
+    monkeypatch.setattr(base, 'invocation', lambda *_: Invocation(spec, base._finish_task))
+    with pytest.raises(ValueError, match='lab_write'):
+        view.invocation('lab_call', {'tool': 'lookup'}, 'cmd')
+    assert view.invocation('lab_write', {'tool': 'lookup'}, 'cmd').spec is spec
+    assert RoutedTools(base, prefix='lab').invocation('lab_call', {'tool': 'lookup'}, 'cmd').spec is spec
+
+
 def test_invalid_configuration_and_escape_attempts(handle, base, monkeypatch):
     for prefix in ('', '1bad', 'two-parts', 'a\n', 'é', 'mcp', 'dsbot'):
         with pytest.raises(ValueError):
@@ -216,9 +322,11 @@ def test_per_call_barriers_and_legacy_exclusivity(handle, base):
 
 
 @pytest.mark.parametrize('mode', ['probe', 'split', 'race'])
-def test_wire_prefix_and_external_write_barriers(handle, tmp_path, mode):
+@pytest.mark.parametrize('split_writes', [False, True])
+def test_wire_prefix_and_external_write_barriers(handle, tmp_path, mode, split_writes):
     store, trunk = handle.store, handle.branch_id
-    factory = route_tools(Domain, prefix='lab', hot=['lookup'], compact={'lookup': SMALL}, groups=GROUPS)
+    factory = route_tools(Domain, prefix='lab', hot=['lookup'], compact={'lookup': SMALL}, groups=GROUPS,
+                          split_writes=split_writes)
     client = llm.OpenAIStreamClient('http://offline', 'test', api='chat')
     requests = defaultdict(list)
 
@@ -231,7 +339,7 @@ def test_wire_prefix_and_external_write_barriers(handle, tmp_path, mode):
             return ModelReply(text='STEWARD_SPLIT: ["one", "two"]' if mode == 'split' else 'STEWARD_PROBE: ["one"]')
         if llm._ACTIVE_ROLE.get() == 'recon':
             return ModelReply(tool_calls=[READ])
-        return ModelReply(tool_calls=[routed('p', 'publish')])
+        return ModelReply(tool_calls=[routed('p', 'publish', via='lab_write' if split_writes else 'lab_call')])
 
     client._stream_once = stream
     if mode == 'race':
@@ -248,7 +356,10 @@ def test_wire_prefix_and_external_write_barriers(handle, tmp_path, mode):
         parent = trunk
     assert len(requests) == (2 if mode == 'probe' else 3)
     schemas = requests[parent][0]['tools']
-    assert [d['function']['name'] for d in schemas] == sorted([*TOOL_NAMES, 'lookup', 'lab_help', 'lab_call'])
+    expected = [*TOOL_NAMES, 'lookup', 'lab_help', 'lab_call']
+    if split_writes:
+        expected.append('lab_write')
+    assert [d['function']['name'] for d in schemas] == sorted(expected)
     for bid, payloads in requests.items():
         assert all(wire(p['tools']) == wire(schemas) for p in payloads)
         if bid != parent:
@@ -275,13 +386,14 @@ def test_external_intent_audit_and_undo(handle, base):
         session.undo_in_store(store, bid, handle.entry, None, handle.cwd)
 
 
-def test_check_receipts_survive_routing_and_spill(handle, base):
+@pytest.mark.parametrize('via', ['lab_call', 'lab_write'])
+def test_check_receipts_survive_routing_and_spill(handle, base, via):
     checks = ('verify', 'custom')
     base.verification_commands = checks
-    view = RoutedTools(base, prefix='lab', hot=['verify'])
-    calls = [routed('s', 'save', file_path='new', content='edit'), ToolCall('direct', 'verify', {}),
+    view = RoutedTools(base, prefix='lab', hot=['verify'], split_writes=via == 'lab_write')
+    calls = [routed('s', 'save', via=via, file_path='new', content='edit'), ToolCall('direct', 'verify', {}),
              routed('via', 'verify'), routed('large', 'verify', large=True),
-             routed('custom', 'verify', large=True, command='custom')]
+             routed('custom', 'verify', via=via, large=True, command='custom')]
     result = asyncio.run(loop.run_branch(handle.store, handle.branch_id, Script(*calls), view, BatchRunner(2)))
     assert result.state == 'COMPLETE' and result.error is None
     receipts = handle.store.receipts(handle.branch_id)
@@ -290,7 +402,7 @@ def test_check_receipts_survive_routing_and_spill(handle, base):
     assert receipts[0]['output'] == receipts[1]['output'] == 'ok\n[exit code: 0]'
     for receipt in receipts[2:]:
         text = receipt['output']
-        assert text.endswith('\n[exit code: 0]') and len(text) < MAX_BASH_BYTES + 32
+        assert text.endswith('\n[exit code: 0]') and len(text.encode()) <= MAX_BASH_BYTES
         log = Path(text.split('full output at ')[1].split(']')[0])
         assert log.name.startswith('verify-') and log.read_text() == 'x' * 20000 + '\n'
 
@@ -314,9 +426,11 @@ def test_targeted_read_invalidation_and_anchored_claims(workspace, tmp_path):
         assert set(context.collect_context_reads(store, bid, view)) == {'b'}
 
 
-def test_acp_approval_scope_and_target_payload(workspace):
+@pytest.mark.parametrize('via', ['lab_call', 'lab_write'])
+def test_acp_approval_scope_and_target_payload(workspace, via):
     args = cli._parser().parse_args(['acp', '--model', 'test'])
-    server = acp._Server(args, lambda _: None, tools_factory=route_tools(Domain, prefix='lab', hot=['tool_a']))
+    factory = route_tools(Domain, prefix='lab', hot=['tool_a'], split_writes=via == 'lab_write')
+    server = acp._Server(args, lambda _: None, tools_factory=factory)
     live, _ = server.open_session({'cwd': str(workspace)}, 'session/new')
     live.turn_request = {'id': 1}
     prompts = []
@@ -330,8 +444,8 @@ def test_acp_approval_scope_and_target_payload(workspace):
     try:
         assert live.mode == 'accept-edits'
         view = server.tools(live, live.store.tree_id(live.branch_id))
-        advance(live, routed('a', 'tool_a', value=1), ToolCall('direct', 'tool_a', {}),
-                routed('b', 'tool_b', value=2), routed('again', 'tool_b'), tools=view)
+        advance(live, routed('a', 'tool_a', via=via, value=1), ToolCall('direct', 'tool_a', {}),
+                routed('b', 'tool_b', via=via, value=2), routed('again', 'tool_b', via=via), tools=view)
         assert live.approvals == {('tool', 'tool_a', 'shared'), ('tool', 'tool_b', 'shared')}
         assert len(prompts) == 2
         for index, name in enumerate(('tool_a', 'tool_b')):

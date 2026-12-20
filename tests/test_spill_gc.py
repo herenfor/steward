@@ -7,14 +7,16 @@ import sqlite3
 import stat
 import tracemalloc
 from contextlib import closing
+from io import BytesIO
 from pathlib import Path
 
 import pytest
 
 from agent_runtime.batch import BatchRunner
+from agent_runtime.task_state import Cleanup, TaskRecord, TaskState
 from steward import Store, cli, config, snapshots
 from steward.paths import ExecutionPolicy
-from steward.tools import Tools
+from steward.tools import MAX_BASH_BYTES, Tools, _bash_preview, _SPILL_GREP_TIP
 
 
 @pytest.fixture
@@ -95,6 +97,94 @@ def test_cancel_removes_scratch_even_without_finish(workspace):
                 await future
         asyncio.run(cancel())
     assert not files(ns) and not list((ns / 'work').iterdir())
+
+
+def test_bash_preview_spills_when_only_footer_exceeds_budget(workspace):
+    ns = config.session_spill_dir('boundary')
+    footer = '\n[exit code: 123]'
+    width = MAX_BASH_BYTES - len(footer.encode())
+    with Store(':memory:') as store:
+        tools = Tools(db=store.db, workspace=workspace, spill_dir=ns)
+        inline = call(tools, 'bash', command=f"printf '%0{width}d' 0; exit 123")
+        assert inline == '0' * width + footer and not files(ns)
+        spilled = call(tools, 'bash', command=f"printf '%0{width + 1}d' 0; exit 123")
+        assert len(spilled.encode()) <= MAX_BASH_BYTES and spilled.endswith(footer)
+        assert 'truncated lines 1-1 of 1; read offset=1;' in spilled
+        log = Path(re.search(r'full output at (.*?)\]', spilled)[1])
+        assert f'full output at {log}]...{_SPILL_GREP_TIP}\n' in spilled
+        assert log.read_bytes() == b'0' * (width + 1)
+
+        # The displayed replacement characters also count against the budget.
+        raw = b'\xff' * 3000 + b'\n'
+        (workspace / 'bad').write_bytes(raw)
+        invalid = call(tools, 'bash', command='cat bad')
+        assert len(invalid.encode()) <= MAX_BASH_BYTES and invalid.endswith('[exit code: 0]')
+        assert Path(re.search(r'full output at (.*?)\]', invalid)[1]).read_bytes() == raw
+
+
+@pytest.mark.parametrize(('state', 'note'), [
+    (TaskState.TIMEOUT, '[command timed out after 1.5s]'),
+    (TaskState.CANCELLED, '[command cancelled]'),
+    (TaskState.FAILED, '[command failed: 失败]'),
+])
+def test_bash_preview_reserves_status_note_and_preserves_raw_bytes(workspace, state, note):
+    ns = config.session_spill_dir('status')
+    raw = ('previous\r\x1b[31m始' + '猫' * 2720 + '終\x1b[0m\r\n').encode()
+    with Store(':memory:') as store:
+        tools = Tools(db=store.db, workspace=workspace, spill_dir=ns)
+        invocation = tools.invocation('bash', {'command': 'true'}, 'status')
+        record = TaskRecord('status', 1.5, state=state, cleanup=Cleanup.DONE, error=ValueError('失败'))
+        with invocation.spec.resources(record):
+            part, = ns.glob('work/*/*.part')
+            part.write_bytes(raw)
+        text = invocation.finish(record)
+        assert text.startswith(note + '\n始') and text.endswith('終\n[exit code: -1]')
+        assert len(text.encode()) <= MAX_BASH_BYTES and '�' not in text
+        assert Path(re.search(r'full output at (.*?)\]', text)[1]).read_bytes() == raw
+
+
+def test_bash_incomplete_cleanup_never_publishes(workspace):
+    ns = config.session_spill_dir('unfenced')
+    with Store(':memory:') as store:
+        tools = Tools(db=store.db, workspace=workspace, spill_dir=ns)
+        invocation = tools.invocation('bash', {'command': 'true'}, 'unsafe')
+        record = TaskRecord('unsafe', 1, state=TaskState.SUCCEEDED, cleanup=Cleanup.INCOMPLETE)
+        with invocation.spec.resources(record):
+            part, = ns.glob('work/*/*.part')
+            part.write_bytes(b'x' * MAX_BASH_BYTES)
+        assert invocation.finish(record) == '[command children not fenced; output not published]\n[exit code: -1]'
+        assert not files(ns / 'logs') and part.exists()
+
+
+def test_large_custom_spill_budget_keeps_locator_near_start(workspace):
+    ns = config.session_spill_dir('large')
+    with Store(':memory:') as store:
+        tools = Tools(db=store.db, workspace=workspace, spill_dir=ns)
+        raw = 'A' * 20000 + '猫' * 5000 + 'last'
+        text = tools.spill_output(raw, max_bytes=16384)
+        assert text.index('\n...[truncated; full output at ') == 4096
+        assert f']...{_SPILL_GREP_TIP}\n' in text
+        assert len(text.encode()) <= 16384 and text.endswith('last') and '�' not in text
+        assert Path(re.search(r'full output at (.*?)\]', text)[1]).read_text() == raw
+
+
+def test_spill_grep_tip_respects_utf8_and_tiny_marker_budgets(workspace):
+    ns = config.session_spill_dir('tip')
+    raw = '猫🚀' * 2000
+    with Store(':memory:') as store:
+        tools = Tools(db=store.db, workspace=workspace, spill_dir=ns)
+        text = tools.spill_output(raw)
+        log = Path(re.search(r'full output at (.*?)\]', text)[1])
+        marker = f'\n...[truncated; full output at {log}]...{_SPILL_GREP_TIP}\n'
+        assert marker in text and len(text.encode()) <= MAX_BASH_BYTES
+        assert log.read_text() == raw
+        minimum = len(marker.encode()) + 8
+        for budget in (minimum - 1, minimum):
+            preview = tools.spill_output(raw, max_bytes=budget)
+            assert (_SPILL_GREP_TIP in preview) == (budget == minimum)
+            assert len(preview.encode()) <= budget and '�' not in preview
+        preview, truncated = _bash_preview(BytesIO(raw.encode()), log, max_bytes=8)
+        assert truncated and preview == f'...[truncated lines 1-1 of 1; read offset=1; full output at {log}]...\n'
 
 
 def test_spill_output_atomic_utf8_and_diskless_budget(workspace, monkeypatch):

@@ -192,6 +192,7 @@ def _review_receipt_summary(store, branch_id, chain, tree_id, verification_comma
         lines.extend(
             f"- {' '.join(receipt['command'].split())[:500]} | {receipt['exit_code']} | "
             f"{'yes' if receipt['tree_id'] == tree_id else 'no'}"
+            f"{context.pipeline_caveat(receipt['command'], receipt['exit_code'])}"
             for receipt in recent
         )
     else:

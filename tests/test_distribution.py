@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import base64
 import csv
+import errno
 import hashlib
 import io
 import json
@@ -18,7 +19,7 @@ from pathlib import Path
 
 import pytest
 
-from steward import __version__, acp, bridge
+from steward import __version__, _platform, acp, bridge, cli
 from steward.cli import main
 from steward.dag import Store
 
@@ -100,6 +101,8 @@ def test_doctor_outputs_without_secrets(monkeypatch, tmp_path, capsys):
             continue
         result = json.loads(out)
         assert result["schema"] == "steward.doctor.v1"
+        assert result["platform"]["ok"] is True
+        assert "descriptor_relative.os.open" in result["platform"]["required"]
         assert result["kernel_bridge"]["bridge_version"] == f"{BIN} {__version__}"
         assert result["kernel_bridge"]["latency_ms"] >= 0
         assert result["config"] == {
@@ -111,6 +114,50 @@ def test_doctor_outputs_without_secrets(monkeypatch, tmp_path, capsys):
     monkeypatch.setenv("STEWARD_KERNEL_BIN", str(tmp_path / "missing"))
     assert main(["doctor", "--output", "json"]) == 1
     assert not json.loads(capsys.readouterr().out)["kernel_bridge"]["ok"]
+
+
+def test_bridge_execution_errors_are_actionable(monkeypatch, tmp_path):
+    binary = tmp_path / "steward-kernel-bridge"
+    binary.write_bytes(b"not a native executable")
+
+    def fail(*_args, **_kwargs):
+        raise OSError(errno.ENOEXEC, "Exec format error")
+
+    monkeypatch.setattr(bridge.subprocess, "check_output", fail)
+    with pytest.raises(OSError, match="WSL2"):
+        bridge.bridge_version(binary)
+
+
+def test_platform_preflight_keeps_proc_optional():
+    report = _platform.preflight()
+    assert report["ok"]
+    assert "linux_proc_escapee_discovery" in report["optional"]
+
+
+def test_unsupported_platform_doctor_formats_and_cli_refusal(monkeypatch, capsys):
+    report = {"ok": False, "missing": ["fcntl.flock"], "hint": "Run the Linux build inside WSL2."}
+    monkeypatch.setattr(cli, "_PLATFORM", {"ok": False})
+    monkeypatch.setattr(cli._platform, "preflight", lambda: report)
+    monkeypatch.setattr(cli, "_supported_main", lambda *_: pytest.fail("unsupported CLI reached normal imports"))
+
+    for args, mode in (
+        (["doctor", "--output", "json"], "json"),
+        (["doctor", "--output=json"], "json"),
+        (["doctor", "--output", "jsonl"], "jsonl"),
+        (["doctor", "--output=jsonl"], "jsonl"),
+    ):
+        assert cli.main(args) == 1
+        output = capsys.readouterr().out
+        result = json.loads(output)
+        assert result["schema"] == "steward.doctor.v1"
+        assert result["platform"] == report
+        if mode == "jsonl":
+            assert output.count("\n") == 1
+
+    assert cli.main(["doctor"]) == 1
+    assert "platform: failed" in capsys.readouterr().out
+    assert cli.main(["run", "task"]) == 1
+    assert "WSL2" in capsys.readouterr().err
 
 
 def test_portable_archive_and_wheel(tmp_path):

@@ -13,6 +13,7 @@ import uuid
 
 import pytest
 
+import agent_runtime.process as process
 from agent_runtime.process import CommandRecord, OwnedGroup, _stop_group, run_command
 from agent_runtime.task_state import Cleanup
 
@@ -156,6 +157,12 @@ def test_plain_command_has_nothing_to_clean(tag):
 
 
 # ---------- 归属检查 ----------
+
+def test_process_group_preflight_runs_before_spawn(monkeypatch):
+    monkeypatch.setattr(process.os, "killpg", None)
+    with pytest.raises(RuntimeError, match="POSIX process-group capabilities"):
+        asyncio.run(run_command(["true"], 1))
+
 
 def test_refuses_runtime_own_group():
     with pytest.raises(RuntimeError):

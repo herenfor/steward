@@ -4,7 +4,7 @@
 
 > **All Context You Need; All Attention You Need.**
 > A minimal **Causal-Snapshot Coding Microkernel** for long-horizon software engineering and self-hosted evolution.
-> `v2.8.0` · `Apache-2.0` · `Python >= 3.12 (0 PyPI runtime deps)` · `Rust Bonsai + SQLite` · `ACP v1`
+> `v2.9.0` · `Apache-2.0` · `Python >= 3.12 (0 PyPI runtime deps)` · `Rust Bonsai + SQLite` · `ACP v1`
 
 Most coding agents push state management into sprawling prompts, human-style subagent polling loops, and mutable serial shells—causing quadratic token replay and severe attention dilution as sessions grow. **Steward** takes the opposite path: it exposes **permanently only 6 plain-text physical tools** (`read`, `edit`, `write`, `glob`, `grep`, `bash`) to the model, while a deterministic **Rust causal engine + zero-dependency Python stdlib scheduler** manages **Bonsai content-addressed snapshot trees, an SQLite causal DAG, Causal Worldline Split-Fold, dual-watermark working-set folding, zero-history diskless blind review, and speculative racing**.
 
@@ -14,13 +14,13 @@ The LLM focuses strictly on reading code, editing code, and running checks; snap
 
 ## Personal developer installation
 
-Use Python 3.12+ and Bash with a [prebuilt release](https://github.com/herenfor/steward/releases) for Linux x86_64/aarch64, macOS arm64/x86_64, or WSL2 (choose the Linux build). No git checkout, Rust toolchain, or PyPI dependencies are required.
+Use Python 3.12+ and Bash with a [prebuilt release](https://github.com/herenfor/steward/releases) for Linux x86_64/aarch64 or macOS arm64/x86_64. **Windows: install and run the Linux build inside WSL2.** Native Windows lacks the required POSIX file and process-group operations. No git checkout, Rust toolchain, or PyPI dependencies are required.
 
 - **Archive:** Extract the matching `.tar.gz` and run `./install.sh`. It installs to `$HOME/.local` by default; add its `bin` directory to `PATH`. Use `--prefix DIR` to change the location, `--skill antigravity|claude|codex|all` to install the optional companion skill, or `--no-doctor` to skip the diagnostic.
 - **Remote:** `curl -fsSL https://github.com/herenfor/steward/releases/latest/download/install.sh | sh` selects and verifies the archive against `SHA256SUMS` before extracting it.
 - **Wheel:** In an activated virtual environment, run `python -m pip install --no-index --no-deps ./steward-*.whl` from a directory containing the matching wheel.
 
-`steward doctor --output json` checks Python, Bash, bridge compatibility, and writable state without network access. It reports model configuration readiness without printing the API key. An unconfigured model does not cause a nonzero exit; run `steward config` to set it up.
+`steward doctor --output json` checks Python, Bash, bridge compatibility and writable state offline, without printing API keys. Its `platform` section checks `dir_fd`, no-follow file access, locking and process groups. Missing requirements cause exit 1; Linux `/proc` escapee discovery is optional. In a shared checkout, point `STEWARD_KERNEL_BIN` at an executable bridge built for this OS and CPU. An unconfigured model is not a runtime failure; run `steward config` to set it up.
 
 ## Key Capabilities
 
@@ -41,8 +41,10 @@ Use Python 3.12+ and Bash with a [prebuilt release](https://github.com/herenfor/
 - **Scoped external writes (`--write-dir`)**: Grant an existing directory outside the workspace with repeatable `--write-dir`, `config.json` `write_dirs`, or ACP `writeDirs`. `read`/`glob`/`grep` can inspect it in all modes; `edit`/`write` can change it only on a writable trunk, never in worldline slices or race candidates. Changes stay out of snapshots and appear separately in `steward status --output json` as `external_files_changed`.
 - **Peripheral MCP Client Bus, Capability-Scoped Approval & Open OAuth 2.1 Vault (`steward mcp`)**
   Connect standard `stdio` and Streamable HTTP MCP servers (via CLI `steward mcp` or ACP `mcpServers`) without polluting Byte-0 KV caches: remote tool catalogs are never expanded into top-level `tools=[...]`, exposing only two fixed meta-tools (`mcp_list`, `mcp_call`) with `spill_output` bounding, non-replayable HTTP dispatch for `tools/call`, and `reap` process fencing for `stdio` children. In ACP `accept-edits`, host approval caches strictly by `(authority, operation, scope)` (and omits `allow_always` for single-shot `scope: null` requests), while `STEWARD_SPLIT` and `race` views uniformly block `Write.EXTERNAL` across all tools. Dynamic OAuth 2.1 credentials (RFC 9728 / RFC 8414 / RFC 7591 DCR / PKCE `S256` / RFC 8707 `resource` / RFC 8628 Device Grant / single-flight refresh) live in a `0600` locked `<state_dir>/auth.json` vault (`steward.auth.v1`) isolated from `config.json` and protected from file tools and Bonsai snapshots.
-- **Three-Tier Orthogonal Extension Boundary (`Domain Pack` / `MCP` / `RoutedTools`)**
-  Extend Steward without inflating Byte-0 tool catalogs: (1) static reference trees and Unix `--check` validators live in declarative **Domain Packs (`steward.pack.v1`)**; (2) cross-process/cross-language services attach over the **Peripheral MCP Client Bus** (`mcp_list`/`mcp_call`); and (3) deep in-process Python `Tools` embedders wrap 20+ domain tools with **`RoutedTools` / `route_tools`** (keeping the 6 core tools + selected `hot`/compact tools + `<prefix>_help`/`<prefix>_call` Byte-0 frozen across `STEWARD_PROBE` and `recon -> race`), unifying per-call concurrency via **`Effect.exclusive`** and target-scoped ACP approvals, external intents, and read-cache invalidation via **`Tools.resolve_call`**.
+- **Three extension tiers, three lifetimes**
+  Use foreground `bash` for Domain Pack validators and session-owned `stdio` MCP for reusable helpers. Supervise persistent services independently; a Tier 3 Python `TaskSpec` can call them with `Write.EXTERNAL` for mutations. `RoutedTools(base, split_writes=True)` adds `<prefix>_write` for writes or approval requests alongside `<prefix>_help` and `<prefix>_call`. The factory fixes these declarations across branches; the target's permissions still apply.
+- **Receipt-safe previews**
+  `bash` and routed calls reserve room for `[exit code: N]` within 8 KiB. Use `read` or `grep` on the linked spill log for more. Python embedders can add advice via `Tools.bash_hint` as separate context without changing tool output, receipts or logs.
 - **Native ACP v1 Server & Stdlib Arrow-Key TUI**
   `steward config --discover` launches a pure-stdlib alternate-screen TUI to probe `/models`, auto-detect `responses` transport, synthesize 3-layer per-model `reasoning_efforts`, and curate `<profile>/<model>` whitelists. `steward acp` starts with zero network calls, driving per-model thinking sliders (`_meta.reasoningEfforts`), mid-turn `_session/steering`, and 2-meta-tool host bridge isolation.
 

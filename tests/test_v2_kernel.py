@@ -21,7 +21,7 @@ from pathlib import Path
 import pytest
 
 from agent_runtime.batch import BatchRunner, TaskSpec
-from steward import Store, Tools, snapshots
+from steward import Store, Tools, context, snapshots
 from steward.context import NOGIT_NOTE
 from steward.llm import (
     ModelReply,
@@ -41,6 +41,7 @@ from steward.tools import (
 )
 from steward.workflows import (
     REVIEW_SYSTEM_PROMPT,
+    _review_receipt_summary,
     _run_shared_recon,
     blind_review,
     run_probe,
@@ -1079,6 +1080,195 @@ def test_budget_hint_only_on_penultimate_tool_step(tmp_path):
         user_count = sum(1 for node in nodes for message in node["messages"]
                          if message["role"] == "user")
         assert user_count == 1
+
+
+def test_penultimate_bash_failure_reaches_progress_before_any_hints(tmp_path):
+    from steward.context import ONE_STEP_HINT, STALL_HINT, ProgressTracker
+
+    class AdvisoryTools(Tools):
+        def bash_hint(self, command, output, exit_code):
+            assert (command, output, exit_code) == ('exit 7', '[exit code: 7]', 7)
+            return ' Inspect\n  the\tinput. '
+
+    ws = tmp_path / 'ws'
+    ws.mkdir()
+    with Store(':memory:') as store:
+        branch = store.create_root(ws)
+        store.append_user(branch, 'check')
+        tools = AdvisoryTools(db=store.db, workspace=ws, spill_dir=tmp_path / 'spill')
+        progress = ProgressTracker(error_streak=2)
+        model = ScriptedModel([ModelReply(tool_calls=[ToolCall('bad', 'bash', {'command': 'exit 7'})])])
+        result = _run(step(store, branch, model, tools, BatchRunner(1), step_index=3, max_steps=4, _progress=progress))
+        assert progress.error_streak == 3 and progress.stall_warned
+        observation, advice = store.node(result.head_id)['messages'][-2:]
+        assert observation['role'] == 'tool'
+        assert observation['content'] == f'[exit code: 7]\n\n{STALL_HINT}\n\n{ONE_STEP_HINT}'
+        assert advice == {'role': 'context', 'content': '[Domain hint for bash: Inspect the input.]'}
+        receipt, = store.receipts(branch)
+        assert receipt['output'] == '[exit code: 7]' and receipt['exit_code'] == 7
+
+
+@pytest.mark.parametrize(('command', 'rc', 'expected'), [
+    ('pytest -q | tail -120', 0, True),
+    ('pytest 2>&1 | head -200', 0, True),
+    ('cargo test | tail -n 50', 0, True),
+    ('make |& head -100', 0, True),
+    ('pytest -k "a | b" | tail --lines=40', 0, True),
+    ('pytest -k "#case" | tail --lines 50 # | cat', 0, True),
+    ('make|head -n50', 0, True),
+    ('make | tail -c 4096', 0, True),
+    ('make | cat | head --bytes=4096', 0, True),
+    (r'echo \# | tail', 0, True),
+    ('pytest -q | tail -120', 1, False),
+    ('grep absent file | wc -l', 0, False),
+    ('false | cat', 0, False),
+    ('pytest | tee results.log', 0, False),
+    ('false || tail -10 file', 0, False),
+    ('false || tail -10', 0, False),
+    ('echo ok >| head', 0, False),
+    ('cat foo | tail -n 10 otherfile', 0, False),
+    ('make | head --lines=50 "app.log"', 0, False),
+    ("echo 'literal | tail -120'", 0, False),
+    ('echo "|" head', 0, False),
+    ('echo ok # | head', 0, False),
+    (r'echo \| head', 0, False),
+    ('pytest | headroom', 0, False),
+    ('pytest | head | wc -l', 0, False),
+    ('pytest | tail; true', 0, False),
+    ('echo ok\npytest | tail', 0, False),
+])
+def test_truncating_pipeline(command, rc, expected):
+    assert context.truncating_pipeline(command, rc) is expected
+    assert context.pipeline_caveat(command, rc) == (' [head/tail may mask upstream failure]' if expected else '')
+
+
+def test_pipeline_hint_is_once_per_step_and_separate_from_domain_advice_and_receipts(tmp_path):
+    command = 'false | tail -n 1'
+    long_command = 'false ' + 'x' * 130 + ' | head -1'
+
+    class DomainTools(Tools):
+        def bash_hint(self, command, output, exit_code):
+            return 'Check the logs.' if 'tail' in command else None
+
+    ws = tmp_path / 'ws'
+    ws.mkdir()
+    with Store(':memory:') as store:
+        branch = store.create_root(ws)
+        store.append_user(branch, 'check')
+        tools = DomainTools(db=store.db, workspace=ws, spill_dir=tmp_path / 'spill')
+        calls = [ToolCall('short', 'bash', {'command': command}),
+                 ToolCall('long', 'bash', {'command': long_command})]
+        model = ScriptedModel([ModelReply(tool_calls=calls)])
+        result = _run(step(store, branch, model, tools, BatchRunner(1)))
+        first, second, pipeline, domain = store.node(result.head_id)['messages'][-4:]
+        assert first['role'] == second['role'] == 'tool'
+        assert first['content'] == second['content'] == '[exit code: 0]'
+        assert pipeline == {'role': 'context', 'content': context.PIPELINE_HINT}
+        assert domain == {'role': 'context', 'content': '[Domain hint for bash: Check the logs.]'}
+        receipts = store.receipts(branch)
+        assert [(r['command'], r['exit_code'], r['output']) for r in receipts] == [
+            (command, 0, '[exit code: 0]'), (long_command, 0, '[exit code: 0]')]
+        assert context.check_status(context.tree_checks(receipts, result.tree_id, ())) == ('passed', 0)
+
+        caveat = '[head/tail may mask upstream failure]'
+        folded = _fold_receipt(store, branch, result.head_id, store.young_messages(branch), None)
+        assert f'{command} -> 0 {caveat}' in folded
+        assert f'{long_command[:120]} -> 0 {caveat}' in folded
+        summary = _review_receipt_summary(store, branch, store.raw_chain(branch), result.tree_id)
+        assert f'- {command} | 0 | yes {caveat}' in summary
+        assert store.receipts(branch) == receipts
+
+
+def test_pipeline_hint_defers_to_wrapped_check_and_exact_pipeline_contract(tmp_path):
+    checks = ('false', 'true | head -1')
+    calls = [ToolCall('wrapped', 'bash', {'command': 'false | tail -n 1'}),
+             ToolCall('exact', 'bash', {'command': checks[1]})]
+    ws = tmp_path / 'ws'
+    ws.mkdir()
+    with Store(':memory:') as store:
+        branch = store.create_root(ws)
+        store.append_user(branch, 'verify')
+        tools = Tools(db=store.db, workspace=ws, spill_dir=tmp_path / 'spill', verification_commands=checks)
+        model = ScriptedModel([ModelReply(tool_calls=calls)])
+        result = _run(step(store, branch, model, tools, BatchRunner(1)))
+        messages = store.node(result.head_id)['messages']
+        assert not any(m.get('content') == context.PIPELINE_HINT for m in messages)
+        wrapped, exact = (m['content'] for m in messages if m['role'] == 'tool')
+        assert wrapped.endswith("run 'false' verbatim.]")
+        assert exact == '[exit code: 0]'
+        receipts = store.receipts(branch)
+        assert all(r['output'] == '[exit code: 0]' for r in receipts)
+        assert context.tree_checks(receipts, result.tree_id, checks) == {'false': None, checks[1]: 0}
+        summary = _review_receipt_summary(store, branch, store.raw_chain(branch), result.tree_id)
+        assert f'- {checks[1]} | 0 | yes [head/tail may mask upstream failure]' in summary
+
+
+def test_bash_hint_is_bounded_additive_and_receipt_only(tmp_path):
+    from steward import RoutedTools, mcp
+    from steward.tools import MAX_BASH_BYTES
+
+    seen = []
+    commands = ('true', 'echo empty', "printf '%09000d' 0; exit 17", 'echo more', 'echo last', 'echo capped')
+
+    class AdvisoryTools(Tools):
+        def extract_receipt(self, call, text):
+            if call.name == 'glob':
+                return 'other verifier', 0
+            return super().extract_receipt(call, text)
+
+        def bash_hint(self, command, output, exit_code):
+            seen.append((command, output, exit_code))
+            if command == 'true':
+                raise RuntimeError('advisory unavailable')
+            if command == 'echo empty':
+                return '\n  '
+            return '猫' * 400 if exit_code else command
+
+    ws = tmp_path / 'ws'
+    ws.mkdir()
+    (ws / 'note').write_text('n' * 500)
+    with Store(':memory:') as store:
+        branch = store.create_root(ws)
+        store.append_user(branch, 'check')
+        base = AdvisoryTools(db=store.db, workspace=ws, spill_dir=tmp_path / 'spill')
+        tools = mcp.McpTools(base=RoutedTools(base, split_writes=True))
+        read = ToolCall('note', 'read', {'file_path': 'note'})
+        calls = [ToolCall('other', 'glob', {'pattern': '*'}), ToolCall('invalid', 'bash', {})]
+        calls.extend(ToolCall(str(i), 'bash', {'command': command}) for i, command in enumerate(commands))
+        model = ScriptedModel([ModelReply(tool_calls=[*calls, read]), ModelReply(tool_calls=[read])])
+        result = _run(step(store, branch, model, tools, BatchRunner(2)))
+        messages = store.node(result.head_id)['messages']
+        assert messages[-3:] == [{'role': 'context', 'content': f'[Domain hint for bash: {line}]'}
+                                 for line in ('猫' * 240, 'echo more', 'echo last')]
+        outputs = {m['tool_call_id']: m['content'] for m in messages if m['role'] == 'tool'}
+        assert not any('Domain hint' in text for text in outputs.values())
+        assert outputs['invalid'].startswith('Error:') and outputs['note'].startswith('1: nnn')
+        receipts = store.receipts(branch)
+        assert [r['command'] for r in receipts] == ['other verifier', *commands]
+        assert seen == [(r['command'], r['output'], r['exit_code']) for r in receipts[1:6]]
+        for i, receipt in enumerate(receipts[1:]):
+            assert receipt['output'] == outputs[str(i)]
+        assert len(outputs['2'].encode()) <= MAX_BASH_BYTES and outputs['2'].endswith('[exit code: 17]')
+        log = Path(re.search(r'full output at (.*?)\]', outputs['2'])[1])
+        assert log.read_bytes() == b'0' * 9000
+        again = _run(step(store, branch, model, tools, BatchRunner(1)))
+        assert store.node(again.head_id)['messages'][-1]['content'].startswith('[Unchanged in context: note')
+
+
+def test_bash_hint_skips_probe_and_propagates_cancellation():
+    from steward.loop import _ExecutedTools, _append_bash_hints
+
+    class CancelHint(Tools):
+        def bash_hint(self, command, output, exit_code):
+            raise asyncio.CancelledError
+
+    call = ToolCall('test', 'bash', {'command': 'true'})
+    batch = _ExecutedTools(None, [], [(call, 'true', '[exit code: 0]', 0, None)], set())
+    with Store(':memory:') as store:
+        _append_bash_hints(batch, CancelHint(db=store.db, spill_dir=None, read_only_probe=True))
+        with pytest.raises(asyncio.CancelledError):
+            _append_bash_hints(batch, CancelHint(db=store.db, spill_dir=None))
+    assert not batch.messages
 
 
 def test_incomplete_branch_resumes_after_step_budget(tmp_path):
@@ -2828,7 +3018,7 @@ def test_bash_preview_offsets_match_the_raw_spill(tmp_path):
     spill.write_bytes(raw)
     with spill.open("rb") as stream:
         preview, truncated = _bash_preview(stream, spill)
-    assert truncated
+    assert truncated and len(preview.encode()) <= BASH_HEAD_BYTES + BASH_TAIL_BYTES
     marker = re.search(r"truncated lines (\d+)-(\d+) of 500; read offset=(\d+)", preview)
     first, last, offset = map(int, marker.groups())
     assert 1 < first == offset <= last < 500
@@ -2845,7 +3035,7 @@ def test_bash_preview_offsets_match_the_raw_spill(tmp_path):
     assert truncated
     assert preview.startswith("始") and preview.endswith("終\n")
     assert "truncated lines 1-1 of 1" in preview and "�" not in preview
-    assert len(preview.encode()) < BASH_HEAD_BYTES + BASH_TAIL_BYTES + 300
+    assert len(preview.encode()) <= BASH_HEAD_BYTES + BASH_TAIL_BYTES
 
 
 def test_nested_ignore_patterns_match_capture_and_preserve_tracked_files(tmp_path):

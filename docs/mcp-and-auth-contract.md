@@ -6,6 +6,8 @@ Steward's peripheral protocol and credential ring (`steward/mcp.py`, `steward/au
 
 ## 1. Transports & Process Fencing (MCP `2025-06-18` / `2025-03-26`)
 
+**Who owns the process?** Steward cleans up the process group when a foreground `bash` command ends. Use session-owned `stdio` MCP to reuse a helper across calls. For a service that must outlive the session, supervise it independently and connect over Streamable HTTP, or have a Python `TaskSpec` make a bounded request with `Write.EXTERNAL` for mutations. Closing the client neither stops that service nor reverses its effects.
+
 Clients negotiate `protocolVersion: "2025-06-18"` (accepting `"2025-06-18"`, `"2025-03-26"`, and `"2024-11-05"`) via standard `initialize` followed by `notifications/initialized`.
 
 | Transport | Wire & Lifecycle Contract |
@@ -16,7 +18,7 @@ Clients negotiate `protocolVersion: "2025-06-18"` (accepting `"2025-06-18"`, `"2
 
 ## 2. Fixed Meta-Tool Gateway & Byte-0 Cache Invariance
 
-- **Zero catalog expansion:** Enabling 1 or 20 MCP servers never injects remote `tools/list` schemas into top-level model `tools=[...]`.
+- **Zero catalog expansion:** Enabling 1 or 20 MCP servers never injects remote `tools/list` schemas into top-level model `tools=[...]`. `split_writes=True` applies only to in-process `RoutedTools`; MCP reads and writes both use `mcp_call`.
 - **Idle path:** CLI run/race omit MCP with no selected servers. ACP keeps the pair even at zero servers unless started with `--no-mcp`. An empty unfiltered list returns `No MCP servers attached.`
 - **Byte-constant dual meta-tools:** A bus appends exactly two static tool definitions:
   - `mcp_list(server?, query?, tool?, kind?)` — lists enabled servers, searches paginated `tools/list` or `resources/list` entries, or returns the full JSON schema for a named `tool`.

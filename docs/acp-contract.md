@@ -2,6 +2,8 @@
 
 `steward acp` serves JSON-RPC 2.0 over stdio: one UTF-8 object per line, one flushed line per response or notification. The host owns presentation, permissions and its external services. Steward owns the turn, causal graph and workspace publication. The protocol does not expose a database or a shell transport.
 
+The **server** requires POSIX (Linux or macOS). Windows clients can launch the Linux build inside WSL2. Run `steward doctor` in that environment before connecting; use workspace and executable paths visible to the server.
+
 ## Negotiation
 
 `initialize` returns `protocolVersion: 1`, `agentInfo: {name: "steward", version: VERSION}` and `agentCapabilities`:
@@ -121,10 +123,12 @@ Reverse RPC `_steward/ask_host` (`ask-N`) carries `{sessionId, turnId, toolCallI
 | `dsbot` host bridge | HTTP server named `dsbot`, loopback hostname only. No proxy, redirect or standalone SSE transport. Exposed via fixed `dsbot_list_tools(query?, name?)` and `dsbot_call_tool(name, arguments?)` (`kind:"fetch"`, `_meta:{mcpServer:"dsbot"}`). |
 | Generic `mcpServers` | Non-`dsbot` `stdio` (`command, args?, env?`) and Streamable `http` (`url, headers?`) servers mount onto the peripheral MCP Client bus (see [docs/mcp-and-auth-contract.md](mcp-and-auth-contract.md)); `type:"sse"` is rejected with `-32602`. Exposed via exactly two byte-constant meta-tools: `mcp_list(server?, query?, tool?, kind?)` and `mcp_call(server, tool?, arguments?, uri?)` (`kind:"fetch"`, `_meta:{mcpServer:"<server>"}` or `"*"`). |
 | Approval & fencing | In `accept-edits`, external MCP, DS Bot, and approval-gated tool calls require `session/request_permission`. `allow_always` applies only to the same `(authority, operation, scope)` triple—unwrapping routed calls via `Tools.resolve_call` so `operation` is always the real target tool name (never the outer wrapper)—and clears on mode change, fork, rebind or close. Single-shot requests (`scope: null`) never offer `allow_always`. Permission prompts surface target subtool names and unwrapped `rawInput`. Lists, resources and `annotations.readOnlyHint: true` tools need no approval by default. `stdio` MCP subprocesses strip `SENSITIVE_ENV_KEYS`, avoid fd leakage, register in the `reap` process ledger, and are fenced on `session/close`, `_steward/reap`, EOF watchdog, and `steward reap`. |
-| In-process `RoutedTools` | Python embedders passing `acp._Server(..., tools_factory=route_tools(CustomTools, ...))` compose transparently underneath `AcpTools`: core 6 tools plus chosen `hot` (optionally `compact`) tools plus `<prefix>_help`/`<prefix>_call` stay Byte-0 frozen across `STEWARD_PROBE`, `STEWARD_SPLIT`, and `recon -> race`, while target `Effect` (`writes`, `check`, `approval`, `exclusive`) and `resolve_call` propagate end-to-end. |
+| In-process `RoutedTools` | `route_tools(CustomTools, split_writes=True)` adds `<prefix>_write` alongside the default `<prefix>_help`/`<prefix>_call` for a domain catalog. `_call` rejects writes and approval requests. `_write` grants no authority: both routes unwrap to the same target, payload and `(authority, target, scope)` approval key. Declarations stay Byte-0 identical across `STEWARD_PROBE`, `STEWARD_SPLIT` and `recon -> race`; execution restrictions still apply. |
 | Model tool array | Kernel definitions for the mode plus the fixed MCP pair even at zero servers unless `--no-mcp`, `dsbot_*` when attached and `ask_host` when negotiated. Never expand a mutable remote catalog into model tools. |
 
 **Byte 0 is immutable.** Only new roots include enabled peripheral notes in their initial system prompt. Load, resume and fork do not retrofit that prompt or rewrite prior messages.
+
+**Evidence and advice are distinct.** The 8 KiB `bash` and routed-call preview budget includes the exit-code footer. A Python embedder's `Tools.bash_hint` adds only tail context, not a tool update, receipt, approval or verification result.
 
 Before appending a regular user turn on an attached branch, check its system prompt and visible `context` messages for each required note. If any is absent, append `[context(note), ..., user(prompt)]` in **one node**; otherwise append just the user message. Preserve images. The last message is always the unanswered user turn for preflight folding. Internal context is not replayed as a user chunk or considered by task extraction. A subsequent turn restores missing notes if a fold removed them.
 

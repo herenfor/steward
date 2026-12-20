@@ -28,6 +28,36 @@ from agent_runtime.task_state import Cleanup
 DRAIN_GRACE = 0.5        # 清理后等读取任务读完剩余数据的上限（秒）
 
 
+def process_group_capabilities() -> tuple[str, ...]:
+    """Return missing process-group capabilities without importing Steward.
+
+    ``agent_runtime`` is intentionally usable as an independent package.  It
+    therefore performs this small stdlib-only check itself instead of relying
+    on Steward's package preflight.
+    """
+    missing = []
+    if os.name != "posix":
+        missing.append("POSIX process groups")
+    if not callable(getattr(os, "getpgrp", None)):
+        missing.append("os.getpgrp")
+    if not callable(getattr(os, "killpg", None)):
+        missing.append("os.killpg")
+    if not hasattr(signal, "SIGTERM"):
+        missing.append("signal.SIGTERM")
+    if not hasattr(signal, "SIGKILL"):
+        missing.append("signal.SIGKILL")
+    return tuple(missing)
+
+
+def _require_process_groups() -> None:
+    missing = process_group_capabilities()
+    if missing:
+        raise RuntimeError(
+            "command execution requires POSIX process-group capabilities "
+            f"({', '.join(missing)}); Windows users should run the Linux build inside WSL2"
+        )
+
+
 class TailBuffer:
     """只保留最后 limit 字节，同时记录一共收到多少字节。"""
 
@@ -162,6 +192,7 @@ async def run_command(argv: list[str], timeout: float, *, env: dict[str, str] | 
                       on_spawn: Callable[[int], None] | None = None) -> CommandResult:
     if grace < 0:
         raise ValueError(f"grace 不能为负数：{grace}")
+    _require_process_groups()
     proc = await asyncio.create_subprocess_exec(
         *argv, stdin=stdin, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
         env=env, start_new_session=True)

@@ -16,6 +16,7 @@ from . import context, race_apply, snapshots
 from .tools import Tools, Write
 
 SPLIT_CONTEXT_NOTE = (
+    "Do not split small localized fixes; batch them in one `edit` patch on trunk. "
     "Establish shared interfaces and types on trunk first. Split only when each slice owns disjoint files "
     "and has a clear local check. To split, reply only with:\n"
     'STEWARD_SPLIT: ["scope A; owned files; acceptance", "scope B; owned files; acceptance"]')

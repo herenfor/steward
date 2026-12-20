@@ -35,6 +35,8 @@ NOGIT_NOTE = ("Workspace note: this directory has no .git repository; "
               "use read/glob/grep instead of git commands.")
 CHECK_NOTE_PREFIX = ("To verify workspace changes, pass each configured command to "
                      "bash verbatim. The configured commands are ")
+PIPELINE_HINT = ("[steward: head/tail can discard logs and hide upstream failures. "
+                 "Run verification commands unpiped.]")
 ONE_STEP_HINT = (
     "[steward: 1 tool step remaining in current lease — run any final check if "
     "needed; a tool-free closing summary turn will follow automatically if the "
@@ -260,6 +262,54 @@ def tool_result_failed(text: str) -> bool:
     return code is not None and code != 0
 
 
+# Only literal count/display options and explicit stdin; a filename can replace the pipe.
+_STDIN_FILTER = re.compile(r"""
+    (?:head|tail)
+    (?:[ \t]+(?:
+        -[0-9]+ | -[qv]+ | --(?:quiet|silent|verbose)
+        | (?:-[nc][ \t]* | --(?:lines|bytes)(?:=|[ \t]+)) [+-]?[0-9]+
+    ))*
+    (?:[ \t]+--)? (?:[ \t]+-)?
+""", re.VERBOSE)
+
+
+def truncating_pipeline(command: str, rc: int) -> bool:
+    """Recognize a successful single-line pipeline ending in a simple head/tail filter."""
+    if rc != 0 or '|' not in command or '\n' in command or '\r' in command:
+        return False
+
+    # Find the last real pipe before a comment, without unquoting literal operators.
+    quote = ''
+    pipe = None
+    i = 0
+    while i < len(command):
+        ch = command[i]
+        if ch == '\\' and quote != "'":
+            i += 1
+        elif quote:
+            if ch == quote:
+                quote = ''
+        elif ch in "'\"`":
+            quote = ch
+        elif ch == '#' and (i == 0 or command[i - 1] in ' \t;&|()<>'):
+            command = command[:i]
+            break
+        elif command.startswith(('||', '>|'), i):
+            i += 1
+        elif ch == '|':
+            pipe = i
+        i += 1
+
+    if pipe is None or not command[:pipe].strip():
+        return False
+    start = pipe + (2 if command.startswith('|&', pipe) else 1)
+    return _STDIN_FILTER.fullmatch(command[start:].strip(' \t')) is not None
+
+
+def pipeline_caveat(command: str, rc: int) -> str:
+    return ' [head/tail may mask upstream failure]' if truncating_pipeline(command, rc) else ''
+
+
 @dataclass
 class ProgressTracker:
     """Zero-marginal-progress detector owned by one ``run_branch`` call."""
@@ -319,17 +369,17 @@ class ProgressTracker:
 
 def annotate_step_observations(tool_calls, tool_messages, receipts, *,
                                prev_state, new_state, step_index, max_steps,
-                               progress: ProgressTracker | None, commands) -> None:
+                               progress: ProgressTracker | None, commands) -> dict | None:
     """Annotate the transcript, without changing the raw command receipts."""
-    if (step_index is not None and max_steps is not None
-            and max_steps >= 4 and max_steps - step_index == 1):
-        append_tool_hint(tool_messages, ONE_STEP_HINT)
     if progress is not None:
         progress.observe(prev_state=prev_state, new_state=new_state, tool_messages=tool_messages,
                          signatures=tuple((call.name, _canonical_arguments(call.arguments))
                                           for call in tool_calls))
 
-    # Keep this after observe(): bash failure detection matches a trailing exit code.
+    # Keep all hints after observe(): bash failure detection matches a trailing exit code.
+    if (step_index is not None and max_steps is not None
+            and max_steps >= 4 and max_steps - step_index == 1):
+        append_tool_hint(tool_messages, ONE_STEP_HINT)
     if commands and receipts:
         outputs = {msg["tool_call_id"]: msg for msg in tool_messages}
         for call, command, *_ in receipts:
@@ -340,6 +390,11 @@ def annotate_step_observations(tool_calls, tool_messages, receipts, *,
                             "\n[steward: wrapped command does not record a verification receipt; "
                             f"run '{check}' verbatim.]")
                         break
+    for call, command, _, rc, _ in receipts:
+        if (call.name == 'bash' and truncating_pipeline(command, rc)
+                and not any(check in command for check in commands)):
+            return {'role': 'context', 'content': PIPELINE_HINT}
+    return None
 
 
 _READ_TOTAL_RE = re.compile(r"(?:total (\d+) lines|Showing lines \d+-\d+ of (\d+)\.)")
@@ -788,7 +843,8 @@ def _render_receipt(store, branch_id, young, prepared, handoff='', claim_paths=(
         append(1, '\n' + cognitive)
     for r in receipts[-6:]:
         stale = ' [stale]' if r.get('stale') else ''
-        append(2, f"\n{r['command'][:120]} -> {r['exit_code']}{stale}")
+        caveat = pipeline_caveat(r['command'], r['exit_code'])
+        append(2, f"\n{r['command'][:120]} -> {r['exit_code']}{stale}{caveat}")
     failure = next((r for r in reversed(receipts) if r['exit_code']), None)
     if failure and failure['output']:
         tail = failure['output'].encode()[-3000:].decode(errors='ignore')

@@ -4,7 +4,7 @@
 
 > **All Context You Need; All Attention You Need.**
 > 面向长程软件工程与自举演进的**因果快照编码微内核**（Causal Snapshot Coding Microkernel）
-> `v2.8.0` · `Apache-2.0` · `Python >= 3.12（零第三方运行时依赖）` · `Rust Bonsai + SQLite` · `ACP v1`
+> `v2.9.0` · `Apache-2.0` · `Python >= 3.12（零第三方运行时依赖）` · `Rust Bonsai + SQLite` · `ACP v1`
 
 大多数编码 Agent 把状态管理堆进提示词、聊天轮询与串行 Shell，任务越长上下文越脏、重放账单越呈平方级膨胀。**Steward** 选择做极致的减法：向模型**永远只暴露 6 个纯文本物理工具**（`read`、`edit`、`write`、`glob`、`grep`、`bash`），而在水面之下由 **Rust 语义内核 + 零 PyPI 依赖 Python 调度层** 确定性维护 **Bonsai 内容寻址快照树、SQLite 因果 DAG、因果世界线分裂与坍缩（`Split-Fold`）、双水位工作集折叠、零先验无盘盲审与投机竞速（`race`）**。
 
@@ -14,13 +14,13 @@
 
 ## 个人开发者安装
 
-使用 Python 3.12+ 和 Bash，下载适用于 Linux x86_64/aarch64、macOS arm64/x86_64 或 WSL2（使用 Linux 发行包）的[预构建发行版](https://github.com/herenfor/steward/releases)。不需要检出源码、安装 Rust 工具链或下载 PyPI 依赖。
+使用 Python 3.12+ 和 Bash，下载适用于 Linux x86_64/aarch64 或 macOS arm64/x86_64 的[预构建发行版](https://github.com/herenfor/steward/releases)。**Windows 用户请在 WSL2 内安装并运行 Linux 版**；原生 Windows 缺少必需的 POSIX 文件和进程组操作。不需要检出源码、安装 Rust 工具链或下载 PyPI 依赖。
 
 - **归档包：** 解压对应的 `.tar.gz` 并运行 `./install.sh`，默认安装到 `$HOME/.local`，请将其 `bin` 目录加入 `PATH`。可用 `--prefix DIR` 更改路径，`--skill antigravity|claude|codex|all` 安装配套技能，或用 `--no-doctor` 跳过诊断。
 - **远程安装：** `curl -fsSL https://github.com/herenfor/steward/releases/latest/download/install.sh | sh` 会选择对应发行包，按 `SHA256SUMS` 校验后再解压。
 - **Wheel：** 激活 Python 虚拟环境后，在对应 wheel 所在目录执行 `python -m pip install --no-index --no-deps ./steward-*.whl`。
 
-运行 `steward doctor --output json` 可离线检查 Python、Bash、内核桥接程序版本和状态目录。诊断不会输出 API 密钥；尚未配置模型不影响运行时检查的退出码，可以运行 `steward config` 完成配置。
+`steward doctor --output json` 离线检查 Python、Bash、内核桥接程序和状态目录，不输出 API 密钥。`platform` 项检查 `dir_fd`、禁止跟随符号链接的文件操作、文件锁和进程组；缺少必需能力时退出码为 1。通过 Linux `/proc` 发现逃逸进程是可选增强。跨系统共享源码时，可将 `STEWARD_KERNEL_BIN` 指向匹配当前系统和 CPU 的可执行桥接程序。未配置模型不算运行时故障，可运行 `steward config` 完成配置。
 
 ## 核心特性
 
@@ -41,8 +41,10 @@
 - **限定范围的快照外写入（`--write-dir`）**：可重复指定已存在的工作区外目录，也可通过 `config.json` 的 `write_dirs` 或 ACP 的 `writeDirs` 授权。各模式均可读取和搜索，只有可写主干能执行 `edit`/`write`，世界线分片与竞速候选不可写入。变更不进入 Bonsai 快照，`steward status --output json` 通过 `external_files_changed` 单独报告。
 - **外围标准 MCP Client 总线、能力作用域审批与开放 OAuth 2.1 金库（`steward mcp`）**
   在 CLI（`steward mcp`）与 ACP（`mcpServers`）统一接入标准 `stdio` 与 `Streamable HTTP` MCP 服务，同时死守 Byte-0 前缀缓存不变性：绝不把远端工具目录展开进顶层 `tools=[...]`，仅暴露字节恒定的 `mcp_list` / `mcp_call` 双元工具，超大返回自动走 `spill_output` 落盘防爆窗，非幂等 HTTP `tools/call` 禁止断连与 `404` 自动重放，`stdio` 子进程清洗敏感环境变量并纳入 `reap` 进程账本围栏。ACP `accept-edits` 下审批按 `(authority, operation, scope)` 三元组精准缓存（`scope: null` 单次强审移除 `allow_always`），`STEWARD_SPLIT` 与 `race` 分支统一拦截全部 `Write.EXTERNAL` 副作用。动态 OAuth 2.1 令牌（RFC 9728 / RFC 8414 / RFC 7591 动态注册 / PKCE `S256` / RFC 8707 `resource` / RFC 8628 设备码 / 跨进程单飞刷新）独立存放于 `0600` 锁保护的 `<state_dir>/auth.json`（`steward.auth.v1`），与静态 `config.json` 物理隔离，对文件工具与 Bonsai 快照完全不可见。
-- **三层正交扩展边界（`Domain Pack` / `MCP` / `RoutedTools`）**
-  在不膨胀 Byte-0 工具前缀的前提下支撑全谱系定制：① 静态知识库与 Unix `--check` 校验器归属纯声明式 **Domain Pack（`steward.pack.v1`）**；② 跨进程/跨语言结构化服务归属 **外围 MCP Client 总线**（固定 `mcp_list`/`mcp_call`）；③ 进程内 Python `Tools` 深度嵌入基座可通过 **`RoutedTools` / `route_tools`** 将数十个领域工具按热/冷分层与紧凑 Schema 渐进暴露（固定 6 核心工具 + `hot` 工具 + `<prefix>_help`/`<prefix>_call`，跨 `STEWARD_PROBE` 与 `recon → race` 保持 Byte-0 零漂移），以 **`Effect.exclusive`** 统一按参并发/串行屏障，并经 **`Tools.resolve_call`** 实现 ACP 目标级审批隔离、外部意图审计与读缓存失效全链路穿透。
+- **三层扩展与服务生命周期**
+  用前台 `bash` 执行 Domain Pack 校验器，用会话托管的 `stdio` MCP 复用工具进程。常驻服务由外部独立托管，第三层（Tier 3）Python `TaskSpec` 只负责调用，修改服务状态须声明 `Write.EXTERNAL`。`RoutedTools(base, split_writes=True)` 在 `<prefix>_help` 和 `<prefix>_call` 之外增加 `<prefix>_write`，用于写入或需要审批的操作。工厂固定各分支的声明，执行仍受目标工具权限约束。
+- **保留收据的输出预览**
+  `bash` 和路由调用的 8 KiB 预览为 `[exit code: N]` 预留空间。可按提示用 `read` 或 `grep` 查看完整日志。Python 嵌入方可以通过 `Tools.bash_hint` 追加独立的上下文建议，不改写工具输出、收据或日志。
 - **原生 ACP v1 服务与多凭据池方向键 TUI**
   `steward config --discover` 提供纯标准库备选屏方向键 TUI，按需嗅探 `/models` 协议与三层思考档位并写入本地白名单；`steward acp` 零网络阻塞启动，支持 `<profile>/<model>` 多池切换、`_meta.reasoningEfforts` 每模型独立思考滑块联动、`_session/steering` 中途转向及 `ds-bot` 2-Meta-Tool 隔离桥接。
 

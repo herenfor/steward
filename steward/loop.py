@@ -468,6 +468,25 @@ async def _execute_segments(store: Store, branch_id: str, base_tree: str | None,
     return _ExecutedTools(tree, tool_messages, receipts, edited_paths, writes, effect_id)
 
 
+def _append_bash_hints(batch: _ExecutedTools, tools: Tools) -> None:
+    if tools.read_only_probe:
+        return
+    count = 0
+    for call, command, text, rc, _ in batch.receipts:
+        if call.name != 'bash':
+            continue
+        try:
+            hint = tools.bash_hint(command, text, rc)
+            line = ' '.join((hint or '').split())[:240]
+        except Exception:  # Domain advice must never prevent an observation from committing.
+            continue
+        if line:
+            batch.messages.append({'role': 'context', 'content': f'[Domain hint for bash: {line}]'})
+            count += 1
+            if count == 3:
+                break
+
+
 async def step(store: Store, branch_id: str, model, tools: Tools, runner: BatchRunner, *,
                default_system_prompt: str | None = DEFAULT_SYSTEM_PROMPT,
                step_index: int | None = None,
@@ -562,10 +581,12 @@ async def step(store: Store, branch_id: str, model, tools: Tools, runner: BatchR
     batch = await _execute_segments(store, branch_id, branch.tree_id, tools, runner, reply.tool_calls, task_prefix, on_event)
     before = CausalState(branch.tree_id, contract.effect_id)
     contract.effect_id = batch.effect_id or contract.effect_id
-    context.annotate_step_observations(
+    pipeline_note = context.annotate_step_observations(
         reply.tool_calls, batch.tool_results, batch.receipts, prev_state=before,
         new_state=CausalState(batch.tree_id, contract.effect_id), step_index=step_index,
         max_steps=max_steps, progress=_progress, commands=contract.commands)
+    if pipeline_note is not None:
+        batch.messages.append(pipeline_note)
 
     if channel:
         bus, i = channel
@@ -573,6 +594,7 @@ async def step(store: Store, branch_id: str, model, tools: Tools, runner: BatchR
         notice, ack = bus.prepare(i, batch.tree_id, interest)
         if notice:
             context.append_tool_hint(batch.tool_results, notice)
+    _append_bash_hints(batch, tools)
     boundary = context.external_write_after(batch.messages)
     if boundary == 0:
         contract.min_receipt_id = max((r['id'] for r in store.receipts(branch_id, limit=1)), default=0)

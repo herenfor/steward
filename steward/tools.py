@@ -13,6 +13,7 @@ write barriers.
 from __future__ import annotations
 
 import asyncio
+import copy
 import json
 import os
 import re
@@ -42,7 +43,7 @@ from .paths import (DEFAULT_PERMISSIONS, READ_FLAGS, ExecutionPolicy, ReadMount,
 DEFAULT_SYSTEM_PROMPT = """You are a pragmatic software engineer working in the repository at the current working directory.
 - Use `read`, `glob`, and `grep` for file inspection and search. During unknown-code investigation, follow the trail with parallel `read`/`glob`/`grep` calls in a single turn; on large files, use `read(..., outline=true)` to map symbol line numbers before reading target `offset`/`limit` slices.
 - Use `edit` for targeted replacements (including multi-hunk `edits` or multi-file `*** Begin Patch` via `patch`) and `write` for new files or full rewrites. Any file modification must go through `edit` or `write`.
-- Use `bash` for compilers, typechecks, test suites, git status/diff, or CLI tools. Long `bash` output is automatically saved to a session spill file (`full output at <path>`) that `read` and `grep` can inspect directly — do not redirect command logs to `/tmp`. Always check `[exit code: N]`.
+- Use `bash` for compilers, typechecks, test suites, git status/diff, or CLI tools. Long `bash` output is automatically saved to a session spill file (`full output at <path>`) that `read` and `grep` can inspect directly — do not redirect command logs to `/tmp`. Never pipe tests, builds or checks to `head` or `tail`. Always check `[exit code: N]`.
 - Every tool round trip waits for a model call: batch independent `read`, `glob`, and `grep` calls together in one reply, and combine multi-region or multi-file changes into one `edit(patch=...)` or `edit(file_path=..., edits=[...])` call instead of sequential single-hunk edits.
 - Fix the root cause cleanly with minimal, idiomatic code, run the relevant checks/tests to verify, and stop with a concise summary once checks pass."""
 
@@ -74,6 +75,7 @@ BASH_TAIL_BYTES = 6 * 1024
 MAX_BASH_BYTES = BASH_HEAD_BYTES + BASH_TAIL_BYTES
 _DEFAULT_SPILL = object()
 _SPILL_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,31}-[0-9a-f]{32}\.log")
+_SPILL_GREP_TIP = " To search, use the parallel `grep` tool, not `bash`."
 _EXIT_CODE = re.compile(r"\[exit code: (-?\d+)\]\s*$")
 _SGR = re.compile(rb"\x1b\[[0-9:;]*m")
 DEFAULT_BASH_TIMEOUT_MS = 300_000
@@ -87,16 +89,17 @@ def _terminal_line(raw: bytes) -> bytes:
     return _SGR.sub(b"", frame)
 
 
-def _bash_preview(stream, spill: Path) -> tuple[str, bool]:
+def _bash_preview(stream, spill: Path, max_bytes: int = MAX_BASH_BYTES) -> tuple[str, bool]:
     opening: list[bytes] = []
     tail: deque[bytes] = deque()
     size = opening_size = tail_size = 0
     for total, raw in enumerate(stream, 1):
-        line = _terminal_line(raw) + b"\n"
+        # Count the rendered UTF-8 bytes (replacement characters may expand the input).
+        line = _terminal_line(raw).decode(errors='replace').encode() + b"\n"
         size += len(line)
         if total == 1:
             first = line[:BASH_HEAD_BYTES]
-        if size <= MAX_BASH_BYTES:
+        if size <= max_bytes:
             opening.append(line)
             opening_size = size
         tail.append(line[-BASH_TAIL_BYTES:])
@@ -104,19 +107,31 @@ def _bash_preview(stream, spill: Path) -> tuple[str, bool]:
         while tail_size > BASH_TAIL_BYTES:
             tail_size -= len(tail.popleft())
 
-    if size <= MAX_BASH_BYTES:
-        return b"".join(opening).decode("utf-8", "replace"), False
+    if size <= max_bytes:
+        return b"".join(opening).decode(), False
     while opening_size > BASH_HEAD_BYTES:
         opening_size -= len(opening.pop())
-    prefix = (b"".join(opening).decode("utf-8", "replace") if opening
+    prefix = (b"".join(opening).decode() if opening
               else first.decode("utf-8", "ignore") + "…\n")
-    partial_tail = len(line) > BASH_TAIL_BYTES
-    suffix = b"".join(tail).decode("utf-8", "ignore" if partial_tail else "replace")
     start = len(opening) + 1
-    end = total if partial_tail else total - len(tail)
-    marker = (f"...[truncated lines {start}-{end} of {total}; read offset={start}; "
-              f"full output at {spill}]...\n")
-    return prefix + marker + suffix, True
+    tip = _SPILL_GREP_TIP
+
+    def marker(end):
+        return (f"...[truncated lines {start}-{end} of {total}; read offset={start}; "
+                f"full output at {spill}]...{tip}\n")
+
+    # Reserve the widest possible line range, then drop whole lines so the
+    # offset still maps to the raw spill. Only a giant final line needs slicing.
+    room = min(BASH_TAIL_BYTES, max_bytes - len((prefix + marker(total)).encode()))
+    if room <= 0:
+        start = 1
+        tip = ''
+        return marker(total), True
+    if len(line) > room:
+        return prefix + marker(total) + line[-room:].decode(errors='ignore'), True
+    while tail_size > room:
+        tail_size -= len(tail.popleft())
+    return prefix + marker(total - len(tail)) + b''.join(tail).decode(), True
 
 
 def _line_body(line: str) -> str:
@@ -577,6 +592,10 @@ class Tools:
         rc = exit_code(text)
         return (str(call.arguments.get("command", "")), rc) if rc is not None else None
 
+    def bash_hint(self, command: str, output: str, exit_code: int) -> str | None:
+        """Optional domain advice, separate from the immutable command observation."""
+        return None
+
     # -- invocation construction ------------------------------------------
 
     def attach_media(self, task_id: str, images: list[dict]) -> None:
@@ -654,6 +673,8 @@ class Tools:
         if self.spill_dir is not None:
             log = self._publish_output(data, source)
             marker = f'\n...[truncated; full output at {log}]...\n'
+            if len((marker + _SPILL_GREP_TIP).encode()) + 8 <= max_bytes:
+                marker = marker[:-1] + _SPILL_GREP_TIP + '\n'
         elif len(marker) + 8 > max_bytes:  # Leave room for two full UTF-8 codepoints.
             marker = '...' if max_bytes >= 11 else ''
 
@@ -661,7 +682,7 @@ class Tools:
         budget = max_bytes - len(marker.encode())
         if budget < 0:
             budget = max_bytes
-        head = budget // 2
+        head = min(budget // 2, 4 * 1024)
         tail = len(preview) - (budget - head)
         return preview[:head].decode(errors='ignore') + marker + preview[tail:].decode(errors='ignore')
 
@@ -714,7 +735,9 @@ class Tools:
                         if captured and not part.stat().st_size:
                             self._atomic_write(part, captured, 0o600)
                         with self._open_binary(part) as stream:
-                            text, truncated = _bash_preview(stream, log)
+                            # Non-empty previews already include their final newline.
+                            overhead = len(self._finish_bash(record, '').encode())
+                            text, truncated = _bash_preview(stream, log, MAX_BASH_BYTES - overhead)
                 finally:
                     with suppress(FileNotFoundError):
                         os.unlink(script_path.name, dir_fd=fd)
@@ -1512,12 +1535,16 @@ class RoutedTools(_ToolView):
     """Expose hot domain tools directly and discover the full catalog on demand."""
 
     def __init__(self, base: Tools, *, prefix: str = 'extension', hot: Iterable[str] = (),
-                 compact: Mapping[str, dict] | None = None, groups: Mapping[str, str] | None = None):
+                 compact: Mapping[str, dict] | None = None, groups: Mapping[str, str] | None = None,
+                 split_writes: bool = False):
         super().__init__(base)
         if not isinstance(prefix, str) or not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', prefix):
             raise ValueError('tool prefix must be an ASCII identifier')
         self.help_name, self.call_name = f'{prefix}_help', f'{prefix}_call'
-        meta = {self.help_name, self.call_name}
+        self.split_writes = split_writes
+        self.write_name = f'{prefix}_write'
+        self._routes = (self.call_name, self.write_name) if split_writes else (self.call_name,)
+        meta = {self.help_name, *self._routes}
         self._hot = frozenset(hot)
         compact, groups = compact or {}, groups or {}
         configured = self._hot | compact.keys() | groups.keys()
@@ -1549,12 +1576,16 @@ class RoutedTools(_ToolView):
         if self._catalog:
             self._definitions.extend(overrides.get(name, item) for name, item in self._catalog.items()
                                      if name in self._hot)
-            self._definitions.extend((
-                _definition(self.help_name, f"List or search {prefix} tools, or inspect a tool's full schema.",
-                            {'tool': {'type': 'string'}, 'group': {'type': 'string'}, 'query': {'type': 'string'}}, []),
-                _definition(self.call_name, f'Call a {prefix} tool with its full arguments. See {self.help_name}.',
-                            {'tool': {'type': 'string'}, 'arguments': {'type': 'object'}}, ['tool']),
-            ))
+            self._definitions.append(_definition(
+                self.help_name, f"List or search {prefix} tools, or inspect a tool's full schema.",
+                {'tool': {'type': 'string'}, 'group': {'type': 'string'}, 'query': {'type': 'string'}}, []))
+            descriptions = {self.call_name: f'Call a {prefix} tool with its full arguments. See {self.help_name}.'}
+            if split_writes:
+                descriptions[self.call_name] = f'Call a read-only {prefix} tool requiring no approval. See {self.help_name}.'
+                descriptions[self.write_name] = f'Call a {prefix} tool that mutates state or requires approval. See {self.help_name}.'
+            for name, description in descriptions.items():
+                self._definitions.append(_definition(
+                    name, description, {'tool': {'type': 'string'}, 'arguments': {'type': 'object'}}, ['tool']))
 
     @property
     def authorizer(self):
@@ -1592,6 +1623,10 @@ class RoutedTools(_ToolView):
             tags = f' [{label}]' if label else ''
             if name in self._hot:
                 tags += ' [hot]'
+            if self.split_writes:
+                with suppress(Exception):  # Some effects require a concrete payload.
+                    if self._requires_write(self._base.effect(name, {})):
+                        tags += ' [write]'
             lines.append(f'{name}{tags}: {description[:160]}')
         header = 'Groups: ' + ', '.join(sorted(set(self._groups.values()))) if self._groups else ''
         if not lines:
@@ -1614,29 +1649,40 @@ class RoutedTools(_ToolView):
         return target, payload or {}
 
     def resolve_call(self, name: str, arguments: dict) -> tuple[str, dict]:
-        if name != self.call_name:
+        if name not in self._routes:
             return self._base.resolve_call(name, arguments)
         target, payload = self._unwrap(arguments)
         return self._base.resolve_call(target, payload)
 
+    @staticmethod
+    def _requires_write(effect: Effect) -> bool:
+        return bool(effect.writes or effect.approval is not None)
+
+    def _checked_effect(self, name: str, target: str, effect: Effect) -> Effect:
+        if self.split_writes and name == self.call_name and self._requires_write(effect):
+            raise ValueError(f"{target} mutates state or requires approval; call it via {self.write_name}")
+        return effect
+
     def effect(self, name, arguments):
         if name == self.help_name:
             return Effect()
-        if name == self.call_name:
-            name, arguments = self._unwrap(arguments)
-        return self._base.effect(name, arguments)
+        if name not in self._routes:
+            return self._base.effect(name, arguments)
+        target, payload = self._unwrap(arguments)
+        return self._checked_effect(name, target, self._base.effect(target, payload))
 
     async def resolve_effect(self, name, arguments):
         if name == self.help_name:
             return Effect()
-        if name == self.call_name:
-            name, arguments = self._unwrap(arguments)
-        return await self._base.resolve_effect(name, arguments)
+        if name not in self._routes:
+            return await self._base.resolve_effect(name, arguments)
+        target, payload = self._unwrap(arguments)
+        return self._checked_effect(name, target, await self._base.resolve_effect(target, payload))
 
     def extract_receipt(self, call, text):
         if call.name == self.help_name:
             return None
-        if call.name == self.call_name:
+        if call.name in self._routes:
             try:
                 call = ToolCall(call.call_id, *self._unwrap(call.arguments))
             except ValueError:
@@ -1653,28 +1699,51 @@ class RoutedTools(_ToolView):
                 return self._help(arguments)
 
             return Invocation(TaskSpec(task_id, run, 30), self._finish_task)
-        if name != self.call_name:
+        if name not in self._routes:
             return self._base.invocation(name, arguments, task_id)
         target, payload = self._unwrap(arguments)
+        guard = self.split_writes and name == self.call_name
+        route_arguments = arguments
+        if guard:
+            # The deferred effect check and prepared invocation must see the same
+            # caller-independent payload, even if the caller later reuses args.
+            payload = copy.deepcopy(payload)
+            route_arguments = {'tool': target, 'arguments': payload}
+        if guard:
+            self._checked_effect(name, target, self._base.effect(target, payload))
         inner = self._base.invocation(target, payload, task_id)
+        spec = inner.spec
+        if guard and getattr(self._base.resolve_effect, '__func__', None) is not Tools.resolve_effect:
+            # A direct invocation may bypass the loop's asynchronous preflight.
+            if isinstance(spec, CommandSpec):
+                raise ValueError(f'{target} requires async effect resolution before CommandSpec; call it via {self.write_name}')
+
+            async def guarded():
+                await self.resolve_effect(name, route_arguments)
+                return await inner.spec.tool()
+
+            spec = replace(spec, tool=guarded)
 
         def finish(record):
             text = inner.finish(record)
             match = _EXIT_CODE.search(text)
             end = match.start() if match else len(text)
-            return self.spill_output(text[:end], source=target) + text[end:]
+            suffix = text[end:]
+            budget = max(1, MAX_BASH_BYTES - len(suffix.encode()))
+            return self.spill_output(text[:end], source=target, max_bytes=budget) + suffix
 
-        return Invocation(inner.spec, finish)
+        return Invocation(spec, finish)
 
 
-def route_tools(factory, *, prefix='extension', hot=(), compact=None, groups=None):
+def route_tools(factory, *, prefix='extension', hot=(), compact=None, groups=None, split_writes: bool = False):
     """Bind routing configuration once for all branch views of a tools factory."""
     hot = tuple(hot)
     compact = dict(compact) if compact is not None else None
     groups = dict(groups) if groups is not None else None
 
     def build(**kwargs):
-        return RoutedTools(factory(**kwargs), prefix=prefix, hot=hot, compact=compact, groups=groups)
+        return RoutedTools(factory(**kwargs), prefix=prefix, hot=hot, compact=compact, groups=groups,
+                           split_writes=split_writes)
 
     return build
 
