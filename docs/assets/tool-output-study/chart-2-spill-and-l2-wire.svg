@@ -1,0 +1,89 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 980 444" width="980" height="444" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif">
+  <rect width="980" height="444" rx="12" fill="#ffffff"/>
+  <rect x="1" y="1" width="978" height="442" rx="12" fill="none" stroke="#e2e8f0" stroke-width="1.5"/>
+
+  <!-- Left Panel (x=28..472, width=444) -->
+  <text x="28" y="36" font-size="15.5" font-weight="700" fill="#0f172a">A. Steward 201-Session Spill Audit (732 Spills)</text>
+  <text x="28" y="56" font-size="11.5" fill="#475569">91.9% never re-read; 100% of mid-log failures solved via read/grep</text>
+
+  <!-- Card 1: exit_code == 0 -->
+  <rect x="28" y="72" width="444" height="96" rx="8" fill="#f8fafc" stroke="#cbd5e1"/>
+  <text x="44" y="94" font-size="12.5" font-weight="700" fill="#0f172a">exit_code == 0 Spills: 631 / 732 (86.2%)</text>
+  <rect x="44" y="106" width="412" height="14" rx="3" fill="#e2e8f0"/>
+  <rect x="44" y="106" width="387.3" height="14" rx="3" fill="#10b981"/>
+  <text x="44" y="137" font-size="11" font-weight="600" fill="#065f46">94.0% (593 / 631) untouched — 2K + 6K preview sufficient</text>
+  <text x="44" y="155" font-size="11" fill="#475569">6.0% (38 / 631) queried · Issue #5: 0 / 8 (100% untouched)</text>
+
+  <!-- Card 2: exit_code != 0 -->
+  <rect x="28" y="180" width="444" height="114" rx="8" fill="#f8fafc" stroke="#cbd5e1"/>
+  <text x="44" y="202" font-size="12.5" font-weight="700" fill="#0f172a">exit_code != 0 Spills: 89 / 732 (12.2%)</text>
+  <rect x="44" y="214" width="319.3" height="14" rx="3" fill="#3b82f6"/>
+  <rect x="363.3" y="214" width="92.7" height="14" rx="3" fill="#6366f1"/>
+  <text x="44" y="245" font-size="11" fill="#1e40af">• 77.5% (69 / 89) diagnosed from 2K + 6K preview directly</text>
+  <text x="56" y="262" font-size="11" fill="#334155">↳ 68 / 69 (98.6%) edited &amp; converged to exit 0</text>
+  <text x="44" y="281" font-size="11" font-weight="600" fill="#3730a3">• 22.5% (20 / 89) spill lookup → 20 / 20 (100%) reached exit 0</text>
+
+  <!-- Card 3: 75 Retrieval Calls -->
+  <rect x="28" y="306" width="444" height="114" rx="8" fill="#eff6ff" stroke="#bfdbfe"/>
+  <text x="44" y="328" font-size="12.5" font-weight="700" fill="#1e3a8a">75 Targeted Spill Lookups (Across 4 Model Families)</text>
+  <text x="44" y="349" font-size="11.5" font-weight="600" fill="#1e40af">read(offset, limit): 50 (66.7%)  ·  grep: 24 (32.0%)</text>
+  <text x="44" y="367" font-size="11" fill="#1e40af">bash(&quot;grep ...&quot;): 1 (1.3%)  [v2.9 cues parallel grep]</text>
+  <text x="44" y="390" font-size="11" font-weight="600" fill="#0f172a">Why no auxiliary LLM tool-output compressor:</text>
+  <text x="44" y="407" font-size="11" fill="#334155">91.9% of spilled logs are never re-read anyway.</text>
+
+  <!-- Vertical Divider -->
+  <line x1="492" y1="26" x2="492" y2="420" stroke="#e2e8f0" stroke-width="1.5"/>
+
+  <!-- Right Panel (x=512..952, width=440) -->
+  <text x="512" y="36" font-size="15.5" font-weight="700" fill="#0f172a">B. Issue #5 L2 Wire A/B: 8 KiB vs ~50 KB</text>
+  <text x="512" y="56" font-size="11.5" fill="#475569">55.9 KB CI log (3 mid-log bugs): 6× budget saved 0 steps</text>
+
+  <!-- Legend -->
+  <rect x="512" y="72" width="11" height="11" rx="2" fill="#2563eb"/>
+  <text x="528" y="81.5" font-size="11" font-weight="600" fill="#1e40af">Steward (8 KiB + spill)</text>
+  <rect x="690" y="72" width="11" height="11" rx="2" fill="#ef4444"/>
+  <text x="706" y="81.5" font-size="11" font-weight="600" fill="#991b1b">Baseline (~50 KB + spill)</text>
+
+  <!-- Bars start at x=646, max width=170 (x=646..816), right labels fit inside x=824..952 -->
+  <g font-size="11.5" fill="#0f172a">
+    <!-- Row 1 -->
+    <text x="512" y="114" font-weight="600">Inline CI Log</text>
+    <rect x="646" y="101" width="28.5" height="13" rx="2.5" fill="#2563eb"/>
+    <text x="681" y="111.5" font-size="11" font-weight="600" fill="#1e40af">8,377 B</text>
+    <rect x="646" y="117" width="170" height="13" rx="2.5" fill="#94a3b8"/>
+    <text x="823" y="127.5" font-size="11" font-weight="600" fill="#475569">49,932 B (5.96×)</text>
+
+    <!-- Row 2 -->
+    <text x="512" y="166" font-weight="600">Turn 1→2 Jump</text>
+    <rect x="646" y="153" width="35.4" height="13" rx="2.5" fill="#2563eb"/>
+    <text x="688" y="163.5" font-size="11" font-weight="600" fill="#1e40af">+3,736 tok</text>
+    <rect x="646" y="169" width="170" height="13" rx="2.5" fill="#94a3b8"/>
+    <text x="823" y="179.5" font-size="11" font-weight="600" fill="#475569">+17,938 tok (4.8×)</text>
+
+    <!-- Row 3 -->
+    <text x="512" y="218" font-weight="600">Lookup Steps</text>
+    <rect x="646" y="205" width="85" height="13" rx="2.5" fill="#10b981"/>
+    <text x="738" y="215.5" font-size="11" font-weight="600" fill="#065f46">2 (grep + read)</text>
+    <rect x="646" y="221" width="85" height="13" rx="2.5" fill="#94a3b8"/>
+    <text x="738" y="231.5" font-size="11" font-weight="600" fill="#475569">2 (0 steps saved)</text>
+
+    <!-- Row 4 -->
+    <text x="512" y="270" font-weight="600">Turn 4 Prompt</text>
+    <rect x="646" y="257" width="50.2" height="13" rx="2.5" fill="#2563eb"/>
+    <text x="703" y="267.5" font-size="11" font-weight="600" fill="#1e40af">7,853 tok</text>
+    <rect x="646" y="273" width="170" height="13" rx="2.5" fill="#ef4444"/>
+    <text x="823" y="283.5" font-size="11" font-weight="700" fill="#991b1b">26,589 tok (3.39×)</text>
+
+    <!-- Row 5 -->
+    <text x="512" y="322" font-weight="600">Peak Prompt</text>
+    <rect x="646" y="309" width="86.7" height="13" rx="2.5" fill="#2563eb"/>
+    <text x="740" y="319.5" font-size="11" font-weight="600" fill="#1e40af">29,462 tok</text>
+    <rect x="646" y="325" width="170" height="13" rx="2.5" fill="#ef4444"/>
+    <text x="823" y="335.5" font-size="11" font-weight="700" fill="#991b1b">57,756 tok (1.96×)</text>
+  </g>
+
+  <!-- Bottom Callout Box (2 short lines, strictly inside x=512..952) -->
+  <rect x="512" y="366" width="440" height="54" rx="7" fill="#fef2f2" stroke="#fecaca"/>
+  <text x="526" y="388" font-size="11" font-weight="700" fill="#991b1b">Wire Brotli autopsy: CLI --json clipped display at 8,192 chars,</text>
+  <text x="526" y="406" font-size="11" fill="#991b1b">but silently injected ~50 KB per tool output into LLM context.</text>
+</svg>

@@ -1,0 +1,69 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 980 386" width="980" height="386" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif">
+  <rect width="980" height="386" rx="12" fill="#ffffff"/>
+  <rect x="1" y="1" width="978" height="384" rx="12" fill="none" stroke="#e2e8f0" stroke-width="1.5"/>
+  <text x="32" y="36" font-size="17" font-weight="700" fill="#0f172a">Cross-Harness Tool-Output Structure &amp; Shell Truncation Conditioning (107,678 Tool Results)</text>
+  <text x="32" y="57" font-size="12" fill="#475569">Observational local telemetry across 4 harnesses: shell call share, &gt;8 KiB inline byte share, and test/build | head or | tail rate</text>
+
+  <rect x="32" y="73" width="12" height="12" rx="2.5" fill="#2563eb"/>
+  <text x="50" y="83.5" font-size="11.5" font-weight="600" fill="#334155">Shell Share of All Tool Calls</text>
+  <rect x="258" y="73" width="12" height="12" rx="2.5" fill="#f59e0b"/>
+  <text x="276" y="83.5" font-size="11.5" font-weight="600" fill="#334155">Inline Bytes from &gt;8 KiB Results</text>
+  <rect x="518" y="73" width="12" height="12" rx="2.5" fill="#dc2626"/>
+  <text x="536" y="83.5" font-size="11.5" font-weight="600" fill="#334155">Test / Build Commands Piped to | head or | tail</text>
+
+  <!-- Scale: 0%..100% mapped to x=200..800 (width=600), leaving x=800..956 for right labels -->
+  <g stroke="#e2e8f0" stroke-width="1" stroke-dasharray="3,3">
+    <line x1="200" y1="102" x2="200" y2="344"/>
+    <line x1="350" y1="102" x2="350" y2="344"/>
+    <line x1="500" y1="102" x2="500" y2="344"/>
+    <line x1="650" y1="102" x2="650" y2="344"/>
+    <line x1="800" y1="102" x2="800" y2="344"/>
+  </g>
+  <g font-size="11" fill="#64748b" text-anchor="middle">
+    <text x="200" y="364">0%</text>
+    <text x="350" y="364">25%</text>
+    <text x="500" y="364">50%</text>
+    <text x="650" y="364">75%</text>
+    <text x="800" y="364">100%</text>
+  </g>
+
+  <!-- Steward: 18.5% -> 111px, 43.0% -> 258px, 12.7% -> 76.4px -->
+  <text x="186" y="126" font-size="13" font-weight="700" fill="#0f172a" text-anchor="end">Steward</text>
+  <text x="186" y="142" font-size="10.5" fill="#64748b" text-anchor="end">n = 27,155 · bash ≤ 8 KiB</text>
+  <rect x="200" y="108" width="111" height="13" rx="2.5" fill="#2563eb"/>
+  <text x="318" y="118.5" font-size="11" font-weight="600" fill="#1e40af">18.5% (parallel read/grep = 70.8%)</text>
+  <rect x="200" y="124" width="258" height="13" rx="2.5" fill="#f59e0b"/>
+  <text x="465" y="134.5" font-size="11" fill="#92400e">43.0% (bounded source read; bash &gt;16 KiB = 0%)</text>
+  <rect x="200" y="140" width="76.4" height="13" rx="2.5" fill="#dc2626"/>
+  <text x="283" y="150.5" font-size="11" fill="#991b1b">12.7% pre-v2.9 (v2.9 prompt + pipeline caveat)</text>
+
+  <!-- Claude Code: 84.9% -> 509.4px, 27.2% -> 163.2px, 73.2% -> 439.0px -->
+  <text x="186" y="188" font-size="13" font-weight="700" fill="#0f172a" text-anchor="end">Claude Code</text>
+  <text x="186" y="204" font-size="10.5" fill="#64748b" text-anchor="end">n = 22,017 · Bash ≤ 30 KB</text>
+  <rect x="200" y="170" width="509.4" height="13" rx="2.5" fill="#2563eb"/>
+  <text x="716" y="180.5" font-size="11" font-weight="600" fill="#1e40af">84.9%</text>
+  <rect x="200" y="186" width="163.2" height="13" rx="2.5" fill="#f59e0b"/>
+  <text x="370" y="196.5" font-size="11" fill="#92400e">27.2%</text>
+  <rect x="200" y="202" width="439" height="13" rx="2.5" fill="#dc2626"/>
+  <text x="646" y="212.5" font-size="11" font-weight="600" fill="#991b1b">73.2% (54.7% of all Bash)</text>
+
+  <!-- DeepSeek Harness: 78.6% -> 471.8px, 43.9% -> 263.1px, 71.6% -> 429.5px -->
+  <text x="186" y="250" font-size="13" font-weight="700" fill="#0f172a" text-anchor="end">DeepSeek Harness</text>
+  <text x="186" y="266" font-size="10.5" fill="#64748b" text-anchor="end">n = 53,579 · bash ≤ 64 KB</text>
+  <rect x="200" y="232" width="471.8" height="13" rx="2.5" fill="#2563eb"/>
+  <text x="679" y="242.5" font-size="11" font-weight="600" fill="#1e40af">78.6%</text>
+  <rect x="200" y="248" width="263.1" height="13" rx="2.5" fill="#f59e0b"/>
+  <text x="470" y="258.5" font-size="11" fill="#92400e">43.9%</text>
+  <rect x="200" y="264" width="429.5" height="13" rx="2.5" fill="#dc2626"/>
+  <text x="637" y="274.5" font-size="11" font-weight="600" fill="#991b1b">71.6% (49.1% of all bash)</text>
+
+  <!-- Codex CLI: 98.5% -> 590.9px, 64.7% -> 388.4px, 5.1% -> 30.7px -->
+  <text x="186" y="312" font-size="13" font-weight="700" fill="#0f172a" text-anchor="end">Codex CLI</text>
+  <text x="186" y="328" font-size="10.5" fill="#64748b" text-anchor="end">n = 4,927 · exec ≤ 64 KiB</text>
+  <rect x="200" y="294" width="590.9" height="13" rx="2.5" fill="#2563eb"/>
+  <text x="798" y="304.5" font-size="11" font-weight="600" fill="#1e40af">98.5%</text>
+  <rect x="200" y="310" width="388.4" height="13" rx="2.5" fill="#f59e0b"/>
+  <text x="596" y="320.5" font-size="11" font-weight="600" fill="#92400e">64.7% (p95 = 18.7 KB, max = 64 KiB)</text>
+  <rect x="200" y="326" width="30.7" height="13" rx="2.5" fill="#dc2626"/>
+  <text x="238" y="336.5" font-size="11" fill="#991b1b">5.1% on tests (29.3% across all shell)</text>
+</svg>
