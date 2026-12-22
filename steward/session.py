@@ -100,6 +100,7 @@ def make_usage_sink(session_id: str, cwd: str | Path, resolved: dict, *,
     """Bind transport records to one user turn, including its side branches."""
     lock = threading.Lock()
     turn_started = False
+    pinned_mirror = config.mirror_usage_dir(store_root)
 
     def emit(record: RequestRecord) -> None:
         nonlocal turn_started
@@ -107,10 +108,11 @@ def make_usage_sink(session_id: str, cwd: str | Path, resolved: dict, *,
         with lock:
             is_turn_start = not turn_started and (is_main or main_branch_id is None)
             turn_started |= is_turn_start
+            raw_model = record.model or resolved.get("model") or ""
             row = {
                 "schema": "steward.usage.v1", "ts_ms": record.ts_ms or int(time.time() * 1000),
                 "request_id": record.request_id, "session_id": session_id, "branch_id": record.branch_id,
-                "cwd": str(cwd), "model": record.model or resolved.get("model") or "",
+                "cwd": str(cwd), "model": config.canonical_usage_model(raw_model),
                 "api": record.api, "service_tier": record.service_tier, "reasoning_effort": record.reasoning_effort,
                 "prompt_tokens": record.prompt_tokens, "uncached_tokens": record.uncached_tokens,
                 "cached_tokens": record.cached_tokens, "cache_write_tokens": record.cache_write_tokens,
@@ -119,7 +121,10 @@ def make_usage_sink(session_id: str, cwd: str | Path, resolved: dict, *,
                 "is_main_branch": is_main, "is_turn_start": is_turn_start,
             }
             try:
-                config.append_usage(session_id, row, store_root)
+                if pinned_mirror is None:
+                    config.append_usage(session_id, row, store_root)
+                else:
+                    config.append_usage(session_id, row, store_root, mirror_dir=pinned_mirror)
             except Exception:  # Usage reporting is best effort.
                 pass
 

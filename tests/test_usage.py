@@ -233,3 +233,48 @@ def test_repl_binds_current_configuration_per_turn(workspace, monkeypatch):
     assert [(r["model"], r["reasoning_effort"]) for r in rows] == [("old", "low")] * 2 + [("new-model", "high")]
     assert all(t.on_record is None for t in ledgers)
     assert [(r['telemetry']['calls'], r['telemetry']['prompt_tokens']) for r in config.read_runs()] == [(2, 16), (1, 5)]
+
+
+def test_usage_mirror_store_override_pinning_and_model_canonicalization(tmp_path, monkeypatch):
+    identity = tmp_path / "identity"
+    hot = tmp_path / "hot"
+    monkeypatch.setenv("STEWARD_HOME", str(identity))
+    monkeypatch.setenv("STEWARD_STORE_DIR", str(hot))
+
+    sink = session.make_usage_sink("mir-1", "/ws", {"model": "auto/gpt-6.3-astra", "fold_tokens": 200_000},
+                                   main_branch_id="b1", store_root=hot)
+    # Changing env after sink creation must not switch mirror or store domains.
+    monkeypatch.setenv("STEWARD_HOME", str(tmp_path / "other-identity"))
+    monkeypatch.setenv("STEWARD_STORE_DIR", str(tmp_path / "other-hot"))
+    (hot / "usage").mkdir(parents=True, exist_ok=True)
+    rec = RequestRecord(
+        branch_id="b1", prompt_tokens=100, cached_tokens=80, uncached_tokens=20, completion_tokens=10,
+        elapsed_ms=12.5, attempts=1, finish_reason="stop", text_chars=2, tool_calls=0,
+        reasoning_chars=0, reasoning_effort="max", reasoning_tokens=5, api="responses",
+        service_tier="default", request_id="req-mir-1", ts_ms=1700000000000, model="auto/gpt-6.3-astra",
+    )
+    sink(rec)
+
+    primary = hot / "usage/mir-1.jsonl"
+    mirrored = identity / "state/usage/mir-1.jsonl"
+    assert primary.is_file() and mirrored.is_file()
+    assert primary.read_text() == mirrored.read_text()
+    assert stat.S_IMODE(mirrored.parent.stat().st_mode) == 0o700
+    assert stat.S_IMODE(mirrored.stat().st_mode) == 0o600
+    assert not (identity / "state/sessions").exists()
+    assert not (tmp_path / "other-identity").exists()
+    row = json.loads(mirrored.read_text())
+    assert row["model"] == "gpt-6.3-astra"
+
+    # Toggle off & read-only mirror resilience
+    monkeypatch.setenv("STEWARD_HOME", str(identity))
+    monkeypatch.setenv("STEWARD_STORE_DIR", str(hot))
+    monkeypatch.setenv("STEWARD_USAGE_MIRROR", "0")
+    assert config.mirror_usage_dir(hot) is None
+    monkeypatch.delenv("STEWARD_USAGE_MIRROR")
+    (identity / "state/usage").chmod(0o500)
+    try:
+        config.append_usage("mir-2", {"ok": True}, hot, mirror_dir=identity / "state/usage")
+        assert (hot / "usage/mir-2.jsonl").is_file()
+    finally:
+        (identity / "state/usage").chmod(0o700)

@@ -83,6 +83,8 @@ def test_identity_and_active_store_are_isolated_and_pinned(ws, monkeypatch):
     assert (hot / 'blobs/blobs.db').is_file() and (hot / 'storage.lock').exists()
     assert (hot / 'sessions/index.json').is_file() and config.read_live_state(sid, hot)['bridges'] == []
     assert len((hot / f'usage/{sid}.jsonl').read_text().splitlines()) == 2
+    assert (home / f'state/usage/{sid}.jsonl').read_text() == (hot / f'usage/{sid}.jsonl').read_text()
+    assert not (home / 'state/sessions').exists()
     assert json.loads((hot / 'runs.jsonl').read_text())['telemetry']['prompt_tokens'] == 4
     assert auth.read_text() == 'secret' and not (hot / 'auth.json').exists()
 

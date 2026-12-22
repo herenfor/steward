@@ -259,6 +259,47 @@ def session_spill_dir(session_id: str, root: Path | None = None) -> Path:
     return (root or store_dir()) / 'spill' / f's-{sid}'
 
 
+def _ensure_usage_dir(root: Path) -> Path:
+    usage = root / "usage"
+    for index, path in enumerate((root, usage)):
+        if not path.is_symlink():
+            path.mkdir(mode=0o700, parents=(index == 0), exist_ok=True)
+        info = path.lstat()
+        mode = stat.S_IMODE(info.st_mode)
+        if not stat.S_ISDIR(info.st_mode):
+            raise PermissionError(f"unsafe usage directory {path}")
+        if mode != 0o700:
+            path.chmod(0o700)
+        if not os.access(path, os.W_OK):
+            raise PermissionError(path)
+    return usage
+
+
+def mirror_usage_dir(store_root: Path | None = None) -> Path | None:
+    toggle = os.environ.get("STEWARD_USAGE_MIRROR", "").strip().lower()
+    if toggle in {"0", "false", "off", "no"}:
+        return None
+    if store_root is None and _store_override() is None:
+        return None
+    try:
+        state_root = state_dir().resolve()
+        active_root = (Path(store_root) if store_root is not None else store_dir()).resolve()
+        if state_root == active_root:
+            return None
+        return _ensure_usage_dir(state_root)
+    except OSError:
+        return None
+
+
+def canonical_usage_model(model: str | None) -> str:
+    text = (model or "").strip()
+    if "/" in text:
+        tail = text.rsplit("/", 1)[-1].strip()
+        if tail:
+            return tail
+    return text
+
+
 def usage_dir(root: Path | None = None) -> Path:
     return (root or store_dir()) / "usage"
 
@@ -962,12 +1003,9 @@ def _sanitize(value: Any) -> Any:
     return value
 
 
-def append_usage(session_id: str, record: dict, root: Path | None = None) -> None:
-    if not isinstance(record, dict):
-        raise ValueError("usage record must be a JSON object")
-    line = json.dumps(_sanitize(record), ensure_ascii=False, separators=(",", ":")) + "\n"
-    data = memoryview(line.encode("utf-8"))
-    fd = os.open(session_usage_path(session_id, root), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+def _write_usage_line(path: Path, payload: bytes) -> None:
+    data = memoryview(payload)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
     try:
         while data:
             written = os.write(fd, data)
@@ -976,6 +1014,29 @@ def append_usage(session_id: str, record: dict, root: Path | None = None) -> Non
             data = data[written:]
     finally:
         os.close(fd)
+
+
+def append_usage(
+    session_id: str,
+    record: dict,
+    root: Path | None = None,
+    *,
+    mirror_dir: Path | None = None,
+) -> None:
+    if not isinstance(record, dict):
+        raise ValueError("usage record must be a JSON object")
+    primary = session_usage_path(session_id, root)
+    payload = (json.dumps(_sanitize(record), ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+    _write_usage_line(primary, payload)
+    if mirror_dir is not None:
+        try:
+            mdir = Path(mirror_dir)
+            usage_target = _ensure_usage_dir(mdir.parent if mdir.name == "usage" else mdir)
+            mirror_path = usage_target / primary.name
+            if mirror_path.resolve() != primary.resolve():
+                _write_usage_line(mirror_path, payload)
+        except OSError:
+            pass
 
 
 def append_run(record: dict, root: Path | None = None) -> None:
