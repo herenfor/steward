@@ -5,6 +5,7 @@ branch (folds and claims); none is shared between runs here.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import posixpath
 import re
@@ -14,8 +15,9 @@ from itertools import groupby
 from pathlib import Path
 
 from . import snapshots
+from .bridge import KernelBridge
 from .dag import EFFECT_INTENT, CausalState, Store, VerificationContract, effect_history
-from .llm import HANDOFF_SUFFIX, ToolCall, _serialized_bytes, complete_with_recovery
+from .llm import HANDOFF_SUFFIX, ToolCall, _ACTIVE_ROLE, _serialized_bytes, complete_with_recovery
 from .tools import Tools, Write, _EXIT_CODE, _format_outline, write_targets
 
 
@@ -108,6 +110,61 @@ def lease_checkpoint_prompt(steps: int, max_steps: int, wrote_workspace: bool,
            'STEWARD_PROBE: ["focused research topic"]\nSTEWARD_STATUS: PROBE\n' if allow_probe else '')
         + "Do not call tools.]"
     )
+
+
+def format_symbol_impact(db, base_tree, target_tree, max_bytes=1500, *, review_diff_sha256=None) -> str:
+    """Optional lexical candidates from immutable snapshots only, never author history."""
+    if not isinstance(db, KernelBridge) or not target_tree or base_tree == target_tree:
+        return ''
+    if not base_tree and not review_diff_sha256:
+        return ''
+    source = dict(base_tree_id=base_tree) if base_tree else dict(review_diff_sha256=review_diff_sha256)
+    try:
+        result = db.request('tree_symbol_impact', target_tree_id=target_tree, **source)
+    except (KeyError, ValueError, RuntimeError, OSError):
+        return ''  # An older bridge or unavailable optional evidence must not block review.
+    if not isinstance(result, dict):
+        return ''
+
+    def field(text):
+        raw = ' '.join(text.splitlines()).encode()
+        return raw[:256].decode(errors='ignore') + '…' if len(raw) > 256 else raw.decode()
+
+    limit = min(1500, max_bytes)
+    block = '[Kernel Symbol Delta]'
+    for change in result.get('changes', ()):
+        if not change['references']:
+            continue
+        path, old = field(change['path']), field(change['before'])
+        if change['change'] == 'modified':
+            row = f"Modified signature: {path}:{field(change['after'])} (was {old})"
+        elif change['change'] == 'removed':
+            row = f'Removed symbol: {path}:{old}'
+        else:
+            continue
+        row = '\n' + row + ' -> untouched references: '
+        refs = []
+        for ref in change['references']:
+            location = f"{field(ref['path'])}:{ref['line']}"
+            if len((block + row + ', '.join([*refs, location])).encode()) > limit:
+                break
+            refs.append(location)
+        if refs:
+            block += row + ', '.join(refs)
+    return block if '\n' in block else ''
+
+
+def _review_symbol_note(db, baseline, target, packet):
+    if baseline and baseline != target:
+        return format_symbol_impact(db, baseline, target)
+    # blind_review starts its detached branch at the *target*. Match only
+    # the exact patch supplied as evidence; never assume the author's root
+    # was the baseline or look through their conversation to reconstruct it.
+    _, marker, tail = packet.rpartition('\nCandidate unified diff:\n')
+    patch, end, _ = tail.rpartition('\n\nInspect the snapshot')
+    if not marker or not end or not patch:
+        return ''
+    return format_symbol_impact(db, None, target, review_diff_sha256=hashlib.sha256(patch.encode()).hexdigest())
 
 
 def review_closing_prompt(stop_reason: str) -> str:
@@ -222,6 +279,11 @@ def prepare_step_messages(store, branch_id, default_system_prompt, tools, contra
                           extra_note=None) -> tuple[list[dict], dict | None]:
     messages = store.projection(branch_id, default_system_prompt=default_system_prompt)
     note = pending_context_note(messages, tools, contract, extra_note)
+    if _ACTIVE_ROLE.get() == 'review' and messages and messages[-1].get('role') == 'user':
+        footer = _review_symbol_note(getattr(store, 'db', None), contract.baseline, tools.tree_id,
+                                     messages[-1]['content'])
+        if footer:
+            note = {'role': 'context', 'content': (note['content'] + '\n\n' if note else '') + footer}
     if note:
         messages.append(note)
     if lease_hint and messages and messages[-1].get("role") in {"tool", "user", "context"}:

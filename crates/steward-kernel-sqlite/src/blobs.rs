@@ -206,6 +206,33 @@ impl crate::SqliteStore {
     pub fn read_blob(&self, hash: &str) -> Result<Vec<u8>, StoreError> {
         load_blob(crate::SnapshotSource::blobs(self), hash)
     }
+
+    /// Canonical, distinct missing hashes, in first-requested order. This is a
+    /// presence check, not a substitute for verifying the bytes on read.
+    pub fn missing_blobs(&self, mut sha256: Vec<String>) -> Result<Vec<String>, StoreError> {
+        if sha256.len() > 65_536 {
+            return Err(StoreError::Backend("missing_blobs accepts at most 65536 hashes".into()));
+        }
+        if sha256.is_empty() {
+            return Ok(Vec::new());
+        }
+        for hash in &mut sha256 {
+            if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(StoreError::Backend("expected a 64-digit hexadecimal SHA-256".into()));
+            }
+            hash.make_ascii_lowercase();
+        }
+        // Validated hex needs no JSON escaping. One parameter avoids SQLite's
+        // variable limit and one statement sees a consistent view of the pool.
+        let hashes = format!("[\"{}\"]", sha256.join("\",\""));
+        crate::SnapshotSource::blobs(self)
+            .prepare_cached("SELECT e.value FROM json_each(?1) e
+                WHERE NOT EXISTS (SELECT 1 FROM artifact_blobs WHERE sha256=e.value)
+                GROUP BY e.value ORDER BY min(e.key)")
+            .map_err(sql_error)?
+            .query_map([hashes], |r| r.get(0)).map_err(sql_error)?
+            .collect::<rusqlite::Result<_>>().map_err(sql_error)
+    }
 }
 
 pub(crate) fn referenced(db: &Connection) -> rusqlite::Result<Vec<String>> {

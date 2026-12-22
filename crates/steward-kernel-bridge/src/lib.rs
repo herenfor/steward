@@ -1,13 +1,16 @@
 mod media;
 
+use std::collections::{HashMap, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use base64::{Engine, prelude::BASE64_STANDARD};
 use serde::{Deserialize, Serialize};
+use steward_kernel::symbols::{self, Language, SCANNER_VERSION, ScanConfidence, SymbolFact, SymbolScan};
 use steward_kernel::{BranchState, Event, EventKind, EventStore, WorkspaceRef};
 use steward_kernel_sqlite::{
-    AppendExtras, ConflictKind, MergeConflict, ReceiptInput, SqliteStore, SqliteStoreError, TreeEntry,
+    AppendExtras, ConflictKind, MAX_BLOB_BYTES, MergeConflict, ReceiptInput, SqliteStore, SqliteStoreError, TreeEntry,
     changed_files, diff_batch, entries, file_diff, list_files, materialize, materialize_strict,
     read_bytes, read_text, tree_diff, tree_stats,
 };
@@ -175,6 +178,20 @@ pub enum Request {
     },
     PutBlob { data_b64: String },
     ReadBlob { sha256: String },
+    MissingBlobs { sha256: Vec<String> },
+    TreeSymbols {
+        tree_id: String,
+        paths: Vec<String>,
+    },
+    TreeSymbolImpact {
+        base_tree_id: Option<String>,
+        target_tree_id: String,
+        review_diff_sha256: Option<String>,
+        max_bytes: Option<u64>,
+        max_files: Option<usize>,
+        max_items: Option<usize>,
+        max_references: Option<usize>,
+    },
     InspectMedia(media::ImageRequest),
     InspectAudio(media::AudioRequest),
     ComposeContactSheet {
@@ -264,6 +281,7 @@ pub struct Response {
 
 pub struct Bridge {
     store: SqliteStore,
+    symbols: SymbolCache,
 }
 
 impl Bridge {
@@ -276,10 +294,14 @@ impl Bridge {
     ) -> Result<Self, SqliteStoreError> {
         Ok(Self {
             store: SqliteStore::open_with_pool(path, pool)?,
+            symbols: SymbolCache::default(),
         })
     }
     pub fn open_read_only(path: impl AsRef<Path>, pool: Option<&Path>) -> Result<Self, SqliteStoreError> {
-        Ok(Self { store: SqliteStore::open_read_only(path, pool)? })
+        Ok(Self {
+            store: SqliteStore::open_read_only(path, pool)?,
+            symbols: SymbolCache::default(),
+        })
     }
     pub fn handle_json(&mut self, line: &str) -> Response {
         let result = serde_json::from_str(line)
@@ -591,6 +613,32 @@ impl Bridge {
                 let bytes = self.store.read_blob(&sha256).map_err(display_error)?;
                 Ok(serde_json::json!({"size":bytes.len(), "data_b64":BASE64_STANDARD.encode(bytes)}))
             }
+            Request::MissingBlobs { sha256 } => Ok(serde_json::json!({
+                "missing": self.store.missing_blobs(sha256).map_err(display_error)?
+            })),
+            Request::TreeSymbols { tree_id, paths } => self.tree_symbols(&tree_id, paths),
+            Request::TreeSymbolImpact {
+                base_tree_id, target_tree_id, review_diff_sha256,
+                max_bytes, max_files, max_items, max_references,
+            } => {
+                let base = match (base_tree_id, review_diff_sha256) {
+                    (Some(base), None) => base,
+                    (None, Some(hash)) => {
+                        let Some(base) = self.symbols.review_base(&target_tree_id, &hash) else {
+                            return Ok(serde_json::json!({"changes": [], "truncated": true}));
+                        };
+                        base
+                    }
+                    _ => return Err("expected base_tree_id or review_diff_sha256".into()),
+                };
+                self.tree_symbol_impact(&base, &target_tree_id, ImpactBudget {
+                    bytes: max_bytes.unwrap_or(SCAN_BYTES).min(SCAN_BYTES),
+                    files: max_files.unwrap_or(2000).min(2000),
+                    items: max_items.unwrap_or(128).min(128),
+                    references: max_references.unwrap_or(16).min(16),
+                    truncated: false,
+                })
+            }
             Request::InspectMedia(input) => media::visual::inspect(input)?.store(&mut self.store),
             Request::InspectAudio(input) => media::audio::inspect(input)?.store(&mut self.store),
             Request::ComposeContactSheet { frames, max_edge } => {
@@ -632,6 +680,23 @@ impl Bridge {
                     max_file_bytes,
                 )
                 .map_err(display_error)?;
+                // A history-free review projection has the candidate and the
+                // rendered patch, not the author's chosen baseline. Remember
+                // only the provenance of complete bounded diffs, never text.
+                if let (Some(base), Some(target)) = (base_tree, head_tree)
+                    && paths.is_empty() && max_bytes.is_some() && max_file_bytes.is_some()
+                    && !batch.entries.is_empty() && !batch.truncated
+                    && batch.entries.iter().all(|e| !e.truncated)
+                {
+                    let mut digest = steward_kernel::Sha256::new();
+                    for entry in &batch.entries {
+                        digest.update(entry.diff.as_bytes());
+                    }
+                    if self.symbols.diffs.len() == 16 {
+                        self.symbols.diffs.pop_front();
+                    }
+                    self.symbols.diffs.push_back((target, digest.finalize_hex(), base));
+                }
                 let mut result = serde_json::json!({
                     "changed_files": batch.changed_files, "truncated": batch.truncated,
                 });
@@ -675,6 +740,258 @@ impl Bridge {
                 )
             }
         }
+    }
+}
+
+const SCAN_BYTES: u64 = 32 * 1024 * 1024;
+const CACHE_BYTES: usize = 64 * 1024 * 1024;
+const CACHE_ENTRIES: usize = 4096;
+type ScanKey = (String, Language, u32);
+
+#[derive(Default)]
+struct SymbolCache {
+    scans: HashMap<ScanKey, Arc<SymbolScan>>,
+    fifo: VecDeque<(ScanKey, usize)>,
+    bytes: usize,
+    diffs: VecDeque<(String, String, String)>,
+}
+
+impl SymbolCache {
+    fn review_base(&self, target: &str, hash: &str) -> Option<String> {
+        let mut matches = self.diffs.iter().filter(|(t, h, _)| t == target && h == hash);
+        let base = &matches.next()?.2;
+        matches.all(|(_, _, other)| other == base).then(|| base.clone())
+    }
+
+    fn insert(&mut self, key: ScanKey, scan: Arc<SymbolScan>) {
+        // Counting files alone lets a few token-dense blobs dominate memory.
+        let bytes = scan.identifiers.capacity() * size_of::<symbols::Identifier>()
+            + scan.identifiers.iter().map(|i| i.name.len()).sum::<usize>()
+            + scan.symbols.capacity() * size_of::<SymbolFact>()
+            + scan.symbols.iter().map(|s| {
+                s.name.capacity() + s.signature.capacity() + s.parent.as_ref().map_or(0, String::capacity)
+            }).sum::<usize>();
+        if bytes > CACHE_BYTES {
+            return;
+        }
+        while self.fifo.len() >= CACHE_ENTRIES || self.bytes + bytes > CACHE_BYTES {
+            let Some((old, size)) = self.fifo.pop_front() else { break };
+            self.scans.remove(&old);
+            self.bytes -= size;
+        }
+        self.bytes += bytes;
+        self.fifo.push_back((key.clone(), bytes));
+        self.scans.insert(key, scan);
+    }
+}
+
+struct ImpactBudget {
+    bytes: u64,
+    files: usize,
+    items: usize,
+    references: usize,
+    truncated: bool,
+}
+
+impl ImpactBudget {
+    // Charge logical source bytes even on a cache hit so results don't depend
+    // on which other trees this bridge has seen.
+    fn admit(&mut self, bytes: u64) -> bool {
+        if self.files == 0 || bytes > self.bytes {
+            self.truncated = true;
+            return false;
+        }
+        self.files -= 1;
+        self.bytes -= bytes;
+        true
+    }
+}
+
+#[derive(Serialize)]
+struct Reference<'a> {
+    path: &'a str,
+    line: usize,
+}
+
+#[derive(Serialize)]
+struct SymbolChange<'a> {
+    path: &'a str,
+    change: &'static str,
+    kind: &'static str,
+    parent: Option<String>,
+    name: String,
+    before: String,
+    after: Option<String>,
+    references: Vec<Reference<'a>>,
+}
+
+type SymbolKey<'a> = (&'static str, Option<&'a str>, &'a str);
+
+fn symbol_key(s: &SymbolFact) -> SymbolKey<'_> {
+    (s.kind, s.parent.as_deref(), &s.name)
+}
+
+fn signatures(facts: &[SymbolFact]) -> HashMap<SymbolKey<'_>, Option<&str>> {
+    // Overloads or repeated local names have no unique lexical pairing.
+    let mut index = HashMap::new();
+    for fact in facts {
+        index.entry(symbol_key(fact)).and_modify(|v| *v = None).or_insert(Some(fact.signature.as_str()));
+    }
+    index
+}
+
+fn inline(entry: &TreeEntry) -> bool {
+    !entry.external && entry.size <= MAX_BLOB_BYTES
+}
+
+impl Bridge {
+    fn scan_entry(&mut self, entry: &TreeEntry, lang: Language) -> Result<(Arc<SymbolScan>, bool), String> {
+        // Availability is path/tree metadata, not a property of the digest.
+        if !inline(entry) || lang == Language::Unknown {
+            return Ok((Arc::new(symbols::scan(&[], Language::Unknown)), false));
+        }
+        let key = (entry.sha256.clone(), lang, SCANNER_VERSION);
+        if let Some(scan) = self.symbols.scans.get(&key) {
+            return Ok((Arc::clone(scan), true));
+        }
+        let bytes = self.store.read_blob(&entry.sha256).map_err(display_error)?;
+        if bytes.len() as u64 != entry.size {
+            return Err(format!("snapshot blob size mismatch: {}", entry.path));
+        }
+        let scan = Arc::new(symbols::scan(&bytes, lang));
+        self.symbols.insert(key, Arc::clone(&scan));
+        Ok((scan, false))
+    }
+
+    fn tree_symbols(&mut self, tree: &str, paths: Vec<String>) -> Result<serde_json::Value, String> {
+        if paths.len() > CACHE_ENTRIES {
+            return Err("tree_symbols accepts at most 4096 paths".into());
+        }
+        let tree = entries(self.store.connection(), tree).map_err(display_error)?;
+        let mut files = Vec::new();
+        let mut hits = 0;
+        let mut bytes = SCAN_BYTES;
+        let mut facts = 0;
+        for path in paths {
+            let path = steward_kernel::normalise_path(&path)?;
+            let i = tree.binary_search_by(|e| e.path.cmp(&path))
+                .map_err(|_| format!("path not in snapshot: {path}"))?;
+            let entry = &tree[i];
+            let lang = Language::from_path(&path);
+            if inline(entry) && lang != Language::Unknown {
+                bytes = bytes.checked_sub(entry.size).ok_or("tree_symbols exceeds source byte limit")?;
+            }
+            let (scan, hit) = self.scan_entry(entry, lang)?;
+            hits += usize::from(hit);
+            facts += scan.symbols.len();
+            if facts > 65_536 {
+                return Err("tree_symbols exceeds symbol limit".into());
+            }
+            let symbols = scan.symbols.iter().map(|s| serde_json::json!({
+                "kind": s.kind, "name": s.name, "signature": s.signature,
+                "start_line": s.start_line, "end_line": s.end_line, "parent": s.parent,
+            })).collect::<Vec<_>>();
+            files.push(serde_json::json!({
+                "path": path, "sha256": entry.sha256, "language": format!("{lang:?}").to_ascii_lowercase(),
+                "confidence": format!("{:?}", scan.confidence), "symbols": symbols,
+            }));
+        }
+        Ok(serde_json::json!({"files": files, "cache_hits": hits, "scanner_version": SCANNER_VERSION}))
+    }
+
+    fn tree_symbol_impact(&mut self, base: &str, target: &str, mut budget: ImpactBudget)
+        -> Result<serde_json::Value, String>
+    {
+        let before = entries(self.store.connection(), base).map_err(display_error)?;
+        let after = entries(self.store.connection(), target).map_err(display_error)?;
+        let target: HashMap<_, _> = after.iter().map(|e| (e.path.as_str(), e)).collect();
+        let mut changes = Vec::new();
+        let mut untouched = Vec::new();
+        // Entries are path-sorted. Added files can neither lose a definition
+        // nor be untouched. Only an absent path (not a failed scan) is deletion.
+        for old in &before {
+            let lang = Language::from_path(&old.path);
+            if matches!(lang, Language::Unknown | Language::Markdown) || !inline(old) {
+                continue;
+            }
+            let new = target.get(old.path.as_str()).copied();
+            if new.is_some_and(|e| !inline(e)) {
+                continue;
+            }
+            if let Some(new) = new && new.sha256 == old.sha256 {
+                untouched.push((new, lang));
+                continue;
+            }
+            if changes.len() == budget.items || !budget.admit(old.size + new.map_or(0, |e| e.size)) {
+                budget.truncated = true;
+                continue;
+            }
+            let left = self.scan_entry(old, lang)?.0;
+            let right = new.map(|e| self.scan_entry(e, lang)).transpose()?.map(|r| r.0);
+            if left.confidence != ScanConfidence::Complete
+                || right.as_ref().is_some_and(|s| s.confidence != ScanConfidence::Complete)
+            {
+                continue;
+            }
+            let mut previous = signatures(&left.symbols);
+            let current = right.as_ref().map(|s| signatures(&s.symbols)).unwrap_or_default();
+            for fact in &left.symbols {
+                let key = symbol_key(fact);
+                let Some(Some(was)) = previous.remove(&key) else { continue };
+                let now = match current.get(&key) {
+                    Some(Some(sig)) if *sig != was => Some((*sig).to_owned()),
+                    None => None,
+                    _ => continue,
+                };
+                if changes.len() == budget.items {
+                    budget.truncated = true;
+                    break;
+                }
+                changes.push(SymbolChange {
+                    path: &old.path,
+                    change: if now.is_some() { "modified" } else { "removed" },
+                    kind: fact.kind,
+                    parent: fact.parent.clone(),
+                    name: fact.name.clone(),
+                    before: was.into(),
+                    after: now,
+                    references: Vec::new(),
+                });
+            }
+        }
+
+        let mut wanted: HashMap<String, Vec<usize>> = HashMap::new();
+        for (i, change) in changes.iter().enumerate() {
+            wanted.entry(change.name.clone()).or_default().push(i);
+        }
+        if !wanted.is_empty() {
+            'files: for (file, lang) in untouched {
+                if budget.references == 0 || budget.files == 0 {
+                    budget.truncated = true;
+                    break;
+                }
+                if !budget.admit(file.size) {
+                    continue;
+                }
+                let scan = self.scan_entry(file, lang)?.0;
+                for id in scan.identifiers.iter().filter(|i| !i.declaration) {
+                    let Some(indices) = wanted.get(id.name.as_ref()) else { continue };
+                    for &i in indices {
+                        let refs = &mut changes[i].references;
+                        if refs.last().is_some_and(|r| r.path == file.path && r.line == id.line) {
+                            continue;
+                        }
+                        refs.push(Reference { path: &file.path, line: id.line });
+                        budget.references -= 1;
+                        if budget.references == 0 {
+                            budget.truncated = true;
+                            break 'files;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(serde_json::json!({"changes": changes, "truncated": budget.truncated}))
     }
 }
 
