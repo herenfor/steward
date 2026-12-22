@@ -104,7 +104,8 @@ def lease_checkpoint_prompt(steps: int, max_steps: int, wrote_workspace: bool,
         "- STEWARD_STATUS: INCOMPLETE — blocked by an external requirement or "
         "user decision needed; output a clear handoff summary above this line.\n"
         + ('- STEWARD_STATUS: SPLIT — for independent slices reply with exactly two lines:\n'
-           'STEWARD_SPLIT: ["first focused task", "second focused task"]\n'
+           'STEWARD_SPLIT: ["scope A; own=a.py,tests/test_a.py; check=pytest -q tests/test_a.py", '
+           '"scope B; own=+pkg/b.py; check=pytest -q tests/test_b.py"]\n'
            'STEWARD_STATUS: SPLIT\n' if allow_split else '')
         + ('- STEWARD_STATUS: PROBE — for diskless read-only research reply with exactly two lines:\n'
            'STEWARD_PROBE: ["focused research topic"]\nSTEWARD_STATUS: PROBE\n' if allow_probe else '')

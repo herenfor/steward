@@ -490,8 +490,7 @@ def _append_bash_hints(batch: _ExecutedTools, tools: Tools) -> None:
 def _worldline_offers(turn, trunk_steps, remaining):
     if not turn or remaining is None:
         return False, False
-    turn.awaken(trunk_steps, remaining)
-    return turn.offered and turn.eligible(remaining), turn.probe_eligible(remaining)
+    return turn.offer_ready(trunk_steps, remaining), turn.probe_eligible(remaining)
 
 
 async def step(store: Store, branch_id: str, model, tools: Tools, runner: BatchRunner, *,
@@ -521,8 +520,8 @@ async def step(store: Store, branch_id: str, model, tools: Tools, runner: BatchR
     folded = False
     remaining = max_steps - step_index if max_steps is not None and step_index is not None else None
     split_elig, probe_elig = _worldline_offers(_turn, trunk_steps, remaining)
-    extra_notes = _turn.context_notes(split_elig) if _turn else None
     while True:
+        extra_notes = _turn.context_notes(split_elig) if _turn else None
         messages, pending_note = context.prepare_step_messages(
             store, branch_id, default_system_prompt, tools, contract, _lease_hint, extra_notes)
         messages.extend(correction)
@@ -531,6 +530,9 @@ async def step(store: Store, branch_id: str, model, tools: Tools, runner: BatchR
                                   split_headroom=split_elig or probe_elig):
             folded = True
             continue  # Rebuild the request including transient hints and corrections.
+        if split_elig and not _turn.confirm_split_offer(model, messages):
+            split_elig = False
+            continue
         stop_hb = _start_heartbeat(model, branch_id, step_index, on_event)
         try:
             sent_messages, reply = await request_with_recovery(model, messages, definitions, branch_id=branch_id)
@@ -543,7 +545,7 @@ async def step(store: Store, branch_id: str, model, tools: Tools, runner: BatchR
 
         if _turn:
             result = await _turn.respond(store, model, tools, runner, reply, prefix, remaining,
-                                         default_system_prompt, on_event, lease=False,
+                                         default_system_prompt, on_event, lease=False, trunk_steps=trunk_steps,
                                          sent=None if _lease_hint or correction else sent_messages)
             if result:
                 result.folded = folded
@@ -723,26 +725,30 @@ async def _lease_checkpoint(store: Store, branch_id: str, model, tools: Tools,
         store, branch_id, tools, wrote_workspace, contract, branch.tree_id)
 
     split_eligible, probe_eligible = _worldline_offers(turn, trunk_steps, max_steps - steps)
-    question = {"role": "context", "content": context.lease_checkpoint_prompt(
-        steps, max_steps, wrote_workspace, ledger.has_changes, ledger.verified,
-        last_bash_exit=ledger.last_bash_exit, blast_radius=ledger.blast_radius,
-        allow_split=split_eligible, allow_probe=probe_eligible)}
-    extra_notes = turn.context_notes(split_eligible) if turn else None
     while True:
+        question = {"role": "context", "content": context.lease_checkpoint_prompt(
+            steps, max_steps, wrote_workspace, ledger.has_changes, ledger.verified,
+            last_bash_exit=ledger.last_bash_exit, blast_radius=ledger.blast_radius,
+            allow_split=split_eligible, allow_probe=probe_eligible)}
+        extra_notes = turn.context_notes(split_eligible) if turn else None
         messages, note = context.prepare_step_messages(store, branch_id, default_system_prompt, tools, contract, None,
                                                        extra_notes)
         messages.append(question)
-        if not (split_eligible or probe_eligible) or not context.preflight_fold(
+        if (split_eligible or probe_eligible) and context.preflight_fold(
                 store, branch, model, default_system_prompt, messages, contract=contract, tools=tools,
                 split_headroom=True, limits=_fold_limits()):
-            break
+            continue
+        if split_eligible and not turn.confirm_split_offer(model, messages):
+            split_eligible = False
+            continue
+        break
     if hasattr(model, "pin_tools"):
         model.pin_tools(branch_id, tools.definitions())
     sent, reply = await request_with_recovery(model, messages, None, branch_id=branch_id)
     if turn and not reply.tool_calls:
         prefix = [note, question] if note else [question]
         result = await turn.respond(store, model, tools, runner, reply, prefix, max_steps - steps,
-                                    default_system_prompt, on_event, lease=True, sent=sent)
+                                    default_system_prompt, on_event, lease=True, sent=sent, trunk_steps=trunk_steps)
         if result:
             if result.state != 'RUNNING':
                 return _LeaseOutcome('stop', state=result.state)
@@ -876,6 +882,12 @@ async def run_branch(store: Store, branch_id: str, model, tools: Tools, runner: 
                 lease_limit = min(max_steps, lease_limit + EDIT_INITIAL_LEASE_STEPS - EXPLORE_LEASE_STEPS)
             if result.child_steps:
                 lease_limit = min(max_steps, lease_limit + result.child_steps)
+            # step pins tools.tree_id to the pre-batch tree, even on a dirty trunk.
+            if (turn and turn.explicit_split and not turn.splits_used and not turn.declined
+                    and not turn.mutation_checkpoint_scheduled and result.writes & Write.TREE
+                    and result.tree_id != tools.tree_id):
+                turn.mutation_checkpoint_scheduled = True
+                lease_limit = min(lease_limit, steps + 5)
             if soft_deadline is not None:
                 soft_deadline += getattr(tools, 'host_wait_seconds', 0) - paused
             if not warned and progress.stall_warned:
