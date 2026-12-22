@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import pytest
 
 from agent_runtime.batch import BatchRunner
-from steward import cli, config, context, llm, loop, race_apply, session, snapshots, worldline
+from steward import cli, config, context, llm, loop, protocols, race_apply, session, snapshots, worldline
 from steward.dag import Store, VerificationContract
 from steward.llm import ModelReply, OpenAIStreamClient, ToolCall
 from steward.tools import DEFAULT_SYSTEM_PROMPT, Tools
@@ -15,6 +15,7 @@ from steward.worldline import SPLIT_CONTEXT_NOTE, SplitTurn
 
 SPLIT = 'STEWARD_SPLIT: ["first", "second"]'
 LEASE = SPLIT + '\nSTEWARD_STATUS: SPLIT'
+OVERLAP = 'STEWARD_SPLIT: ["first; own=code.py; check=unit", "second; own=./code.py; check=integration"]'
 
 
 @pytest.fixture
@@ -33,14 +34,28 @@ def tool(name, **arguments):
     return ModelReply(tool_calls=[ToolCall('call', name, arguments)], reasoning='active reasoning')
 
 
-def run(repo, respond, *, options=None, max_steps=40, **kwargs):
+def seed_files(repo, count):
+    store, trunk, tools = repo
+    names = [f'mod{i}.py' for i in range(count)]
+    for name in names:
+        (tools.workspace / name).write_text('line\n' * 20)
+    store.append_user(trunk, 'Inspect', tree_id=snapshots.capture(store.db, tools.workspace))
+    return names
+
+
+def inspect_files(names):
+    return ModelReply(tool_calls=[ToolCall(name, 'read', {'file_path': name, 'outline': True}) for name in names],
+                      reasoning='active reasoning')
+
+
+def run(repo, respond, *, turn=None, options=None, max_steps=40, **kwargs):
     store, trunk, tools = repo
 
     class Model:
         async def complete(self, messages, tools, branch_id):
             return respond(branch_id, messages, tools)
 
-    turn = SplitTurn(trunk, **({'explicit_split': True} | (options or {})))
+    turn = turn or SplitTurn(trunk, **({'explicit_split': True} | (options or {})))
     result = asyncio.run(loop.run_branch(store, trunk, Model(), tools, BatchRunner(4),
                                          max_steps=max_steps, turn=turn, **kwargs))
     return result
@@ -60,6 +75,7 @@ def test_serialized_prefix_across_graph(repo, monkeypatch, api, lease):
     store, trunk, tools = repo
     if lease:
         monkeypatch.setattr(loop, 'EXPLORE_LEASE_STEPS', 1)
+        names = seed_files(repo, 3)
     client = OpenAIStreamClient('http://example.invalid', 'test', api=api)
     client.bind_cache_group(trunk, 'root')
     requests = defaultdict(list)
@@ -73,6 +89,8 @@ def test_serialized_prefix_across_graph(repo, monkeypatch, api, lease):
         calls = requests[bid]
         calls.append(payload)
         if len(calls) == 1:
+            if lease and bid == trunk:
+                return inspect_files(names)  # Earn the offer at the checkpoint itself.
             return tool('read', file_path='code.py')
         if bid == trunk and len(calls) == 2:
             if lease:
@@ -137,6 +155,52 @@ def test_serialized_prefix_across_graph(repo, monkeypatch, api, lease):
     clean(store, trunk)
 
 
+@pytest.mark.parametrize('api', ['chat', 'responses', 'anthropic', 'gemini'])
+@pytest.mark.parametrize('lease', [False, True])
+def test_policy_decline_keeps_wire_prefix(repo, monkeypatch, api, lease):
+    store, trunk, tools = repo
+    names = seed_files(repo, 3)
+    if lease:
+        monkeypatch.setattr(loop, 'EXPLORE_LEASE_STEPS', 1)
+    client = OpenAIStreamClient('http://example.invalid', 'test', api=api)
+    requests = []
+    turn = SplitTurn(trunk)
+    directive = OVERLAP + ('\nSTEWARD_STATUS: SPLIT' if lease else '')
+    reply = ModelReply(text=directive, reasoning='proposal reasoning')
+    if api == 'responses':
+        reply = client._parse_responses_json(llm._wire_json({'model': 'test', 'output': [
+            {'type': 'reasoning', 'id': 'rs_decline', 'summary': [], 'encrypted_content': 'opaque'},
+            {'type': 'message', 'role': 'assistant', 'status': 'completed', 'content': [
+                {'type': 'output_text', 'text': directive, 'annotations': []}]}]}).encode())
+
+    def stream(payload):
+        requests.append(payload)
+        if len(requests) == 1:
+            return inspect_files(names)
+        return reply if len(requests) == 2 else ModelReply(text='serial')
+
+    client._stream_once = stream
+    result = asyncio.run(loop.run_branch(store, trunk, client, tools, BatchRunner(3), turn=turn))
+    assert (result.state, result.text, result.steps, result.error) == ('COMPLETE', 'serial', 3 - lease, None)
+    assert turn.offered and turn.declined and not turn.eligible(100) and not turn.splits_used
+    assert len(store.branches()) == 1
+    *prefix, assistant, note = store.raw_chain(trunk)[-2]['messages']
+    assert SPLIT_CONTEXT_NOTE in prefix[0]['content']
+    assert ('STEWARD_STATUS: SPLIT' in prefix[-1]['content']) == lease
+    assert assistant == loop._assistant_message(reply) and 'worldline_split' not in assistant
+    assert note == {'role': 'context', 'content': 'STEWARD_SPLIT declined (overlapping slice file ownership; '
+                    'batch coupled edits on trunk). Continue serially on trunk.'}
+    _, proposal, serial = requests
+    key = {'responses': 'input', 'gemini': 'contents'}.get(api, 'messages')
+    before, after = proposal[key], serial[key]
+    if api == 'anthropic':
+        before, after = map(protocols.strip_rolling_cache_marks, (before, after))
+    assert llm._wire_json(before) == llm._wire_json(after[:len(before)])
+    for field in ('tools', 'instructions', 'system', 'systemInstruction', 'prompt_cache_key'):
+        assert llm._wire_json(proposal.get(field)) == llm._wire_json(serial.get(field))
+    assert client.telemetry.summary()['append_only_rate'] == 1.0
+
+
 @pytest.mark.parametrize('lease', [False, True])
 @pytest.mark.parametrize('encrypted_history', [False, True])
 def test_split_uses_successful_responses_retry_prefix(repo, monkeypatch, lease, encrypted_history):
@@ -166,7 +230,7 @@ def test_split_uses_successful_responses_retry_prefix(repo, monkeypatch, lease, 
 
     client._stream_once = stream
     result = asyncio.run(loop.run_branch(store, trunk, client, tools, BatchRunner(2),
-                                         turn=SplitTurn(trunk, explicit_split=not lease)))
+                                         turn=SplitTurn(trunk, explicit_split=True)))
     assert (result.state, result.text, result.error) == ('COMPLETE', 'trunk done', None)
     _, rejected, successful, next_step = requests
     assert (reasoning in rejected['input']) == encrypted_history
@@ -196,19 +260,16 @@ def test_hard_fold_retains_unanswered_directive(repo, lens):
 
 @pytest.mark.parametrize('case,expected', [('explicit', 0), ('files', 1), ('steps', 8), ('small', None), ('off', None)])
 def test_awakening_is_a_single_append(repo, case, expected):
-    store, trunk, tools = repo
-    for i in range(5):
-        (tools.workspace / str(i)).write_text('line\n' * 20)
-    store.append_user(trunk, 'Inspect', tree_id=snapshots.capture(store.db, tools.workspace))
+    store, trunk, _ = repo
+    names = seed_files(repo, 2 if case == 'steps' else 3)
     requests = []
 
     def respond(bid, messages, definitions):
         requests.append(messages)
         if len(requests) == 1 and case == 'files':
-            return ModelReply(tool_calls=[ToolCall(str(i), 'read', {'file_path': str(i), 'outline': True})
-                                          for i in range(5)])
+            return inspect_files(names)
         if len(requests) < (10 if case in ('steps', 'off') else 3):
-            return tool('read', file_path=str(len(requests) % 3), offset=len(requests))
+            return tool('read', file_path=names[len(requests) % len(names)], offset=len(requests))
         return ModelReply(text='done')
 
     result = run(repo, respond, options={'explicit_split': case in ('explicit', 'off'),
@@ -219,6 +280,83 @@ def test_awakening_is_a_single_append(repo, case, expected):
     assert sum(SPLIT_CONTEXT_NOTE in (m['content'] or '') for m in store.projection(trunk)) == (expected is not None)
     for a, b in zip(requests, requests[1:]):
         assert b[:len(a)] == a
+
+
+@pytest.mark.parametrize('lease', [False, True])
+def test_glob_cannot_offer_or_bypass_split(repo, monkeypatch, lease):
+    store, trunk, _ = repo
+    names = seed_files(repo, 20)
+    if lease:
+        monkeypatch.setattr(loop, 'EXPLORE_LEASE_STEPS', 1)
+    turn = SplitTurn(trunk, allow_probe=True)
+
+    def respond(bid, messages, definitions):
+        assert bid == trunk and not turn.offered and SPLIT_CONTEXT_NOTE not in str(messages)
+        if not turn.discovered:
+            return tool('glob', pattern='mod*.py')
+        if definitions is None:
+            assert 'STEWARD_STATUS: SPLIT' not in messages[-1]['content']
+            assert 'STEWARD_STATUS: PROBE' in messages[-1]['content']
+            return ModelReply(text=LEASE)  # Even an unsolicited checkpoint split must not fork.
+        if not turn.touched:
+            assert turn.declined == lease
+            return tool('write', file_path='code.py', content='fixed\n')
+        return ModelReply(text='done')
+
+    result = run(repo, respond, turn=turn)
+    assert (result.state, result.text, result.steps) == ('COMPLETE', 'done', 3), result.error
+    assert turn.discovered == set(names) and not turn.inspected and turn.touched == {'code.py'}
+    assert not turn.offer_ready(8, 100) and turn.probe_eligible(100) and len(store.branches()) == 1
+
+
+def test_workset_tracking_continues_after_offer(repo):
+    _, trunk, _ = repo
+    names = seed_files(repo, 2)
+    turn = SplitTurn(trunk, explicit_split=True)
+    script = iter([tool('read', file_path='code.py'), tool('grep', pattern='line', include=names[0]),
+                   tool('bash', command=f'echo ./{names[1]}; echo not-in-snapshot'),
+                   tool('write', file_path='new.py', content='new'), ModelReply(text='done')])
+    result = run(repo, lambda *_: next(script), turn=turn)
+    assert result.state == 'COMPLETE' and turn.offered, result.error
+    assert turn.inspected == {'code.py'} and turn.touched == {'new.py'}
+    assert turn.discovered == set(names) and turn.observed == {*names, 'code.py', 'new.py'}
+
+
+@pytest.mark.parametrize('first,second', [
+    ('own=code.py', 'own=./code.py'), ('own=pkg/mod', 'own=+pkg/mod/sub.py'),
+    ('own=+pkg/mod/sub.py', 'own=pkg/mod'), ('pkg/a.py, pkg/b.py', 'pkg//b.py'),
+    ('own=pkg/mod', r'pkg\mod\sub.py'), ('own=one; own=two', 'own=two'),
+])
+def test_overlapping_slice_plans(first, second):
+    with pytest.raises(worldline.PolicyDeclined, match='overlapping slice file ownership'):
+        worldline.parse_slice_plans([f'A; {first}; check=unit', f'B; {second}; acceptance'])
+
+
+@pytest.mark.parametrize('bad', ['', '+', '../outside', 'pkg/../file', '/absolute', r'C:\file', '~/home',
+                                 '.git/config', '.venv/bin/python', '+.steward-race-apply-x/payload'])
+def test_invalid_slice_ownership(bad):
+    with pytest.raises(worldline.PolicyDeclined):
+        worldline.parse_slice_plans([f'A; own={bad}', 'B; own=b.py'])
+
+
+def test_workspace_protection_and_repeated_policy_decline(repo, monkeypatch):
+    store, trunk, tools = repo
+    tools.protected.add(tools.workspace / 'excluded')
+    monkeypatch.setattr(session, 'create_race_root', lambda *a, **kw: pytest.fail('staged rejected split'))
+    directive = 'STEWARD_SPLIT: ["A; own=+excluded/private.py", "B; own=code.py"]'
+    result = run(repo, lambda *_: ModelReply(text=directive))
+    assert (result.state, result.steps, result.error) == ('INCOMPLETE', 2, None)
+    assert sum('protected slice file ownership' in (m.get('content') or '') for m in store.projection(trunk)) == 1
+    assert len(store.branches()) == 1
+
+
+def test_disjoint_tagged_and_positional_slices_at_minimum_budget(repo):
+    store, trunk, _ = repo
+    tasks = ['A; own=code.py,+pkg/mod; check=pytest -q tests/test_a.py',
+             'B; pkg/module/file.py, tests/test_a.py; acceptance']
+    script = iter(['STEWARD_SPLIT: ' + json.dumps(tasks), 'done'])
+    result = run(repo, lambda bid, *_: ModelReply(text=next(script) if bid == trunk else 'ok'), max_steps=19)
+    assert (result.state, result.text, len(store.branches())) == ('COMPLETE', 'done', 3), result.error
 
 
 @pytest.mark.parametrize('text', ['Prose: ' + SPLIT, '```\n' + SPLIT + '\n```', 'Example:\n```\n' + SPLIT + '\n```'])
@@ -576,7 +714,7 @@ def test_declined_checkpoint_omits_transient_question(repo, monkeypatch, reply):
             return ModelReply(text='serial')
         return tool('read', file_path='code.py')
 
-    result = run(repo, respond, options={'explicit_split': False})
+    result = run(repo, respond)  # Explicitly enable the checkpoint offer after one read.
     assert (result.state, result.text, result.error) == ('COMPLETE', 'serial', None)
     assert len(store.branches()) == 1 and 'lease checkpoint' not in str(store.projection(trunk))
 
@@ -740,19 +878,22 @@ def test_trunk_closing_reserve_bounds_child_budgets(repo):
     assert trunk_steps_after == 5 and result.steps == 1 + 4 * 26 + 5 == 110
 
 
-def test_insufficient_headroom_declines_and_continues_serially(repo):
+@pytest.mark.parametrize('max_steps,offered', [(9, False), (18, False), (24, True)])
+def test_insufficient_headroom_declines_and_continues_serially(repo, max_steps, offered):
     store, trunk, _ = repo
+    turn = SplitTurn(trunk, explicit_split=True)
     seen = []
 
     def respond(bid, messages, definitions):
         seen.append(messages[-1]['content'])
-        if 'Split declined' in seen[-1]:
+        if 'STEWARD_SPLIT declined' in seen[-1]:
             return ModelReply(text='serial fallback')
         return ModelReply(text='STEWARD_SPLIT: ["a", "b", "c"]')
 
-    # max_steps=9 -> remaining=8 (eligible for K=2, but K=3 needs 3+6=9).
-    result = run(repo, respond, max_steps=9)
+    # At 24 steps the offer fits K=2 but K=3 gets only (23 - 6) // 3 = 5 steps each.
+    result = run(repo, respond, turn=turn, max_steps=max_steps)
     assert (result.state, result.text, result.error) == ('COMPLETE', 'serial fallback', None)
+    assert turn.offered == offered and turn.declined and not turn.splits_used
     assert any('insufficient verification headroom' in s for s in seen)
     assert len(store.branches()) == 1
 

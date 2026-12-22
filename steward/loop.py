@@ -487,6 +487,13 @@ def _append_bash_hints(batch: _ExecutedTools, tools: Tools) -> None:
                 break
 
 
+def _worldline_offers(turn, trunk_steps, remaining):
+    if not turn or remaining is None:
+        return False, False
+    turn.awaken(trunk_steps, remaining)
+    return turn.offered and turn.eligible(remaining), turn.probe_eligible(remaining)
+
+
 async def step(store: Store, branch_id: str, model, tools: Tools, runner: BatchRunner, *,
                default_system_prompt: str | None = DEFAULT_SYSTEM_PROMPT,
                step_index: int | None = None,
@@ -513,10 +520,7 @@ async def step(store: Store, branch_id: str, model, tools: Tools, runner: BatchR
     correction = []
     folded = False
     remaining = max_steps - step_index if max_steps is not None and step_index is not None else None
-    if _turn and remaining is not None:
-        _turn.awaken(trunk_steps, remaining)
-    split_elig = _turn and remaining is not None and _turn.eligible(remaining)
-    probe_elig = _turn and remaining is not None and _turn.probe_eligible(remaining)
+    split_elig, probe_elig = _worldline_offers(_turn, trunk_steps, remaining)
     extra_notes = _turn.context_notes(split_elig) if _turn else None
     while True:
         messages, pending_note = context.prepare_step_messages(
@@ -524,7 +528,7 @@ async def step(store: Store, branch_id: str, model, tools: Tools, runner: BatchR
         messages.extend(correction)
         if context.preflight_fold(store, branch, model, default_system_prompt, messages,
                                   tools=tools, contract=contract, limits=_fold_limits(),
-                                  split_headroom=bool((split_elig and _turn.offered) or probe_elig)):
+                                  split_headroom=split_elig or probe_elig):
             folded = True
             continue  # Rebuild the request including transient hints and corrections.
         stop_hb = _start_heartbeat(model, branch_id, step_index, on_event)
@@ -707,7 +711,7 @@ async def _lease_checkpoint(store: Store, branch_id: str, model, tools: Tools,
                             steps: int,
                             max_steps: int,
                             wrote_workspace: bool,
-                            contract: VerificationContract, turn=None, runner=None) -> _LeaseOutcome:
+                            contract: VerificationContract, turn=None, runner=None, trunk_steps=0) -> _LeaseOutcome:
     """Mid-run stage review at a segmented lease boundary.
 
     Never persists a synthetic user message into ``store``.  Returns either a
@@ -718,8 +722,7 @@ async def _lease_checkpoint(store: Store, branch_id: str, model, tools: Tools,
     tree_id, ledger = await _live_ledger(
         store, branch_id, tools, wrote_workspace, contract, branch.tree_id)
 
-    split_eligible = turn and turn.eligible(max_steps - steps)
-    probe_eligible = turn and turn.probe_eligible(max_steps - steps)
+    split_eligible, probe_eligible = _worldline_offers(turn, trunk_steps, max_steps - steps)
     question = {"role": "context", "content": context.lease_checkpoint_prompt(
         steps, max_steps, wrote_workspace, ledger.has_changes, ledger.verified,
         last_bash_exit=ledger.last_bash_exit, blast_radius=ledger.blast_radius,
@@ -896,7 +899,7 @@ async def run_branch(store: Store, branch_id: str, model, tools: Tools, runner: 
                 outcome = await _lease_checkpoint(
                     store, branch_id, model, tools, default_system_prompt, on_event,
                     steps=steps, max_steps=max_steps, wrote_workspace=wrote_workspace,
-                    contract=contract, turn=turn, runner=runner)
+                    contract=contract, turn=turn, runner=runner, trunk_steps=trunk_steps)
                 steps += outcome.child_steps
                 await safe_point()
                 if outcome.action == "stop":

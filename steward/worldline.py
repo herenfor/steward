@@ -9,7 +9,7 @@ import time
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Callable
 
 from . import context, race_apply, snapshots
@@ -17,9 +17,10 @@ from .tools import Tools, Write
 
 SPLIT_CONTEXT_NOTE = (
     "Do not split small localized fixes; batch them in one `edit` patch on trunk. "
-    "Establish shared interfaces and types on trunk first. Split only when each slice owns disjoint files "
-    "and has a clear local check. To split, reply only with:\n"
-    'STEWARD_SPLIT: ["scope A; owned files; acceptance", "scope B; owned files; acceptance"]')
+    "Establish shared interfaces and types on trunk first. Split only with disjoint file ownership "
+    "(+ for new files) and local checks. Reply only with:\n"
+    'STEWARD_SPLIT: ["scope A; own=a.py,tests/test_a.py; check=pytest -q tests/test_a.py", '
+    '"scope B; own=+pkg/b.py; check=pytest -q tests/test_b.py"]')
 COLLAPSE_NOTE = 'Worldline collapse. Evidence is slice-local; verify the published workspace.'
 PROBE_CONTEXT_NOTE = ('For deep read-only research across multiple reference docs (use direct read for 1-2 known files), '
                       'reply with STEWARD_PROBE: ["focused research topic"].')
@@ -32,11 +33,16 @@ _MAX_PROBE_STEPS = 10
 _MAX_PROBE_SLICE_BYTES = 3000
 _MAX_PROBE_CARD_BYTES = 12000
 _TRUNK_RESERVE = 6
+_MIN_SLICE_BUDGET = 6
 _MAX_SLICE_CHARS = 2400
 
 
 class Declined(ValueError):
     pass
+
+
+class PolicyDeclined(Declined):
+    """A replayable proposal that should stay on trunk."""
 
 
 def parse_split(text, maximum, *, lease=False):
@@ -80,6 +86,45 @@ def _parse_directive(text, marker, status, min_items, max_items, *, lease=False)
     if len(set(tasks)) != len(tasks):
         raise Declined('duplicate slices')
     return tasks
+
+
+def _owned_path(raw):
+    name = raw.strip().removeprefix('+').strip()
+    if not name:
+        raise PolicyDeclined('empty slice file ownership')
+    try:
+        path = Path(snapshots.normalise_path(name))
+    except ValueError:
+        raise PolicyDeclined('expected workspace-relative slice files') from None
+    if '\0' in name or PureWindowsPath(path).drive or path.parts[0].startswith('~'):
+        raise PolicyDeclined('expected workspace-relative slice files')
+    if (path.parts[0].startswith('.steward-race-apply-') or
+            any(p in ('.git', '.venv') or p.startswith('.steward-tmp') for p in path.parts)):
+        raise PolicyDeclined('protected slice file ownership')
+    return path
+
+
+def parse_slice_plans(tasks, known_files=()):
+    """Return normalized write sets; leave legacy free-form tasks and check text opaque."""
+    plans, files, directories = [], set(), set()
+    for task in tasks:
+        fields = [s.strip() for s in task.split(';')]
+        claims = [s.partition('=')[2] for s in fields if re.match(r'own\s*=', s, re.I)]
+        if not claims and len(fields) >= 3 and '=' not in fields[1]:
+            # Legacy "scope; files; acceptance". Don't infer ownership from prose.
+            names = [s.strip() for s in fields[1].split(',')]
+            if all(name in known_files or not re.search(r'\s', name) for name in names):
+                claims = [fields[1]]
+        owned = {_owned_path(name) for claim in claims for name in claim.split(',')}
+        parents = {parent for path in owned for parent in path.parents}
+        if owned & files or owned & directories or parents & files:
+            raise PolicyDeclined('overlapping slice file ownership; batch coupled edits on trunk')
+        files.update(owned)
+        directories.update(parents)
+        plans.append(owned)
+    if files and not all(plans):
+        raise PolicyDeclined('declare nonempty file ownership for every slice')
+    return plans
 
 
 def read_paths(calls, tools):
@@ -198,7 +243,9 @@ class SplitTurn:
     splits_used: int = 0
     offered: bool = False
     declined: bool = False
-    observed: set = field(default_factory=set)
+    discovered: set[str] = field(default_factory=set)
+    inspected: set[str] = field(default_factory=set)
+    touched: set[str] = field(default_factory=set)
     allow_split: bool = True
     allow_probe: bool = False
     max_probes: int = 2
@@ -206,17 +253,27 @@ class SplitTurn:
     probe_declined: bool = False
     probe_offered: bool = False
 
-    def eligible(self, remaining):
+    @property
+    def observed(self):
+        return self.discovered | self.inspected | self.touched
+
+    def _can_split(self):
         return (self.allow_split and not self.declined and self.splits_used < self.max_splits
-                and self.max_worldlines >= 2 and remaining >= 2 + _TRUNK_RESERVE)
+                and self.max_worldlines >= 2)
+
+    def eligible(self, remaining):
+        return self._can_split() and (remaining - _TRUNK_RESERVE) // 2 >= _MIN_SLICE_BUDGET
 
     def probe_eligible(self, remaining):
         return (self.allow_probe and not self.probe_declined and self.probes_used < self.max_probes
                 and self.max_worldlines >= 1 and remaining >= 1 + _TRUNK_RESERVE)
 
+    def offer_ready(self, trunk_steps, remaining):
+        return self.eligible(remaining) and (
+            self.explicit_split or len(self.inspected | self.touched) >= (2 if trunk_steps >= 8 else 3))
+
     def awaken(self, trunk_steps, remaining):
-        awake = self.explicit_split or trunk_steps >= 8 or len(self.observed) >= 5
-        if awake and not self.offered and self.eligible(remaining):
+        if not self.offered and self.offer_ready(trunk_steps, remaining):
             self.offered = True
             return True
         return False
@@ -227,21 +284,23 @@ class SplitTurn:
                 PROBE_CONTEXT_NOTE if self.allow_probe else None)
 
     def observe(self, db, before, batch, calls, tools):
-        if not self.allow_split or self.offered or self.splits_used >= self.max_splits:
+        if not self.allow_split:
             return
-        paths = set()
+        inspected, discovered = set(), set()
         for call, message in zip(calls, batch.tool_results):
-            if call.name == 'read':
-                paths.update(read_paths([call], tools))
+            if call.name == 'read' and not context.tool_result_failed(message['content']):
+                inspected.update(read_paths([call], tools))
             elif call.name == 'glob':
-                paths.update(message['content'].splitlines())
+                discovered.update(message['content'].splitlines())
             elif call.name == 'grep':
-                paths.update(re.findall(r'^(.+?):\d+: ', message['content'], re.M))
+                discovered.update(re.findall(r'^(.+?):\d+: ', message['content'], re.M))
             elif call.name == 'bash':
-                paths.update(line.strip().removeprefix('./') for line in message['content'].splitlines())
-        if paths:
-            self.observed.update(paths.intersection(snapshots.list_files(db, batch.tree_id)))
-        self.observed.update(batch_changes(db, before, batch))
+                discovered.update(line.strip().removeprefix('./') for line in message['content'].splitlines())
+        if inspected or discovered:
+            files = set(snapshots.list_files(db, batch.tree_id))
+            self.inspected.update(inspected & files)
+            self.discovered.update(discovered & files)
+        self.touched.update(batch_changes(db, before, batch))
 
     async def respond(self, store, model, tools, runner, reply, prefix, remaining, prompt, on_event,
                       *, lease, sent):
@@ -256,15 +315,23 @@ class SplitTurn:
                 tasks = parse_split(reply.text, self.max_worldlines, lease=lease)
             if tasks is None:
                 return None
-            eligible = self.probe_eligible if probe else self.eligible
-            if remaining is None or not eligible(remaining):
+            if remaining is None or not (self.probe_eligible(remaining) if probe else self._can_split()):
                 raise Declined('offer expired')
             projection = store.projection(self.trunk, default_system_prompt=prompt)
             if not reply.prefix_reproducible or sent != [*context.hydrate_images(store, projection), *prefix]:
                 raise Declined('transient request prefix')
+            messages = [*prefix, _assistant_message(reply)]
+            if not probe and not (self.offered or self.explicit_split):
+                raise PolicyDeclined('insufficient workset evidence')
             coordinate = self.coordinate_probe if probe else self.coordinate
-            spent = await coordinate(store, model, tools, runner, [*prefix, _assistant_message(reply)],
-                                     tasks, remaining, prompt, on_event)
+            spent = await coordinate(store, model, tools, runner, messages, tasks, remaining, prompt, on_event)
+        except PolicyDeclined as exc:
+            # Keep the assistant boundary: otherwise a user-like note can coalesce
+            # into the previous wire turn, including the lease question.
+            note = f'STEWARD_SPLIT declined ({exc}). Continue serially on trunk.'
+            store.append_node(self.trunk, [*messages, {'role': 'context', 'content': note}])
+            self.declined = True
+            spent = 0
         except Declined as exc:
             repeated = self.probe_declined if probe else self.declined
             if repeated:
@@ -395,13 +462,21 @@ class SplitTurn:
     async def coordinate(self, store, model, tools, runner, messages, tasks, remaining, prompt, on_event):
         from . import loop, session
 
-        if remaining < len(tasks) + _TRUNK_RESERVE:
-            raise Declined('insufficient verification headroom')
+        budget = (remaining - _TRUNK_RESERVE) // len(tasks)
+        if budget < _MIN_SLICE_BUDGET:
+            raise PolicyDeclined('insufficient verification headroom')
         cwd = tools.workspace
         base = await loop._capture_workspace(store, tools, store.branch(self.trunk).tree_id)
         child_base = snapshots.race_base(store.db, base)
         files = set(snapshots.list_files(store.db, child_base))
-        budget = (remaining - _TRUNK_RESERVE) // len(tasks)
+        for owned in parse_slice_plans(tasks, known_files=files):
+            for path in owned:
+                try:
+                    target = tools.write_cache_key(path.as_posix())
+                except (ValueError, OSError, RuntimeError):
+                    raise PolicyDeclined('protected slice file ownership') from None
+                if target != path.as_posix():
+                    raise PolicyDeclined('expected workspace-relative slice files')
         root = session.create_race_root(cwd, prefix='steward-split-', store_root=store.store_root)
         try:
             if root.is_relative_to(cwd):
