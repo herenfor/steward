@@ -199,6 +199,77 @@ def _event_text(event: dict) -> str:
     return prefix + json.dumps(event, ensure_ascii=False)
 
 
+_MARK_GRID = (
+    ".##.A",
+    "####.",
+    "#E#E#",
+    "#####",
+    "#...#",
+)
+_MASCOT_GRID = (
+    "...LLLLL....",
+    "..LLLLLLL...",
+    ".....SS.LLL.",
+    "....SS......",
+    "..BBBBBBBB..",
+    ".BBBBBBBBBB.",
+    "BBBBEBBEBBBB",
+    "BBBBEBBEBBBB",
+    ".BBBBBBBBBB.",
+    "..BBBBBBBB..",
+    "..BB....BB..",
+    "..BB....BB..",
+)
+_PIXEL_RGB: dict[str, tuple[int, int, int]] = {
+    "#": (243, 213, 192),
+    "B": (243, 213, 192),
+    "A": (187, 217, 181),
+    "L": (187, 217, 181),
+    "S": (196, 154, 126),
+    "E": (45, 37, 32),
+}
+
+
+def _render_pixel_rows(grid: tuple[str, ...], *, color: bool) -> list[str]:
+    rows = (*grid, "." * len(grid[0])) if len(grid) % 2 else grid
+    out: list[str] = []
+    for y in range(0, len(rows), 2):
+        top_row, bot_row = rows[y], rows[y + 1]
+        cells: list[str] = []
+        for top_ch, bot_ch in zip(top_row, bot_row):
+            if not color:
+                t_on = top_ch not in {".", "E"}
+                b_on = bot_ch not in {".", "E"}
+                cells.append("█" if (t_on and b_on) else ("▀" if t_on else ("▄" if b_on else " ")))
+                continue
+            tc = _PIXEL_RGB.get(top_ch)
+            bc = _PIXEL_RGB.get(bot_ch)
+            if tc is None and bc is None:
+                cells.append(" ")
+            elif tc == bc and tc is not None:
+                cells.append(f"\x1b[38;2;{tc[0]};{tc[1]};{tc[2]}m█\x1b[0m")
+            elif tc is not None and bc is None:
+                cells.append(f"\x1b[38;2;{tc[0]};{tc[1]};{tc[2]}m▀\x1b[0m")
+            elif bc is not None and tc is None:
+                cells.append(f"\x1b[38;2;{bc[0]};{bc[1]};{bc[2]}m▄\x1b[0m")
+            elif tc is not None and bc is not None:
+                cells.append(
+                    f"\x1b[38;2;{tc[0]};{tc[1]};{tc[2]};48;2;{bc[0]};{bc[1]};{bc[2]}m▀\x1b[0m"
+                )
+        out.append("".join(cells))
+    return out
+
+
+def _render_pixel_banner(
+    grid: tuple[str, ...], side_lines: dict[int, str], *, color: bool, indent: str = " "
+) -> str:
+    rows = _render_pixel_rows(grid, color=color)
+    return "\n".join(
+        f"{indent}{row}  {side_lines[idx]}" if idx in side_lines else f"{indent}{row}".rstrip()
+        for idx, row in enumerate(rows)
+    )
+
+
 def _progress_enabled(args) -> bool:
     if getattr(args, "output", "text") != "text":
         return False
@@ -1531,7 +1602,16 @@ def _cmd_doctor(args) -> int:
     if args.output in {"json", "jsonl"}:
         print(json.dumps(payload, ensure_ascii=False))
     else:
-        print(f"Steward {__version__}")
+        tty_out = bool(callable(getattr(sys.stdout, "isatty", None)) and sys.stdout.isatty())
+        if tty_out:
+            color = not bool(os.environ.get("NO_COLOR"))
+            title = (f"\x1b[1;38;2;243;213;192mSteward {__version__}\x1b[0m"
+                     if color else f"Steward {__version__}")
+            sub = ("\x1b[2mCausal Snapshot Coding Microkernel\x1b[0m"
+                   if color else "Causal Snapshot Coding Microkernel")
+            print(_render_pixel_banner(_MARK_GRID, {0: title, 1: sub}, color=color, indent=""))
+        else:
+            print(f"Steward {__version__}")
         for name in ('platform', 'python', 'bash', 'kernel_bridge', 'config', 'auth', 'store', 'blob_pool', 'cwd'):
             check = payload[name]
             if name == "config":
@@ -1580,7 +1660,20 @@ def _cmd_repl(args) -> int:
     args.output = "text"
     progress = _TTYProgress(enabled=_progress_enabled(args))
     sink = _make_sink(args, progress)
-    print("Steward REPL. /help for commands, /exit to leave.", file=sys.stderr)
+    if bool(callable(getattr(sys.stderr, "isatty", None)) and sys.stderr.isatty()):
+        color = not bool(os.environ.get("NO_COLOR"))
+        title = (
+            f"\x1b[1;38;2;243;213;192mSteward\x1b[0m \x1b[38;2;187;217;181mv{__version__}\x1b[0m"
+            if color else f"Steward v{__version__}"
+        )
+        meta = f"{resolved['model']} · {handle.cwd}"
+        hint = "/help for commands, /exit to leave."
+        if color:
+            meta = f"\x1b[2m{meta}\x1b[0m"
+            hint = f"\x1b[2m{hint}\x1b[0m"
+        print(_render_pixel_banner(_MASCOT_GRID, {1: title, 2: meta, 3: hint}, color=color), file=sys.stderr)
+    else:
+        print("Steward REPL. /help for commands, /exit to leave.", file=sys.stderr)
     try:
         while True:
             try:

@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Steward 操作工作台与使用手册</title>
+<link rel="icon" type="image/svg+xml" href="assets/steward-mark.svg">
 <style>
 :root {
   --bg: #0b1117;
@@ -114,13 +115,10 @@ kbd {
   width: 32px;
   height: 32px;
   border-radius: 9px;
-  background: linear-gradient(135deg, var(--accent), var(--emerald));
+  background: var(--bg-subtle);
+  border: 1px solid var(--border);
   display: grid;
   place-items: center;
-  color: #07111a;
-  font-weight: 800;
-  font-family: var(--mono);
-  font-size: 16px;
   flex-shrink: 0;
 }
 .brand h1 { margin: 0; font-size: 17px; letter-spacing: -0.02em; line-height: 1.2; }
@@ -527,7 +525,7 @@ tr.search-hidden { display: none; }
 <div class="layout">
   <aside class="sidebar" id="sidebar">
     <div class="brand">
-      <div class="brand-mark">S</div>
+      <div class="brand-mark"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 7 7" width="24" height="24" shape-rendering="crispEdges" aria-hidden="true"><path fill="#F3D5C0" fill-rule="evenodd" d="M1 2H2V1H4V2H5V3H4V4H5V3H6V6H5V5H2V6H1ZM2 3V4H3V3Z"/><path fill="#BBD9B5" fill-rule="evenodd" d="M5 1H6V2H5Z"/><path fill="#2D2520" fill-rule="evenodd" d="M2 3H3V4H2ZM4 3H5V4H4Z"/></svg></div>
       <div>
         <h1>Steward</h1>
         <span>v2.10.0 · 因果微内核手册</span>

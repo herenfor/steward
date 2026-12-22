@@ -174,12 +174,11 @@ def _rmtree_or_unlink(path: Path) -> bool:
     return False
 
 
-_AGY_LOGO_SVG = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" fill="none">
-  <rect x="14" y="14" width="100" height="100" rx="24" fill="#0F172A" stroke="#38BDF8" stroke-width="6"/>
-  <circle cx="44" cy="64" r="9" fill="#38BDF8"/>
-  <circle cx="84" cy="42" r="9" fill="#34D399"/>
-  <circle cx="84" cy="86" r="9" fill="#F472B6"/>
-  <path d="M52 60L76 46M52 68L76 82" stroke="#E2E8F0" stroke-width="6" stroke-linecap="round"/>
+_AGY_LOGO_SVG = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 14 14" width="128" height="128" shape-rendering="crispEdges">
+  <path fill="#BBD9B5" fill-rule="evenodd" d="M3 2H4V1H9V2H10V3H12V4H9V3H3Z"/>
+  <path fill="#C49A7E" fill-rule="evenodd" d="M5 4H6V3H8V4H7V5H5Z"/>
+  <path fill="#F3D5C0" fill-rule="evenodd" d="M1 7H2V6H3V5H11V6H12V7H13V9H12V10H11V13H9V11H5V13H3V10H2V9H1ZM5 7V9H6V7ZM8 7V9H9V7Z"/>
+  <path fill="#2D2520" fill-rule="evenodd" d="M5 7H6V9H5ZM8 7H9V9H8Z"/>
 </svg>
 """
 

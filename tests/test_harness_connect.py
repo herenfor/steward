@@ -434,3 +434,23 @@ def test_cli_connect_magpie_discovery_and_dsh_plugin_cli(tmp_path, monkeypatch, 
         assert cli.main(["connect", "--uninstall", "--harness", "dsh", "--output", "json"]) == 0
         capsys.readouterr()
         assert "dsh plugin --profile desktop remove dsh-plugin-steward" in dsh_log.read_text(encoding="utf-8")
+
+
+def test_pixel_icons_svg_and_terminal_half_blocks():
+    repo_root = Path(__file__).resolve().parents[1]
+    mascot_svg = (repo_root / "docs" / "assets" / "steward-mascot.svg").read_text(encoding="utf-8")
+    mark_svg = (repo_root / "docs" / "assets" / "steward-mark.svg").read_text(encoding="utf-8")
+    for svg in (mascot_svg, mark_svg, connect._AGY_LOGO_SVG):
+        assert 'shape-rendering="crispEdges"' in svg
+        assert "#F3D5C0" in svg and "#BBD9B5" in svg and "#2D2520" in svg
+    assert "#C49A7E" in mascot_svg and "#C49A7E" in connect._AGY_LOGO_SVG
+
+    ansi_mascot = cli._render_pixel_banner(cli._MASCOT_GRID, {1: "Steward"}, color=True)
+    mono_mascot = cli._render_pixel_banner(cli._MASCOT_GRID, {1: "Steward"}, color=False)
+    mono_mark = cli._render_pixel_banner(cli._MARK_GRID, {0: "Steward"}, color=False, indent="")
+    assert len(ansi_mascot.splitlines()) == 6
+    assert "\x1b[38;2;243;213;192m" in ansi_mascot
+    assert len(mono_mascot.splitlines()) == 6
+    assert "\x1b[" not in mono_mascot and "█" in mono_mascot and "▀" in mono_mascot
+    assert len(mono_mark.splitlines()) == 3
+    assert "\x1b[" not in mono_mark and "▄" in mono_mark

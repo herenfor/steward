@@ -1,4 +1,4 @@
-# Steward
+# <img src="docs/assets/steward-mascot.svg" alt="" width="42" height="42" align="absmiddle" /> Steward
 
 **English** | [简体中文](README_zh.md)
 
