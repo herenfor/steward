@@ -719,6 +719,37 @@ def test_declined_checkpoint_omits_transient_question(repo, monkeypatch, reply):
     assert len(store.branches()) == 1 and 'lease checkpoint' not in str(store.projection(trunk))
 
 
+@pytest.mark.parametrize('lease', [False, True])
+@pytest.mark.parametrize('late', ['steps', 'context'])
+def test_late_split_suppressed_and_replayably_declined(repo, monkeypatch, lease, late):
+    store, trunk, tools = repo
+    turn = SplitTurn(trunk, explicit_split=True, allow_probe=True)
+    steps = worldline.MAX_SPLIT_TRUNK_STEPS + (late == 'steps')
+    tokens = 9000 if late == 'context' else 1000
+    monkeypatch.setattr(context, 'estimated_tokens', lambda *_: tokens)
+
+    async def complete(messages, tools, branch_id):
+        assert SPLIT_CONTEXT_NOTE not in str(messages) and worldline.PROBE_CONTEXT_NOTE in str(messages)
+        if lease:
+            assert 'STEWARD_STATUS: SPLIT' not in messages[-1]['content']
+            assert 'STEWARD_STATUS: PROBE' in messages[-1]['content']
+        return ModelReply(text=LEASE if lease else SPLIT)
+
+    model = SimpleNamespace(complete=complete, soft_fold_tokens=15000, soft_fold_low_tokens=10000,
+                            hard_context_tokens=20000)
+    if lease:
+        asyncio.run(loop._lease_checkpoint(store, trunk, model, tools, DEFAULT_SYSTEM_PROMPT, None,
+                                           steps=steps, max_steps=100, wrote_workspace=False, turn=turn,
+                                           trunk_steps=steps, contract=VerificationContract(store.tree_id(trunk), ())))
+    else:
+        asyncio.run(loop.step(store, trunk, model, tools, BatchRunner(2), step_index=steps + 1,
+                              max_steps=100, _turn=turn, trunk_steps=steps))
+    assert not turn.offered and turn.declined and len(store.branches()) == 1
+    assistant, note = store.projection(trunk)[-2:]
+    assert assistant['content'] == (LEASE if lease else SPLIT)
+    assert 'STEWARD_SPLIT declined' in note['content']
+
+
 def test_soft_fold_before_split_is_shared_by_all_children(repo):
     store, trunk, tools = repo
     store.append_node(trunk, [{'role': 'assistant', 'content': 'x' * 24000}])
@@ -896,6 +927,36 @@ def test_insufficient_headroom_declines_and_continues_serially(repo, max_steps, 
     assert turn.offered == offered and turn.declined and not turn.splits_used
     assert any('insufficient verification headroom' in s for s in seen)
     assert len(store.branches()) == 1
+
+
+@pytest.mark.parametrize('renewed', [False, True])
+def test_explicit_split_checkpoint_once_after_first_mutation(repo, monkeypatch, renewed):
+    store, trunk, _ = repo
+    baseline = store.tree_id(trunk)
+    if renewed:
+        seed_files(repo, 1)  # Inherited changes are not a mutation this turn.
+        monkeypatch.setattr(loop, 'EDIT_INITIAL_LEASE_STEPS', 1)
+    checkpoints = []
+    steps = 0
+    start = iter([tool('read', file_path='code.py'), tool('bash', command='echo shell > shell.txt'),
+                  tool('edit', file_path='code.py', old_string='missing', new_string='new'),
+                  tool('write', file_path='code.py', content='def initial(): pass\n'),
+                  tool('edit', file_path='code.py', old_string='initial', new_string='updated')])
+
+    def respond(bid, messages, definitions):
+        nonlocal steps
+        if definitions is None:
+            checkpoints.append(steps)
+            assert SPLIT_CONTEXT_NOTE.splitlines()[-1] in messages[-1]['content']
+            return ModelReply(text='more work\nSTEWARD_STATUS: RENEW')
+        steps += 1
+        if steps == 18:
+            return ModelReply(text='done')
+        return next(start, tool('write', file_path='next.txt', content=str(steps)))
+
+    result = run(repo, respond, baseline_tree=baseline)
+    assert result.state == 'COMPLETE', result.error
+    assert checkpoints == ([1, 10] if renewed else [10])
 
 
 @pytest.mark.parametrize('wrote_before', [True, False])

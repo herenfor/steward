@@ -31,7 +31,7 @@ SYSTEM = r'''You are a pragmatic software engineer working in the repository at 
 - Use `read`, `glob`, and `grep` for file inspection and search. During unknown-code investigation, follow the trail with parallel `read`/`glob`/`grep` calls in a single turn; on large files, use `read(..., outline=true)` to map symbol line numbers before reading target `offset`/`limit` slices.
 - Use `edit` for targeted replacements (including multi-hunk `edits` or multi-file `*** Begin Patch` via `patch`) and `write` for new files or full rewrites. Any file modification must go through `edit` or `write`.
 - Use `bash` for compilers, typechecks, test suites, git status/diff, or CLI tools. Long `bash` output is automatically saved to a session spill file (`full output at <path>`) that `read` and `grep` can inspect directly — do not redirect command logs to `/tmp`. Never pipe tests, builds or checks to `head` or `tail`. Always check `[exit code: N]`.
-- Every tool round trip waits for a model call: batch independent `read`, `glob`, and `grep` calls together in one reply, and combine multi-region or multi-file changes into one `edit(patch=...)` or `edit(file_path=..., edits=[...])` call instead of sequential single-hunk edits.
+- Batch independent searches and targeted reads. When behavior, callers, edge cases and existing work are clear, edit. Investigate further for specific gaps. Combine related changes in one `edit(patch=...)` or `edit(file_path=..., edits=[...])` call.
 - Fix the root cause cleanly with minimal, idiomatic code, run the relevant checks/tests to verify, and stop with a concise summary once checks pass.'''
 
 CONTEXT = {"role": "context", "content": r'''Workspace note: this directory has no .git repository; use read/glob/grep instead of git commands.

@@ -32,6 +32,7 @@ _PROBE_STATUS = "STEWARD_STATUS: PROBE"
 _MAX_PROBE_STEPS = 10
 _MAX_PROBE_SLICE_BYTES = 3000
 _MAX_PROBE_CARD_BYTES = 12000
+MAX_SPLIT_TRUNK_STEPS = 50
 _TRUNK_RESERVE = 6
 _MIN_SLICE_BUDGET = 6
 _MAX_SLICE_CHARS = 2400
@@ -252,6 +253,7 @@ class SplitTurn:
     probes_used: int = 0
     probe_declined: bool = False
     probe_offered: bool = False
+    mutation_checkpoint_scheduled: bool = False
 
     @property
     def observed(self):
@@ -269,18 +271,23 @@ class SplitTurn:
                 and self.max_worldlines >= 1 and remaining >= 1 + _TRUNK_RESERVE)
 
     def offer_ready(self, trunk_steps, remaining):
-        return self.eligible(remaining) and (
-            self.explicit_split or len(self.inspected | self.touched) >= (2 if trunk_steps >= 8 else 3))
+        return trunk_steps <= MAX_SPLIT_TRUNK_STEPS and self.eligible(remaining) and (
+            self.offered or self.explicit_split or len(self.inspected | self.touched) >= (2 if trunk_steps >= 8 else 3))
 
-    def awaken(self, trunk_steps, remaining):
-        if not self.offered and self.offer_ready(trunk_steps, remaining):
-            self.offered = True
-            return True
-        return False
+    def split_headroom(self, model, messages):
+        # A fresh child can phase-cut at the low watermark on its first step.
+        soft = getattr(model, 'soft_fold_tokens', None) or getattr(model, 'hard_context_tokens', None)
+        return soft is None or context.estimated_tokens(model, self.trunk, messages) < context._soft_low(model, soft) * 9 // 10
+
+    def confirm_split_offer(self, model, messages):
+        if not self.split_headroom(model, messages):
+            return False
+        self.offered = True
+        return True
 
     def context_notes(self, split_eligible):
         self.probe_offered |= self.allow_probe
-        return (SPLIT_CONTEXT_NOTE if self.offered and split_eligible else None,
+        return (SPLIT_CONTEXT_NOTE if split_eligible else None,
                 PROBE_CONTEXT_NOTE if self.allow_probe else None)
 
     def observe(self, db, before, batch, calls, tools):
@@ -303,7 +310,7 @@ class SplitTurn:
         self.touched.update(batch_changes(db, before, batch))
 
     async def respond(self, store, model, tools, runner, reply, prefix, remaining, prompt, on_event,
-                      *, lease, sent):
+                      *, lease, sent, trunk_steps=0):
         """A directive is a continuation, including when its prefix cannot be replayed."""
         from .loop import StepResult, _assistant_message
 
@@ -321,8 +328,13 @@ class SplitTurn:
             if not reply.prefix_reproducible or sent != [*context.hydrate_images(store, projection), *prefix]:
                 raise Declined('transient request prefix')
             messages = [*prefix, _assistant_message(reply)]
-            if not probe and not (self.offered or self.explicit_split):
-                raise PolicyDeclined('insufficient workset evidence')
+            if not probe:
+                if trunk_steps > MAX_SPLIT_TRUNK_STEPS:
+                    raise PolicyDeclined('too late in the trunk turn')
+                if not self.split_headroom(model, [*sent, messages[-1]]):
+                    raise PolicyDeclined('insufficient context headroom')
+                if not (self.offered or self.explicit_split):
+                    raise PolicyDeclined('insufficient workset evidence')
             coordinate = self.coordinate_probe if probe else self.coordinate
             spent = await coordinate(store, model, tools, runner, messages, tasks, remaining, prompt, on_event)
         except PolicyDeclined as exc:
