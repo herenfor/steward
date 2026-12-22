@@ -4,7 +4,7 @@
 
 > **All Context You Need; All Attention You Need.**
 > A minimal **Causal-Snapshot Coding Microkernel** for long-horizon software engineering.
-> `v2.9.0` · `Apache-2.0` · `Python >= 3.12 (0 PyPI deps)` · `Rust Bonsai + SQLite` · `ACP v1`
+> `v2.10.0` · `Apache-2.0` · `Python >= 3.12 (0 PyPI deps)` · `Rust Bonsai + SQLite` · `ACP v1`
 
 **Steward** exposes **permanently only 6 plain-text tools** (`read`, `edit`, `write`, `glob`, `grep`, `bash`) to the model—no subagent spawning, polling loops, or sprawling orchestration schemas. Underwater, a deterministic **static Rust engine + zero-dependency Python stdlib scheduler** handles Bonsai content-addressed snapshots, Byte-0 KV-cache pinning, `8 KiB` lossless spill logs, Causal Worldline Split-Fold, hysteresis context folding, zero-history blind review, speculative racing, and three-tree causal undo.
 
@@ -49,15 +49,21 @@ steward doctor --output json
 
 ## Quick Start
 
-### 1. Configure Model Pools
+### 1. Configure Model Pools & Wire Outer Harnesses
+
+Natively speaks OpenAI `chat` / `responses`, Anthropic `messages` (`/v1/messages`), and Google `gemini` (`:streamGenerateContent`):
 
 ```bash
+# Interactive wizard: auto-detect local gateways (e.g. Magpie) or official Sign in with ChatGPT, and wire Claude Code, Codex, DSH & Antigravity
+steward connect
+
+# Or configure explicitly via CLI (supports --api chat|responses|anthropic|gemini and host/path auto-detection)
 steward config --profile work \
   --base-url https://api.openai.com/v1 \
   --api-key "$STEWARD_API_KEY" \
   --set-default
 
-# Launch the stdlib arrow-key TUI to probe /models, detect Responses transport & efforts, and curate whitelist
+# Launch the stdlib arrow-key TUI to probe models, detect native [responses] / [anthropic] / [gemini] routes & efforts, and curate whitelist
 steward config --profile work --discover
 steward config --show
 ```
@@ -101,6 +107,10 @@ Connect Steward to **Zed**, **Steward Desk**, **`ds-bot`**, or any **Agent Clien
 - **Process fencing & preemption**: Sweep post-crash orphaned process groups out-of-band via `steward reap` (`steward.reap.v1`), or preempt a live ACP turn in-band via `_steward/reap` with optional rollback.
 - **Remote `ssh -T`, shared NFS & causal headers**: Disable TTY allocation (`ssh -T`) and keep `stdout` clean for JSON-RPC; point `STEWARD_STORE_DIR` at node-local storage on NFS/Lustre clusters for full `WAL` concurrency; loopback proxies automatically receive `X-Steward-Session` affinity headers (opt in externally via `STEWARD_CAUSAL_HEADERS=1`).
 
+### 4. As an Execution Kernel Inside Outer Harnesses (`steward connect` / `steward mcp-serve`)
+
+Run `steward connect` once to wire Steward into **Antigravity (`agy`)**, **Claude Code (`cc`)**, **Codex (`codex`)**, and **DeepSeek Harness (`dsh`)** as a native Plugin / 40-minute stdio MCP bridge + slash commands. Keep your outer chat lean for planning and quick tweaks while offloading multi-module refactors (`steward_run` / `/steward`), speculative bug races (`steward_race` / `/steward-race`), and pre-commit zero-history blind reviews (`steward_review` / `/steward-review`) to Steward's isolated causal DAG. See the **[Multi-Harness Integration & Recommended Usage Guide](docs/harness-integration.md)**.
+
 ---
 
 ## Empirical Highlights
@@ -137,7 +147,7 @@ cargo test
 
 ## Documentation
 
-- **Quick Reference & Machine Spec**: [Interactive Offline Manual (`docs/manual.html`)](docs/manual.html) · [Zero-Drift Agent Contract (`llms.txt`)](llms.txt) · [Documentation Index (`docs/README.md`)](docs/README.md)
+- **Quick Reference & Machine Spec**: [Multi-Harness Integration & Usage Guide (`docs/harness-integration.md`)](docs/harness-integration.md) · [Interactive Offline Manual (`docs/manual.html`)](docs/manual.html) · [Zero-Drift Agent Contract (`llms.txt`)](llms.txt) · [Documentation Index (`docs/README.md`)](docs/README.md)
 - **Empirical Studies & Benchmarks**: [v2.8.0 System Empirical Study](docs/empirical-study-v2.8.md) ([中文](docs/empirical-study-v2.8.zh.md)) · [v2.9.0 Tool-Output Budgets, Spill Retrieval & Cross-Harness Study](docs/tool-output-and-harness-study.md) ([中文](docs/tool-output-and-harness-study.zh.md)) · [Benchmarks Summary](docs/benchmarks.md) · [9-Arm Cross-Harness Suite](docs/benchmark-cross-harness-3051c4d.md)
 - **Architecture & Contracts**: [Engineering Notes](docs/engineering-notes.md) · [ACP v1 Contract](docs/acp-contract.md) ([Host Integration](docs/acp-integration.md)) · [MCP & OAuth 2.1 Contract](docs/mcp-and-auth-contract.md) · [Domain Pack Contract](docs/domain-pack-contract.md) · [Rust Kernel Contract](docs/rust-kernel-contract.md) · [Process Runtime Semantics](docs/runtime.md)
 

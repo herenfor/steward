@@ -25,6 +25,7 @@ BRIDGE = "steward-kernel-bridge"
 INSTALLER = ROOT / "tools/install.sh"
 DOCS = (
     "LICENSE", "NOTICE", "README.md", "README_zh.md", "llms.txt", "docs/README.md", "docs/manual.html",
+    "docs/harness-integration.md", "docs/harness-integration.zh.md",
     "docs/acp-contract.md", "docs/acp-integration.md", "docs/mcp-and-auth-contract.md", "docs/domain-pack-contract.md",
     "docs/rust-kernel-contract.md", "docs/engineering-notes.md", "docs/benchmarks.md",
     "docs/benchmark-cross-harness-3051c4d.md", "docs/empirical-study-v2.8.md", "docs/empirical-study-v2.8.zh.md",
@@ -37,6 +38,9 @@ DOCS = (
     "docs/assets/tool-output-study/chart-1-cross-harness-outputs.svg",
     "docs/assets/tool-output-study/chart-2-spill-and-l2-wire.svg",
     "docs/runtime.md", "skills/steward/SKILL.md",
+    "integrations/dsh-plugin/package.json",
+    "integrations/dsh-plugin/cordis.patch.yml",
+    "integrations/dsh-plugin/README.md",
 )
 LAUNCHER = b'''#!/usr/bin/env python3
 import sys

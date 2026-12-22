@@ -530,7 +530,7 @@ tr.search-hidden { display: none; }
       <div class="brand-mark">S</div>
       <div>
         <h1>Steward</h1>
-        <span>v2.9.0 · 因果微内核手册</span>
+        <span>v2.10.0 · 因果微内核手册</span>
       </div>
     </div>
     <div>
@@ -1285,6 +1285,16 @@ steward config --show   # 安全查看配置（自动脱敏 api_key）</pre>
                 <td><code>steward mcp</code></td>
                 <td><code>add</code>（<code>--url</code> · <code>--header</code> · <code>--client-id</code> · <code>--scope</code> · <code>--issuer</code> · <code>--env</code> · <code>--disabled</code> · <code>-- COMMAND [ARGS...]</code>）· <code>remove</code> · <code>enable</code> · <code>disable</code> · <code>list</code>（<code>--output text|json</code>）· <code>login</code>（<code>--no-browser</code> · <code>--device</code> · <code>--client-id</code> · <code>--scope</code>）· <code>logout</code></td>
                 <td>管理外部 <code>stdio</code> / Streamable HTTP MCP 服务与开放 OAuth 2.1 金库（<code>steward.mcp.v1</code> / <code>steward.auth.v1</code>，动态令牌独立存放在 <code>&lt;state_dir&gt;/auth.json</code>，诊断输出全程脱敏）。</td>
+              </tr>
+              <tr>
+                <td><code>steward mcp-serve</code></td>
+                <td>无额外参数（JSON-RPC 2.0 stdio）</td>
+                <td>将 Steward 作为 4 工具极简本地 stdio MCP 服务暴露给上层编码宿主（<code>steward_run</code> / <code>steward_race</code> / <code>steward_review</code> / <code>steward_manage</code>），绕过断网命令沙箱并推送实时步数心跳。</td>
+              </tr>
+              <tr>
+                <td><code>steward connect</code></td>
+                <td><code>--harness</code> · <code>--uninstall</code> · <code>--login</code> · <code>--import-source</code> · <code>--profile</code> · <code>--model</code> · <code>--no-browser</code> · <code>--output text|json</code></td>
+                <td>一键将 Steward 接入 Claude Code、Codex、DSH 与 Antigravity（<code>steward.connect.v1</code>），并支持本地网关发现与 OpenAI 官方 Sign in with ChatGPT 独立 OAuth 授权。</td>
               </tr>
               <tr>
                 <td><code>steward run</code></td>

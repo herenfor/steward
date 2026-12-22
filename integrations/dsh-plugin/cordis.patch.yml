@@ -1,0 +1,12 @@
+# Declarative DSH bundle plugin for Steward.
+# Uses DSH's built-in @deepseek-ai/dsh-mcp-client with zero internal RC API coupling
+# and zero postinstall build scripts (pnpm 11 allowBuilds safe).
+- insert: # steward
+    - id: steward-mcp
+      name: "@deepseek-ai/dsh-mcp-client"
+      config:
+        serverName: steward
+        transport: stdio
+        command: steward
+        args:
+          - mcp-serve

@@ -5,6 +5,7 @@ Active normative contracts and manuals live at the top level of `docs/` (and are
 ## 1. Active Manuals & Normative Contracts (`docs/`)
 
 - **[`manual.html`](manual.html)** — 100% offline single-file interactive operations workbench (instant search, CLI command builder, concurrency paradigm selector, and architecture diagrams).
+- **[`harness-integration.md`](harness-integration.md)** ([简体中文](harness-integration.zh.md)) — One-command multi-harness onboarding (`steward connect` & `steward mcp-serve`) for Claude Code, OpenAI Codex, DeepSeek Harness, and Google Antigravity, compliant subscription/gateway setup, and recommended outer-agent + Steward division-of-labor patterns.
 - **[`acp-contract.md`](acp-contract.md)** — Agent Client Protocol (ACP v1) over stdio, `_steward/reconfigure` Trunk safe-point capability hot-plug (`steward_capabilities_update`), fixed Byte-0 MCP declarations, and negotiated Desk v1 bidirectional extensions (`ask_host` / `_steward/ask_host` + `steward_milestone`).
 - **[`acp-integration.md`](acp-integration.md)** — Host integration guide for scoped Off-Bonsai writable roots (`writeDirs`), `externalFilesChanged` reporting, and zero-Byte-0-drift live `foldTokens` window reconfiguration.
 - **[`mcp-and-auth-contract.md`](mcp-and-auth-contract.md)** — `stdio` & Streamable HTTP MCP Client transports, `reap` process fencing, Byte-0 `mcp_list` / `mcp_call` meta-tool isolation, and open OAuth 2.1 credential vault (`<state_dir>/auth.json`, `steward.auth.v1`).

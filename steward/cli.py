@@ -40,7 +40,7 @@ if _PLATFORM["ok"]:
 
     from agent_runtime.batch import BatchRunner
 
-    from . import acp, auth, config, gc, loop, mcp, packs, reap, session, skills, trace
+    from . import acp, auth, config, connect as connect_mod, gc, loop, mcp, mcp_server, packs, reap, session, skills, trace
     from .bridge import bridge_version, resolve_binary
     from .config import _mount_filesystem, filesystem_type as _state_filesystem
     from .dag import Store
@@ -673,7 +673,8 @@ def _print_config(cfg: dict) -> None:
 
 
 def _model_line(mid: str, profile: dict, remote: dict, pad=0, badge_width=0) -> str:
-    badge = " [responses]" if remote.get(mid) == "responses" else ""
+    api = remote.get(mid)
+    badge = f" [{api}]" if api in {"responses", "anthropic", "gemini"} else ""
     efforts = ", ".join(config.model_efforts(mid, profile)) or "[]"
     return f"{mid}{' ' * pad}{badge:<{badge_width}}  efforts: {efforts}"
 
@@ -683,8 +684,9 @@ def _selected_models(profile: dict, ids, remote: dict) -> dict:
     models = {}
     for mid in ids:
         entry = dict(existing.get(mid, {}))
-        if not profile.get("api") and remote.get(mid) == "responses":
-            entry.setdefault("api", "responses")
+        api = remote.get(mid)
+        if not profile.get("api") and api in {"responses", "anthropic", "gemini"}:
+            entry.setdefault("api", api)
         models[mid] = entry
     return models
 
@@ -913,7 +915,10 @@ def _profile_name(name: str) -> str:
 
 def _discover(cfg, name, overrides=None) -> dict:
     resolved = config.resolve_profile(cfg, name, overrides)
-    return {m["id"]: m["api"] for m in config.discover_remote_models(resolved["base_url"], resolved["api_key"])}
+    return {
+        m["id"]: m["api"]
+        for m in config.discover_remote_models(resolved["base_url"], resolved["api_key"], api=resolved["api"])
+    }
 
 
 def _interactive_config(cfg: dict, name: str, remote: dict | None = None) -> int:
@@ -941,7 +946,8 @@ def _interactive_config(cfg: dict, name: str, remote: dict | None = None) -> int
         choices, selected = _model_choices(profile, remote)
         widths = {mid: sum(map(_cell_width, mid)) for mid in choices}
         longest = max(widths.values(), default=0)
-        badge = len(" [responses]") if "responses" in remote.values() else 0
+        badges = [f" [{a}]" for a in remote.values() if a in {"responses", "anthropic", "gemini"}]
+        badge = max(map(len, badges), default=0)
         labels = {mid: _model_line(mid, profile, remote, longest - widths[mid], badge) for mid in choices}
         ids = _pick(_Picker("Model whitelist", choices, multi=True, selected=selected, labels=labels)) if choices else []
         raw = ids is not _LINE_INPUT
@@ -1067,11 +1073,11 @@ def _cmd_config(args) -> int:
         try:
             resolved = config.resolve_profile(cfg, args.profile, {
                 "base_url": args.base_url, "api_key": args.api_key,
-                "model": args.model, "effort": args.effort,
+                "api": args.api, "model": args.model, "effort": args.effort,
             })
             if not resolved["base_url"]:
                 raise ValueError("base_url is not configured")
-            models = config.list_remote_models(resolved["base_url"], resolved["api_key"])
+            models = config.list_remote_models(resolved["base_url"], resolved["api_key"], api=resolved["api"])
         except Exception as exc:
             print(f"config check failed: {exc}", file=sys.stderr)
             return 1
@@ -1090,7 +1096,7 @@ def _cmd_config(args) -> int:
         print("no config changes requested; use --base-url/--model/--api-key or --show", file=sys.stderr)
         return 2
     profile_cfg = cfg["profiles"].setdefault(_profile_name(profile), {})
-    remote = _discover(cfg, args.profile, {"base_url": args.base_url, "api_key": args.api_key}) if args.discover else {}
+    remote = _discover(cfg, args.profile, {"base_url": args.base_url, "api_key": args.api_key, "api": args.api}) if args.discover else {}
     if args.discover and not selection and not tty:
         for mid in remote:
             print(_model_line(mid, profile_cfg, remote))
@@ -1100,8 +1106,8 @@ def _cmd_config(args) -> int:
     elif args.permissions is not None:
         profile_cfg["permissions"] = args.permissions
     if args.base_url:
-        if args.base_url.strip().rstrip("/").endswith("/responses") and (args.api is None or args.for_model):
-            profile_cfg["api"] = "responses"
+        if (inferred := config.infer_url_api(args.base_url, endpoint_only=True)) and (args.api is None or args.for_model):
+            profile_cfg["api"] = inferred
         profile_cfg["base_url"] = config.normalise_base_url(args.base_url)
     if args.api_key:
         profile_cfg["api_key"] = args.api_key
@@ -1316,6 +1322,141 @@ def _cmd_stats(args) -> int:
 
 def _location(path: Path) -> dict:
     return {'path': str(path), 'filesystem': _state_filesystem(path)}
+
+
+def _parse_harness_targets(specs: list[str], *, detected: dict[str, dict], uninstall: bool) -> list[str]:
+    targets: list[str] = []
+    for raw in specs:
+        for token in (t.strip().lower() for t in raw.split(",") if t.strip()):
+            if token == "all":
+                pool = [
+                    hid for hid in connect_mod.HARNESS_IDS
+                    if uninstall or detected.get(hid, {}).get("detected")
+                ]
+                for hid in pool:
+                    if hid not in targets:
+                        targets.append(hid)
+            elif token in connect_mod.HARNESS_IDS:
+                if token not in targets:
+                    targets.append(token)
+            else:
+                raise ValueError(
+                    f"unknown harness: {token!r} (expected claude, codex, dsh, antigravity, or all)"
+                )
+    return targets
+
+
+def _cmd_connect(args) -> int:
+    output = getattr(args, "output", "text")
+    detected = connect_mod.detect_harnesses()
+    auth_result: dict | None = None
+    actions: list[dict] = []
+
+    if args.login == "chatgpt":
+        prof = getattr(args, "profile", None) or "chatgpt"
+        mod = getattr(args, "model", None) or "gpt-5.4"
+        auth_result = connect_mod.setup_chatgpt_siwc(
+            prof, model=mod, no_browser=bool(getattr(args, "no_browser", False))
+        )
+
+    if src_id := getattr(args, "import_source", None):
+        sources = connect_mod.discover_credential_sources()
+        chosen = None
+        if src_id == "auto":
+            chosen = sources[0] if sources else None
+        else:
+            chosen = next((s for s in sources if s["id"] == src_id), None)
+            if chosen is None:
+                raise ValueError(f"credential source {src_id!r} was not found")
+        if chosen is not None:
+            auth_result = connect_mod.apply_credential_source(chosen)
+
+    harness_specs = getattr(args, "harness", None) or []
+    tty = sys.stdin.isatty() and sys.stdout.isatty() and output == "text"
+
+    if not harness_specs and not args.login and not getattr(args, "import_source", None):
+        if not tty:
+            public_sources = [
+                {k: v for k, v in s.items() if k != "api_key"}
+                for s in connect_mod.discover_credential_sources()
+            ]
+            report = {
+                "schema": connect_mod.CONNECT_SCHEMA,
+                "harnesses": detected,
+                "credential_sources": public_sources,
+            }
+            if output == "json":
+                print(json.dumps(report, ensure_ascii=False, indent=2))
+            else:
+                for hid, info in detected.items():
+                    state = "wired" if info["wired"] else ("detected" if info["detected"] else "not found")
+                    print(f"{info['label']}: {state} ({info['dir']})")
+            return 0
+
+        cfg = config.load_config()
+        try:
+            res = config.resolve_profile(cfg)
+            ready = bool(res["base_url"] and (res["api_key"] or res["oauth"]))
+        except ValueError:
+            ready = False
+        if not ready and not args.uninstall:
+            sources = connect_mod.discover_credential_sources()
+            opts = [*(s["id"] for s in sources), "chatgpt-siwc", "skip"]
+            labels = {s["id"]: s["label"] for s in sources}
+            labels["chatgpt-siwc"] = "Sign in with ChatGPT (official OpenAI OAuth)"
+            labels["skip"] = "Skip model setup for now"
+            picked_auth = _pick(_Picker("Steward model setup", opts, default=opts[0], labels=labels))
+            if picked_auth in (None, _LINE_INPUT):
+                picked_auth = "skip"
+            if picked_auth == "chatgpt-siwc":
+                auth_result = connect_mod.setup_chatgpt_siwc(
+                    "chatgpt", no_browser=bool(getattr(args, "no_browser", False))
+                )
+            elif picked_auth != "skip":
+                matched = next((s for s in sources if s["id"] == picked_auth), None)
+                if matched:
+                    auth_result = connect_mod.apply_credential_source(matched)
+
+        all_ids = list(connect_mod.HARNESS_IDS)
+        preselected = {
+            hid for hid, info in detected.items()
+            if (info["wired"] if args.uninstall else (info["detected"] or info["wired"]))
+        }
+        h_labels = {
+            hid: f"{info['label']} ({'wired' if info['wired'] else ('detected' if info['detected'] else 'not installed')})"
+            for hid, info in detected.items()
+        }
+        title = "Uninstall Steward from harnesses" if args.uninstall else "Connect Steward into harnesses"
+        picked = _pick(_Picker(title, all_ids, multi=True, selected=preselected, labels=h_labels))
+        if picked is None or picked is _LINE_INPUT:
+            return 0
+        targets = list(picked)
+    else:
+        targets = _parse_harness_targets(harness_specs, detected=detected, uninstall=bool(args.uninstall))
+
+    for hid in targets:
+        if args.uninstall:
+            actions.append(connect_mod.unwire_harness(hid))
+        else:
+            actions.append(connect_mod.wire_harness(hid))
+
+    payload = {
+        "schema": connect_mod.CONNECT_SCHEMA,
+        "uninstall": bool(args.uninstall),
+        "auth": auth_result,
+        "actions": actions,
+    }
+    if output == "json":
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+    else:
+        if auth_result:
+            print(f"configured profile {auth_result['profile']!r} -> {auth_result['base_url']}")
+        for item in actions:
+            if args.uninstall:
+                print(f"unwired {item['harness']}: {len(item['removed'])} item(s) removed")
+            else:
+                print(f"wired {item['harness']} [{item['mode']}]: {len(item['files'])} file(s) updated")
+    return 0
 
 
 def _cmd_doctor(args) -> int:
@@ -1622,7 +1763,7 @@ def _add_model_args(parser: argparse.ArgumentParser, *, top_level: bool = False)
                         help='Hard timeout in seconds for each child worldline slice.')
     parser.add_argument("--permissions", choices=VALID_PERMISSIONS, default=default, help="File access and tool permissions.")
     parser.add_argument("--base-url", default=default, help="Override OpenAI-compatible base URL.")
-    parser.add_argument("--api", default=default, help="Wire API protocol (chat or responses).")
+    parser.add_argument("--api", default=default, help="Wire API protocol (chat, responses, anthropic, or gemini).")
     parser.add_argument("--service-tier", default=default, help="Request service_tier (e.g. fast, priority, flex, none).")
     parser.add_argument("--api-key", default=default, help="Override API key.")
     parser.add_argument("--model", default=default, help="Override model id.")
@@ -1708,6 +1849,32 @@ def _parser() -> argparse.ArgumentParser:
     _add_model_args(acp_parser)
     _add_skill_commands(sub.add_parser('skill', help='Manage passive SKILL.md reference bundles.'))
     _add_mcp_commands(sub.add_parser("mcp", help="Manage MCP servers and OAuth credentials."))
+
+    sub.add_parser("mcp-serve", help="Run Steward as a 4-tool stdio MCP server for outer coding harnesses.")
+
+    connect_parser = sub.add_parser(
+        "connect", help="Wire Steward into Claude Code, Codex, DSH, and Antigravity with compliant auth."
+    )
+    connect_parser.add_argument(
+        "--harness", action="append", default=[],
+        help="Target harness(es): claude, codex, dsh, antigravity, or all (repeatable or CSV).",
+    )
+    connect_parser.add_argument(
+        "--uninstall", action="store_true",
+        help="Cleanly remove Steward integration from selected harness(es).",
+    )
+    connect_parser.add_argument(
+        "--login", choices=("chatgpt",), default=None,
+        help="Authorize Steward via OpenAI official Sign in with ChatGPT (SIWC).",
+    )
+    connect_parser.add_argument(
+        "--import-source", default=None,
+        help="Apply a discovered compliant credential source (e.g. magpie, dsh-deepseek, env-openai, or auto).",
+    )
+    connect_parser.add_argument("--profile", default=None)
+    connect_parser.add_argument("--model", default=None)
+    connect_parser.add_argument("--no-browser", action="store_true")
+    connect_parser.add_argument("--output", choices=("text", "json"), default="text")
 
     config_parser = sub.add_parser("config", help="Manage OpenAI-compatible profiles.")
     config_parser.add_argument("--profile", default=argparse.SUPPRESS)
@@ -1829,6 +1996,14 @@ def _main(argv: list[str] | None) -> int:
         return 2
     if args.command == "acp":
         return _run_async(acp.run_acp_stdio(args))
+    if args.command == "mcp-serve":
+        return mcp_server.serve_stdio()
+    if args.command == "connect":
+        try:
+            return _cmd_connect(args)
+        except (ValueError, OSError, RuntimeError, auth.AuthError) as exc:
+            print(f"steward connect: {exc}", file=sys.stderr)
+            return 1
     if args.command == 'skill':
         try:
             return _cmd_skill(args)

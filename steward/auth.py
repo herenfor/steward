@@ -867,3 +867,262 @@ def profile_bearer_provider(resolved: dict) -> Callable[[bool], str | None] | No
         return entry.get("access_token") if entry else None
 
     return bearer
+
+
+
+# -- OpenAI Official "Sign in with ChatGPT" (SIWC dynamic_agent_client) -------
+
+OPENAI_SIWC_ISSUER = "https://auth.openai.com"
+OPENAI_SIWC_AUTHORIZE_URL = "https://auth.openai.com/api/accounts/authorize"
+OPENAI_SIWC_TOKEN_URL = "https://auth.openai.com/api/accounts/oauth/token"
+OPENAI_SIWC_RESOURCE = "https://api.openai.com/v1"
+OPENAI_SIWC_DIRECT_SCOPE = "chatgpt.tokens.use.direct"
+OPENAI_SIWC_SCOPES = f"openid profile email offline_access resource.invoke {OPENAI_SIWC_DIRECT_SCOPE}"
+OPENAI_SIWC_DYNAMIC_CLIENT = "dynamic_agent_client"
+
+
+def openai_siwc_oauth_config(
+    *,
+    issuer: str = OPENAI_SIWC_ISSUER,
+    authorize_url: str = OPENAI_SIWC_AUTHORIZE_URL,
+    token_url: str = OPENAI_SIWC_TOKEN_URL,
+    resource: str = OPENAI_SIWC_RESOURCE,
+) -> dict:
+    return {
+        "issuer": issuer,
+        "authorization_endpoint": authorize_url,
+        "token_endpoint": token_url,
+        "resource": resource,
+        "scopes": OPENAI_SIWC_SCOPES.split(),
+    }
+
+
+def _siwc_host_id() -> str:
+    existing = get_entry("host:openai_siwc")
+    if isinstance(existing, dict):
+        raw = str(existing.get("host_id") or "")
+        if raw.startswith("urn:uuid:") and len(raw) == 45:
+            return raw
+    import uuid
+
+    hid = f"urn:uuid:{uuid.uuid4()}"
+    set_entry("host:openai_siwc", {"host_id": hid})
+    return hid
+
+
+def _jwt_claims(token: str | None) -> dict:
+    if not isinstance(token, str) or token.count(".") < 2:
+        return {}
+    payload_b64 = token.split(".")[1]
+    padded = payload_b64 + "=" * (-len(payload_b64) % 4)
+    try:
+        decoded = json.loads(base64.urlsafe_b64decode(padded).decode("utf-8"))
+    except (ValueError, UnicodeDecodeError):
+        return {}
+    return decoded if isinstance(decoded, dict) else {}
+
+
+def _parse_siwc_callback(query: str, state: str) -> tuple[str, str]:
+    code = _callback_code(query, state)
+    params = parse_qs(query, keep_blank_values=True)
+    cid = (params.get("client_id") or [""])[0].strip()
+    return code, cid
+
+
+def login_openai_siwc(
+    profile: str = "chatgpt",
+    *,
+    issuer: str = OPENAI_SIWC_ISSUER,
+    authorize_url: str = OPENAI_SIWC_AUTHORIZE_URL,
+    token_url: str = OPENAI_SIWC_TOKEN_URL,
+    resource: str = OPENAI_SIWC_RESOURCE,
+    callback_port: int = 1455,
+    no_browser: bool = False,
+    timeout: float = 20.0,
+    callback_timeout: float = 180.0,
+    input_fn=None,
+    open_browser_fn=webbrowser.open,
+    print_fn=print,
+) -> dict:
+    """Authorize Steward via OpenAI's official Sign in with ChatGPT flow."""
+    allow_private = _is_local(issuer) and _is_local(authorize_url) and _is_local(token_url)
+    validate_oauth_url(authorize_url, allow_private_target=allow_private)
+    validate_oauth_url(token_url, allow_private_target=allow_private)
+    validate_oauth_url(resource, allow_private_target=allow_private or _is_local(resource))
+
+    key = profile_key(profile)
+    host_id = _siwc_host_id()
+    cached = get_entry(key) or {}
+    prior_cid = (
+        str(cached["client_id"])
+        if cached.get("siwc") and cached.get("issuer") == issuer and isinstance(cached.get("client_id"), str)
+        else ""
+    )
+    prior_email = str(cached.get("account_email") or "") if prior_cid else ""
+
+    verifier, challenge = make_pkce()
+    state = make_state()
+    nonce = make_state()
+    results: Queue = Queue()
+    done = threading.Event()
+
+    class Callback(BaseHTTPRequestHandler):
+        timeout = 2.0
+
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            path, _, query = self.path.partition("?")
+            if self.headers.get("Host") != host or path != "/auth/callback":
+                self.send_error(404)
+                return
+            try:
+                pair = _parse_siwc_callback(query, state)
+            except AuthError as exc:
+                self.send_error(400, str(exc))
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.end_headers()
+            results.put(pair)
+            self.wfile.write(b"ChatGPT authorization received for Steward. You can close this window.\n")
+
+    try:
+        server = HTTPServer(("127.0.0.1", callback_port), Callback)
+    except OSError:
+        server = HTTPServer(("127.0.0.1", 0), Callback)
+
+    def paste():
+        try:
+            read = input_fn if input_fn is not None else lambda prompt: _console_input(prompt, done=done)
+            text = read("Paste the callback URL from your browser: ").strip()
+            if not text:
+                raise AuthError("no callback URL entered")
+            parts = _transport_url(text)
+            if urlunsplit(parts._replace(query="")) != redirect_uri:
+                raise AuthError("unexpected OAuth callback URL")
+            results.put(_parse_siwc_callback(parts.query, state))
+        except (EOFError, OSError):
+            pass
+        except Exception as exc:
+            results.put(exc)
+
+    with server:
+        host = f"127.0.0.1:{server.server_port}"
+        redirect_uri = f"http://{host}/auth/callback"
+        params = [
+            ("client_id", prior_cid or OPENAI_SIWC_DYNAMIC_CLIENT),
+            *( [("login_hint", prior_email)] if prior_cid and prior_email else [("agent_name_hint", "steward")] ),
+            ("ext_agent_host_id", host_id),
+            ("response_type", "code"),
+            ("redirect_uri", redirect_uri),
+            ("resource", resource),
+            ("scope", OPENAI_SIWC_SCOPES),
+            ("state", state),
+            ("nonce", nonce),
+            ("code_challenge", challenge),
+            ("code_challenge_method", "S256"),
+        ]
+        auth_url = f"{authorize_url}?{urlencode(params)}"
+        listener = threading.Thread(target=server.serve_forever, args=(0.02,), daemon=True)
+        listener.start()
+        reader = None
+        try:
+            print_fn(auth_url)
+            opened = False
+            if not (no_browser or is_headless_env()):
+                try:
+                    opened = open_browser_fn(auth_url)
+                except (OSError, webbrowser.Error):
+                    pass
+            if not opened:
+                reader = threading.Thread(target=paste, daemon=True)
+                reader.start()
+            try:
+                outcome = results.get(timeout=callback_timeout)
+            except Empty:
+                raise AuthError("ChatGPT OAuth callback timed out") from None
+            if isinstance(outcome, Exception):
+                raise outcome
+            code, returned_cid = outcome
+        finally:
+            done.set()
+            server.shutdown()
+            listener.join()
+            if reader and input_fn is None:
+                reader.join()
+
+    if prior_cid and returned_cid and returned_cid != prior_cid:
+        raise AuthError("OpenAI returned a mismatched client_id for existing registration")
+    client_id = returned_cid or prior_cid
+    if not client_id:
+        raise AuthError("OpenAI callback did not return a dynamic client_id")
+
+    raw_tokens = _token_request(
+        token_url,
+        {
+            "grant_type": "authorization_code",
+            "code": code,
+            "code_verifier": verifier,
+            "redirect_uri": redirect_uri,
+        },
+        client_id=client_id,
+        resource=resource,
+        timeout=timeout,
+        allow_private_target=allow_private,
+    )
+    if "token_type" not in raw_tokens and isinstance(raw_tokens.get("access_token"), str):
+        raw_tokens = {**raw_tokens, "token_type": "Bearer"}
+    tokens = _checked_tokens(raw_tokens)
+
+    id_token = tokens.get("id_token")
+    claims = _jwt_claims(id_token)
+    if not claims:
+        raise AuthError("OpenAI token response did not include a readable id_token")
+    if str(claims.get("iss") or "").rstrip("/") != issuer.rstrip("/"):
+        raise AuthError("OpenAI id_token issuer mismatch")
+    aud = claims.get("aud")
+    aud_ok = (aud == client_id) or (isinstance(aud, list) and client_id in aud)
+    if not aud_ok:
+        raise AuthError("OpenAI id_token audience mismatch")
+    if claims.get("nonce") != nonce:
+        raise AuthError("OpenAI id_token nonce mismatch")
+
+    granted_scopes = str(tokens.get("scope") or "").split()
+    if granted_scopes and OPENAI_SIWC_DIRECT_SCOPE not in granted_scopes:
+        raise AuthError(
+            f"OpenAI did not grant {OPENAI_SIWC_DIRECT_SCOPE}; this ChatGPT plan may not support API delegation"
+        )
+
+    email = str(claims.get("email") or claims.get("sub") or "")
+    auth_claim = claims.get("https://api.openai.com/auth")
+    if not isinstance(auth_claim, dict):
+        auth_claim = _jwt_claims(tokens.get("access_token")).get("https://api.openai.com/auth")
+    plan = str(auth_claim.get("chatgpt_plan_type") or "") if isinstance(auth_claim, dict) else ""
+
+    entry = _updated_entry(
+        {
+            "issuer": issuer,
+            "authorization_endpoint": authorize_url,
+            "token_endpoint": token_url,
+            "resource": canonical_resource_uri(resource),
+            "client_id": client_id,
+            "registered_client": True,
+            "grant_types": ["authorization_code", "refresh_token"],
+            "siwc": True,
+            "siwc_host_id": host_id,
+            "account_email": email,
+            "chatgpt_plan": plan,
+        },
+        tokens,
+    )
+    set_entry(key, entry)
+    return {
+        "profile": profile,
+        "email": email,
+        "plan": plan,
+        "client_id": client_id,
+        "base_url": resource,
+        "api": "responses",
+    }

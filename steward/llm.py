@@ -48,7 +48,19 @@ API_ALIASES = {
     "openai-completions": "chat",
     "responses": "responses",
     "openai-responses": "responses",
+    "anthropic": "anthropic",
+    "messages": "anthropic",
+    "anthropic-messages": "anthropic",
+    "gemini": "gemini",
+    "google": "gemini",
+    "google-gemini": "gemini",
+    "google-generative-ai": "gemini",
+    "generate-content": "gemini",
 }
+_GEMINI_ENDPOINT_RE = re.compile(
+    r"/models(?:/[^/?#]+)?(?::(?:streamGenerateContent|generateContent|countTokens))?(?:\?.*)?$",
+    re.I,
+)
 VALID_CAUSAL_ROLES = frozenset({"trunk", "slice", "probe", "recon", "review"})
 _SERVICE_TIER_RE = re.compile(r"[a-z][a-z0-9_-]{0,31}")
 _ACTIVE_SESSION: contextvars.ContextVar[str | None] = contextvars.ContextVar("_ACTIVE_SESSION", default=None)
@@ -106,7 +118,29 @@ def normalise_api(api: Any) -> str | None:
         mapped = API_ALIASES.get(api.strip().lower())
         if mapped is not None:
             return mapped
-    raise ValueError(f"invalid api: {api!r} (expected 'chat' or 'responses')")
+    raise ValueError(f"invalid api: {api!r} (expected 'chat', 'responses', 'anthropic', or 'gemini')")
+
+
+def infer_url_api_and_root(raw_url: str) -> tuple[str, str | None, bool]:
+    text = raw_url.strip().rstrip("/")
+    for suffix, proto in (
+        ("/responses", "responses"),
+        ("/chat/completions", "chat"),
+        ("/messages", "anthropic"),
+    ):
+        if text.endswith(suffix):
+            return text[:-len(suffix)].rstrip("/"), proto, True
+    if re.search(r"/models/[^/?#]+:(?:streamGenerateContent|generateContent)(?:\?.*)?$", text, re.I):
+        root = _GEMINI_ENDPOINT_RE.sub("", text).rstrip("/")
+        return root, "gemini", True
+    parsed = urlsplit(text)
+    host = (parsed.hostname or "").lower()
+    path = parsed.path.rstrip("/")
+    if host == "api.anthropic.com" or host.endswith(".anthropic.com") or path.endswith(("/anthropic", "/anthropic/v1")):
+        return text, "anthropic", False
+    if (host == "generativelanguage.googleapis.com" or path.endswith(("/v1beta", "/v1alpha"))) and not path.endswith("/openai"):
+        return text, "gemini", False
+    return text, None, False
 
 
 def normalise_service_tier(tier: Any) -> str | None:
@@ -220,17 +254,21 @@ class Usage:
         prompt = _integer(payload.get("prompt_tokens")) or _integer(payload.get("input_tokens"))
         completion = _integer(payload.get("completion_tokens")) or _integer(payload.get("output_tokens"))
         details = payload.get("prompt_tokens_details") or payload.get("input_tokens_details")
-        cached = (
-            (_integer(details.get("cached_tokens")) if isinstance(details, dict) else 0)
-            or _integer(payload.get("cached_input_tokens"))
-            or _integer(payload.get("prompt_cache_hit_tokens"))
-        )
-        cached = min(cached, prompt)
+        cache_read = _integer(payload.get("cache_read_input_tokens"))
         cache_write = (_integer(payload.get("cache_creation_input_tokens"))
                        or _integer(payload.get("cache_write_tokens")))
         if not cache_write and isinstance(details, dict):
             cache_write = (_integer(details.get("cache_creation_tokens"))
                            or _integer(details.get("cache_write_tokens")))
+        if "input_tokens" in payload and "prompt_tokens" not in payload and (cache_read or cache_write):
+            prompt = _integer(payload.get("input_tokens")) + cache_read + cache_write
+        cached = (
+            (_integer(details.get("cached_tokens")) if isinstance(details, dict) else 0)
+            or cache_read
+            or _integer(payload.get("cached_input_tokens"))
+            or _integer(payload.get("prompt_cache_hit_tokens"))
+        )
+        cached = min(cached, prompt)
         total = _integer(payload.get("total_tokens")) or prompt + completion
         comp_details = payload.get("completion_tokens_details") or payload.get("output_tokens_details")
         reasoning_tokens = (
@@ -1467,18 +1505,9 @@ class OpenAIStreamClient:
         if type(max_retries) is not int or max_retries < 0:
             raise ValueError("max_retries must be a non-negative integer")
         explicit_api = normalise_api(api)
-        raw_url = base_url.rstrip("/")
-        if raw_url.endswith("/responses"):
-            self.base_url = raw_url[:-len("/responses")].rstrip("/")
-            inferred_api, explicit_url = "responses", True
-        elif raw_url.endswith("/chat/completions"):
-            self.base_url = raw_url[:-len("/chat/completions")].rstrip("/")
-            inferred_api, explicit_url = "chat", True
-        else:
-            self.base_url = raw_url
-            inferred_api, explicit_url = "chat", False
-        self.api = explicit_api or inferred_api
-        self._api_locked = explicit_api is not None or explicit_url
+        self.base_url, inferred_api, explicit_url = infer_url_api_and_root(base_url)
+        self.api = explicit_api or inferred_api or "chat"
+        self._api_locked = explicit_api is not None or explicit_url or inferred_api is not None
         self.service_tier = normalise_service_tier(service_tier)
         self.model = model
         self.api_key = api_key
@@ -1514,6 +1543,12 @@ class OpenAIStreamClient:
         self._branch_tools: dict[str, list[dict]] = {}
         self._cache_roots: dict[str, str] = {}
         self._rejected_response_items: dict[str, set[str]] = {}
+        self._auth_header_mode: str | None = None
+        self._anthropic_thinking_style: str | None = None
+        self._anthropic_omit_none_choice = False
+        self._gemini_thinking_style: str | None = None
+        self._gemini_clamp_level: str | None = None
+        self._gemini_force_v1beta = False
 
     def effective_timeouts(self, effort: str | None) -> tuple[float, float]:
         if effort == self.reasoning_effort:
@@ -1542,6 +1577,16 @@ class OpenAIStreamClient:
 
     @property
     def url(self) -> str:
+        if self.api == "anthropic":
+            from . import protocols
+
+            return protocols.anthropic_endpoint_url(self.base_url)
+        if self.api == "gemini":
+            from . import protocols
+
+            return protocols.gemini_endpoint_url(
+                self.base_url, self.model, stream=True, force_v1beta=self._gemini_force_v1beta
+            )
         suffix = "/responses" if self.api == "responses" else "/chat/completions"
         return self.base_url + suffix
 
@@ -1596,6 +1641,21 @@ class OpenAIStreamClient:
                 messages, definitions, model=self.model, tool_choice=tool_choice, effort=effort,
                 max_tokens=self.max_tokens, service_tier=self.service_tier,
                 cache_id=self._cache_key_for(branch_id), rejected=rejected)
+        if self.api == "anthropic":
+            from . import protocols
+
+            return protocols.build_anthropic_request(
+                messages, definitions, model=self.model, tool_choice=tool_choice, effort=effort,
+                max_tokens=self.max_tokens, thinking_style=self._anthropic_thinking_style,
+                omit_none_tool_choice=self._anthropic_omit_none_choice, rejected=rejected)
+        if self.api == "gemini":
+            from . import protocols
+
+            return protocols.build_gemini_request(
+                messages, definitions, model=self.model, tool_choice=tool_choice, effort=effort,
+                max_tokens=self.max_tokens, service_tier=self.service_tier,
+                thinking_style=self._gemini_thinking_style, clamp_level=self._gemini_clamp_level,
+                rejected=rejected)
         return _build_chat_request(
             messages, definitions, model=self.model, tool_choice=tool_choice, effort=effort,
             max_tokens=self.max_tokens, service_tier=self.service_tier, sent_reasoning=sent_reasoning)
@@ -1685,6 +1745,66 @@ class OpenAIStreamClient:
                             messages, tools, effort, branch_id, sent_reasoning, rejected=rejected)
                         attempts -= 1
                         continue
+                    if (self.api in {"anthropic", "gemini"} and exc.status == 400
+                            and not fell_back_replay
+                            and any(tok in detail for tok in (
+                                "signature", "redacted_thinking", "thought_signature", "thoughtsignature"))):
+                        candidate_rejected = {
+                            _response_fingerprint(m["response_items"]) for m in messages
+                            if m.get("role") == "assistant" and m.get("response_model") == self.model
+                            and m.get("response_items")
+                        }
+                        if candidate_rejected - (prior_rejected or set()):
+                            rejected = (prior_rejected or set()) | candidate_rejected
+                            fell_back_replay = True
+                            payload, outbound = self._build_request(
+                                messages, tools, effort, branch_id, sent_reasoning, rejected=rejected)
+                            attempts -= 1
+                            continue
+                    if self.api == "anthropic" and exc.status == 400:
+                        if self._anthropic_thinking_style != "budget" and any(
+                                tok in detail for tok in ("adaptive", "output_config")):
+                            self._anthropic_thinking_style = "budget"
+                            payload, outbound = self._build_request(
+                                messages, tools, effort, branch_id, sent_reasoning, rejected=rejected)
+                            attempts -= 1
+                            continue
+                        if self._anthropic_thinking_style != "adaptive" and "budget_tokens" in detail and (
+                                "adaptive" in detail or "not supported" in detail):
+                            self._anthropic_thinking_style = "adaptive"
+                            payload, outbound = self._build_request(
+                                messages, tools, effort, branch_id, sent_reasoning, rejected=rejected)
+                            attempts -= 1
+                            continue
+                        if not self._anthropic_omit_none_choice and "tool_choice" in detail and not tools:
+                            self._anthropic_omit_none_choice = True
+                            payload, outbound = self._build_request(
+                                messages, tools, effort, branch_id, sent_reasoning, rejected=rejected)
+                            attempts -= 1
+                            continue
+                    if self.api == "gemini":
+                        if exc.status == 404 and self.base_url.endswith("/v1") and not self._gemini_force_v1beta:
+                            self._gemini_force_v1beta = True
+                            attempts -= 1
+                            continue
+                        if exc.status == 400:
+                            if self._gemini_thinking_style != "level" and re.search(
+                                    r"thinking[ _]?budget is not supported", detail):
+                                self._gemini_thinking_style = "level"
+                                payload, outbound = self._build_request(
+                                    messages, tools, effort, branch_id, sent_reasoning, rejected=rejected)
+                                attempts -= 1
+                                continue
+                            if "thinkinglevel" in detail or "thinking_level" in detail or "thinking level" in detail:
+                                if self._gemini_clamp_level is None and self._gemini_thinking_style != "budget":
+                                    if "unknown name" in detail or "cannot find field" in detail:
+                                        self._gemini_thinking_style = "budget"
+                                    else:
+                                        self._gemini_clamp_level = "high"
+                                    payload, outbound = self._build_request(
+                                        messages, tools, effort, branch_id, sent_reasoning, rejected=rejected)
+                                    attempts -= 1
+                                    continue
                     if self.api == "chat" and exc.status == 400 and not negotiated_reasoning and "reasoning_content" in detail:
                         requires_replay = ("missing" in detail or "must be passed back" in detail)
                         negotiated = ("all", True) if requires_replay else ("none", False)
@@ -1748,9 +1868,10 @@ class OpenAIStreamClient:
             )
             self.telemetry.observe(branch_id, outbound, record, projection=messages,
                                    reasoning_mode=sent_reasoning[0])
-            if fell_back_replay and self.api == "responses":
-                _, normal_input = _responses_input(messages, self.model, rejected=prior_rejected)
-                reply.prefix_reproducible = _wire_json(payload['input']) == _wire_json(normal_input)
+            if fell_back_replay and self.api in {"responses", "anthropic", "gemini"}:
+                _, normal_outbound = self._build_request(
+                    messages, tools, effort, branch_id, sent_reasoning, rejected=prior_rejected)
+                reply.prefix_reproducible = _wire_json(outbound) == _wire_json(normal_outbound)
                 if branch_id and rejected:
                     self._rejected_response_items.setdefault(branch_id, set()).update(rejected)
             return reply
@@ -1762,7 +1883,23 @@ class OpenAIStreamClient:
             "User-Agent": self.user_agent,
         }
         bearer = self.api_key or bearer_override or (self.auth_provider(False) if self.auth_provider else None)
-        if bearer:
+        oauth = self.auth_provider is not None and not self.api_key
+        if self.api == "anthropic":
+            from . import protocols
+
+            headers["anthropic-version"] = protocols.ANTHROPIC_VERSION
+            if bearer:
+                if oauth or self._auth_header_mode == "bearer":
+                    headers["Authorization"] = f"Bearer {bearer}"
+                else:
+                    headers["x-api-key"] = bearer
+        elif self.api == "gemini":
+            if bearer:
+                if oauth or self._auth_header_mode == "bearer":
+                    headers["Authorization"] = f"Bearer {bearer}"
+                else:
+                    headers["x-goog-api-key"] = bearer
+        elif bearer:
             headers["Authorization"] = f"Bearer {bearer}"
         cache_id = self._cache_key_for(_ACTIVE_BRANCH.get())
         if cache_id:
@@ -1787,6 +1924,9 @@ class OpenAIStreamClient:
         try:
             return self._stream_request(body, headers, on_delta)
         except ModelHTTPError as exc:
+            if exc.status == 401 and self.api in {"anthropic", "gemini"} and self.api_key and self._auth_header_mode is None:
+                self._auth_header_mode = "bearer"
+                return self._stream_request(body, self._headers(), on_delta)
             if exc.status != 401 or self.api_key or not self.auth_provider:
                 raise
             bearer = self.auth_provider(True)
@@ -1799,7 +1939,7 @@ class OpenAIStreamClient:
         oauth = self.auth_provider is not None and not self.api_key
         for key, value in headers.items():
             # A loopback proxy can redirect. Do not forward causal IDs or credentials.
-            if key.startswith('X-Steward-') or key == 'Authorization':
+            if key.startswith('X-Steward-') or key in ('Authorization', 'x-api-key', 'x-goog-api-key'):
                 request.add_unredirected_header(key, value)
             else:
                 request.add_header(key, value)
@@ -1825,6 +1965,9 @@ class OpenAIStreamClient:
                         message = 'unauthorized' if oauth and status == 401 else _extract_http_error(response.read(4000))
                         if authorization := headers.get('Authorization'):
                             message = message.replace(authorization[7:], '[redacted]')
+                        for secret_hdr in ('x-api-key', 'x-goog-api-key'):
+                            if secret_val := headers.get(secret_hdr):
+                                message = message.replace(secret_val, '[redacted]')
                         quota_exhausted = status == 402 or (status in {403, 429} and bool(_QUOTA_ERROR_RE.search(message)))
                         retryable = (status in {408, 409, 425} or (status == 429 and not quota_exhausted)
                                      or status >= 500 or (quota_exhausted and self._quota_pool_retry))
@@ -1833,9 +1976,17 @@ class OpenAIStreamClient:
                                              retry_after=_retry_after(response.headers.get('Retry-After')),
                                              quota_exhausted=quota_exhausted)
                     if 'text/event-stream' in response.headers.get('Content-Type', '').lower():
-                        parse = self._parse_responses_sse if self.api == 'responses' else self._parse_sse
+                        parse = {
+                            'responses': self._parse_responses_sse,
+                            'anthropic': self._parse_anthropic_sse,
+                            'gemini': self._parse_gemini_sse,
+                        }.get(self.api, self._parse_sse)
                         return parse(response, on_delta)
-                    parse = self._parse_responses_json if self.api == 'responses' else self._parse_nonstream
+                    parse = {
+                        'responses': self._parse_responses_json,
+                        'anthropic': self._parse_anthropic_json,
+                        'gemini': self._parse_gemini_json,
+                    }.get(self.api, self._parse_nonstream)
                     return parse(response.read(), on_delta)
         except (http.client.HTTPException, OSError, EOFError) as exc:
             where = 'stream broke' if received_headers else 'transport error'
@@ -1860,6 +2011,32 @@ class OpenAIStreamClient:
 
     def _parse_responses_json(self, raw: bytes, on_delta: _OnDelta | None = None) -> ModelReply:
         return _parse_responses_json(raw, model=self.model, on_delta=on_delta)
+
+    def _parse_anthropic_sse(self, response, on_delta: _OnDelta | None = None) -> ModelReply:
+        from . import protocols
+
+        eff_timeout, eff_idle = _ACTIVE_TIMEOUTS.get() or (self.timeout, self.idle_timeout)
+        return protocols.parse_anthropic_sse(
+            response, model=self.model, timeout=eff_timeout, idle_timeout=eff_idle,
+            on_delta=on_delta, on_progress=self._progress)
+
+    def _parse_anthropic_json(self, raw: bytes, on_delta: _OnDelta | None = None) -> ModelReply:
+        from . import protocols
+
+        return protocols.parse_anthropic_json(raw, model=self.model, on_delta=on_delta)
+
+    def _parse_gemini_sse(self, response, on_delta: _OnDelta | None = None) -> ModelReply:
+        from . import protocols
+
+        eff_timeout, eff_idle = _ACTIVE_TIMEOUTS.get() or (self.timeout, self.idle_timeout)
+        return protocols.parse_gemini_sse(
+            response, model=self.model, timeout=eff_timeout, idle_timeout=eff_idle,
+            on_delta=on_delta, on_progress=self._progress)
+
+    def _parse_gemini_json(self, raw: bytes, on_delta: _OnDelta | None = None) -> ModelReply:
+        from . import protocols
+
+        return protocols.parse_gemini_json(raw, model=self.model, on_delta=on_delta)
 
 
 class _EffortView:

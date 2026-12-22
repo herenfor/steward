@@ -136,7 +136,7 @@ def check_all(*, expected_tag: str | None = None, local: bool = False) -> str:
             if doc_report.get("version") != version or not doc_report.get("kernel_bridge", {}).get("version_matches"):
                 raise SystemExit(f"local steward doctor version mismatch: {doc_report}")
         src_skill = (ROOT / "skills/steward/SKILL.md").read_bytes()
-        for global_dir in (".gemini/config", ".codex", ".claude"):
+        for global_dir in (".gemini/config", ".gemini/config/plugins/steward", ".codex", ".claude", ".dsh"):
             candidate = Path.home() / global_dir / "skills/steward/SKILL.md"
             if candidate.exists() and candidate.read_bytes() != src_skill:
                 raise SystemExit(f"global skill out of sync: {candidate}")
@@ -155,6 +155,7 @@ def bump_version(new_version: str) -> None:
         ("README_zh.md", f"`v{old}`", f"`v{new_version}`"),
         ("docs/manual.html", f"v{old} · 因果微内核手册", f"v{new_version} · 因果微内核手册"),
         ("llms.txt", f'version: "{old}"', f'version: "{new_version}"'),
+        ("integrations/dsh-plugin/package.json", f'"version": "{old}"', f'"version": "{new_version}"'),
     )
     for rel, src, dst in replacements:
         path = ROOT / rel

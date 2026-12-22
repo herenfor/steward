@@ -1,0 +1,24 @@
+{
+  "name": "dsh-plugin-steward",
+  "version": "2.10.0",
+  "description": "Steward context-isolated multi-worldline worker, speculative racing, and blind diff review for DeepSeek Harness.",
+  "keywords": [
+    "dsh-plugin",
+    "deepseek-harness",
+    "dsh",
+    "steward",
+    "coding-agent",
+    "mcp"
+  ],
+  "license": "Apache-2.0",
+  "type": "module",
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "files": [
+    "cordis.patch.yml",
+    "README.md"
+  ]
+}

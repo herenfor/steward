@@ -793,3 +793,28 @@ def missing_context_notes(store, branch_id, system_prompt, notes) -> list[dict]:
     visible = [m["content"] for m in store.projection(branch_id, default_system_prompt=system_prompt)
                if m["role"] == "context"]
     return [{"role": "context", "content": note} for note in pending if not any(note in text for text in visible)]
+
+
+
+def run_peripheral_command(
+    argv: list[str], *, timeout: float = 30.0, env: dict[str, str] | None = None
+) -> tuple[int, str, str]:
+    """Run a bounded peripheral CLI helper outside the agent tool surface."""
+    try:
+        res = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, check=False, env=env)
+        return res.returncode, res.stdout or "", res.stderr or ""
+    except (OSError, subprocess.SubprocessError) as exc:
+        return -1, "", str(exc)
+
+
+def spawn_peripheral_worker(argv: list[str]):
+    """Spawn a line-buffered peripheral stdio worker in its own process group."""
+    return subprocess.Popen(
+        argv,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        bufsize=1,
+        start_new_session=True,
+    )

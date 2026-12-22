@@ -21,7 +21,12 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlparse
 from urllib.request import ProxyHandler, Request, build_opener, urlopen
 
-from .llm import VALID_REASONING_EFFORTS as VALID_EFFORTS, normalise_api, normalise_service_tier
+from .llm import (
+    VALID_REASONING_EFFORTS as VALID_EFFORTS,
+    infer_url_api_and_root,
+    normalise_api,
+    normalise_service_tier,
+)
 from .paths import normalise_permissions
 
 _CONFIG_NAME = "config.json"
@@ -511,15 +516,18 @@ def save_config(config: dict) -> Path:
     return path
 
 
+def infer_url_api(base_url: str, *, endpoint_only: bool = False) -> str | None:
+    if not isinstance(base_url, str) or not base_url.strip():
+        return None
+    _, proto, explicit = infer_url_api_and_root(base_url)
+    return proto if (explicit or not endpoint_only) else None
+
+
 def normalise_base_url(base_url: str) -> str:
     if not isinstance(base_url, str) or not base_url.strip():
         raise ValueError("base_url must be non-empty text")
-    text = base_url.strip().rstrip("/")
-    for suffix in ("/chat/completions", "/responses"):
-        if text.endswith(suffix):
-            text = text[:-len(suffix)].rstrip("/")
-            break
-    text = re.sub(r"(?:/v1)+$", "/v1", text)
+    text, _, _ = infer_url_api_and_root(base_url)
+    text = re.sub(r"(?:/v1beta)+$", "/v1beta", re.sub(r"(?:/v1)+$", "/v1", text))
     if not text.startswith(("http://", "https://")):
         raise ValueError("base_url must start with http:// or https://")
     return text
@@ -540,15 +548,47 @@ def _open_url(request: Request, timeout: float):
     return urlopen(request, timeout=timeout)
 
 
-def discover_remote_models(base_url: str, api_key: str = "", timeout: float = 10.0) -> list[dict[str, Any]]:
-    url = normalise_base_url(base_url) + "/models"
+def discover_remote_models(base_url: str, api_key: str = "", timeout: float = 10.0, *,
+                           api: str | None = None) -> list[dict[str, Any]]:
+    eff_api = normalise_api(api) or infer_url_api(base_url)
+    root = normalise_base_url(base_url)
+    path = (urlparse(root).path or "").rstrip("/")
     headers = {"Accept": "application/json", "User-Agent": "steward-v2/1.0"}
-    if api_key:
-        headers["Authorization"] = f"Bearer {api_key}"
-    request = Request(url, headers=headers, method="GET")
+    fallback_bearer = False
+    if eff_api == "anthropic":
+        v_root = root if re.search(r"/v\d+[a-z0-9]*$", path, re.I) else f"{root}/v1"
+        url = f"{v_root}/models"
+        headers["anthropic-version"] = "2023-06-01"
+        if api_key:
+            headers["x-api-key"] = api_key
+            fallback_bearer = True
+    elif eff_api == "gemini":
+        v_root = root if path else f"{root}/v1beta"
+        url = f"{v_root}/models?pageSize=1000"
+        if api_key:
+            headers["x-goog-api-key"] = api_key
+            fallback_bearer = True
+    else:
+        url = f"{root}/models"
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
+
+    def _fetch(hdrs: dict[str, str]):
+        req = Request(url, headers=hdrs, method="GET")
+        with _open_url(req, timeout=timeout) as response:
+            return json.loads(response.read().decode("utf-8"))
+
     try:
-        with _open_url(request, timeout=timeout) as response:
-            payload = json.loads(response.read().decode("utf-8"))
+        try:
+            payload = _fetch(headers)
+        except HTTPError as exc:
+            if exc.code == 401 and fallback_bearer and api_key:
+                exc.close()
+                alt = {k: v for k, v in headers.items() if k not in ("x-api-key", "x-goog-api-key")}
+                alt["Authorization"] = f"Bearer {api_key}"
+                payload = _fetch(alt)
+            else:
+                raise
     except HTTPError as exc:
         code = exc.code
         exc.close()
@@ -557,30 +597,63 @@ def discover_remote_models(base_url: str, api_key: str = "", timeout: float = 10
         raise RuntimeError(f"models request failed: {exc}") from None
     except ValueError as exc:
         raise RuntimeError(f"models response is not valid JSON: {exc}") from exc
+
+    if isinstance(payload, dict) and isinstance(payload.get("models"), list) and "data" not in payload:
+        models = []
+        seen_ids: set[str] = set()
+        for item in payload["models"]:
+            if not isinstance(item, dict) or not isinstance(item.get("name"), str):
+                continue
+            methods = item.get("supportedGenerationMethods")
+            if isinstance(methods, list) and methods and "generateContent" not in methods:
+                continue
+            mid = item["name"].removeprefix("models/")
+            if mid and mid not in seen_ids:
+                seen_ids.add(mid)
+                models.append({"id": mid, "api": "gemini", "endpoint_types": ("gemini",)})
+        return sorted(models, key=lambda m: m["id"])
+
     items = payload.get("data") if isinstance(payload, dict) else None
     if not isinstance(items, list):
         raise RuntimeError("models response has no data list")
     endpoints: dict[str, dict[str, None]] = {}
+    prefers: dict[str, str] = {}
     for item in items:
         if isinstance(item, dict) and isinstance(item.get("id"), str):
-            types = endpoints.setdefault(item["id"], {})
+            mid = item["id"]
+            types = endpoints.setdefault(mid, {})
             tokens = item.get("supported_endpoint_types")
             if isinstance(tokens, list) and all(isinstance(t, str) for t in tokens):
                 types.update(dict.fromkeys(tokens))
+            pref = item.get("magpie_prefers")
+            if isinstance(pref, str) and pref:
+                prefers[mid] = pref
+            elif isinstance(item.get("native_endpoints"), list) and len(item["native_endpoints"]) == 1:
+                ne = item["native_endpoints"][0]
+                if isinstance(ne, str):
+                    prefers[mid] = ne
     models = []
     for mid, types in sorted(endpoints.items()):
         tokens = {t.lower() for t in types}
-        api = None
-        if tokens & {"openai-response", "openai-responses", "responses"}:
-            api = "responses"
-        elif tokens & {"openai", "chat", "chat-completions", "openai-completions"}:
-            api = "chat"
-        models.append({"id": mid, "api": api, "endpoint_types": tuple(types)})
+        pref_path = prefers.get(mid, "")
+        inferred = None
+        if pref_path == "/v1/messages" or tokens & {"anthropic", "anthropic-messages", "messages"}:
+            inferred = "anthropic"
+        elif tokens & {"gemini", "google", "google-gemini", "vertex-gemini"}:
+            inferred = "gemini"
+        elif pref_path == "/v1/responses" or tokens & {"openai-response", "openai-responses", "responses"}:
+            inferred = "responses"
+        elif pref_path == "/v1/chat/completions" or tokens & {"openai", "chat", "chat-completions", "openai-completions"}:
+            inferred = "chat"
+        elif eff_api in {"anthropic", "gemini"} and not types:
+            inferred = eff_api
+        models.append({"id": mid, "api": inferred, "endpoint_types": tuple(types)})
     return models
 
 
-def list_remote_models(base_url: str, api_key: str = "", timeout: float = 10.0) -> list[str]:
-    return [m["id"] for m in discover_remote_models(base_url, api_key, timeout)]
+def list_remote_models(base_url: str, api_key: str = "", timeout: float = 10.0, *,
+                       api: str | None = None) -> list[str]:
+    return [m["id"] for m in discover_remote_models(base_url, api_key, timeout, api=api)]
 
 
 def _first_env(names: tuple[str, ...]) -> str | None:
@@ -764,14 +837,14 @@ def resolve_profile(config: dict | None = None, profile: str | None = None,
     model = pick("model", openai=True, default="")
     model_cfg = profile_models(selected).get(model, {})
     base_url = pick("base_url", openai=True, default="")
-    url_api = (
-        "responses"
-        if isinstance(base_url, str) and base_url.strip().rstrip("/").endswith("/responses")
-        else None
-    )
+    url_api = infer_url_api(base_url) if isinstance(base_url, str) else None
     api = normalise_api(pick("api", default=url_api))
     service_tier = normalise_service_tier(pick("service_tier"))
     api_key = pick("api_key", openai=True, default="")
+    if not api_key and api == "anthropic":
+        api_key = os.getenv("ANTHROPIC_API_KEY") or ""
+    elif not api_key and api == "gemini":
+        api_key = os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY") or ""
     effort = pick("reasoning_effort", cli_key="effort")
     max_tokens = pick("max_tokens")
     if isinstance(max_tokens, str) and max_tokens.isdecimal():

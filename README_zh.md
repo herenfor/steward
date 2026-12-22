@@ -4,7 +4,7 @@
 
 > **All Context You Need; All Attention You Need.**
 > 面向长程软件工程的**因果快照编码微内核**（Causal Snapshot Coding Microkernel）
-> `v2.9.0` · `Apache-2.0` · `Python >= 3.12（零第三方依赖）` · `Rust Bonsai + SQLite` · `ACP v1`
+> `v2.10.0` · `Apache-2.0` · `Python >= 3.12（零第三方依赖）` · `Rust Bonsai + SQLite` · `ACP v1`
 
 **Steward** 将模型可见的工具面永久固定为 **6 个纯文本工具**（`read`、`edit`、`write`、`glob`、`grep`、`bash`），不向提示词堆叠子代理派单、轮询或数十个动态编排工具。快照隔离、Byte-0 前缀缓存钉死、`8 KiB` 无损日志落盘（`spill`）、因果世界线分裂合并（`Split-Fold`）、双水位上下文折叠、零先验盲审、投机竞速（`race`）与三树安全回滚，全部由底层 **Rust 静态内核 + Python 标准库调度层** 确定性接管。
 
@@ -49,15 +49,21 @@ steward doctor --output json
 
 ## 快速上手
 
-### 1. 配置模型池
+### 1. 配置模型池与一键接入上层 Harness
+
+原生支持 OpenAI `chat` / `responses`、Anthropic `messages`（`/v1/messages`）与 Google `gemini`（`:streamGenerateContent`）四大协议：
 
 ```bash
+# 交互式一键向导：自动发现本地网关（如 Magpie）/ Sign in with ChatGPT 官方授权，并接入 Claude Code、Codex、DSH、Antigravity
+steward connect
+
+# 或显式通过命令行配置（支持 --api chat|responses|anthropic|gemini 及对应域名自动推断）
 steward config --profile work \
   --base-url https://api.openai.com/v1 \
   --api-key "$STEWARD_API_KEY" \
   --set-default
 
-# 打开纯标准库方向键 TUI：自动探测 /models、Responses 协议与思考档位并勾选白名单
+# 打开纯标准库方向键 TUI：自动探测上游模型与原生协议标签（[responses] / [anthropic] / [gemini]）并勾选白名单
 steward config --profile work --discover
 steward config --show
 ```
@@ -101,6 +107,10 @@ steward trace  --cwd /path/to/repo --html /tmp/steward-trace.html
 - **进程围栏与硬抢占**：崩溃后可用 `steward reap`（`steward.reap.v1`）清剿残留进程组；活跃 ACP 会话支持带内 `_steward/reap` 即刻终止子进程并可选回滚。
 - **远端 `ssh -T`、共享 NFS 与本地因果头**：SSH 接入需禁用伪终端（`ssh -T`）并保持 `stdout` 纯净；共享网络盘环境可将 `STEWARD_STORE_DIR` 指向节点本地盘以启用 `WAL` 并发；本地回环代理自动附带 `X-Steward-Session` 等亲和路由头（外网默认关闭，显式设 `STEWARD_CAUSAL_HEADERS=1` 开启）。
 
+### 4. 作为上层 Harness 的执行内核（`steward connect` / `steward mcp-serve`）
+
+只需一条 `steward connect` 即可将 Steward 以原生 Plugin / 40 分钟长超时 stdio MCP + 快捷指令形态挂载进 **Antigravity (`agy`)**、**Claude Code (`cc`)**、**Codex (`codex`)** 与 **DeepSeek Harness (`dsh`)**：平时由主 Agent 负责对话与小改，遇到跨模块重构（`steward_run` / `/steward`）、疑难 Bug 竞速（`steward_race` / `/steward-race`）或提交前零历史盲审（`steward_review` / `/steward-review`）时一键下沉给 Steward 隔离执行，不撑爆主会话上下文。详见 **[多宿主接入与推荐使用指南](docs/harness-integration.zh.md)**。
+
 ---
 
 ## 实测表现摘要
@@ -137,7 +147,7 @@ cargo test
 
 ## 文档导航
 
-- **上手与机器契约**：[交互式离线操作手册（`docs/manual.html`）](docs/manual.html) · [Agent 零漂移机器契约（`llms.txt`）](llms.txt) · [完整文档索引（`docs/README.md`）](docs/README.md)
+- **上手与机器契约**：[多宿主接入与推荐使用指南（`docs/harness-integration.zh.md`）](docs/harness-integration.zh.md) · [交互式离线操作手册（`docs/manual.html`）](docs/manual.html) · [Agent 零漂移机器契约（`llms.txt`）](llms.txt) · [完整文档索引（`docs/README.md`）](docs/README.md)
 - **实证研究专题**：[v2.8.0 系统实证研究](docs/empirical-study-v2.8.zh.md)（[EN](docs/empirical-study-v2.8.md)） · [v2.9.0 工具输出预算、Spill 检索与跨底座专题](docs/tool-output-and-harness-study.zh.md)（[EN](docs/tool-output-and-harness-study.md)） · [基准汇总](docs/benchmarks.md) · [跨底座 9 组受控评测](docs/benchmark-cross-harness-3051c4d.md)
 - **架构与协议规范**：[开发手记](docs/engineering-notes.md) · [ACP v1 协议契约](docs/acp-contract.md)（[宿主集成](docs/acp-integration.md)） · [MCP 与 OAuth 2.1 契约](docs/mcp-and-auth-contract.md) · [Domain Pack 契约](docs/domain-pack-contract.md) · [Rust 内核契约](docs/rust-kernel-contract.md) · [执行层语义](docs/runtime.md)
 

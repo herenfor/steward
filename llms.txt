@@ -26,8 +26,8 @@ Prebuilt Steward release archives and wheels run on Linux x86_64/aarch64 and mac
 - `--model <id>` — model ID or `<profile>/<model>` selector (splits on first `/` when `--profile` is unset and prefix matches a configured profile; preserves provider-slashed IDs like `openrouter/anthropic/claude-sonnet-4`).
 - `--effort <level>` — reasoning effort: `none | minimal | low | medium | high | xhigh | max | ultra | persistent` (`off` accepted as `none`).
 - `--permissions <mode>` — `read-only | read-only-exec | workspace-write | full-access`.
-- `--base-url <url>` — OpenAI-compatible base URL (trailing `/responses` auto-selects `responses` API).
-- `--api <proto>` — `chat` (`chat-completions`, `openai-completions`) or `responses` (`openai-responses`).
+- `--base-url <url>` — Provider or gateway base URL (auto-selects `responses`, `anthropic`, or `gemini` from native endpoint paths or official Anthropic/Gemini hosts).
+- `--api <proto>` — `chat` (`chat-completions`, `openai-completions`), `responses` (`openai-responses`), `anthropic` (`messages`, `anthropic-messages`), or `gemini` (`google`, `google-gemini`, `google-generative-ai`).
 - `--service-tier <tier>` — provider service tier (e.g. `fast`, `priority`, `flex`, or `none` to clear).
 - `--api-key <key>` — override API key.
 - `--max-tokens <int>` — positive integer output token cap.
@@ -57,6 +57,9 @@ Prebuilt Steward release archives and wheels run on Linux x86_64/aarch64 and mac
   - `steward mcp remove <name>`, `steward mcp enable <name>`, `steward mcp disable <name>`
   - `steward mcp list [--output text|json]` (`steward.mcp.v1`; redacts tokens, headers, and env values)
   - `steward mcp login <name> [--no-browser] [--device] [--client-id <id>] [--scope <scope>...]` (RFC 9728 / RFC 8414 / RFC 7591 DCR / PKCE `S256` + RFC 8707 `resource` / RFC 8628 Device Grant) and `steward mcp logout <name>` (RFC 7009 revocation + local clear).
+- **`steward mcp-serve`** — run Steward itself as a 4-tool stdio MCP server (`steward_run`, `steward_race`, `steward_review`, `steward_manage`) for outer coding harnesses, streaming `notifications/progress` step updates and honoring `notifications/cancelled`.
+- **`steward connect`** — one-command multi-harness wiring and compliant auth onboarding (`steward.connect.v1`):
+  - Flags: `--harness <claude|codex|dsh|antigravity|all>` (repeatable or CSV), `--uninstall`, `--login chatgpt` (OpenAI official Sign in with ChatGPT dynamic public client), `--import-source <id|auto>` (local Magpie, DSH `.env`, or standard env API keys; never touches consumer Claude/Gemini OAuth or Codex rotating refresh tokens), `--profile`, `--model`, `--no-browser`, `--output text|json`.
 - **`steward run [prompt]`** — execute one agent turn:
   - Flags: `-p|--prompt`, `--cwd`, `-c|--continue`, `--session`, `--review`, `--new-turn`, `--check <cmd>` (repeatable), `--mcp <name>` (repeatable), `--no-mcp`, `--output text|json|jsonl`, plus all shared model flags.
 - **`steward race [prompt]`** — speculative parallel implementation with delta-only winner publication:
@@ -99,7 +102,7 @@ Prebuilt Steward release archives and wheels run on Linux x86_64/aarch64 and mac
 - **Profile whitelist (`config.json`)**:
   - Flat profiles (no `models` key) remain 100% compatible and appear in ACP as `<profile>`.
   - Whitelisted profiles define `"models": {"<model_id>": {overrides...}}` (hand-edited JSON arrays normalize on read) and expand in ACP as `<profile>/<model_id>` with display name `<model_id> (<profile>)` when multiple profiles exist.
-  - Discovery clue absorption: when `GET /models` returns `supported_endpoint_types` containing `openai-response` / `openai-responses` / `responses`, newly selected models receive `"api": "responses"` unless the profile or model explicitly locks `api`.
+  - Discovery clue absorption: when `GET /models` (or `/v1beta/models`) returns `supported_endpoint_types` / `magpie_prefers` / native Gemini model metadata indicating `responses`, `anthropic`, or `gemini`, newly selected models automatically receive the matching `"api"` override unless the profile or model explicitly locks `api`.
   - Per-model override keys: `api`, `service_tier`, `reasoning_effort`, `reasoning_efforts`, `max_tokens`, `fold_tokens`.
 - **Allowed efforts (`EFFORT_ORDER`: `none, minimal, low, medium, high, xhigh, max, ultra, persistent`)**:
   1. Explicit `model["reasoning_efforts"]` (strict authority; `[]` hides the thinking slider).
@@ -178,7 +181,7 @@ Prebuilt Steward release archives and wheels run on Linux x86_64/aarch64 and mac
 ## 5. ACP v1 Server (`steward acp`)
 
 - **Transport**: JSON-RPC 2.0 over stdio (one UTF-8 JSON object per line; errors: `-32700` parse, `-32600` invalid request, `-32601` unknown method, `-32602` invalid params/mode/busy/unsupported effort). For remote launches via `ssh -T`, redirect any login shell/profile output to `stderr` so `stdout`/`stdin` carry only pure JSON-RPC frames.
-- **Handshake (`initialize`)** includes `protocolVersion: 1`, `agentInfo: {name: "steward", version: "2.9.0"}`, `loadSession: true`, `sessionCapabilities: {list, resume, fork, close}`, `promptCapabilities: {image: true}`, `mcpCapabilities: {http: true, sse: false}`, `_meta.steering.supported: true`, `_meta.steward: {contractVersion: 1, methods: [...], hostBridge: {server: "dsbot", tools: ["dsbot_list_tools", "dsbot_call_tool"]}, readMounts: true, readOnlyExec: true}`.
+- **Handshake (`initialize`)** includes `protocolVersion: 1`, `agentInfo: {name: "steward", version: "2.10.0"}`, `loadSession: true`, `sessionCapabilities: {list, resume, fork, close}`, `promptCapabilities: {image: true}`, `mcpCapabilities: {http: true, sse: false}`, `_meta.steering.supported: true`, `_meta.steward: {contractVersion: 1, methods: [...], hostBridge: {server: "dsbot", tools: ["dsbot_list_tools", "dsbot_call_tool"]}, readMounts: true, readOnlyExec: true}`.
 - **Standard session methods**:
   - `session/new(cwd, mcpServers?, _meta.steward.{readDirs?, packs?}?)` — open fresh root; returns `{sessionId, modes, models, configOptions}`.
   - `session/load(sessionId, cwd?, mcpServers?, _meta.steward.{readDirs?, packs?}?)` — open, re-authorize mounts & replay raw user/assistant history (including images).

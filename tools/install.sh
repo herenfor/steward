@@ -7,7 +7,7 @@ script=$1; shift
 prefix=${STEWARD_PREFIX:-$HOME/.local}
 skill=none
 doctor=1
-usage='Usage: install.sh [--prefix DIR] [--skill antigravity|claude|codex|all|none] [--no-doctor]'
+usage='Usage: install.sh [--prefix DIR] [--skill antigravity|claude|codex|dsh|all|none] [--no-doctor]'
 fail() { echo "steward installer: $*" >&2; exit 1; }
 while (($#)); do
   case "$1" in
@@ -19,7 +19,7 @@ while (($#)); do
   esac
 done
 case "$skill" in
-  antigravity|claude|codex|all|none) ;;
+  antigravity|claude|codex|dsh|all|none) ;;
   *) fail "$usage" ;;
 esac
 python3 -c 'import sys; sys.exit(sys.version_info < (3, 12))' || fail 'Python 3.12 or newer (python3) is required'
@@ -76,6 +76,7 @@ install_skill() {
 case "$skill" in antigravity|all) install_skill "$HOME/.gemini/config/skills" ;; esac
 case "$skill" in claude|all) install_skill "$HOME/.claude/skills" ;; esac
 case "$skill" in codex|all) install_skill "${CODEX_HOME:-$HOME/.codex}/skills" ;; esac
+case "$skill" in dsh|all) install_skill "${DSH_HOME:-$HOME/.dsh}/skills" ;; esac
 printf 'Installed Steward: %s/bin/steward\n' "$prefix"
 if ((doctor)); then "$prefix/bin/steward" doctor; fi
 STEWARD_INSTALL
