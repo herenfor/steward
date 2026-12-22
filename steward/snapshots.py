@@ -185,6 +185,15 @@ def materialize(db: KernelBridge, tree_id: str, target: str | os.PathLike[str], 
                       paths=selected, strict_external=strict_external)["paths"]
 
 
+def materialize_scratch(db: KernelBridge, tree_id: str, targets: Sequence[str | os.PathLike[str]], *,
+                        strict_external: bool = False) -> list[str]:
+    """Fan out one snapshot into private, empty, disposable workspaces (no fsync)."""
+    if isinstance(targets, (str, bytes, os.PathLike)):
+        raise ValueError('expected a sequence of scratch targets')
+    return db.request('materialize_scratch', tree_id=tree_id, targets=[str(Path(t)) for t in targets],
+                      strict_external=strict_external, timeout=max(db.timeout, 60 * len(targets)))["paths"]
+
+
 def tree_stats(db: KernelBridge) -> dict:
     """Objective storage statistics for the snapshot graph."""
     stats = db.request("tree_stats")

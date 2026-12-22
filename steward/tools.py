@@ -27,6 +27,7 @@ from collections import deque
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, replace
 from enum import IntFlag
+from functools import lru_cache
 from pathlib import Path, PurePosixPath
 from re import _parser
 from typing import Callable, Iterable, Mapping
@@ -35,6 +36,7 @@ from agent_runtime.batch import CommandSpec, TaskSpec
 from agent_runtime.task_state import Cleanup, TaskRecord, TaskState
 
 from . import config, media, snapshots
+from .bridge import resolve_binary
 from .llm import ToolCall
 from .paths import (DEFAULT_PERMISSIONS, READ_FLAGS, ExecutionPolicy, ReadMount, absolute_parent, file_parent,
                      is_read_only_permission, mount_read_roots, mount_write_roots, normalise_permissions, open_directory,
@@ -82,6 +84,30 @@ DEFAULT_BASH_TIMEOUT_MS = 300_000
 MAX_BASH_TIMEOUT_MS = 1_800_000
 
 _CHDIR_EXEC = "import os,sys; os.chdir(sys.argv[1]); os.execvpe(sys.argv[2], sys.argv[2:], os.environ)"
+
+
+@lru_cache(maxsize=4)
+def _sandbox_supported(binary: Path) -> bool:
+    """Probe once per executable, outside the store's synchronous JSONL pipe."""
+    if not sys.platform.startswith('linux'):
+        return False
+    reader, writer = os.pipe()
+    with os.fdopen(reader, 'rb') as stream:
+        try:
+            pid = os.posix_spawn(binary, [str(binary), '--sandbox-probe'], os.environ,
+                                 file_actions=[(os.POSIX_SPAWN_DUP2, writer, 1),
+                                               (os.POSIX_SPAWN_OPEN, 2, os.devnull, os.O_WRONLY, 0)])
+        except OSError:
+            return False
+        finally:
+            os.close(writer)
+        try:
+            report = json.load(stream)
+        except ValueError:
+            return False
+        finally:
+            _, status = os.waitpid(pid, 0)
+        return status == 0 and isinstance(report, dict) and report.get('supported') is True
 
 
 def _terminal_line(raw: bytes) -> bytes:
@@ -329,6 +355,7 @@ class Tools:
     """Tool definitions and executions bound to one branch view."""
 
     def __init__(self, *, db, workspace: str | Path | None = None, tree_id: str | None = None,
+                 logical_workspace: Path | None = None,
                  snapshot_root: str | Path | None = None,
                  spill_dir: str | Path | None = _DEFAULT_SPILL, policy: ExecutionPolicy | None = None,
                  env: dict[str, str] | None = None,
@@ -357,6 +384,7 @@ class Tools:
             if not root.is_dir():
                 raise ValueError("tool workspace must be a directory")
             self.workspace = root
+        self.logical_workspace = Path(logical_workspace).resolve(strict=True) if logical_workspace else None
         policy = (policy or ExecutionPolicy()).with_env(env)
         # Omitted keeps the standalone Tools scratch space; explicit None is diskless.
         if spill_dir is _DEFAULT_SPILL:
@@ -365,6 +393,9 @@ class Tools:
         sensitive = {Path(path).absolute() for path in config.sensitive_paths()}
         self.protected = sensitive | snapshots.database_files(db)
         self.protected.update((self.workspace or Path()) / path for path in protected)
+        if self.workspace and self.logical_workspace:
+            self.protected |= {self.workspace / path.relative_to(self.logical_workspace)
+                               for path in self.protected if path.is_relative_to(self.logical_workspace)}
         self.protected |= {p.resolve() for p in self.protected if p.is_absolute()}
         # A published log can live inside a snapshot exclusion, never inside
         # private Steward state or a caller's explicit sensitive paths.
@@ -753,12 +784,31 @@ class Tools:
                 work.rmdir()
             return self._finish_bash(record, text)
 
-        script = 'exec </dev/null >"$1" 2>&1; BASH_BIN="$BASH"; [ -n "$3" ] && export PATH="$3${PATH:+:$PATH}"; exec "$BASH_BIN" "$2"'
         # The wrapper prepends PATH after login initialization, not before /etc/profile.
         env = self.subprocess_env(prepend_path=False)
         no_login = env.get("STEWARD_BASH_LOGIN") == "0"
-        argv = [sys.executable, "-c", _CHDIR_EXEC, str(self.workspace),
-                "bash", "-c" if no_login else "-lc", script, "steward-bash", str(part), str(script_path),
+        wrapper = [sys.executable, '-c', _CHDIR_EXEC, str(self.workspace)]
+        redirect = 'exec </dev/null >"$1" 2>&1; '
+        output, source = str(part), str(script_path)
+        if self.logical_workspace and self.logical_workspace != self.workspace:
+            binary = resolve_binary()
+            env['STEWARD_SANDBOX_BACKEND'] = 'none'
+            if env.get('STEWARD_SANDBOX') != 'off' and _sandbox_supported(binary):
+                wrapper = [str(binary), '--sandbox-exec', '--probed', '--physical-root', str(self.workspace),
+                           '--logical-cwd', str(self.logical_workspace), '--private-tmp',
+                           '--bash-files', source, output, '--mask', str(config.config_path().absolute().parent)]
+                db_path = Path(self.db.db_path).absolute()
+                if db_path.parent.name == 'sessions':
+                    wrapper.extend(['--mask', str(db_path.parent.parent)])
+                wrapper.append('--')
+                # Rust pre-opens stdin/stdout before masking the store. Preserve the
+                # script on fd 3 and give the command its usual empty stdin.
+                redirect = 'exec 3<&0 </dev/null; '
+                output, source = '', '/dev/fd/3'
+            elif env.get('STEWARD_SANDBOX') == 'require':
+                return self._error_invocation(task_id, 'Error: required workspace sandbox is unavailable')
+        script = redirect + 'BASH_BIN="$BASH"; [ -n "$3" ] && export PATH="$3${PATH:+:$PATH}"; exec "$BASH_BIN" "$2"'
+        argv = [*wrapper, 'bash', '-c' if no_login else '-lc', script, 'steward-bash', output, source,
                 os.pathsep.join(str(p) for p in self.path_prepend)]
         if self.read_roots:
             env["STEWARD_READ_ROOTS_JSON"] = json.dumps([str(m.canon) for m in self.read_roots], ensure_ascii=False)
@@ -824,6 +874,20 @@ class Tools:
 
     # -- path safety -------------------------------------------------------
 
+    def _workspace_alias(self, raw: str) -> str:
+        """Translate Bash's canonical workspace before host resolution or authorization."""
+        if self.workspace is None or self.logical_workspace in (None, self.workspace):
+            return raw
+        path = Path(raw.strip().replace('\\', '/'))
+        if not path.is_relative_to(self.logical_workspace):
+            return raw
+        relative = path.relative_to(self.logical_workspace)
+        mapped = str(self.workspace / relative)
+        if '..' in relative.parts:
+            # Never turn a logical parent traversal into access to a sibling scratch tree.
+            workspace_relative(mapped, self.workspace)
+        return mapped
+
     def _is_allowed_spill_file(self, path: Path) -> bool:
         return bool(_SPILL_NAME.fullmatch(path.name)
                     and ((self.spill_dir is not None and path.parent == self.spill_dir / 'logs')
@@ -846,6 +910,7 @@ class Tools:
         """Resolve a scoped physical read, never falling back to unrestricted host I/O."""
         path = None if mounts_only else self._spill_path(raw)
         if path is None:
+            raw = self._workspace_alias(raw)
             mount, rel = self._mount_target(raw)
             if mount:
                 path = self._checked(mount.canon / rel)
@@ -867,7 +932,7 @@ class Tools:
     def _classify_mount(self, raw: str) -> tuple[str, ReadMount | None, str]:
         if not self._mounts:
             return "none", None, ""
-        requested = Path(raw.strip().replace("\\", "/")).expanduser()
+        requested = Path(self._workspace_alias(raw).strip().replace("\\", "/")).expanduser()
         if not requested.is_absolute():
             if self.workspace is None:
                 return "none", None, ""
@@ -919,6 +984,7 @@ class Tools:
     def _physical_path(self, raw: str) -> Path:
         if self.workspace is None:
             raise ValueError("editing requires a physical workspace")
+        raw = self._workspace_alias(raw)
         if is_read_only_permission(self.permissions):
             return self._checked(self.workspace / workspace_relative(raw, self.workspace))
         path = self._checked(self.workspace / Path(raw.strip().replace("\\", "/")).expanduser())
@@ -938,6 +1004,7 @@ class Tools:
         return path
 
     def _write_path(self, raw: str) -> Path:
+        raw = self._workspace_alias(raw)
         mount, rel = self._mount_target(raw, write=True)
         if mount:
             if not rel:
@@ -1017,7 +1084,7 @@ class Tools:
                     raise FileNotFoundError(f"path not found: {raw}")
                 return prefix, [p for p in matched if not self._is_protected(Path(p))]
             return prefix, (p for p in all_files if not self._is_protected(Path(p)))
-        raw = raw.strip().replace("\\", "/")
+        raw = self._workspace_alias(raw).strip().replace("\\", "/")
         read_only = is_read_only_permission(self.permissions)
         if not read_only:
             raw = str(Path(raw).expanduser())
@@ -1052,6 +1119,7 @@ class Tools:
 
     def _media_bytes(self, raw: str) -> bytes:
         spill = self._spill_path(raw)
+        raw = self._workspace_alias(raw)
         mount, rel = self._mount_target(raw) if spill is None else (None, "")
         if mount:
             if not rel:

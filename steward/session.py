@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import asyncio
 import os
+import re
+import shlex
 import shutil
 import sys
 import tempfile
@@ -15,6 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from . import auth, config, llm, loop, mcp, reap, snapshots, trace, worldline
+from .bridge import KernelBridge
 from .context import is_genuine_user_task
 from .dag import Store, effect_history
 from .llm import OpenAIStreamClient, RequestRecord, Telemetry
@@ -598,19 +601,78 @@ def resolve_race_strategies(candidates: int | None, strategies: list[str] | None
 
 
 def create_race_root(cwd: Path, *, prefix='steward-race-', store_root=None) -> Path:
+    cwd = cwd.resolve()
     try:
-        target_dev = cwd.stat().st_dev
-    except OSError:
-        target_dev = None
-    try:
-        staging = (store_root or config.store_dir()) / 'race'
-        staging.mkdir(mode=0o700, parents=True, exist_ok=True)
-        if not staging.is_relative_to(cwd) and (target_dev is None or staging.stat().st_dev == target_dev):
+        staging = (store_root or config.store_dir()).resolve() / 'race'
+        if not staging.is_relative_to(cwd) and not staging.is_symlink():
+            staging.mkdir(mode=0o700, parents=True, exist_ok=True)
             return Path(tempfile.mkdtemp(prefix=prefix, dir=staging)).resolve()
     except OSError:
         pass
-    staging = Path(tempfile.gettempdir()).resolve()
-    return Path(tempfile.mkdtemp(prefix=prefix, dir=cwd.parent if staging.is_relative_to(cwd) else staging)).resolve()
+    staging = Path('/tmp').resolve()
+    if staging.is_relative_to(cwd):
+        raise ValueError('no staging directory outside the workspace')
+    return Path(tempfile.mkdtemp(prefix=prefix, dir=staging))
+
+
+def _relocate_venv_scripts(source: Path, clone: Path) -> None:
+    """Make Python console scripts use their adjacent interpreter in either workspace view."""
+    bindir = clone / 'bin'
+    if not bindir.is_dir():
+        return
+    prefix = os.fsencode(source.absolute() / 'bin') + b'/'
+    interpreter = re.escape(prefix) + rb'((?:python|pypy)[\w.-]*)'
+    direct = re.compile(rb'#![ \t]*' + interpreter + rb'(?:[ \t]+(.*))?')
+    # pip/distlib already emits a shell/Python trampoline for spaces and long paths.
+    trampoline = re.compile(rb"'''exec' ([\"']?)" + interpreter + rb'\1(?=\s)')
+    for path in bindir.iterdir():
+        if path.is_symlink() or not path.is_file():
+            continue
+        with path.open('rb') as script:
+            first = script.readline(8192).rstrip(b'\r\n')
+            if match := direct.fullmatch(first):
+                python, arg = match.groups()
+                flags = b' ' + os.fsencode(shlex.quote(os.fsdecode(arg))) if arg else b''
+                tail = flags + b""" "$0" "$@"\n' '''\n"""
+            elif first == b'#!/bin/sh':
+                line = script.readline(8192)
+                if not (match := trampoline.match(line)):
+                    continue
+                python, tail = match[2], line[match.end():]
+            else:
+                continue
+            # The exec line is a triple-quoted string when Python rereads the script.
+            header = b"#!/bin/sh\n'''exec' \"${0%/*}/" + python + b'"' + tail
+            # Only private, not-yet-launched clones reach here. Replace rather
+            # than modifying a potentially read-only executable in place.
+            path.unlink()
+            with path.open('xb') as output:
+                output.write(header)
+                shutil.copyfileobj(script, output)
+                os.fchmod(output.fileno(), os.fstat(script.fileno()).st_mode & 0o777)
+
+
+def clone_heavy_deps(cwd: Path, candidate_ws: Path) -> None:
+    """Seed ignored dependencies without ever aliasing a live, writable inode."""
+    for name in ('node_modules', '.venv'):
+        src, dst = cwd / name, candidate_ws / name
+        if src.is_symlink() or not src.is_dir() or dst.exists() or dst.is_symlink():
+            continue
+        # A slow or over-budget optional seed must not wedge the session's DB pipe.
+        try:
+            with KernelBridge(':memory:') as kernel:
+                kernel.request('clone_tree_cow', source=str(src), target=str(dst))
+        except ValueError:
+            continue  # The kernel removes only a tree it created itself.
+        except TimeoutError:
+            shutil.rmtree(dst, ignore_errors=True)
+            continue
+        if name == '.venv':
+            try:
+                _relocate_venv_scripts(src, dst)
+            except OSError:
+                # Never expose a partially relocated environment on fallback.
+                shutil.rmtree(dst)
 
 
 async def run_race(handle: SessionHandle, prompt: str, resolved: dict, *, strategies: list[str],
@@ -626,6 +688,7 @@ async def run_race(handle: SessionHandle, prompt: str, resolved: dict, *, strate
         handle.session_id, cwd, resolved, store_root=handle.store_root))
     telemetry = lease.telemetry
     race_root = None
+    scratch = None
     try:
         race_root = create_race_root(cwd, store_root=handle.store_root)
         lease.start()
@@ -645,12 +708,6 @@ async def run_race(handle: SessionHandle, prompt: str, resolved: dict, *, strate
                                  "or start an independent session")
         live_tree = snapshots.capture(store.db, cwd, base_tree_id=base.tree_id, protected=protected)
 
-        def link_heavy_deps(candidate_ws: Path) -> None:
-            for name in ("node_modules", ".venv"):
-                src, dst = cwd / name, candidate_ws / name
-                if src.is_dir() and not dst.exists() and not dst.is_symlink():
-                    dst.symlink_to(src.resolve(), target_is_directory=True)
-
         lease.emit({"type": "session.started", "session_id": handle.session_id,
                     "branch_id": initial_branch_id, "cwd": str(cwd), "model": resolved.get("model"),
                     "mode": "race", "candidates": n, "recon_steps": recon_steps})
@@ -659,13 +716,14 @@ async def run_race(handle: SessionHandle, prompt: str, resolved: dict, *, strate
               llm.causal_scope(session=handle.session_id, branch=initial_branch_id, role="trunk", parent_branch=None),
               reap.TrackedBatchRunner(max(4, n * 2), session_id=handle.session_id, store_root=handle.store_root) as runner,
               _attached_model(resolved, telemetry, model_factory, attach_client) as client):
+            scratch = reap.ScratchRunner(runner)
             race = await speculative_race(
-                store, base.head_id, prompt, client, runner,
+                store, base.head_id, prompt, client, scratch, logical_workspace=cwd,
                 source_branch=initial_branch_id, workspaces=[race_root / f"c{i}" for i in range(n)],
                 strategies=strategies, max_steps=max_steps, recon_steps=recon_steps,
                 policy=policy, tools_factory=mcp.bind_tools(tools_factory, bus),
                 spill_dir=config.session_spill_dir(handle.session_id, handle.store_root), cleanup_losers=True,
-                setup_workspace=link_heavy_deps if share_deps else None, on_event=lease.emit,
+                setup_workspace=(lambda path: clone_heavy_deps(cwd, path)) if share_deps else None, on_event=lease.emit,
                 base_tree=live_tree, permissions=permissions, verification_commands=checks,
                 default_system_prompt=base.system_prompt or DEFAULT_SYSTEM_PROMPT,
                 prefix_context_notes=(mcp.MCP_NOTE,) if bus else (),
@@ -759,7 +817,7 @@ async def run_race(handle: SessionHandle, prompt: str, resolved: dict, *, strate
         raise
     finally:
         lease.heartbeat.stop()
-        if race_root is not None:
+        if race_root is not None and (scratch is None or not scratch.pending):
             shutil.rmtree(race_root, ignore_errors=True)
 
 
