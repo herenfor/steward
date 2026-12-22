@@ -868,7 +868,8 @@ steward config --show   # 安全查看配置（自动脱敏 api_key）</pre>
             <p>
               传入 <code>--check</code> 与 <code>--review</code> 后，内核把每条 <code>bash</code> 执行的
               <code>(tree_id, command, exit_code)</code> 记入 SQLite。所有验证未在<strong>最终快照树</strong>全部通过前，
-              微内核拒绝 <code>COMPLETE</code>；收敛后自动派生<strong>无历史、无物理目录</strong>的只读盲审分支，检出缺陷则分叉修复。
+              微内核拒绝 <code>COMPLETE</code>；收敛后自动派生<strong>无历史、无物理目录</strong>的只读盲审分支，检出缺陷则在原任务中继续修复。
+              盲审可根据内联证据在首轮直接判定。<code>--review-max-steps</code> 默认为 4，<code>--review-effort</code> 默认继承模型推理强度。
             </p>
           </div>
           <div class="card">
@@ -910,7 +911,7 @@ steward config --show   # 安全查看配置（自动脱敏 api_key）</pre>
               <tr>
                 <td><strong>触发与操作方式</strong></td>
                 <td>显式运行 <code>steward race --recon -n 3 --check "..."</code> 或 ACP <code>_steward/race</code>。</td>
-                <td><strong>零配置自动唤醒</strong>（<code>run</code> / <code>acp</code> 观测或修改 ≥ 5 个工作区文件或跨过 8 步自动开放），或传 <code>--split</code> 首步开启、<code>--max-worldlines 0</code> 关闭。</td>
+                <td>CLI 可写任务须传 <code>--split</code> 从首步开启；<code>acp</code> 保留自适应唤醒。<code>--max-worldlines 0</code> 关闭。</td>
               </tr>
               <tr>
                 <td><strong>上下文与合并语义</strong></td>
@@ -1060,7 +1061,7 @@ steward config --show   # 安全查看配置（自动脱敏 api_key）</pre>
 
         <h3>因果世界线分裂与坍缩（Phase 11 · Worldline Split-Fold）</h3>
         <p>
-          不引入任何「第 7 工具（<code>spawn_agent</code> / <code>poll</code>）」或悲观路径锁：当可写主干（<code>depth == 0</code>）抵达跨模块奇点（默认触及 <strong>≥ 5 个工作区文件或 ≥ 8 步</strong>自适应唤醒，或传 <code>--split</code> 首步开启，<code>--max-worldlines 0</code> 禁用），主干输出 <code>STEWARD_SPLIT: [...]</code> 原地分裂为最多 <code>K</code> 条满血记忆平行世界线（<code>depth == 1</code>，严禁嵌套），经电平触发 WAR/RAW 总线无风暴同步共享文件分歧，最后由 Rust <code>merge_trees</code> 做 <code>K</code>-路 Myers 闭区间连通分量合流与前缀自由拓扑修复，以 <strong>1 个坍缩账本节点</strong>落盘回主干（零 <code>&lt;&lt;&lt;&lt;&lt;&lt;&lt;</code> 标记）并在真实树 <code>P</code> 上统一全局验真。
+          不引入任何「第 7 工具（<code>spawn_agent</code> / <code>poll</code>）」或悲观路径锁：当可写主干（<code>depth == 0</code>）开启分裂（CLI 须传 <code>--split</code>，ACP 可自适应唤醒，<code>--max-worldlines 0</code> 禁用），主干输出 <code>STEWARD_SPLIT: [...]</code> 原地分裂为最多 <code>K</code> 条满血记忆平行世界线（<code>depth == 1</code>，严禁嵌套），经电平触发 WAR/RAW 总线无风暴同步共享文件分歧，最后由 Rust <code>merge_trees</code> 做 <code>K</code>-路 Myers 闭区间连通分量合流与前缀自由拓扑修复，以 <strong>1 个坍缩账本节点</strong>落盘回主干（零 <code>&lt;&lt;&lt;&lt;&lt;&lt;&lt;</code> 标记）并在真实树 <code>P</code> 上统一全局验真。
         </p>
         <div class="diagram-box" aria-label="因果世界线三树分裂坍缩图">
           <svg viewBox="0 0 880 158" xmlns="http://www.w3.org/2000/svg" role="img">
@@ -1296,17 +1297,17 @@ steward config --show   # 安全查看配置（自动脱敏 api_key）</pre>
               </tr>
               <tr>
                 <td><code>steward run</code></td>
-                <td><code>-p</code> / <code>--prompt</code> · <code>--cwd</code> · <code>-c</code> / <code>--continue</code> · <code>--session</code> · <code>--review</code> · <code>--new-turn</code> · <code>--check</code> · <code>--mcp</code> · <code>--no-mcp</code> · <code>--output</code> + 共享模型参数</td>
+                <td><code>-p</code> / <code>--prompt</code> · <code>--cwd</code> · <code>-c</code> / <code>--continue</code> · <code>--session</code> · <code>--review</code> · <code>--review-max-steps</code> · <code>--review-effort</code> · <code>--new-turn</code> · <code>--check</code> · <code>--mcp</code> · <code>--no-mcp</code> · <code>--output</code> + 共享模型参数</td>
                 <td>在隔离上下文中执行单轮任务，支持验证收据锁、无盘盲审返修闭环及按需 <code>--mcp</code> / <code>--no-mcp</code> 外围总线控制。</td>
               </tr>
               <tr>
                 <td><code>steward race</code></td>
-                <td><code>-n</code> / <code>--candidates</code> · <code>--strategy</code> · <code>--recon</code> · <code>--recon-steps</code> · <code>--no-share-deps</code> · <code>--mcp</code> · <code>--no-mcp</code> + <code>run</code> 参数（不含 <code>--review</code> / <code>--new-turn</code>）</td>
+                <td><code>-n</code> / <code>--candidates</code> · <code>--strategy</code> · <code>--recon</code> · <code>--recon-steps</code> · <code>--no-share-deps</code> · <code>--mcp</code> · <code>--no-mcp</code> + <code>run</code> 参数（不含盲审参数及 <code>--new-turn</code>）</td>
                 <td>可选无盘探路，共享探路结果后分叉多路隔离工作树并行实现（并发候选仅允许只读 MCP 访问），仅发布胜出增量。</td>
               </tr>
               <tr>
                 <td><code>steward review</code></td>
-                <td><code>--cwd</code> · <code>--session</code> · <code>--output</code></td>
+                <td><code>--cwd</code> · <code>--session</code> · <code>--review-max-steps</code> · <code>--review-effort</code> · <code>--output</code></td>
                 <td>独立无历史无盘盲审（输出 <code>APPROVED</code> / <code>NEEDS_FIX</code> / <code>NO_DIFF</code> / <code>NO_VERDICT</code> / <code>ERROR</code>）。</td>
               </tr>
               <tr>

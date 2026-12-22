@@ -1812,6 +1812,7 @@ def test_blind_review_file_cap_and_forced_verdict(tmp_path):
         user_text = "\n".join(str(message.get("content", "")) for message in projection
                               if message.get("role") == "user")
         assert "Changed files (2): big.txt, small.txt" in user_text
+        assert "Diff complete: no; truncated: big.txt\n" in user_text
         assert "... [file diff truncated; use read on big.txt if needed]" in user_text
         assert "+small change" in user_text
         assert "Step budget reached." not in user_text
@@ -3099,13 +3100,16 @@ def test_review_repair_keeps_checks_and_original_baseline(tmp_path, fork_repair)
                 verification_commands=(check,), spill_dir=tmp_path / "spill"))
             assert result.author_state == "COMPLETE" and result.repair_state == "INCOMPLETE"
             assert result.final_tree == result.author_tree
+            assert result.review.final_tree_id == result.review.reviewed_tree_id == result.author_tree
             repair_branch = result.repair_branch
         else:
             result = _run(run_turn_inplace(
                 store, branch, "build", Model(), BatchRunner(1), review=True,
                 verification_commands=(check,), spill_dir=tmp_path / "spill"))
             assert result.state == "INCOMPLETE"
+            assert result.review.final_tree_id == result.tree_id != result.review.reviewed_tree_id
             repair_branch = branch
+        assert not result.review.repaired
         contract = store.verification_contract(repair_branch)
         assert contract.baseline == store.root_tree(branch) and contract.commands == (check,)
 

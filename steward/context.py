@@ -161,7 +161,7 @@ def _review_symbol_note(db, baseline, target, packet):
     # the exact patch supplied as evidence; never assume the author's root
     # was the baseline or look through their conversation to reconstruct it.
     _, marker, tail = packet.rpartition('\nCandidate unified diff:\n')
-    patch, end, _ = tail.rpartition('\n\nInspect the snapshot')
+    patch, end, _ = tail.rpartition('\n\n')
     if not marker or not end or not patch:
         return ''
     return format_symbol_impact(db, None, target, review_diff_sha256=hashlib.sha256(patch.encode()).hexdigest())

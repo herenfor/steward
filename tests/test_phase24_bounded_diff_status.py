@@ -175,7 +175,8 @@ def test_blind_review_batches_and_preserves_truncation_notices(workspace, tmp_pa
         assert not calls['file_diff'] and not calls['changed_files']
         prompt = next(m['content'] for m in model.calls[0] if m['role'] == 'user')
         assert f'Changed files ({count})' in prompt and f'{count - 1}.txt' in prompt
-        diff = prompt.split('Candidate unified diff:\n', 1)[1].split('\n\nInspect the snapshot', 1)[0]
+        assert 'Diff complete: no; truncated: ' + ', '.join(f'{i}.txt' for i in range(count)) in prompt
+        diff = prompt.split('Candidate unified diff:\n', 1)[1].rsplit('\n\n', 1)[0]
         assert '... [file diff truncated; use read on 0.txt if needed]' in diff
         assert diff.endswith('\n... [diff truncated at 120 KB]\n')
         assert len(diff.encode('utf-8')) <= workflows.MAX_REVIEW_DIFF_BYTES

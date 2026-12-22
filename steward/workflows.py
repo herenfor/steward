@@ -17,7 +17,7 @@ import re
 import shutil
 import tempfile
 from collections import Counter
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Callable, Literal
 
@@ -31,9 +31,10 @@ from .tools import DEFAULT_SYSTEM_PROMPT, Tools, Write
 
 PROBE_SYSTEM_PROMPT = """You are a read-only investigator. Explore the repository snapshot and answer the investigation goal concisely. Do not modify files. Use `read`, `glob`, and `grep` only."""
 
-REVIEW_SYSTEM_PROMPT = """You are an independent code reviewer. Inspect the unified diff for the stated snapshot workspace root and the read-only candidate snapshot against the original task. The evidence bundle lists authorized mounted roots separately; inspect relevant mounted roots when validating changes outside the Bonsai diff. External effects are not represented by that diff. Default to APPROVED. Reserve NEEDS_FIX for confirmed functional bugs, verified regressions or broken invariants, concrete data loss, crash, race or security risks, or missing tests for critical changed behavior. Do not block on nitpicks, style preferences or unverified speculation. Finish with `VERDICT: APPROVED` or `VERDICT: NEEDS_FIX` on its own line, followed by a short technical reason."""
+REVIEW_SYSTEM_PROMPT = """You are an independent code reviewer. Start with the inline evidence against the original task; no tool call is required. If the diff, verification status and symbol delta suffice, give your verdict immediately on Turn 1. Batch read/glob/grep only for concrete questions that could change the verdict. External effects are outside the snapshot diff; use authorized mounts where relevant.
+Default to APPROVED. Reserve NEEDS_FIX for confirmed bugs, regressions, broken contracts or missing critical tests. Establish relevance before blocking on an incidental, non-required command failure. Give `VERDICT: APPROVED` or `VERDICT: NEEDS_FIX` on its own line, followed by a short technical reason."""
 
-DEFAULT_REVIEW_MAX_STEPS = 16
+DEFAULT_REVIEW_MAX_STEPS = 4
 MAX_REVIEW_DIFF_BYTES = 120_000
 MAX_REVIEW_FILE_DIFF_BYTES = 20_000
 MAX_REVIEW_FILE_LIST_BYTES = 16 * 1024
@@ -67,6 +68,9 @@ class ReviewResult:
     skipped: bool = False
     tool_counts: dict[str, int] = field(default_factory=dict)
     coverage_complete: bool = True
+    reviewed_tree_id: str | None = None
+    final_tree_id: str | None = None
+    repaired: bool = False
 
 
 @dataclass
@@ -157,7 +161,7 @@ PROBE_CLOSING = loop.ClosingSpec(
 def _stage_model(model, effort: str | None):
     """Bind a stage-specific effort when the model supports lightweight views."""
     if effort is not None and hasattr(model, "with_effort"):
-        return model.with_effort(effort)
+        return model.with_effort(config.normalise_effort(effort))
     return model
 
 
@@ -170,21 +174,24 @@ def _bounded_review_text(text: str, limit: int) -> str:
 
 
 def _review_receipt_summary(store, branch_id, chain, tree_id, verification_commands=()) -> str:
-    contract = store.verification_contract(branch_id)
-    commands = contract.commands if contract and contract.commands else ()
-    if not commands:
-        commands = verification_commands
-    if commands:
-        command_text = _bounded_review_text(json.dumps(list(commands), ensure_ascii=False), 4096)
-        locked = bool(contract and contract.commands)
-        baseline = contract.baseline if contract else store.root_tree(branch_id)
-        contract_text = f'Verification contract: commands={command_text}; locked={str(locked).lower()}; baseline={baseline}'
-    else:
-        contract_text = 'Verification contract: not configured'
-
     node_ids = {node['id'] for node in chain}
     receipts = sorted((receipt for receipt in store.receipts(branch_id)
                        if receipt['node_id'] in node_ids), key=lambda receipt: receipt['id'])
+    contract = store.verification_contract(branch_id)
+    locked = bool(contract and contract.commands)
+    commands = contract.commands if locked else verification_commands
+    if commands:
+        checks = context.tree_checks(receipts, tree_id, commands, context.receipt_floor(chain, receipts) or 0,
+                                     pending=effect_history(chain).pending)
+        status = {cmd: 'MISSING' if rc is None else 'FAILED' if rc else 'PASSED' for cmd, rc in checks.items()}
+        overall = 'FAILED' if 'FAILED' in status.values() else 'MISSING' if 'MISSING' in status.values() else 'PASSED'
+        baseline = contract.baseline if contract else store.root_tree(branch_id)
+        contract_text = (f'Verification contract: locked={str(locked).lower()}; baseline={baseline}\n'
+                         f'Required checks on current tree: {overall}\n'
+                         + _bounded_review_text(json.dumps(status, ensure_ascii=False), MAX_REVIEW_RECEIPT_BYTES))
+    else:
+        contract_text = 'Verification contract: not configured'
+
     recent = receipts[-MAX_REVIEW_RECEIPTS:][::-1]
     lines = [f'Current-tree command receipts (latest {len(recent)} of {len(receipts)}; '
              'command | exit_code | tree_match):']
@@ -262,6 +269,7 @@ async def blind_review(store: Store, candidate_head: str, task: str, model,
     model = _stage_model(model, reasoning_effort)
     candidate = store.node(candidate_head)
     candidate_tree = candidate["tree_id"]
+    trees = dict(reviewed_tree_id=candidate_tree, final_tree_id=candidate_tree)
     candidate_branch = store.branch_at(candidate_head)
     if baseline_tree is None:
         baseline_tree = store.root_tree(candidate_branch.branch_id)
@@ -281,24 +289,32 @@ async def blind_review(store: Store, candidate_head: str, task: str, model,
                       f'(settled={len(history.operations) - len(history.pending)}, pending={len(history.pending)}); '
                       'these off-Bonsai changes are not represented by the snapshot diff and require human/host verification')
             return ReviewResult(None, "INCOMPLETE_COVERAGE", reason, "", 0,
-                                "SKIPPED", None, True, coverage_complete=False)
+                                "SKIPPED", None, True, coverage_complete=False, **trees)
         reason = 'no file changes' if candidate_tree else 'candidate has no file snapshot'
-        return ReviewResult(None, "NO_DIFF", reason, "", 0, "SKIPPED", None, True)
+        return ReviewResult(None, "NO_DIFF", reason, "", 0, "SKIPPED", None, True, **trees)
 
     changed = batch['changed_files']
-    chunks: list[str] = []
+    encoded = bytearray()
+    complete_ends = {}
     for entry in batch['entries']:
         path, chunk = entry['path'], entry['diff']
         if entry['truncated']:
             chunk = chunk.rstrip() + f"\n... [file diff truncated; use read on {path} if needed]\n"
-        chunks.append(chunk)
-    diff = "".join(chunks)
+        encoded.extend(chunk.encode())
+        if not entry['truncated']:
+            complete_ends[path] = len(encoded)
     # The batch budget covers patches only. Count the review notices too.
-    encoded = diff.encode('utf-8')
+    notice = ''
     if batch['truncated'] or len(encoded) > MAX_REVIEW_DIFF_BYTES:
         notice = "\n... [diff truncated at 120 KB]\n"
-        limit = MAX_REVIEW_DIFF_BYTES - len(notice.encode('utf-8'))
-        diff = encoded[:limit].decode('utf-8', errors='ignore') + notice
+        del encoded[MAX_REVIEW_DIFF_BYTES - len(notice):]
+    diff = encoded.decode('utf-8', errors='ignore') + notice
+    truncated = [p for p in changed if p not in complete_ends or complete_ends[p] > len(encoded)]
+    completeness = 'yes'
+    if truncated:
+        completeness = 'no; truncated: ' + ', '.join(truncated[:10])
+        if len(truncated) > 10:
+            completeness += f', ... {len(truncated) - 10} more'
 
     shown_files = changed[:200]
     omitted = f', ... {len(changed) - len(shown_files)} more files' if len(changed) > len(shown_files) else ''
@@ -327,12 +343,14 @@ async def blind_review(store: Store, candidate_head: str, task: str, model,
                       f"Snapshot workspace root: {workspace_root_text}\n"
                       f"Mounted roots available for read-only review:\n{mount_summary}\n\n"
                       f"{receipt_summary}\n\nExternal effects and off-Bonsai files:\n{effect_summary}\n\n"
-                      f"Bonsai changed files for primary snapshot root: {changed_list}\n\n"
+                      f"Bonsai changed files for primary snapshot root: {changed_list}\n"
+                      f"Diff complete: {completeness}\n\n"
                       f"Original task:\n{_bounded_review_text(task, MAX_REVIEW_TASK_BYTES)}\n\n"
                       f"Bonsai unified diff for primary snapshot root: {workspace_root_text}\n"
                       f"Candidate unified diff:\n{diff}\n\n"
-                      "Inspect the snapshot with read/glob/grep, then output "
-                      "VERDICT: APPROVED or VERDICT: NEEDS_FIX with a short reason.")
+                      "If the inline evidence suffices, return VERDICT: APPROVED or VERDICT: NEEDS_FIX "
+                      "with a short reason on Turn 1. No tool call is required. Only batch read/glob/grep "
+                      "to resolve a concrete question that could change the verdict.")
     tools = (tools_factory or Tools)(db=store.db, tree_id=candidate_tree,
                                      snapshot_root=workspace_root,
                                      permissions="read-only", read_only_probe=True, spill_dir=_spill_dir(spill_dir, store),
@@ -345,7 +363,7 @@ async def blind_review(store: Store, candidate_head: str, task: str, model,
     if result.error is not None or result.state == "FAILED":
         return ReviewResult(branch_id, "ERROR", result.error or "review failed", result.text,
                             result.steps, "FAILED", result.error, False, result.tool_counts,
-                            coverage_complete)
+                            coverage_complete, **trees)
     verdict, reason = _parse_verdict(result.text)
     review_error = result.error
     if verdict not in {"APPROVED", "NEEDS_FIX"}:
@@ -353,7 +371,7 @@ async def blind_review(store: Store, candidate_head: str, task: str, model,
         reason = "reviewer did not return a valid verdict"
         review_error = reason
     return ReviewResult(branch_id, verdict, reason, result.text, result.steps, result.state,
-                        review_error, False, result.tool_counts, coverage_complete)
+                        review_error, False, result.tool_counts, coverage_complete, **trees)
 
 
 async def _reviewed_turn(store, branch_id, task, model, runner, *, baseline, spill, env,
@@ -365,16 +383,16 @@ async def _reviewed_turn(store, branch_id, task, model, runner, *, baseline, spi
     author_tools_factory = mcp.bind_tools(tools_factory, mcp_bus)
     policy = (policy or ExecutionPolicy()).with_env(env)
 
-    async def run_stage(branch, effort, steps):
+    async def run_stage(branch, effort, steps, stage_policy):
         bound = store.branch(branch)
         tools = (author_tools_factory or Tools)(
-            db=store.db, workspace=bound.workspace, tree_id=bound.tree_id, spill_dir=spill, policy=policy,
+            db=store.db, workspace=bound.workspace, tree_id=bound.tree_id, spill_dir=spill, policy=stage_policy,
             permissions=permissions, verification_commands=verification_commands)
         return await loop.run_branch(store, branch, _stage_model(model, effort), tools, runner,
                                      baseline_tree=baseline, max_steps=steps,
                                      default_system_prompt=default_system_prompt, on_event=on_event)
 
-    author = await run_stage(branch_id, author_effort, max_steps)
+    author = await run_stage(branch_id, author_effort, max_steps, policy)
     head = store.branch(branch_id)
     if destroy_author_workspace:
         shutil.rmtree(head.workspace, ignore_errors=True)
@@ -391,11 +409,22 @@ async def _reviewed_turn(store, branch_id, task, model, runner, *, baseline, spi
         branch_id = store.fork(head.head_id, workspace=repair_workspace,
                                system_prompt=default_system_prompt, source_branch=branch_id)
     reason = (verdict.reason or verdict.text)[-4000:]
-    store.append_user(branch_id, f"Original task:\n{task}\n\n"
-                      f"An independent review found problems with the current candidate:\n{reason}\n\n"
-                      "Fix only these problems, keep existing behavior, "
-                      "add or update tests, and run the relevant checks.")
-    return author, verdict, await run_stage(branch_id, repair_effort, repair_max_steps)
+    repair_note = (f"An independent review found problems with the current candidate:\n{reason}\n"
+                   "Fix only these problems, preserve existing behavior, update tests and run relevant checks.")
+    store.set_state(branch_id, "READY")
+    store.append_node(branch_id, [{"role": "context", "content": repair_note}])
+    repair_policy = replace(policy, context_notes=(*policy.context_notes, repair_note))
+    repair = await run_stage(branch_id, repair_effort, repair_max_steps, repair_policy)
+
+    # In-place edits are delivered even on failure; an isolated repair must be selected first.
+    if repair_workspace is None or (repair.state == "COMPLETE" and repair.tree_id not in (None, baseline)):
+        verdict.final_tree_id = repair.tree_id
+    if repair.state == "COMPLETE" and verdict.final_tree_id not in (None, verdict.reviewed_tree_id):
+        contract = store.verification_contract(branch_id)
+        commands = contract.commands if contract and contract.commands else verification_commands
+        verdict.repaired = not commands or context.check_status(
+            context.branch_checks(store, branch_id, repair.tree_id, commands))[0] == 'passed'
+    return author, verdict, repair
 
 
 async def solve_with_review(store: Store, base_node: str, task: str, model,
@@ -447,9 +476,8 @@ async def solve_with_review(store: Store, base_node: str, task: str, model,
         repair_effort=repair_effort, repair_workspace=repair_path,
         destroy_author_workspace=destroy_author_workspace)
     author_head = store.branch(author_branch).head_id
-    author_tree = final_tree = author.tree_id
-    if repair and repair.state == "COMPLETE" and repair.tree_id not in (None, base_tree):
-        final_tree = repair.tree_id
+    author_tree = author.tree_id
+    final_tree = review.final_tree_id if review else author_tree
 
     final_diff = (snapshots.tree_diff(store.db, base_tree, final_tree)
                   if base_tree and final_tree else "")

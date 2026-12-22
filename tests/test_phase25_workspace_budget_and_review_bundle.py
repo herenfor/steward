@@ -91,6 +91,25 @@ def test_acp_status_keeps_exploratory_failure_as_receipt_not_verification(worksp
     asyncio.run(exercise())
 
 
+def test_required_checks_survive_recent_receipt_limit_and_respect_write_barrier(tmp_path, workspace):
+    with Store(tmp_path / 'checks.db') as store:
+        branch = store.create_root(workspace)
+        tree = store.tree_id(branch)
+        node = store.append_user(branch, 'check')
+        store.require_verification(branch, tree, ('test A', 'test B', 'test C'))
+        store.record_receipt(branch, node, 'test A', 0, tree, 'ok')
+        store.record_receipt(branch, node, 'test B', 1, tree, 'failed')
+        for i in range(12):
+            store.record_receipt(branch, node, f'incidental {i}', 1, tree, '')
+        summary = workflows._review_receipt_summary(store, branch, store.raw_chain(branch), tree)
+        required, recent = summary.split('Current-tree command receipts')
+        assert '"test A": "PASSED"' in required and '"test B": "FAILED"' in required
+        assert '"test C": "MISSING"' in required and 'latest 12 of 14' in recent and 'test A' not in recent
+        store.append_node(branch, [{'role': 'context', 'content': 'external write', 'external_write_after': 0}])
+        summary = workflows._review_receipt_summary(store, branch, store.raw_chain(branch), tree)
+        assert 'Required checks on current tree: MISSING' in summary and '"test A": "MISSING"' in summary
+
+
 def test_blind_review_bundle_exposes_snapshot_mounts_receipts_and_effects(tmp_path, workspace):
     readonly = tmp_path / 'reference'
     writable = tmp_path / 'mounted-worktree'
@@ -115,6 +134,8 @@ def test_blind_review_bundle_exposes_snapshot_mounts_receipts_and_effects(tmp_pa
                 assert f'read-only: {readonly}' in initial
                 assert f'writable: {writable}' in initial
                 assert 'Verification contract:' in initial and '"pytest -q"' in initial
+                assert 'Required checks on current tree: PASSED' in initial
+                assert 'Diff complete: yes' in initial and 'No tool call is required' in initial
                 assert 'pytest -q | 0 | yes' in initial
                 assert 'external_files_changed' in initial
                 assert str(mounted_file) in initial and 'write migrated worktree' in initial

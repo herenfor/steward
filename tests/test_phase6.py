@@ -624,10 +624,78 @@ def test_role_specific_closing(repo, role, api, monkeypatch):
 def test_review_contract():
     for func, arg in [(workflows.run_turn_inplace, 'review_max_steps'), (workflows.solve_with_review, 'review_max_steps'),
                       (workflows.blind_review, 'max_steps'), (session.review_in_store, 'max_steps')]:
-        assert inspect.signature(func).parameters[arg].default == workflows.DEFAULT_REVIEW_MAX_STEPS == 16
+        assert inspect.signature(func).parameters[arg].default == workflows.DEFAULT_REVIEW_MAX_STEPS == 4
     assert workflows._parse_verdict('VERDICT: NEEDS_FIX\nChanged my mind.\n**`VERDICT: APPROVED`**\nAll good.') == ('APPROVED', 'All good.')
     assert workflows._parse_verdict('I cannot say `VERDICT: NEEDS_FIX` yet.')[0] == 'NO_VERDICT'
     assert workflows._parse_verdict('__VERDICT: NEEDS_FIX__\nBug.') == ('NEEDS_FIX', 'Bug.')
+
+
+def test_review_options_on_run_and_standalone(repo, monkeypatch, capsys):
+    _, ws = repo
+    approved = ModelReply(text='VERDICT: APPROVED\nChecked.')
+    model = Script(WRITE, ModelReply(text='done'), READ, approved, READ, approved)
+    efforts = []
+    model.with_effort = lambda effort: efforts.append(effort) or model
+    monkeypatch.setattr(cli, '_make_model', lambda resolved, telemetry: model)
+    base = ['--base-url', 'http://offline', '--model', 'test', '--cwd', str(ws), '--output', 'json']
+    assert cli.main(base + ['--review-effort', 'low', 'run', 'change file', '--review', '--review-max-steps', '1']) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result['review']['steps'] == 1 and model.requests[-1][1] is None
+    assert cli.main(base + ['review', '--review-effort', 'high', '--review-max-steps', '1']) == 0
+    review = json.loads(capsys.readouterr().out)
+    assert review['steps'] == 1 and model.requests[-1][1] is None
+    assert efforts == ['low', 'high']
+    assert review['reviewed_tree_id'] == review['final_tree_id'] == result['tree_id']
+    assert not review['repaired']
+    for args in (['run', '--review-max-steps', '0'], ['review', '--review-effort', 'invalid']):
+        with pytest.raises(SystemExit):
+            cli._parser().parse_args(args)
+
+
+@pytest.mark.parametrize('changed', [False, True])
+def test_repair_continues_active_turn(repo, changed, capsys):
+    store, ws = repo
+    branch = store.create_root(ws)
+    edit = ModelReply(tool_calls=[ToolCall('fix', 'write', {'file_path': 'file', 'content': 'fixed'})])
+    model = Script(READ, WRITE, ModelReply(text='done'), ModelReply(text='VERDICT: NEEDS_FIX\nWrong output.'),
+                   *([edit] if changed else []), ModelReply(text='finished'))
+    policies = []
+
+    def factory(**options):
+        policies.append(options['policy'])
+        return Tools(**options)
+
+    result = asyncio.run(workflows.run_turn_inplace(store, branch, 'change file', model, BatchRunner(1),
+                                                   review=True, tools_factory=factory))
+    assert result.state == 'COMPLETE' and result.text == 'finished'
+    messages = model.requests[4][0]
+    assert [m['content'] for m in messages if m['role'] == 'user'] == ['change file']
+    note = messages[-1]
+    assert note['role'] == 'context' and 'Wrong output.' in note['content'] and 'Original task:' not in note['content']
+    assert any(m.get('reasoning_content') == 'inspect' for m in llm._clean_messages(messages))
+    author, reviewer, repair = policies
+    assert not author.context_notes and not reviewer.context_notes
+    assert note['content'] in repair.context_notes
+    review = session.review_payload(result.review)
+    assert review['verdict'] == 'NEEDS_FIX' and review['repaired'] is changed
+    assert review['final_tree_id'] == result.tree_id
+    assert (review['reviewed_tree_id'] != result.tree_id) is changed
+    cli._review_notice(result.review)
+    assert capsys.readouterr().err.strip() == ('[review: NEEDS_FIX -> REPAIRED]' if changed else '[review: NEEDS_FIX]')
+
+
+@pytest.mark.parametrize('flags, offered', [([], False), (['--split'], True),
+                                           (['--split', '--permissions', 'read-only'], False)])
+def test_cli_split_requires_writable_opt_in(repo, monkeypatch, flags, offered):
+    _, ws = repo
+    calls = []
+    for i in range(5):
+        (ws / str(i)).write_text(str(i))
+        calls.append(ToolCall(str(i), 'read', {'file_path': str(i)}))
+    model = Script(ModelReply(tool_calls=calls), ModelReply(text='done'))
+    monkeypatch.setattr(cli, '_make_model', lambda resolved, telemetry: model)
+    assert cli.main(['-p', 'inspect', '--cwd', str(ws), '--base-url', 'http://offline', '--model', 'test', *flags]) == 0
+    assert ('STEWARD_SPLIT:' in str(model.requests[-1][0])) is offered
 
 
 def test_cli_profile_repl_and_session_tool_permissions(repo, tmp_path, monkeypatch, capsys):

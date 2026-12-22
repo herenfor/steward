@@ -90,7 +90,7 @@ class ReviewModel:
                                                        {"file_path": "app.py"})])
             return ModelReply(text="VERDICT: NEEDS_FIX\nUse three.")
         repairing = any("independent review found problems" in str(message.get("content", ""))
-                        for message in messages if message.get("role") == "user")
+                        for message in messages if message.get("role") in {"user", "context"})
         if repairing:
             self.repair_steps += 1
             if self.repair_steps == 1:

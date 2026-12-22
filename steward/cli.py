@@ -133,6 +133,7 @@ def _resolved_for_run(args) -> dict:
             "verification_commands", "permissions",
         )},
     ) | {'explicit_split': args.split, 'explicit_probe': args.probe, 'max_worldlines': args.max_worldlines,
+         'review_max_steps': args.review_max_steps, 'review_effort': args.review_effort,
          'mcp_servers': mcp.select_cli_servers(cfg, include=getattr(args, 'mcp_servers', None),
                                               no_mcp=getattr(args, 'no_mcp', False))}
 
@@ -1201,6 +1202,8 @@ def _review_notice(review, *, standalone=False) -> None:
         detail = review.error or "reviewer did not return a verdict"
         suffix = "" if standalone else "; no repair attempted (re-run with: steward review)"
         print(f"steward: review {review.verdict}: {detail}{suffix}", file=sys.stderr)
+    elif review and review.verdict == "NEEDS_FIX" and not standalone:
+        print("[review: NEEDS_FIX -> REPAIRED]" if review.repaired else "[review: NEEDS_FIX]", file=sys.stderr)
 
 
 def _cmd_review(args) -> int:
@@ -1789,10 +1792,10 @@ def _cmd_repl(args) -> int:
     return 0
 
 
-def _positive_tokens(value: str) -> int:
+def _positive_int(value: str) -> int:
     n = int(value)
     if n < 1:
-        raise argparse.ArgumentTypeError("max_tokens must be a positive integer")
+        raise argparse.ArgumentTypeError("must be a positive integer")
     return n
 
 
@@ -1804,6 +1807,13 @@ def _positive_seconds(value: str) -> float:
     if not math.isfinite(seconds) or seconds <= 0:
         raise argparse.ArgumentTypeError("timeout must be a positive number of seconds")
     return seconds
+
+
+def _add_review_args(parser: argparse.ArgumentParser, default=argparse.SUPPRESS) -> None:
+    parser.add_argument('--review-max-steps', type=_positive_int, default=default,
+                        help=f'Maximum review steps (default: {session.DEFAULT_REVIEW_MAX_STEPS}).')
+    parser.add_argument('--review-effort', choices=config.EFFORT_ORDER, default=default,
+                        help='Review reasoning effort (defaults to model effort).')
 
 
 def _add_run_args(parser: argparse.ArgumentParser, *, top_level: bool,
@@ -1823,6 +1833,7 @@ def _add_run_args(parser: argparse.ArgumentParser, *, top_level: bool,
     parser.add_argument("--session", default=default, help="Session id.")
     if include_review:
         parser.add_argument("--review", action="store_true", default=flag_default, help="Run blind review and repair.")
+        _add_review_args(parser, default)
         parser.add_argument("--new-turn", action="store_true", default=flag_default,
                             help="Start an independent task in this session.")
     parser.add_argument("--check", action="append", dest="verification_commands", default=default,
@@ -1863,7 +1874,7 @@ def _add_model_args(parser: argparse.ArgumentParser, *, top_level: bool = False)
     parser.add_argument("--profile", default=default, help="Config profile name.")
     parser.add_argument("--effort", default=default,
                         help=f"Reasoning effort ({'/'.join(config.EFFORT_ORDER)}).")
-    parser.add_argument("--max-tokens", type=_positive_tokens, default=default, help="Maximum model output tokens.")
+    parser.add_argument("--max-tokens", type=_positive_int, default=default, help="Maximum model output tokens.")
     parser.add_argument("--fold-tokens", default=default,
                         help="Causal fold high-water mark in tokens (e.g. 475k, 475000, none).")
     parser.add_argument("--timeout", type=_positive_seconds, default=default,
@@ -1980,7 +1991,7 @@ def _parser() -> argparse.ArgumentParser:
     config_parser.add_argument("--remove-model", action="append", default=[], help="Remove model IDs (CSV).")
     config_parser.add_argument("--for-model", help="Apply transport, token and effort settings to this model.")
     config_parser.add_argument("--efforts", help="Allowed thinking levels: CSV, empty, or auto.")
-    config_parser.add_argument("--max-tokens", type=_positive_tokens, default=argparse.SUPPRESS)
+    config_parser.add_argument("--max-tokens", type=_positive_int, default=argparse.SUPPRESS)
     config_parser.add_argument("--set-default", action="store_true")
     config_parser.add_argument("--show", action="store_true")
     config_parser.add_argument("--check", action="store_true")
@@ -2050,6 +2061,8 @@ def _parser() -> argparse.ArgumentParser:
             child.add_argument("--session", default=argparse.SUPPRESS)
         if name in {"review", "status", "sessions", "stats"}:
             child.add_argument("--output", choices=("text", "json"), default=argparse.SUPPRESS)
+        if name == "review":
+            _add_review_args(child)
         if name == "undo":
             child.add_argument("--to", default=None)
             child.add_argument('--workspace-only', action='store_true',

@@ -323,7 +323,8 @@ def review_payload(review: ReviewResult | None) -> dict | None:
     return {"branch_id": review.branch_id, "verdict": review.verdict, "reason": review.reason,
             "text": review.text, "steps": review.steps, "state": review.state, "error": review.error,
             "skipped": review.skipped, "tool_counts": review.tool_counts,
-            "coverage_complete": review.coverage_complete}
+            "coverage_complete": review.coverage_complete, "reviewed_tree_id": review.reviewed_tree_id,
+            "final_tree_id": review.final_tree_id, "repaired": review.repaired}
 
 
 def telemetry_payload(telemetry: Telemetry) -> dict:
@@ -518,7 +519,7 @@ async def execute_turn(handle: SessionHandle, prompt: str, resolved: dict, telem
     specs = resolved.get('mcp_servers')
     bus = mcp.McpBus(specs, session_id=sid, store_root=handle.store_root) if specs else None
     turn = worldline.SplitTurn(handle.branch_id, explicit_split=resolved.get('explicit_split', False),
-                               allow_split=not is_read_only_permission(permissions),
+                               allow_split=bool(resolved.get('explicit_split')) and not is_read_only_permission(permissions),
                                allow_probe=bool(policy.read_roots or policy.write_roots) or resolved.get('explicit_probe', False),
                                max_worldlines=resolved.get('max_worldlines', 4),
                                timeout=resolved.get('worldline_timeout'),
@@ -529,6 +530,8 @@ async def execute_turn(handle: SessionHandle, prompt: str, resolved: dict, telem
         return await run_turn_inplace(
             handle.store, handle.branch_id, prompt, client, runner,
             baseline_tree=handle.entry.get("base_tree"), review=review, max_steps=max_steps,
+            review_max_steps=resolved.get('review_max_steps') or DEFAULT_REVIEW_MAX_STEPS,
+            review_effort=resolved.get('review_effort'),
             spill_dir=config.session_spill_dir(sid, handle.store_root) if sid else None, on_event=on_event,
             policy=policy, tools_factory=tools_factory,
             permissions=permissions,
@@ -1019,7 +1022,8 @@ async def review_in_store(store: Store, branch_id: str, entry: dict, resolved: d
         return await blind_review(
             store, branch.head_id, last_user_task(store, branch_id),
             client, runner,
-            baseline_tree=entry.get("base_tree"), max_steps=max_steps,
+            baseline_tree=entry.get("base_tree"), max_steps=resolved.get('review_max_steps') or max_steps,
+            reasoning_effort=resolved.get('review_effort'),
             spill_dir=config.session_spill_dir(sid, store.store_root) if sid else None,
             policy=session_policy(entry, policy), tools_factory=tools_factory,
             snapshot_root=entry.get("workspace") or branch.workspace,
