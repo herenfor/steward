@@ -18,7 +18,8 @@ from steward import acp, auth, cli, config, mcp, paths, tools  # noqa: E402
 from tools import build_dist  # noqa: E402
 
 _INTERNAL_ENV = frozenset({"STEWARD_WORKSPACE", "STEWARD_READ_ROOTS_JSON", "STEWARD_WHEEL_PLATFORM",
-                           "STEWARD_STATUS", "STEWARD_SPLIT", "STEWARD_PROBE", "STEWARD_TRACE_JSON"})
+                           "STEWARD_STATUS", "STEWARD_SPLIT", "STEWARD_PROBE", "STEWARD_TRACE_JSON",
+                           "STEWARD_SCRATCH_TOKEN", "STEWARD_SANDBOX_BACKEND"})
 _SEMVER = re.compile(r"\d+\.\d+\.\d+")
 
 

@@ -339,6 +339,7 @@ async def blind_review(store: Store, candidate_head: str, task: str, model,
                                      policy=policy.with_env(env))
     with llm.causal_scope(role="review", branch=branch_id, parent_branch=candidate_branch.branch_id):
         result = await loop.run_branch(store, branch_id, model, tools, runner,
+                                       baseline_tree=baseline_tree,
                                        max_steps=max_steps, closing_spec=REVIEW_CLOSING,
                                        default_system_prompt=REVIEW_SYSTEM_PROMPT)
     if result.error is not None or result.state == "FAILED":

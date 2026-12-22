@@ -376,6 +376,7 @@ class SplitTurn:
                 local = (self.child_tools or Tools)(
                     db=store.db, workspace=path, tree_id=tree, permissions=tools.permissions if probe else 'workspace-write',
                     allowed=tools.allowed, spill_dir=tools.spill_dir, policy=tools.policy, verification_commands=(),
+                    **({'logical_workspace': tools.workspace} if not probe and self.child_tools is None and tools.workspace is not None else {}),
                     **({'wire_definitions': frozen} if frozen is not None else {}),
                     **({'read_only_probe': True, 'snapshot_root': tools.workspace or tools.snapshot_root} if probe else {}))
                 local.writable &= Write.TREE
@@ -483,10 +484,10 @@ class SplitTurn:
                 raise Declined('no staging directory outside the workspace')
             bus = _WorldlineBus(store.db, child_base)
             paths = [root / f'w{i}' for i in range(1, len(tasks) + 1)]
+            if set(snapshots.materialize_scratch(store.db, child_base, paths)) != files:
+                raise Declined('incomplete external file materialization')
             for path in paths:
-                path.mkdir()
-                if set(snapshots.materialize(store.db, child_base, path)) != files:
-                    raise Declined('incomplete external file materialization')
+                session.clone_heavy_deps(cwd, path)
             split = store.append_node(self.trunk, [*messages[:-1], {**messages[-1], 'worldline_split': True}],
                                       tree_id=base)
             self.splits_used += 1

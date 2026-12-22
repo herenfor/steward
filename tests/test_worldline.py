@@ -392,13 +392,13 @@ def test_declined_split_continues_serially(repo, monkeypatch, cause):
     if cause == 'external':
         big = tools.workspace / 'large'
         big.write_bytes(b'x' * (2**21 + 1))
-        materialize = snapshots.materialize
+        materialize_scratch = snapshots.materialize_scratch
 
-        def missing(*args):
+        def missing(*args, **kwargs):
             big.unlink()  # Cached external source vanished *after* capturing B.
-            return materialize(*args)
+            return materialize_scratch(*args, **kwargs)
 
-        monkeypatch.setattr(snapshots, 'materialize', missing)
+        monkeypatch.setattr(snapshots, 'materialize_scratch', missing)
     calls = []
 
     def respond(bid, messages, definitions):

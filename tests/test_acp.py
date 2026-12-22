@@ -187,7 +187,7 @@ def test_worldline_dsbot_permission_scope_and_stream(workspace, monkeypatch, app
             return ModelReply(text='Trunk complete')
         if 'STEWARD_SPLIT:' in msgs[-1]['content']:
             return ModelReply(text='STEWARD_SPLIT: ["one", "two"]')
-        return ModelReply(tool_calls=[ToolCall('observe', 'glob', {'pattern': '*'})])
+        return ModelReply(tool_calls=[ToolCall(f'observe-{i}', 'read', {'file_path': str(i)}) for i in range(3)])
 
     monkeypatch.setattr(OpenAIStreamClient, '_stream_once', stream)
 
