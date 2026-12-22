@@ -8,7 +8,8 @@ use serde::{Deserialize, Serialize};
 use steward_kernel::{BranchState, Event, EventKind, EventStore, WorkspaceRef};
 use steward_kernel_sqlite::{
     AppendExtras, ConflictKind, MergeConflict, ReceiptInput, SqliteStore, SqliteStoreError, TreeEntry,
-    changed_files, diff_batch, entries, file_diff, list_files, materialize, materialize_strict,
+    changed_files, clone_tree_cow, diff_batch, entries, file_diff, list_files, materialize,
+    materialize_scratch, materialize_strict,
     read_bytes, read_text, tree_diff, tree_stats,
 };
 
@@ -210,6 +211,16 @@ pub enum Request {
     TreeDiff {
         base_tree: Option<String>,
         head_tree: Option<String>,
+    },
+    MaterializeScratch {
+        tree_id: String,
+        targets: Vec<PathBuf>,
+        #[serde(default)]
+        strict_external: bool,
+    },
+    CloneTreeCow {
+        source: PathBuf,
+        target: PathBuf,
     },
     Materialize {
         tree_id: String,
@@ -653,6 +664,17 @@ impl Bridge {
             } => Ok(
                 serde_json::json!({"diff": tree_diff(&self.store, base_tree.as_deref(), head_tree.as_deref()).map_err(display_error)?}),
             ),
+            Request::MaterializeScratch { tree_id, targets, strict_external } => {
+                self.store.ensure_writable().map_err(display_error)?;
+                let paths = materialize_scratch(&self.store, &tree_id, &targets, strict_external)
+                    .map_err(display_error)?;
+                Ok(serde_json::json!({"paths": paths}))
+            }
+            Request::CloneTreeCow { source, target } => {
+                self.store.ensure_writable().map_err(display_error)?;
+                clone_tree_cow(&source, &target).map_err(display_error)?;
+                Ok(serde_json::json!({}))
+            }
             Request::Materialize {
                 tree_id,
                 target,

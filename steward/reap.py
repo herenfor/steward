@@ -11,6 +11,7 @@ import signal
 import time
 import uuid
 from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 
 from agent_runtime.batch import BatchRunner, CommandFailed, CommandSpec, RuntimeBug
@@ -145,6 +146,11 @@ def unregister_process_group(sid: str | None, env_token: str, *, escaped: bool =
     update_live_state(sid, finish, store_root)
 
 
+@dataclass(kw_only=True)
+class _ScratchCommand(CommandSpec):
+    token: str
+
+
 class TrackedBatchRunner(BatchRunner):
     def __init__(self, max_concurrency: int, *, session_id: str | None, store_root=None):
         super().__init__(max_concurrency, store=None)
@@ -162,7 +168,7 @@ class TrackedBatchRunner(BatchRunner):
     async def _run_command(self, spec: CommandSpec, rec: TaskRecord) -> None:
         if self.sid is None:
             return await super()._run_command(spec, rec)
-        token = new_runtime_token(self.sid, self.store_root)
+        token = spec.token if isinstance(spec, _ScratchCommand) else new_runtime_token(self.sid, self.store_root)
         self.tokens.add(token)
         env = dict(os.environ if spec.env is None else spec.env, AGENT_RUNTIME_TOKEN=token)
         command = CommandRecord()
@@ -194,9 +200,63 @@ class TrackedBatchRunner(BatchRunner):
             rec.transition(TaskState.CANCELLED, result=command.result, cleanup=cleanup)
             raise
         finally:
-            if spawned:
+            # Scratch keeps the PGID identity until its per-command /proc fence,
+            # even when a setsid child closed all of the runtime's pipes.
+            if spawned and (not isinstance(spec, _ScratchCommand) or rec.cleanup is not Cleanup.DONE):
                 unregister_process_group(self.sid, token, escaped=rec.cleanup is not Cleanup.DONE,
                                          store_root=self.store_root)
+
+
+class ScratchRunner:
+    """Fence before returning a batch to the loop (its next operation may be capture)."""
+    def __init__(self, runner: BatchRunner):
+        self.runner = runner
+        self.tracked = runner if isinstance(runner, TrackedBatchRunner) and runner.sid else None
+        self.pending: set[str] = set()
+
+    def _command(self, spec):
+        if not isinstance(spec, CommandSpec):
+            return spec
+        token = (new_runtime_token(self.tracked.sid, self.tracked.store_root) if self.tracked
+                 else f'scratch:{uuid.uuid4().hex}')
+        env = dict(os.environ if spec.env is None else spec.env, AGENT_RUNTIME_TOKEN=token)
+        if not self.tracked:
+            # A persistent BatchRunner owns AGENT_RUNTIME_TOKEN and replaces it
+            # in _persist_start. Keep an independent identity for this fence.
+            env['STEWARD_SCRATCH_TOKEN'] = token
+        return _ScratchCommand(spec.task_id, spec.argv, spec.timeout, env, spec.grace, spec.resources, token=token)
+
+    async def run(self, specs):
+        specs = [self._command(spec) for spec in specs]
+        tokens = {s.token for s in specs if isinstance(s, _ScratchCommand)}
+        # Keep failed fences latched, including batches cancelled during spawn.
+        batch = uuid.uuid4().hex
+        self.pending.add(batch)
+        try:
+            return await self.runner.run(specs)
+        finally:
+            try:
+                if tokens and self.tracked:
+                    fenced = sweep_session_children(self.tracked.sid, tokens=tokens,
+                                                    store_root=self.tracked.store_root)['fenced']
+                    if fenced:
+                        self.tracked.tokens.difference_update(tokens)
+                else:
+                    # Standalone BatchRunner has already fenced the PGID.
+                    fenced = not tokens or _Targets('scratch', [], [], tokens=tokens,
+                                                    token_env='STEWARD_SCRATCH_TOKEN').sweep(0.2)['fenced']
+                if fenced and all(self.runner.records[s.task_id].cleanup in (Cleanup.DONE, Cleanup.NOT_STARTED)
+                                  for s in specs):
+                    self.pending.remove(batch)
+            finally:
+                if batch in self.pending:
+                    # Regular tool errors are recoverable and followed by capture;
+                    # cancellation is the loop's non-capturing exit.
+                    raise asyncio.CancelledError('scratch writers not fenced')
+
+    def require_fenced(self):
+        if self.pending:
+            raise RuntimeError('could not fence command children; retaining scratch workspaces')
 
 
 def _stat(pid):
@@ -276,10 +336,11 @@ def session_groups(live, root, sid=None):
 
 class _Targets:
     """Stable group identities plus token-bearing escapees, including later forks."""
-    def __init__(self, root, groups, bridges, sid=None, tokens=None):
+    def __init__(self, root, groups, bridges, sid=None, tokens=None, *, token_env='AGENT_RUNTIME_TOKEN'):
         self.root, self.sid = root, sid
         self.groups, self.bridges = groups, bridges
         self.tokens = tokens
+        self.token_env = token_env
         self.retired = set()
         self.seen = {}  # Retain identified PIDs even if a survivor later execs with a clean environment.
         self.killed = {key: set() for key in ('killed_pgids', 'killed_escaped_pids', 'killed_bridge_pids',
@@ -325,7 +386,7 @@ class _Targets:
         # cannot write or fork, and only its parent (not this reaper) can waitpid it.
         members = not linux and bool(active)
         if linux:
-            prefix = f'AGENT_RUNTIME_TOKEN={self.root}:'.encode()
+            prefix = f'{self.token_env}={self.root}:'.encode()
             # An inaccessible same-UID process cannot be a descendant if it predates
             # the command. Otherwise it can hide an escape, so keep the ledger.
             floor = min((int(g['start_token']) if str(g.get('start_token')).isdigit() else 0

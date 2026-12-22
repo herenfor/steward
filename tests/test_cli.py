@@ -452,8 +452,8 @@ def test_discovery_checklist(discovery, monkeypatch, capsys):
     assert config_path().read_bytes() == before
 
 
-def test_race_symlinks_materialization_cleanup_and_status(isolated_home, tmp_path,
-                                                          monkeypatch, capsys):
+def test_race_private_dependencies_materialization_cleanup_and_status(isolated_home, tmp_path,
+                                                                     monkeypatch, capsys):
     _configure()
     capsys.readouterr()
 
@@ -471,8 +471,7 @@ def test_race_symlinks_materialization_cleanup_and_status(isolated_home, tmp_pat
     (workspace / "app.py").write_text('VERSION = "old"\n', encoding="utf-8")
     (workspace / "obsolete.txt").write_text("remove me\n", encoding="utf-8")
 
-    # Track the candidate workspaces observed during the race so we verify cleanup!
-    seen_workspaces: list[Path] = []
+    observed = []
 
     class RaceFakeModel:
         def __init__(self) -> None:
@@ -487,7 +486,7 @@ def test_race_symlinks_materialization_cleanup_and_status(isolated_home, tmp_pat
                 "",
             )
             # Candidate 1 ("Test-first verification") finishes fast after verifying
-            # zero-copy symlinks, editing app.py, and deleting obsolete.txt.
+            # private dependencies, editing app.py, and deleting obsolete.txt.
             if "Test-first verification" in user_text:
                 if count == 1:
                     return ModelReply(tool_calls=[
@@ -495,9 +494,13 @@ def test_race_symlinks_materialization_cleanup_and_status(isolated_home, tmp_pat
                             "command": (
                                 "python3 -c \""
                                 "import os, pathlib; "
-                                "assert pathlib.Path('node_modules').is_symlink(); "
+                                "assert not pathlib.Path('node_modules').is_symlink(); "
                                 "assert 'DEP = 42' in pathlib.Path('node_modules/pkg/dep.js').read_text(); "
-                                "assert pathlib.Path('.venv').is_symlink(); "
+                                "pathlib.Path('node_modules/pkg/dep.js').write_text('candidate'); "
+                                "assert not pathlib.Path('.venv').is_symlink(); "
+                                "marker = pathlib.Path('.venv/bin/marker'); "
+                                "assert marker.read_text().strip() == 'venv-ok'; "
+                                "marker.write_text('private'); "
                                 "assert not pathlib.Path('.git').exists(); "
                                 "assert not pathlib.Path('target').exists(); "
                                 "pathlib.Path('obsolete.txt').unlink(); "
@@ -510,12 +513,12 @@ def test_race_symlinks_materialization_cleanup_and_status(isolated_home, tmp_pat
                             "new_string": '"winner"',
                         }),
                     ])
-                # Record observed candidate workspace path from bash output
+                # The shell may see the logical cwd rather than its physical disk.
                 for m in messages:
                     if m.get("role") == "tool" and "WS=" in str(m.get("content", "")):
                         for line in str(m["content"]).splitlines():
                             if line.startswith("WS="):
-                                seen_workspaces.append(Path(line[3:].strip()))
+                                observed.append(Path(line[3:].strip()))
                 self.ready.set()
                 return ModelReply(text="winner finished cleanly")
 
@@ -546,16 +549,14 @@ def test_race_symlinks_materialization_cleanup_and_status(isolated_home, tmp_pat
     assert (workspace / ".git" / "HEAD").read_text(encoding="utf-8") == "ref: refs/heads/main\n"
     assert (workspace / "target" / "artifact.bin").read_text(encoding="utf-8") == "bin\n"
 
-    # Candidate temp workspace and its steward-race-* parent must be cleaned up!
-    assert seen_workspaces
-    for ws_path in seen_workspaces:
-        assert not ws_path.exists()
-        assert not ws_path.parent.exists()
-
-    # Verify Bonsai entries for winner tree do NOT contain node_modules or .venv!
+    # Check physical cleanup independently of the canonical path seen by bash.
     from steward import snapshots
     from steward.config import session_db_path
     with Store(session_db_path(payload["session_id"])) as store:
+        scratch = store.branch(payload['winner_branch']).workspace
+        assert observed in ([workspace], [scratch])
+        assert scratch.parent.parent == cli.config.store_dir() / 'race'
+        assert not scratch.exists() and not scratch.parent.exists()
         tracked_paths = [e["path"] for e in snapshots.entries(store.db, payload["tree_id"])]
         assert "app.py" in tracked_paths
         assert "obsolete.txt" not in tracked_paths
@@ -1013,6 +1014,8 @@ def test_race_continue_syncs_live_disk_edits_and_no_share_deps(
     (ws / "b.py").write_text("B = 1\n", encoding="utf-8")
     (ws / "node_modules" / "pkg").mkdir(parents=True)
     (ws / "node_modules" / "pkg" / "x.js").write_text("1\n", encoding="utf-8")
+    (ws / '.venv').mkdir()
+    (ws / '.venv' / 'marker.txt').write_text('host')
 
     # Turn 1 establishes the session.
     _install_model(monkeypatch, TextModel(["initial"]))
@@ -1024,7 +1027,8 @@ def test_race_continue_syncs_live_disk_edits_and_no_share_deps(
 
     check = ("python3 -c \"import pathlib; "
              "assert '999' in pathlib.Path('a.py').read_text(); "
-             "assert not pathlib.Path('node_modules').exists()\"")
+             "assert not pathlib.Path('node_modules').exists(); "
+             "assert not pathlib.Path('.venv').exists()\"")
 
     class LiveSyncRaceModel:
         def __init__(self) -> None:

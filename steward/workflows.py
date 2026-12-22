@@ -23,7 +23,7 @@ from typing import Callable, Literal
 
 from agent_runtime.batch import BatchRunner
 
-from . import config, context, llm, loop, mcp, snapshots
+from . import config, context, llm, loop, mcp, reap, snapshots
 from .context import RECON_READ_PROMPT
 from .dag import Store, effect_history
 from .paths import DEFAULT_PERMISSIONS, ExecutionPolicy, is_read_only_permission, normalise_permissions
@@ -668,7 +668,8 @@ async def _run_shared_recon(store: Store, base_node: str, task: str, model,
 
 
 async def speculative_race(store: Store, base_node: str, task: str, model,
-                           runner: BatchRunner, *, workspaces: list[str | Path],
+                           runner: BatchRunner | reap.ScratchRunner, *, workspaces: list[str | Path],
+                           logical_workspace: Path | None = None,
                            policy: ExecutionPolicy | None = None, tools_factory=None,
                            source_branch: str | None = None,
                            strategies: list[str] | None = None, max_steps: int = 120,
@@ -729,9 +730,17 @@ async def speculative_race(store: Store, base_node: str, task: str, model,
             on_event=on_event,
             prefix_context_notes=prefix_context_notes,
         )
-    fork_node_tree = store.node(fork_node)["tree_id"]
+    if resolved_base_tree is not None:
+        snapshots.materialize_scratch(store.db, resolved_base_tree, paths, strict_external=True)
+    if logical_workspace is None:
+        # Historical nodes can resolve to a retired Split or race workspace.
+        origin = store.branch(source_branch).workspace
+        if origin is not None and origin.is_dir():
+            logical_workspace = origin
+    if not isinstance(runner, reap.ScratchRunner):
+        runner = reap.ScratchRunner(runner)
 
-    tasks: dict[asyncio.Task, str] = {}
+    candidates = []
     for index, (path, label) in enumerate(zip(paths, labels)):
         if recon_branch is not None:
             text = (
@@ -742,13 +751,9 @@ async def speculative_race(store: Store, base_node: str, task: str, model,
             )
         else:
             text = task + (f"\n\nStrategy: {label}" if label else "")
-        if resolved_base_tree is not None and resolved_base_tree != fork_node_tree:
-            if path.exists() and any(path.iterdir()):
-                raise ValueError("fork workspace must be empty")
-            path.mkdir(parents=True, exist_ok=True)
-            # Match the kernel's strict writable fork when the live base differs.
-            snapshots.materialize(store.db, resolved_base_tree, path, strict_external=True)
+        if resolved_base_tree is not None:
             branch = store.fork_in_place(fork_node, path,
+                                         tree_id=resolved_base_tree,
                                          system_prompt=default_system_prompt,
                                          source_branch=recon_branch or source_branch)
         else:
@@ -758,6 +763,7 @@ async def speculative_race(store: Store, base_node: str, task: str, model,
         if setup_workspace is not None:
             setup_workspace(bound_ws)
         tools = (tools_factory or Tools)(db=store.db, workspace=bound_ws, tree_id=resolved_base_tree,
+                                         logical_workspace=logical_workspace,
                                          spill_dir=spill, policy=policy, permissions=permissions,
                                          verification_commands=verification_commands)
         tools.writable &= Write.TREE
@@ -782,18 +788,21 @@ async def speculative_race(store: Store, base_node: str, task: str, model,
                 wrapped.setdefault("branch_id", _bid)
                 on_event(wrapped)
             candidate_on_event = _wrap_event
-        coroutine = loop.run_branch(store, branch, model, tools, runner,
-                                    max_steps=max_steps,
-                                    default_system_prompt=default_system_prompt,
-                                    on_event=candidate_on_event)
-        with llm.causal_scope(role="slice", branch=branch, parent_branch=recon_branch or source_branch):
-            tasks[asyncio.create_task(coroutine)] = branch
+        candidates.append((branch, tools, candidate_on_event))
 
+    # No process may start until every workspace and factory has succeeded.
+    tasks: dict[asyncio.Task, str] = {}
     results: dict[str, object] = {}
     verification: dict[str, str] = {}
     winner: str | None = None
-    pending = set(tasks)
     try:
+        for branch, tools, candidate_on_event in candidates:
+            coroutine = loop.run_branch(store, branch, model, tools, runner,
+                                        max_steps=max_steps, default_system_prompt=default_system_prompt,
+                                        on_event=candidate_on_event)
+            with llm.causal_scope(role="slice", branch=branch, parent_branch=recon_branch or source_branch):
+                tasks[asyncio.create_task(coroutine)] = branch
+        pending = set(tasks)
         while pending and winner is None:
             done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
             for finished in done:
@@ -817,12 +826,15 @@ async def speculative_race(store: Store, base_node: str, task: str, model,
                     )
                     if changed and ver_status == "passed" and winner is None:
                         winner = branch
-    except (asyncio.CancelledError, KeyboardInterrupt):
+    finally:
         for task in tasks:
             if not task.done():
                 task.cancel()
-        await asyncio.gather(*tasks.keys(), return_exceptions=True)
-        raise
+        await asyncio.gather(*tasks, return_exceptions=True)
+        for branch in tasks.values():
+            if store.branch(branch).state == 'RUNNING':
+                store.set_state(branch, 'INCOMPLETE')
+    runner.require_fenced()
 
     if not read_only and winner is None and not verification_commands:
         ranked: list[tuple[int, str]] = []
@@ -835,17 +847,10 @@ async def speculative_race(store: Store, base_node: str, task: str, model,
         if ranked:
             winner = max(ranked, key=lambda item: item[0])[1]
 
-    for task, branch in tasks.items():
-        if branch != winner and not task.done():
-            task.cancel()
-    await asyncio.gather(*tasks.keys(), return_exceptions=True)
-
     cleaned: list[str] = []
     for branch in tasks.values():
         if branch == winner:
             continue
-        if store.branch(branch).state == "RUNNING":
-            store.set_state(branch, "INCOMPLETE")
         if branch not in results:
             steps = 0
             counts = Counter()

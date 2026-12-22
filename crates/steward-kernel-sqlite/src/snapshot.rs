@@ -966,6 +966,64 @@ fn same_fork_output(current: &fs::Metadata, original: &fs::Metadata) -> bool {
                 && current.modified().ok() == original.modified().ok()))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MaterializeDurability {
+    Durable,
+    Scratch,
+}
+
+/// Only for disposable, exclusively owned workspaces. Never use for publication.
+pub fn materialize_scratch(
+    db: &impl SnapshotSource,
+    tree_id: &str,
+    targets: &[PathBuf],
+    strict_external: bool,
+) -> Result<Vec<String>, StoreError> {
+    if targets.is_empty() {
+        return Err(StoreError::InvalidPath("expected scratch targets".into()));
+    }
+    let mut roots = BTreeSet::new();
+    for target in targets {
+        reject_symlink_ancestors(target)?;
+        let root = std::path::absolute(target).map_err(io_error)?;
+        if root.components().any(|c| c == std::path::Component::ParentDir)
+            || !roots.insert(root)
+        {
+            return Err(StoreError::InvalidPath("invalid or duplicate scratch target".into()));
+        }
+        if target.try_exists().map_err(io_error)?
+            && (!target.is_dir() || fs::read_dir(target).map_err(io_error)?.next().is_some())
+        {
+            return Err(StoreError::InvalidPath("fork workspace must be empty".into()));
+        }
+    }
+    if roots.iter().any(|p| p.ancestors().skip(1).any(|a| roots.contains(a))) {
+        return Err(StoreError::InvalidPath("nested scratch targets".into()));
+    }
+    #[cfg(unix)]
+    let mut identities = HashSet::new();
+    for root in &roots {
+        fs::create_dir_all(root).map_err(io_error)?;
+        reject_symlink_ancestors(root)?;
+        // Different spellings can name the same directory on a case-insensitive
+        // filesystem (or through an existing bind mount).
+        #[cfg(unix)]
+        {
+            let info = root.metadata().map_err(io_error)?;
+            if !identities.insert((metadata_dev(&info), metadata_ino(&info))) {
+                return Err(StoreError::InvalidPath("aliased scratch targets".into()));
+            }
+        }
+        if fs::read_dir(root).map_err(io_error)?.next().is_some() {
+            return Err(StoreError::InvalidPath("fork workspace must be empty".into()));
+        }
+    }
+    let targets: Vec<_> = targets.iter().map(PathBuf::as_path).collect();
+    materialize_files(
+        db, tree_id, &targets, &[], strict_external, MaterializeDurability::Scratch, None,
+    )
+}
+
 pub fn materialize(
     db: &impl SnapshotSource,
     tree_id: &str,
@@ -990,9 +1048,8 @@ pub(crate) fn materialize_into(
     target: &Path,
     paths: &[String],
     strict_external: bool,
-    mut fork: Option<&mut ForkWrites>,
+    fork: Option<&mut ForkWrites>,
 ) -> Result<Vec<String>, StoreError> {
-    let connection = db.session();
     reject_symlink_ancestors(target)?;
     if target.exists() && !target.is_dir() {
         return Err(StoreError::InvalidPath(
@@ -1000,6 +1057,21 @@ pub(crate) fn materialize_into(
         ));
     }
     fs::create_dir_all(target).map_err(io_error)?;
+    materialize_files(
+        db, tree_id, &[target], paths, strict_external, MaterializeDurability::Durable, fork,
+    )
+}
+
+fn materialize_files(
+    db: &impl SnapshotSource,
+    tree_id: &str,
+    targets: &[&Path],
+    paths: &[String],
+    strict_external: bool,
+    durability: MaterializeDurability,
+    mut fork: Option<&mut ForkWrites>,
+) -> Result<Vec<String>, StoreError> {
+    let connection = db.session();
     let selected = if paths.is_empty() {
         None
     } else {
@@ -1010,55 +1082,206 @@ pub(crate) fn materialize_into(
                 .collect::<Result<Vec<_>, _>>()?,
         )
     };
-    let all = load_entries(connection, tree_id)?;
+    let mut all: Vec<_> = load_entries(connection, tree_id)?.into_values().collect();
+    // Keep at most one decoded blob resident, even for non-adjacent duplicates.
+    // Durable callers retain the original installation order.
+    if durability == MaterializeDurability::Scratch {
+        all.sort_unstable_by(|a, b| a.sha256.cmp(&b.sha256));
+    }
     let mut written = Vec::new();
-    for (path, entry) in all {
+    let mut previous = None;
+    let mut bytes = Vec::new();
+    let mut first: Option<File> = None;
+    'entries: for entry in &all {
+        let path = &entry.path;
         if selected.as_ref().is_some_and(|items| {
             !items
                 .iter()
-                .any(|item| path == *item || path.starts_with(&format!("{item}/")))
+                .any(|item| path == item || path.starts_with(&format!("{item}/")))
         }) {
             continue;
         }
-        let destination = safe_destination(target, &path, fork.as_deref_mut())?;
-        let temporary = tempfile_path(&destination);
-        let mut file = File::create_new(&temporary).map_err(io_error)?;
-        let write_result = (|| {
-            if entry.external {
-                if !copy_external(connection, &entry, &mut file)? {
-                    if strict_external {
-                        return Err(StoreError::Backend(format!("cannot materialize external file: {path}")));
+        if previous != Some((&entry.sha256, entry.external)) {
+            first = None;
+            if !entry.external {
+                bytes = load_blob(db.blobs(), &entry.sha256)?;
+                #[cfg(test)]
+                materialize_tests::DECODES.set(materialize_tests::DECODES.get() + 1);
+            }
+            previous = Some((&entry.sha256, entry.external));
+        }
+        for target in targets {
+            let destination = safe_destination(target, path, fork.as_deref_mut())?;
+            let temporary = tempfile_path(&destination);
+            let (mut file, cloned) = create_output(&temporary, first.as_ref())?;
+            let write_result = (|| {
+                if !cloned {
+                    if !entry.external {
+                        file.write_all(&bytes).map_err(io_error)?;
+                    } else if let Some(source) = &mut first {
+                        source.rewind().map_err(io_error)?;
+                        std::io::copy(source, &mut file).map_err(io_error)?;
+                    } else if !copy_external(connection, entry, &mut file)? {
+                        if strict_external {
+                            return Err(StoreError::Backend(format!("cannot materialize external file: {path}")));
+                        }
+                        return Ok(false);
                     }
-                    return Ok(false);
                 }
-            } else {
-                let data = load_blob(db.blobs(), &entry.sha256)?;
-                file.write_all(&data).map_err(io_error)?;
-            }
-            set_mode(&temporary, entry.mode)?;
-            file.sync_all().map_err(io_error)?;
-            if let Some(fork) = fork.as_deref_mut() {
-                let metadata = file.metadata().map_err(io_error)?;
-                // Install without replacing a concurrent writer's file.
-                fs::hard_link(&temporary, &destination).map_err(io_error)?;
-                fork.0.push((destination, metadata));
-                fs::remove_file(&temporary).map_err(io_error)?;
-            } else {
-                drop(file);
-                fs::rename(&temporary, &destination).map_err(io_error)?;
-            }
-            Ok(true)
-        })();
-        match write_result {
-            Ok(true) => written.push(path),
-            Ok(false) => fs::remove_file(&temporary).map_err(io_error)?,
-            Err(error) => {
-                let _ = fs::remove_file(&temporary);
-                return Err(error);
+                set_mode(&temporary, entry.mode)?;
+                if durability == MaterializeDurability::Durable {
+                    file.sync_all().map_err(io_error)?;
+                    #[cfg(test)]
+                    materialize_tests::SYNCS.set(materialize_tests::SYNCS.get() + 1);
+                }
+                if let Some(fork) = fork.as_deref_mut() {
+                    let metadata = file.metadata().map_err(io_error)?;
+                    // Install without replacing a concurrent writer's file.
+                    fs::hard_link(&temporary, &destination).map_err(io_error)?;
+                    fork.0.push((destination, metadata));
+                    fs::remove_file(&temporary).map_err(io_error)?;
+                } else {
+                    if durability == MaterializeDurability::Scratch && first.is_none() {
+                        first = Some(file);
+                    } else {
+                        drop(file);
+                    }
+                    fs::rename(&temporary, &destination).map_err(io_error)?;
+                }
+                Ok(true)
+            })();
+            match write_result {
+                Ok(true) => (),
+                Ok(false) => {
+                    fs::remove_file(&temporary).map_err(io_error)?;
+                    continue 'entries;
+                }
+                Err(error) => {
+                    let _ = fs::remove_file(&temporary);
+                    return Err(error);
+                }
             }
         }
+        written.push(path.clone());
+    }
+    if durability == MaterializeDurability::Scratch {
+        written.sort_unstable();
     }
     Ok(written)
+}
+
+// A clone always creates a distinct inode. Unsupported filesystems and cross-device
+// copies are ordinary fallbacks, never reasons to hard-link the source.
+fn create_output(path: &Path, source: Option<&File>) -> Result<(File, bool), StoreError> {
+    #[cfg(target_os = "macos")]
+    if let Some(source) = source {
+        use std::ffi::{CString, c_char};
+        use std::os::fd::AsRawFd;
+        unsafe extern "C" {
+            fn fclonefileat(src: i32, dir: i32, dst: *const c_char, flags: u32) -> i32;
+        }
+        let dst = CString::new(path.as_os_str().as_encoded_bytes())
+            .map_err(|_| StoreError::InvalidPath(path.display().to_string()))?;
+        // Darwin AT_FDCWD. fclonefileat requires a non-existent destination.
+        if unsafe { fclonefileat(source.as_raw_fd(), -2, dst.as_ptr(), 0) } == 0 {
+            if let Ok(file) = File::open(path) {
+                return Ok((file, true));
+            }
+            fs::remove_file(path).map_err(io_error)?;
+        }
+    }
+    let file = File::create_new(path).map_err(io_error)?;
+    #[cfg(target_os = "linux")]
+    if let Some(source) = source {
+        use std::ffi::c_ulong;
+        use std::os::fd::AsRawFd;
+        unsafe extern "C" {
+            fn ioctl(fd: i32, request: c_ulong, ...) -> i32;
+        }
+        const FICLONE: c_ulong = 0x4004_9409; // _IOW(0x94, 9, int)
+        // Both descriptors remain open throughout the synchronous ioctl.
+        if unsafe { ioctl(file.as_raw_fd(), FICLONE, source.as_raw_fd()) } == 0 {
+            return Ok((file, true));
+        }
+    }
+    Ok((file, false))
+}
+
+/// Best-effort dependency seed. A failed or over-budget seed is never used.
+pub fn clone_tree_cow(source: &Path, target: &Path) -> Result<(), StoreError> {
+    let root = validate_workspace(source)?;
+    reject_symlink_ancestors(target)?;
+    let parent = target.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let parent = validate_workspace(parent)?;
+    if parent.starts_with(&root) {
+        return Err(StoreError::InvalidPath("nested dependency clone".into()));
+    }
+    fs::create_dir(target).map_err(io_error)?;
+    let result = clone_dependencies(&root, target);
+    if result.is_err() {
+        fs::remove_dir_all(target).map_err(io_error)?;
+    }
+    result
+}
+
+fn clone_dependencies(root: &Path, target: &Path) -> Result<(), StoreError> {
+    let mut files = positive_env_limit("STEWARD_MAX_DEP_FILES", 50_000);
+    let mut bytes = positive_env_limit("STEWARD_MAX_DEP_COPY_BYTES", 256 * 1024 * 1024);
+    let over_budget = || StoreError::Backend("dependency clone budget exceeded".into());
+    let mut pending = vec![root.to_owned()];
+    while let Some(dir) = pending.pop() {
+        let relative = dir.strip_prefix(root).unwrap();
+        for item in fs::read_dir(&dir).map_err(io_error)? {
+            files = files.checked_sub(1).ok_or_else(over_budget)?;
+            let item = item.map_err(io_error)?;
+            let mut src = item.path();
+            let dst = target.join(relative).join(item.file_name());
+            let kind = item.file_type().map_err(io_error)?;
+            if kind.is_dir() {
+                fs::create_dir(&dst).map_err(io_error)?;
+                pending.push(src);
+                continue;
+            }
+            if kind.is_symlink() {
+                let Ok(resolved) = src.canonicalize() else { continue };
+                if let Ok(local) = resolved.strip_prefix(root) {
+                    // Rebase even absolute links. Never reproduce a link out to live files.
+                    #[cfg(unix)]
+                    {
+                        let mut link = PathBuf::from(".");
+                        for _ in relative.components() {
+                            link.push("..");
+                        }
+                        std::os::unix::fs::symlink(link.join(local), &dst).map_err(io_error)?;
+                    }
+                    continue;
+                }
+                // venv interpreters commonly point outside the environment. Copy the
+                // executable itself, not a writable alias or an arbitrary linked tree.
+                if relative != Path::new("bin") || !item.file_name().to_string_lossy().starts_with("python")
+                    || !resolved.file_name().is_some_and(|s| s.to_string_lossy().starts_with("python"))
+                    || !resolved.is_file()
+                {
+                    continue;
+                }
+                src = resolved;
+            } else if !kind.is_file() {
+                continue;
+            }
+            let input = File::open(src).map_err(io_error)?;
+            let meta = input.metadata().map_err(io_error)?;
+            let (mut output, cloned) = create_output(&dst, Some(&input))?;
+            if !cloned {
+                bytes = bytes.checked_sub(meta.len()).ok_or_else(over_budget)?;
+                let n = std::io::copy(&mut input.take(meta.len()), &mut output).map_err(io_error)?;
+                if n != meta.len() {
+                    return Err(StoreError::Backend("dependency changed while cloning".into()));
+                }
+            }
+            set_mode(&dst, metadata_mode(&meta) & 0o777)?;
+        }
+    }
+    Ok(())
 }
 
 fn copy_external(
@@ -1754,4 +1977,33 @@ fn metadata_ctime(metadata: &fs::Metadata) -> u64 {
 #[cfg(not(unix))]
 fn metadata_ctime(_: &fs::Metadata) -> u64 {
     0
+}
+
+#[cfg(test)]
+mod materialize_tests {
+    use super::*;
+    use crate::{SqliteStore, test_support::Temp};
+    use std::cell::Cell;
+
+    thread_local! {
+        pub(super) static DECODES: Cell<usize> = const { Cell::new(0) };
+        pub(super) static SYNCS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    #[test]
+    fn scratch_decodes_once_per_blob_and_only_durable_outputs_sync() {
+        let temp = Temp::new();
+        let root = temp.0.canonicalize().unwrap();
+        let mut store = SqliteStore::in_memory().unwrap();
+        for (name, byte) in [("a", 1), ("b", 2), ("c", 1)] {
+            fs::write(root.join(name), vec![byte; 8192]).unwrap();
+        }
+        let tree = store.capture(&root, None, &[]).unwrap();
+        let targets = ["c0", "c1", "c2"].map(|dir| root.join(dir));
+        materialize_scratch(&store, &tree, &targets, true).unwrap();
+        assert_eq!((DECODES.get(), SYNCS.get()), (2, 0));
+        materialize(&store, &tree, &root.join("public"), &[]).unwrap();
+        materialize_strict(&store, &tree, &root.join("strict"), &[]).unwrap();
+        assert_eq!(SYNCS.get(), 6);
+    }
 }

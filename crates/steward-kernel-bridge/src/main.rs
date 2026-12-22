@@ -1,3 +1,5 @@
+mod sandbox;
+
 use std::io::{self, BufRead, Write};
 use std::path::Path;
 
@@ -7,6 +9,8 @@ use steward_kernel_sqlite::maintenance::{
 };
 
 const USAGE: &str = "usage: steward-kernel-bridge <sqlite-path> [--blob-pool <path>] [--read-only]
+  --sandbox-probe
+  --sandbox-exec --physical-root <scratch> --logical-cwd <cwd> [--private-tmp] [--mask <dir>] [--isolate-net] -- <program> [args...]
   --inspect-session <session>
   --prune-stat-cache <session>
   --migrate-session <session> --blob-pool <pool>
@@ -20,6 +24,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
     let mut bridge = match args.as_slice() {
+        [op] if op == "--sandbox-probe" => {
+            println!("{}", sandbox::probe());
+            return Ok(());
+        }
+        [op] if op == "--sandbox-check" => {
+            sandbox::check()?;
+            return Ok(());
+        }
+        [op, rest @ ..] if op == "--sandbox-exec" => return sandbox::exec(rest),
         [op, session] if op == "--inspect-session" => {
             let s = inspect_session(Path::new(session))?;
             println!("{}", serde_json::json!({"blob_storage":s.blob_storage,"inline_bytes":s.inline_bytes,"legacy_logs":s.legacy_logs}));
