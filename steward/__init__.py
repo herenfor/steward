@@ -4,7 +4,7 @@ Surface: a clean system prompt, six plain-text tools and a streaming model
 client.  Underwater: content-addressed Bonsai snapshots, an append-only
 causal node graph, anchored claims, receipts, folding and diskless forks.
 """
-__version__ = "2.10.0"
+__version__ = "2.11.0"
 
 from . import _platform
 

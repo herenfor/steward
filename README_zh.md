@@ -4,7 +4,7 @@
 
 > **All Context You Need; All Attention You Need.**
 > 面向长程软件工程的**因果快照编码微内核**（Causal Snapshot Coding Microkernel）
-> `v2.10.0` · `Apache-2.0` · `Python >= 3.12（零第三方依赖）` · `Rust Bonsai + SQLite` · `ACP v1`
+> `v2.11.0` · `Apache-2.0` · `Python >= 3.12（零第三方依赖）` · `Rust Bonsai + SQLite` · `ACP v1`
 
 **Steward** 将模型可见的工具面永久固定为 **6 个纯文本工具**（`read`、`edit`、`write`、`glob`、`grep`、`bash`），不向提示词堆叠子代理派单、轮询或数十个动态编排工具。快照隔离、Byte-0 前缀缓存钉死、`8 KiB` 无损日志落盘（`spill`）、因果世界线分裂合并（`Split-Fold`）、双水位上下文折叠、零先验盲审、投机竞速（`race`）与三树安全回滚，全部由底层 **Rust 静态内核 + Python 标准库调度层** 确定性接管。
 

@@ -4,7 +4,7 @@
 
 > **All Context You Need; All Attention You Need.**
 > A minimal **Causal-Snapshot Coding Microkernel** for long-horizon software engineering.
-> `v2.10.0` · `Apache-2.0` · `Python >= 3.12 (0 PyPI deps)` · `Rust Bonsai + SQLite` · `ACP v1`
+> `v2.11.0` · `Apache-2.0` · `Python >= 3.12 (0 PyPI deps)` · `Rust Bonsai + SQLite` · `ACP v1`
 
 **Steward** exposes **permanently only 6 plain-text tools** (`read`, `edit`, `write`, `glob`, `grep`, `bash`) to the model—no subagent spawning, polling loops, or sprawling orchestration schemas. Underwater, a deterministic **static Rust engine + zero-dependency Python stdlib scheduler** handles Bonsai content-addressed snapshots, Byte-0 KV-cache pinning, `8 KiB` lossless spill logs, Causal Worldline Split-Fold, hysteresis context folding, zero-history blind review, speculative racing, and three-tree causal undo.
 

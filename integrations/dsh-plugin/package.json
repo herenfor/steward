@@ -1,6 +1,6 @@
 {
   "name": "dsh-plugin-steward",
-  "version": "2.10.0",
+  "version": "2.11.0",
   "description": "Steward context-isolated multi-worldline worker, speculative racing, and blind diff review for DeepSeek Harness.",
   "keywords": [
     "dsh-plugin",
