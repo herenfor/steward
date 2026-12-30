@@ -454,3 +454,85 @@ def test_pixel_icons_svg_and_terminal_half_blocks():
     assert "\x1b[" not in mono_mascot and "█" in mono_mascot and "▀" in mono_mascot
     assert len(mono_mark.splitlines()) == 3
     assert "\x1b[" not in mono_mark and "▄" in mono_mark
+
+
+def test_mcp_server_progress_timeout_and_eof_teardown(tmp_path):
+    # Real loop.py event shapes and heartbeat summaries.
+    assert mcp_server._progress_summary({"type": "tool.started", "name": "bash", "call_id": "c1"}) == "running bash"
+    assert mcp_server._progress_summary({"type": "tool.started", "tool": "grep", "step": 2}) == "step 2: running grep"
+    assert mcp_server._progress_summary({"type": "tool.started", "tools": ["read", "grep"], "role": "slice"}) == "[slice] running read, grep"
+    assert mcp_server._progress_summary({"type": "step.committed", "node_id": "n1", "folded": False}) == "step committed"
+    assert mcp_server._progress_summary({"type": "step.committed", "step": 3}) == "step 3 committed"
+    assert mcp_server._progress_summary({"type": "step.heartbeat", "step": 2, "elapsed_ms": 15200, "phase": "waiting"}) == "step 2: waiting (15s)"
+    assert mcp_server._progress_summary({"type": "tool.heartbeat", "tools": ["bash", "grep", "read", "write"], "elapsed_ms": 42000}) == "running bash, grep, read (42s)"
+    assert mcp_server._progress_summary({"type": "tool.heartbeat", "name": "bash", "elapsed_ms": 60000}) == "running bash (60s)"
+
+    # timeout_seconds schema and --run-timeout forwarding for steward_run.
+    run_schema = next(t for t in mcp_server.MCP_SERVER_TOOLS if t["name"] == "steward_run")["inputSchema"]["properties"]
+    assert run_schema["timeout_seconds"]["type"] == "integer"
+    argv_t, _ = mcp_server._build_cli_argv("steward_run", {"prompt": "fix", "cwd": str(tmp_path), "timeout_seconds": 300})
+    idx = argv_t.index("--run-timeout")
+    assert argv_t[idx + 1] == "300"
+    for ignored in (None, 0, -5, True):
+        argv_no, _ = mcp_server._build_cli_argv("steward_run", {"prompt": "fix", "cwd": str(tmp_path), "timeout_seconds": ignored})
+        assert "--run-timeout" not in argv_no
+
+    # _terminate_proc escalates to SIGKILL when a child ignores SIGTERM.
+    stubborn = subprocess.Popen(
+        [sys.executable, "-c", "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); print('ready', flush=True); time.sleep(30)"],
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, start_new_session=True,
+    )
+    assert stubborn.stdout is not None and stubborn.stdout.readline().strip() == "ready"
+    stubborn.stdout.close()
+    mcp_server._terminate_proc(stubborn, grace=0.1)
+    assert stubborn.poll() is not None
+
+    # stdin EOF terminates active child process group (parent + grandchild) cleanly.
+    marker = tmp_path / "pids.txt"
+    child_script = (
+        "import os, subprocess, sys, time; "
+        "c = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)']); "
+        f"open({str(marker)!r}, 'w').write(f'{{os.getpid()}} {{c.pid}}'); "
+        "time.sleep(60)"
+    )
+    r_in, w_in = os.pipe()
+
+    def group_executor(argv, *, expects_jsonl, on_progress, register_proc, unregister_proc):
+        return mcp_server._execute_tool_subprocess(
+            [sys.executable, "-c", child_script],
+            expects_jsonl=False,
+            on_progress=on_progress,
+            register_proc=register_proc,
+            unregister_proc=unregister_proc,
+        )
+
+    def _run():
+        with os.fdopen(r_in, "rb") as sin:
+            mcp_server.serve_stdio(sin, io.BytesIO(), executor=group_executor)
+
+    srv_thread = threading.Thread(target=_run, daemon=True)
+    srv_thread.start()
+    with os.fdopen(w_in, "wb") as writer:
+        writer.write((json.dumps({
+            "jsonrpc": "2.0", "id": 91, "method": "tools/call",
+            "params": {"name": "steward_manage", "arguments": {"action": "doctor"}},
+        }) + "\n").encode("utf-8"))
+        writer.flush()
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline and (not marker.exists() or len(marker.read_text().split()) < 2):
+            time.sleep(0.02)
+        pids = [int(p) for p in marker.read_text().split()]
+        assert len(pids) == 2
+    # Closing writer sends EOF on stdin; serve_stdio must terminate the whole process group.
+    srv_thread.join(timeout=5.0)
+    assert not srv_thread.is_alive()
+    deadline = time.monotonic() + 2.0
+    for pid in pids:
+        while time.monotonic() < deadline:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.02)
+        with pytest.raises(ProcessLookupError):
+            os.kill(pid, 0)

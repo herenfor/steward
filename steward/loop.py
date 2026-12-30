@@ -17,6 +17,7 @@ import re
 import time
 import uuid
 from collections import Counter
+from contextlib import suppress
 from dataclasses import dataclass, field
 from typing import Callable
 
@@ -170,6 +171,7 @@ class _LeaseOutcome:
     lease_limit: int | None = None
     hint: str | None = None
     child_steps: int = 0
+    folded: bool = False
 
 
 def _assistant_message(reply, content: str | None = None) -> dict:
@@ -224,6 +226,13 @@ def _start_heartbeat(model, branch_id: str, step_index: int | None,
 
     handle[0] = ev_loop.call_later(interval, _tick)
     return lambda: handle[0].cancel() if handle[0] is not None else None
+
+
+async def _tool_heartbeat(on_event, branch_id, names, started):
+    while True:
+        await asyncio.sleep(HEARTBEAT_INTERVAL_SECONDS)
+        _emit(on_event, {'type': 'tool.heartbeat', 'branch_id': branch_id, 'tools': names,
+                         'elapsed_ms': round((time.monotonic() - started) * 1000, 1)})
 
 
 def _stale_reminders(claims, edited_paths) -> list[str]:
@@ -413,6 +422,10 @@ async def _execute_segments(store: Store, branch_id: str, base_tree: str | None,
             writes |= effect.writes
         records: list[TaskRecord] | None
         batch_error: str | None = None
+        heartbeat = None
+        if specs and on_event is not None and (HEARTBEAT_INTERVAL_SECONDS or 0) > 0:
+            names = [item.call.name for item in segment if item.invocation is not None]
+            heartbeat = asyncio.create_task(_tool_heartbeat(on_event, branch_id, names, time.monotonic()))
         try:
             records = (await runner.run(specs)).records if specs else []
         except asyncio.CancelledError:
@@ -420,6 +433,10 @@ async def _execute_segments(store: Store, branch_id: str, base_tree: str | None,
         except Exception as exc:  # noqa: BLE001 - a broken batch must not kill the loop
             records = None
             batch_error = f"Error: tool batch failed: {exc}"
+        finally:
+            if heartbeat is not None:
+                heartbeat.cancel()
+                await asyncio.gather(heartbeat, return_exceptions=True)
         segment_receipts = []
         media_calls, images = [], []
         results = iter(records or ())
@@ -497,6 +514,7 @@ async def step(store: Store, branch_id: str, model, tools: Tools, runner: BatchR
                default_system_prompt: str | None = DEFAULT_SYSTEM_PROMPT,
                step_index: int | None = None,
                max_steps: int | None = None,
+               wrap_up_deadline: float | None = None,
                _progress: _ProgressTracker | None = None,
                _lease_hint: str | None = None,
                _contract: VerificationContract | None = None,
@@ -584,22 +602,44 @@ async def step(store: Store, branch_id: str, model, tools: Tools, runner: BatchR
         return StepResult(branch_id, node_id, tree, state, terminal.text, folded=folded)
 
     task_prefix = f'{branch_id}:{step_index}' if channel else branch_id
+    paused = getattr(tools, 'host_wait_seconds', 0)
     batch = await _execute_segments(store, branch_id, branch.tree_id, tools, runner, reply.tool_calls, task_prefix, on_event)
     before = CausalState(branch.tree_id, contract.effect_id)
     contract.effect_id = batch.effect_id or contract.effect_id
-    pipeline_note = context.annotate_step_observations(
-        reply.tool_calls, batch.tool_results, batch.receipts, prev_state=before,
+    # An external intent advances the audit ID even if the operation failed.
+    results = batch.tool_results
+    state_advanced = batch.tree_id != branch.tree_id or any(
+        'external_write_after' in m and not m['_steward_effect']['failed'] for m in results)
+    # Check raw results before annotations move trailing bash exit codes.
+    any_failed = any(context.tool_result_failed(str(m.get('content', ''))) for m in results)
+    progress = _progress or _ProgressTracker()
+    targets = []
+    for call in reply.tool_calls:
+        target = call.name
+        with suppress(Exception):
+            target = tools.resolve_call(call.name, call.arguments)[0]
+        targets.append(target)
+    observation = context.annotate_step_observations(
+        reply.tool_calls, results, batch.receipts, prev_state=before, state_advanced=state_advanced, targets=targets,
         new_state=CausalState(batch.tree_id, contract.effect_id), step_index=step_index,
-        max_steps=max_steps, progress=_progress, commands=contract.commands)
-    if pipeline_note is not None:
-        batch.messages.append(pipeline_note)
+        max_steps=max_steps, progress=progress, commands=contract.commands)
+    if observation is not None:
+        batch.messages.append(observation)
+
+    if wrap_up_deadline is not None:
+        wrap_up_deadline += getattr(tools, 'host_wait_seconds', 0) - paused
+    if not progress.wrap_up_warned and (
+            (max_steps is not None and max_steps >= 10 and remaining == max(2, round(max_steps * 0.12)))
+            or (wrap_up_deadline is not None and time.monotonic() >= wrap_up_deadline)):
+        batch.messages.append({'role': 'context', 'content': context.BUDGET_WRAP_UP_HINT})
+        progress.wrap_up_warned = True
 
     if channel:
         bus, i = channel
         interest = {*worldline.read_paths(reply.tool_calls, tools), *worldline.batch_changes(store.db, branch.tree_id, batch)}
         notice, ack = bus.prepare(i, batch.tree_id, interest)
         if notice:
-            context.append_tool_hint(batch.tool_results, notice)
+            context.append_tool_hint(results, notice)
     _append_bash_hints(batch, tools)
     boundary = context.external_write_after(batch.messages)
     if boundary == 0:
@@ -614,8 +654,10 @@ async def step(store: Store, branch_id: str, model, tools: Tools, runner: BatchR
         ack()
     if _turn:
         _turn.observe(store.db, branch.tree_id, batch, reply.tool_calls, tools)
+    drop_tail = progress.stall_warned or any_failed
     folded |= await context.post_step_fold(store, branch_id, node_id, batch.tree_id, model,
                                            default_system_prompt, contract=contract, remaining_steps=remaining,
+                                           keep_tail=not drop_tail, wrap_up_warned=progress.wrap_up_warned,
                                            sent_messages=sent_messages, result_count=1 + len(batch.messages),
                                            tool_definitions=definitions, limits=_fold_limits())
     _emit(on_event, {"type": "step.committed", "branch_id": branch_id,
@@ -713,7 +755,8 @@ async def _lease_checkpoint(store: Store, branch_id: str, model, tools: Tools,
                             steps: int,
                             max_steps: int,
                             wrote_workspace: bool,
-                            contract: VerificationContract, turn=None, runner=None, trunk_steps=0) -> _LeaseOutcome:
+                            contract: VerificationContract, turn=None, runner=None, trunk_steps=0,
+                            wrap_up_warned=False) -> _LeaseOutcome:
     """Mid-run stage review at a segmented lease boundary.
 
     Never persists a synthetic user message into ``store``.  Returns either a
@@ -794,15 +837,26 @@ async def _lease_checkpoint(store: Store, branch_id: str, model, tools: Tools,
     new_limit = min(max_steps, steps + LEASE_RENEWAL_STEPS)
     note = " ".join(summary.split())[:800]
     hint = context.renewed_lease_hint(steps, max_steps, new_limit, note)
+    folded = False
+    low = getattr(model, 'soft_fold_low_tokens', None)
+    if declared == 'RENEW' and low is not None:
+        projection = store.projection(branch_id, default_system_prompt=default_system_prompt)
+        if context.estimated_tokens(model, branch_id, projection) >= low:
+            folded = await context.post_step_fold(
+                store, branch_id, branch.head_id, tree_id, model, default_system_prompt,
+                contract=contract, remaining_steps=max_steps - steps, keep_tail=False, wrap_up_warned=wrap_up_warned,
+                sent_messages=[*sent, _assistant_message(reply)], result_count=0,
+                tool_definitions=tools.definitions(), limits=_fold_limits())
     _emit(on_event, {
         "type": "lease.renewed",
         "branch_id": branch_id,
         "steps": steps,
         "lease_limit": new_limit,
         "reason": "renewed",
+        "folded": folded,
         "note": note[:300],
     })
-    return _LeaseOutcome(action="renew", lease_limit=new_limit, hint=hint)
+    return _LeaseOutcome(action="renew", lease_limit=new_limit, hint=hint, folded=folded)
 
 
 async def run_branch(store: Store, branch_id: str, model, tools: Tools, runner: BatchRunner, *,
@@ -811,12 +865,18 @@ async def run_branch(store: Store, branch_id: str, model, tools: Tools, runner: 
                      closing_spec: ClosingSpec = AUTHOR_CLOSING,
                      turn: worldline.SplitTurn | None = None, channel=None,
                      soft_deadline: float | None = None,
+                     run_timeout: float | None = None,
                      on_safe_point: Callable | None = None,
                      default_system_prompt: str | None = DEFAULT_SYSTEM_PROMPT,
                      on_event: Callable[[dict], None] | None = None) -> RunResult:
     """Run a branch until the model stops, a failure occurs, or the budget ends."""
     if type(max_steps) is not int or max_steps < 1:
         raise ValueError("max_steps must be a positive integer")
+    wrap_up_deadline = None
+    if run_timeout is not None and soft_deadline is None:
+        start = time.monotonic()
+        soft_deadline = start + run_timeout - min(60.0, run_timeout * 0.08)
+        wrap_up_deadline = start + run_timeout * 0.85
     branch = store.branch(branch_id)
     if branch.state in HALT_STATES:
         return RunResult(branch_id, branch.state, 0, "", branch.tree_id, None, 0, {})
@@ -856,7 +916,7 @@ async def run_branch(store: Store, branch_id: str, model, tools: Tools, runner: 
             replacement = await replacement
         if replacement is not None:
             tools = replacement
-            progress = _ProgressTracker()
+            progress = _ProgressTracker(wrap_up_warned=progress.wrap_up_warned)
             if not contract.commands and tools.verification_commands:
                 contract = _turn_contract(store, branch_id, tools, turn_base_tree)
 
@@ -866,7 +926,7 @@ async def run_branch(store: Store, branch_id: str, model, tools: Tools, runner: 
             paused = getattr(tools, 'host_wait_seconds', 0)
             result = await step(store, branch_id, model, tools, runner,
                                 default_system_prompt=default_system_prompt,
-                                step_index=steps + 1, max_steps=max_steps,
+                                step_index=steps + 1, max_steps=max_steps, wrap_up_deadline=wrap_up_deadline,
                                 _progress=progress, _lease_hint=pending_lease_hint, closing_spec=closing_spec,
                                 _contract=contract, _wrote_workspace=wrote_workspace,
                                 on_event=on_event, _turn=turn, trunk_steps=trunk_steps, channel=channel)
@@ -889,7 +949,10 @@ async def run_branch(store: Store, branch_id: str, model, tools: Tools, runner: 
                 turn.mutation_checkpoint_scheduled = True
                 lease_limit = min(lease_limit, steps + 5)
             if soft_deadline is not None:
-                soft_deadline += getattr(tools, 'host_wait_seconds', 0) - paused
+                waited = getattr(tools, 'host_wait_seconds', 0) - paused
+                soft_deadline += waited
+                if wrap_up_deadline is not None:
+                    wrap_up_deadline += waited
             if not warned and progress.stall_warned:
                 _emit(on_event, dict(type='progress.stalled', branch_id=branch_id, severity='warning'))
             await safe_point()
@@ -911,8 +974,10 @@ async def run_branch(store: Store, branch_id: str, model, tools: Tools, runner: 
                 outcome = await _lease_checkpoint(
                     store, branch_id, model, tools, default_system_prompt, on_event,
                     steps=steps, max_steps=max_steps, wrote_workspace=wrote_workspace,
-                    contract=contract, turn=turn, runner=runner, trunk_steps=trunk_steps)
+                    contract=contract, turn=turn, runner=runner, trunk_steps=trunk_steps,
+                    wrap_up_warned=progress.wrap_up_warned)
                 steps += outcome.child_steps
+                folded += outcome.folded
                 await safe_point()
                 if outcome.action == "stop":
                     text = outcome.text or text

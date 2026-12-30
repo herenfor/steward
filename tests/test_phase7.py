@@ -174,11 +174,47 @@ def test_only_context_blocks_count_and_latest_check_wins(repo):
     assert context.pending_context_note(quoted, tools, contract) is None
 
 
-@pytest.mark.parametrize('window,soft', [(None, 250_000), (475_000, 360_800), (800_000, 620_800),
-                                         (100_000, 60_800), (110_000, 68_800), (8_000, 4_800)])
-def test_soft_fold_headroom(window, soft):
-    client = offline('chat', fold_tokens=window)
+@pytest.mark.parametrize('window,override,soft', [
+    (None, None, 250_000), (None, 400_000, 400_000), (475_000, None, 250_000), (800_000, None, 250_000),
+    (475_000, 360_800, 360_800), (800_000, 620_800, 620_800), (100_000, 90_000, 76_000),
+    (100_000, None, 60_800), (110_000, None, 68_800), (8_000, None, 4_800)])
+def test_soft_fold_headroom(window, override, soft):
+    client = offline('chat', fold_tokens=window, soft_fold_tokens=override)
     assert client.soft_fold_tokens == client.with_effort('high').soft_fold_tokens == soft
+
+
+def test_renew_folds_at_low_water_without_replaying_the_tool_tail(repo, monkeypatch):
+    store, branch, tools = repo
+    store.append_user(branch, 'Inspect café.')
+    monkeypatch.setattr(loop, 'EXPLORE_LEASE_STEPS', 1)
+    client = offline('chat',
+                     ModelReply(text='work ' * 500, tool_calls=[ToolCall('r', 'read', {'file_path': 'café'})]),
+                     ModelReply(text='Check next.\nSTEWARD_STATUS: RENEW', usage=Usage(prompt_tokens=185_000)),
+                     ModelReply(text='SUMMARY: first\nsecond\nRULED_OUT:\n- none\nNEXT: check\nthen finish'),
+                     ModelReply(text='Done.'))
+    result = asyncio.run(loop.run_branch(store, branch, client, tools, BatchRunner(1), max_steps=20))
+    assert (result.state, result.folded) == ('COMPLETE', 1)
+    _, checkpoint, handoff, resumed = payloads(client)
+    assert_prefix(checkpoint, handoff)
+    assert sum(m['role'] == 'tool' for m in items(handoff)) == 1
+    assert not any(m['role'] == 'tool' for m in items(resumed))
+    assert 'SUMMARY: first\nsecond\nRULED_OUT: - none\nNEXT: check\nthen finish' in store.folds(branch)[0]['receipt']
+    assert b'lease renewed' in wire(items(resumed)) and b'lease renewed' not in wire(store.raw_chain(branch))
+
+
+def test_stalled_successful_reads_drop_the_tail(repo):
+    store, branch, tools = repo
+    store.append_user(branch, 'Inspect café.')
+    call = ToolCall('r', 'read', {'file_path': 'café'})
+    client = offline('chat', ModelReply(text='work ' * 500, tool_calls=[call]),
+                     ModelReply(tool_calls=[call], usage=Usage(prompt_tokens=250_010)),
+                     ModelReply(text='SUMMARY: inspected\n' + 'x' * 1100 + '\nNEXT: finish'), ModelReply(text='Done.'))
+    result = asyncio.run(loop.run_branch(store, branch, client, tools, BatchRunner(1)))
+    assert result.state == 'COMPLETE' and result.folded == 1
+    _, _, handoff, resumed = payloads(client)
+    assert context.STALL_HINT in items(handoff)[-2]['content']
+    assert not any(m['role'] == 'tool' for m in items(resumed))
+    assert 'SUMMARY: inspected\n' + 'x' * 990 + '\nNEXT: finish' in store.folds(branch)[0]['receipt']
 
 
 @pytest.mark.parametrize('inplace', [True, False])

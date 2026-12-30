@@ -528,7 +528,7 @@ tr.search-hidden { display: none; }
       <div class="brand-mark"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 7 7" width="24" height="24" shape-rendering="crispEdges" aria-hidden="true"><path fill="#F3D5C0" fill-rule="evenodd" d="M1 2H2V1H4V2H5V3H4V4H5V3H6V6H5V5H2V6H1ZM2 3V4H3V3Z"/><path fill="#BBD9B5" fill-rule="evenodd" d="M5 1H6V2H5Z"/><path fill="#2D2520" fill-rule="evenodd" d="M2 3H3V4H2ZM4 3H5V4H4Z"/></svg></div>
       <div>
         <h1>Steward</h1>
-        <span>v2.11.0 · 因果微内核手册</span>
+        <span>v2.12.0 · 因果微内核手册</span>
       </div>
     </div>
     <div>
@@ -1277,7 +1277,7 @@ steward config --show   # 安全查看配置（自动脱敏 api_key）</pre>
               </tr>
               <tr>
                 <td><code>steward config</code></td>
-                <td><code>--profile</code> · <code>--permissions</code> · <code>--base-url</code> · <code>--api</code> · <code>--service-tier</code> · <code>--api-key</code> · <code>--model</code> · <code>--discover</code> · <code>--models</code> · <code>--add-model</code> · <code>--remove-model</code> · <code>--for-model</code> · <code>--efforts</code> · <code>--effort</code> · <code>--max-tokens</code> · <code>--fold-tokens</code> · <code>--set-default</code> · <code>--show</code> · <code>--check</code></td>
+                <td><code>--profile</code> · <code>--permissions</code> · <code>--base-url</code> · <code>--api</code> · <code>--service-tier</code> · <code>--api-key</code> · <code>--model</code> · <code>--discover</code> · <code>--models</code> · <code>--add-model</code> · <code>--remove-model</code> · <code>--for-model</code> · <code>--efforts</code> · <code>--effort</code> · <code>--max-tokens</code> · <code>--fold-tokens</code> · <code>--soft-fold-tokens</code> · <code>--run-timeout</code> · <code>--set-default</code> · <code>--show</code> · <code>--check</code></td>
                 <td>管理多凭据池 Profile、按需拉取上游模型、TUI/脚本白名单勾选与单模型覆盖。</td>
               </tr>
               <tr>
@@ -1357,7 +1357,7 @@ steward config --show   # 安全查看配置（自动脱敏 api_key）</pre>
               </tr>
               <tr>
                 <td>共享模型与运行时参数</td>
-                <td><code>--read-dir</code> · <code>--pack</code> · <code>--split</code> · <code>--probe</code> · <code>--max-worldlines</code> · <code>--worldline-timeout</code> · <code>--permissions</code> · <code>--base-url</code> · <code>--api</code> · <code>--service-tier</code> · <code>--api-key</code> · <code>--model</code> · <code>--profile</code> · <code>--effort</code> · <code>--max-tokens</code> · <code>--fold-tokens</code> · <code>--timeout</code> · <code>--idle-timeout</code> · <code>--max-steps</code> · <code>--no-guide</code></td>
+                <td><code>--read-dir</code> · <code>--pack</code> · <code>--split</code> · <code>--probe</code> · <code>--max-worldlines</code> · <code>--worldline-timeout</code> · <code>--run-timeout</code> · <code>--permissions</code> · <code>--base-url</code> · <code>--api</code> · <code>--service-tier</code> · <code>--api-key</code> · <code>--model</code> · <code>--profile</code> · <code>--effort</code> · <code>--max-tokens</code> · <code>--fold-tokens</code> · <code>--soft-fold-tokens</code> · <code>--timeout</code> · <code>--idle-timeout</code> · <code>--max-steps</code> · <code>--no-guide</code></td>
                 <td>同时适用于 <code>run</code>、<code>race</code>、<code>acp</code> 与顶层 <code>steward</code> 调用；未显式覆盖时，流式空闲/总超时与世界线硬截止按思考档位自动分级（<code>≤ medium</code>：<code>240s/900s</code>，<code>high</code>：<code>360s/1500s</code>，<code>xhigh/max/ultra</code>：<code>600s/2400s</code>），且子世界线在硬截止前自动进入 Soft Deadline 无工具收尾。</td>
               </tr>
             </tbody>

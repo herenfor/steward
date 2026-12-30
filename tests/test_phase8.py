@@ -170,10 +170,12 @@ def test_verbatim_multiturn_markov_and_new_turn(tmp_path, monkeypatch, has_tail)
         assert (third['checkpoint_node_id'], third['receipt']) == (checkpoint, boundary)
 
 
-@pytest.mark.parametrize('window,high,low', [(None, 250000, 180000), (800000, 620800, 446976),
-                                            (475000, 360800, 259776), (30000, 4800, 3456), (8000, 4800, 3456)])
-def test_dual_watermarks(window, high, low):
-    client = OpenAIStreamClient('http://offline', 'test', fold_tokens=window)
+@pytest.mark.parametrize('window,override,high,low', [
+    (None, None, 250000, 180000), (800000, None, 250000, 180000), (475000, None, 250000, 180000),
+    (800000, 620800, 620800, 446976), (475000, 360800, 360800, 259776),
+    (30000, None, 4800, 3456), (8000, None, 4800, 3456)])
+def test_dual_watermarks(window, override, high, low):
+    client = OpenAIStreamClient('http://offline', 'test', fold_tokens=window, soft_fold_tokens=override)
     for model in (client, client.with_effort('high')):
         assert (model.soft_fold_tokens, model.soft_fold_low_tokens) == (high, low)
 
@@ -219,13 +221,15 @@ def test_causal_phase_gate(repo, monkeypatch):
     model = SimpleNamespace(soft_fold_tokens=100, hard_context_tokens=101)
     monkeypatch.setattr(store, 'record_fold', lambda *a, **kw: 'f')
 
-    def gate(tokens=72, steps=11):
+    def gate(tokens=72, steps=11, wrap_up=False):
         monkeypatch.setattr(context, 'estimated_tokens', lambda *a: tokens)
         b = store.branch(branch)
         return asyncio.run(context.post_step_fold(store, branch, b.head_id, b.tree_id, model, None,
-                                                  contract=contract, remaining_steps=steps, sent_messages=[], result_count=1))
+                                                  contract=contract, remaining_steps=steps, wrap_up_warned=wrap_up,
+                                                  sent_messages=[], result_count=1))
 
     assert not gate(71) and gate() and not gate(99, 10) and gate(100, 0)
+    assert not gate(99, wrap_up=True) and gate(100, wrap_up=True)
     (ws / 'code').write_text('edit\n')
     tree = snapshots.capture(store.db, ws)
     n1 = note(store, branch, 'first edit', tree)
@@ -250,6 +254,10 @@ def test_causal_phase_gate(repo, monkeypatch):
     note(store, branch, 'external write', base)
     contract.min_receipt_id = 99
     assert not gate()  # Same tree, but not read-only recon.
+    contract.commands = ()
+    assert gate()  # Completed external-only work without a verification contract.
+    contract.pending = True
+    assert not gate()
 
 
 def test_objective_radius_in_closing_and_lease(repo):
@@ -278,12 +286,14 @@ def test_failed_cycle_handoff_wire_prefix(repo, api):
     model = OpenAIStreamClient('http://offline', 'test', api=api, reasoning_mode='active_turn')
     handoff = 'SUMMARY: new content\nRULED_OUT: empty file\nNEXT: inspect check'
     model._stream_once = Mock(side_effect=[
-        ModelReply(reasoning='modify code', tool_calls=[ToolCall('w', 'write', {'file_path': 'code', 'content': 'new'})]),
+        ModelReply(text='work ' * 500, reasoning='modify code',
+                   tool_calls=[ToolCall('w', 'write', {'file_path': 'code', 'content': 'new'})]),
         ModelReply(reasoning='verify', tool_calls=[ToolCall('b', 'bash', {'command': 'false'})], usage=Usage(prompt_tokens=180_001)),
         ModelReply(text=handoff)])
     runner = BatchRunner(1)
     assert not asyncio.run(loop.step(store, branch, model, tools, runner)).folded
     assert asyncio.run(loop.step(store, branch, model, tools, runner, step_index=2, max_steps=13)).folded
+    assert not store.young_messages(branch)
     p, q, h = [call.args[0] for call in model._stream_once.call_args_list]
     key = 'messages' if api == 'chat' else 'input'
     assert p[key] == q[key][:len(p[key])] and q[key] == h[key][:len(q[key])]
@@ -306,7 +316,7 @@ def test_online_post_step_fold_hot_tail_cache_prefix_and_claims(repo, api):
     (ws / 'tail_edit.py').write_text('version = 1\n')
     branch = store.create_root(ws, DEFAULT_SYSTEM_PROMPT)
     store.append_user(branch, 'inspect then fix')
-    tools = Tools(db=store.db, workspace=ws, verification_commands=('false',))
+    tools = Tools(db=store.db, workspace=ws, verification_commands=('true',))
     model = OpenAIStreamClient('http://offline', 'test', api=api, reasoning_mode='active_turn')
     handoff = ('SUMMARY: Checkpoint read complete.\n'
                'CLAIM: keep.py | stable returns 1\n'
@@ -320,8 +330,8 @@ def test_online_post_step_fold_hot_tail_cache_prefix_and_claims(repo, api):
         ModelReply(reasoning='plan 3', tool_calls=[ToolCall('r3', 'read', {'file_path': 'keep.py', 'outline': True})]),
         ModelReply(reasoning='plan 4', tool_calls=[ToolCall('e4', 'edit', {
             'file_path': 'tail_edit.py', 'old_string': 'version = 1', 'new_string': 'version = 2'})]),
-        ModelReply(reasoning='plan 5', tool_calls=[ToolCall('b5', 'bash', {'command': 'false'})],
-                   usage=Usage(prompt_tokens=180_001)),
+        ModelReply(reasoning='plan 5', tool_calls=[ToolCall('b5', 'bash', {'command': 'true'})],
+                   usage=Usage(prompt_tokens=250_001)),
         ModelReply(text=handoff),
         ModelReply(reasoning='plan 6', tool_calls=[ToolCall('r6', 'read', {'file_path': 'keep.py'})]),
     ])
@@ -351,7 +361,7 @@ def test_online_post_step_fold_hot_tail_cache_prefix_and_claims(repo, api):
 
     receipt = fold['receipt']
     assert 'keep.py | inspected: 1-2 | claim' in receipt and 'tail_edit.py | inspected: 1-1 | claim' in receipt
-    assert 'false -> 1' not in receipt  # Lives verbatim in hot tail; zero duplication.
+    assert 'true -> 0' not in receipt  # Lives verbatim in hot tail; zero duplication.
     (ws / 'keep.py').write_text('def stable():\n    return 2\n')
     (ws / 'tail_edit.py').write_text('version = 3\n')
     store.append_user(branch, 'recheck', tree_id=snapshots.capture(store.db, ws))

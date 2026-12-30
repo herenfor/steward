@@ -32,9 +32,9 @@ from .paths import normalise_permissions
 _CONFIG_NAME = "config.json"
 EFFORT_ORDER = ("none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent")
 EFFORT_LABELS = {e: "Extra high" if e == "xhigh" else e.title() for e in EFFORT_ORDER}
-TIMEOUT_FIELDS = ("timeout", "idle_timeout", "worldline_timeout")
+TIMEOUT_FIELDS = ("timeout", "idle_timeout", "worldline_timeout", "run_timeout")
 MOUNT_FIELDS = ("read_dirs", "write_dirs", "packs")
-_MODEL_FIELDS = {"api", "service_tier", "reasoning_effort", "max_tokens", "fold_tokens", *TIMEOUT_FIELDS}
+_MODEL_FIELDS = {"api", "service_tier", "reasoning_effort", "max_tokens", "fold_tokens", "soft_fold_tokens", *TIMEOUT_FIELDS}
 _SESSION_ID = re.compile(r"[A-Za-z0-9_.-]{1,120}")
 _SECRET_KEYS = frozenset({
     "api_key", "apikey", "authorization", "password", "secret", "token",
@@ -511,7 +511,7 @@ def _prepare_config(cfg, profiles):
         if isinstance(section, dict):
             for key in MOUNT_FIELDS:
                 path_list(section, key)
-            for key in ("timeout", "idle_timeout", "worldline_timeout"):
+            for key in TIMEOUT_FIELDS:
                 if key in section:
                     normalise_positive_seconds(section[key], key)
 
@@ -892,10 +892,6 @@ def resolve_profile(config: dict | None = None, profile: str | None = None,
         max_tokens = int(max_tokens)
     if max_tokens is not None and (type(max_tokens) is not int or max_tokens < 1):
         raise ValueError("max_tokens must be a positive integer")
-    fold_tokens = normalise_fold_tokens(pick("fold_tokens"))
-    timeout = normalise_positive_seconds(pick("timeout", top_level=True), "timeout")
-    idle_timeout = normalise_positive_seconds(pick("idle_timeout", top_level=True), "idle_timeout")
-    worldline_timeout = normalise_positive_seconds(pick("worldline_timeout", top_level=True), "worldline_timeout")
     commands = overrides.get("verification_commands")
     checks_configured = commands is not None or "verification_commands" in selected
     if commands is None:
@@ -910,10 +906,9 @@ def resolve_profile(config: dict | None = None, profile: str | None = None,
         "oauth": _profile_oauth(selected),
         "model": str(model or ""),
         "max_tokens": max_tokens,
-        "fold_tokens": fold_tokens,
-        "timeout": timeout,
-        "idle_timeout": idle_timeout,
-        "worldline_timeout": worldline_timeout,
+        "fold_tokens": normalise_fold_tokens(pick("fold_tokens")),
+        "soft_fold_tokens": normalise_fold_tokens(pick("soft_fold_tokens")),
+        **{key: normalise_positive_seconds(pick(key, top_level=True), key) for key in TIMEOUT_FIELDS},
         "reasoning_effort": normalise_effort(effort),
         "verification_commands": check_commands(commands),
         "checks_configured": checks_configured,

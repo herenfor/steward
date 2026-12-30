@@ -31,7 +31,9 @@ Prebuilt Steward release archives and wheels run on Linux x86_64/aarch64 and mac
 - `--service-tier <tier>` — provider service tier (e.g. `fast`, `priority`, `flex`, or `none` to clear).
 - `--api-key <key>` — override API key.
 - `--max-tokens <int>` — positive integer output token cap.
-- `--fold-tokens <spec>` — causal fold high-water mark (`>= 8000`, e.g. `400k`, `475000`, or `none`).
+- `--fold-tokens <spec>` — physical context window / hard preflight guard (`>= 8000`, e.g. `475k`, `1048576`, or `none`).
+- `--soft-fold-tokens <spec>` — optional cognitive soft-fold high-water mark (`>= 8000`, or `none`; defaults to `min(250k, 80% of hard window)` so large 1M windows still fold cleanly at `250K`).
+- `--run-timeout <sec>` — optional overall turn wall-clock budget in seconds (triggers an automatic 85% tool-enabled wind-down reminder and pre-cutoff closing summary).
 - `--timeout <sec>` — override per-request total stream timeout in seconds (defaults by active effort: `<= medium` `900s`, `high` `1500s`, `xhigh|max|ultra` `2400s`).
 - `--idle-timeout <sec>` — override per-request SSE idle timeout in seconds (defaults by active effort: `<= medium` `240s`, `high` `360s`, `xhigh|max|ultra` `600s`; synced to `socket_timeout` and `with_effort`).
 - `--max-steps <int>` — max tool steps per turn (default `120`).
@@ -48,7 +50,7 @@ Prebuilt Steward release archives and wheels run on Linux x86_64/aarch64 and mac
 - **`steward doctor`** — diagnose runtime and configuration readiness (`--output text|json|jsonl`, `--profile`, `--base-url`, `--api`, `--api-key`, `--model`). JSON and JSONL emit one `steward.doctor.v1` report; exit 1 means a core runtime check failed, not merely that model setup is incomplete.
   - `platform` checks required POSIX `dir_fd` operations, `O_DIRECTORY`, `O_NOFOLLOW`, `O_NONBLOCK`, `fcntl.flock` and process-group fencing. Linux `/proc` escapee discovery is optional. For bridge execution errors in a shared checkout, check execute permissions and set `STEWARD_KERNEL_BIN` to a build matching the local OS and CPU.
 - **`steward config`** — manage profiles, on-demand discovery, model whitelists, and per-model overrides:
-  - Flags: `--profile`, `--permissions <mode|none>`, `--base-url`, `--api <proto|none>`, `--service-tier <tier|none>`, `--api-key`, `--model` (profile default model), `--effort`, `--efforts <csv|empty|auto>`, `--max-tokens`, `--fold-tokens`, `--discover`, `--models <csv|all|clear|none>`, `--add-model <csv>` (repeatable), `--remove-model <csv>` (repeatable), `--for-model <model_id>`, `--set-default`, `--show` (masks `api_key`), `--check` (live `/models` probe).
+  - Flags: `--profile`, `--permissions <mode|none>`, `--base-url`, `--api <proto|none>`, `--service-tier <tier|none>`, `--api-key`, `--model` (profile default model), `--effort`, `--efforts <csv|empty|auto>`, `--max-tokens`, `--fold-tokens`, `--soft-fold-tokens`, `--run-timeout`, `--discover`, `--models <csv|all|clear|none>`, `--add-model <csv>` (repeatable), `--remove-model <csv>` (repeatable), `--for-model <model_id>`, `--set-default`, `--show` (masks `api_key`), `--check` (live `/models` probe).
   - Interactive TTY: `steward config` or `steward config --profile <name> --discover` opens a zero-dependency arrow-key TUI (`↑/↓/j/k`, `PgUp/PgDn`, `Space` toggle, `a` toggle visible, `/` live filter, `Esc` clear/cancel, `Enter` confirm, `q`/`Ctrl-C` abort) followed by single-select default model & default effort; falls back cleanly to numbered line input off-TTY and respects `NO_COLOR`.
   - Non-TTY `--discover` without selection flags prints discovered models, `[responses]` API clues, and default efforts without mutating `config.json`.
 - **`steward skill`** — `list [--cwd DIR] [--discover-external] [--output text|json]` (`steward.skills.v1`), `add [NAME] DIR [--disabled]`, `remove NAME`, `enable NAME`, `disable NAME`. Workspace `.steward/skills` and `.agents/skills`, global `~/.config/steward/skills` and registered `config.json.skills` are selected when valid and enabled. External discovery is inventory only. On run, race and acp, repeat `--skill NAME_OR_DIR` for exact selection (even disabled), or use `--no-skills`. Read SKILL.md on demand; no PATH, tools or checks added.
@@ -138,7 +140,7 @@ Prebuilt Steward release archives and wheels run on Linux x86_64/aarch64 and mac
 
 ### Phase 8 Dual-Watermark Causal Working-Set Fold
 - **Phase-aware hysteresis**:
-  - Low-water mark `180K` / Soft ceiling `250K` tokens (scales proportionally `18/25` when `--fold-tokens` is explicitly configured; soft ceiling follows `80%` of hard window).
+  - Low-water mark `180K` / Soft ceiling `250K` tokens (capped at `250K` by default even on `475K`–`1M` `--fold-tokens` windows to preserve attention hygiene; override explicitly via `--soft-fold-tokens`, scaling low-water proportionally `18/25`).
   - Below `180K`: never folds (pure append-only prefix).
   - `[180K, 250K)`: folds only on natural phase boundaries (clean-tree recon boundary, verified check boundary, or non-zero `bash` feedback boundary in the current dirty epoch).
   - `>= 250K`: deterministic fold after step commit (plus pre-flight hard guardrail before every request so the active user prompt is never truncated).
@@ -181,7 +183,7 @@ Prebuilt Steward release archives and wheels run on Linux x86_64/aarch64 and mac
 ## 5. ACP v1 Server (`steward acp`)
 
 - **Transport**: JSON-RPC 2.0 over stdio (one UTF-8 JSON object per line; errors: `-32700` parse, `-32600` invalid request, `-32601` unknown method, `-32602` invalid params/mode/busy/unsupported effort). For remote launches via `ssh -T`, redirect any login shell/profile output to `stderr` so `stdout`/`stdin` carry only pure JSON-RPC frames.
-- **Handshake (`initialize`)** includes `protocolVersion: 1`, `agentInfo: {name: "steward", version: "2.11.0"}`, `loadSession: true`, `sessionCapabilities: {list, resume, fork, close}`, `promptCapabilities: {image: true}`, `mcpCapabilities: {http: true, sse: false}`, `_meta.steering.supported: true`, `_meta.steward: {contractVersion: 1, methods: [...], hostBridge: {server: "dsbot", tools: ["dsbot_list_tools", "dsbot_call_tool"]}, readMounts: true, readOnlyExec: true}`.
+- **Handshake (`initialize`)** includes `protocolVersion: 1`, `agentInfo: {name: "steward", version: "2.12.0"}`, `loadSession: true`, `sessionCapabilities: {list, resume, fork, close}`, `promptCapabilities: {image: true}`, `mcpCapabilities: {http: true, sse: false}`, `_meta.steering.supported: true`, `_meta.steward: {contractVersion: 1, methods: [...], hostBridge: {server: "dsbot", tools: ["dsbot_list_tools", "dsbot_call_tool"]}, readMounts: true, readOnlyExec: true}`.
 - **Standard session methods**:
   - `session/new(cwd, mcpServers?, _meta.steward.{readDirs?, packs?}?)` — open fresh root; returns `{sessionId, modes, models, configOptions}`.
   - `session/load(sessionId, cwd?, mcpServers?, _meta.steward.{readDirs?, packs?}?)` — open, re-authorize mounts & replay raw user/assistant history (including images).

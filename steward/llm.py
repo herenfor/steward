@@ -73,6 +73,9 @@ _ACTIVE_TIMEOUTS: contextvars.ContextVar[tuple[float, float] | None] = contextva
 _UNSET = object()
 HANDOFF_SUFFIX = ":handoff"
 _LONG_WAIT_STALL_SECONDS = 180.0
+_MID_STREAM_COST_SECONDS = 30.0
+_HEAVY_RETRY_PROMPT_TOKENS = 64_000
+_HEAVY_RETRY_PROMPT_BYTES = 256_000
 _MAX_RETRY_AFTER_SECONDS = 120.0
 _QUOTA_ERROR_RE = re.compile(r"insufficient[_ -]quota|quota[_ -]exceeded", re.I)
 _RESPONSES_ACTIVITY_EVENTS = frozenset({
@@ -173,11 +176,13 @@ class ModelTransportError(RuntimeError):
     """A request failed before a complete reply was assembled."""
 
     def __init__(self, message: str, *, retryable: bool = True,
-                 ttft_ms: float | None = None, timed_out: bool = False) -> None:
+                 ttft_ms: float | None = None, timed_out: bool = False,
+                 mid_stream: bool = False) -> None:
         super().__init__(message)
         self.retryable = retryable
         self.ttft_ms = ttft_ms
         self.timed_out = timed_out
+        self.mid_stream = mid_stream or ttft_ms is not None
 
 
 class ModelHTTPError(ModelTransportError):
@@ -314,6 +319,7 @@ class AttemptRecord:
     reasoning_effort: str | None = None
     api: str = "chat"
     service_tier: str | None = None
+    mid_stream: bool = False
 
 
 @dataclass
@@ -1487,6 +1493,7 @@ class OpenAIStreamClient:
                  max_retries: int = 5, retry_backoff: float = 1.0, retry_max_backoff: float = 16.0,
                  max_tokens: int | None = None,
                  fold_tokens: int | None = None,
+                 soft_fold_tokens: int | None = None,
                  telemetry: Telemetry | None = None,
                  user_agent: str = "steward-v2/1.0",
                  reasoning_effort: str | None = None,
@@ -1527,9 +1534,11 @@ class OpenAIStreamClient:
         if max_tokens is not None and (type(max_tokens) is not int or max_tokens < 1):
             raise ValueError("max_tokens must be a positive integer")
         self.max_tokens = max_tokens
-        if fold_tokens is not None and (type(fold_tokens) is not int or fold_tokens < 8_000):
-            raise ValueError("fold_tokens must be an integer >= 8000")
+        for name, tokens in (("fold_tokens", fold_tokens), ("soft_fold_tokens", soft_fold_tokens)):
+            if tokens is not None and (type(tokens) is not int or tokens < 8_000):
+                raise ValueError(f"{name} must be an integer >= 8000")
         self.fold_tokens = fold_tokens
+        self._soft_fold_tokens = soft_fold_tokens
         self.max_retries = max_retries
         if retry_backoff < 0 or retry_max_backoff < 0:
             raise ValueError("retry backoff must be non-negative")
@@ -1604,7 +1613,9 @@ class OpenAIStreamClient:
     @property
     def soft_fold_tokens(self) -> int:
         hard = self.hard_context_tokens
-        return SOFT_FOLD_TOKENS if hard is None else hard * 4 // 5
+        if self._soft_fold_tokens is not None:
+            return min(self._soft_fold_tokens, hard) if hard is not None else self._soft_fold_tokens
+        return SOFT_FOLD_TOKENS if hard is None else min(SOFT_FOLD_TOKENS, hard * 4 // 5)
 
     @property
     def soft_fold_low_tokens(self) -> int:
@@ -1710,17 +1721,28 @@ class OpenAIStreamClient:
                 # A usage-only streamed reply has no side effects; retry like a transport blip.
                 retryable = (exc.retryable if isinstance(exc, ModelTransportError)
                              else isinstance(exc, ModelResponseError) and str(exc) == "empty streamed reply")
+                mid_stream = (isinstance(exc, ModelTransportError)
+                              and not isinstance(exc, ModelHTTPError)
+                              and exc.mid_stream)
                 self.telemetry.finish_attempt(req_id, AttemptRecord(
                     branch_id=branch_id, attempt=attempts, ok=False, elapsed_ms=elapsed_ms,
                     ttft_ms=exc.ttft_ms if isinstance(exc, ModelTransportError) else None,
                     http_status=exc.status if isinstance(exc, ModelHTTPError) else None,
                     error_type=type(exc).__name__, error=str(exc), retryable=retryable,
                     reasoning_effort=effort, api=self.api, service_tier=self.service_tier,
+                    mid_stream=mid_stream,
                 ))
-                if (isinstance(exc, ModelTransportError) and exc.timed_out
-                        and elapsed_ms >= _LONG_WAIT_STALL_SECONDS * 1000):
+                gauge = self.telemetry.token_gauge(branch_id)
+                heavy_prompt = (
+                    (gauge is not None and gauge[0] >= _HEAVY_RETRY_PROMPT_TOKENS)
+                    or sum(_serialized_bytes(m, sent_reasoning[0]) for m in outbound) >= _HEAVY_RETRY_PROMPT_BYTES
+                )
+                heavy_5xx = heavy_prompt and isinstance(exc, ModelHTTPError) and exc.status >= 500
+                if (elapsed_ms >= _LONG_WAIT_STALL_SECONDS * 1000
+                        or (mid_stream and (heavy_prompt or elapsed_ms >= _MID_STREAM_COST_SECONDS * 1000))
+                        or heavy_5xx):
                     long_wait = True
-                if long_wait and total_attempts >= 2:
+                if long_wait and attempts >= 2:
                     raise
                 if isinstance(exc, ModelHTTPError):
                     detail = str(exc).lower()
@@ -1946,9 +1968,11 @@ class OpenAIStreamClient:
         eff_timeout, eff_idle = _ACTIVE_TIMEOUTS.get() or (self.timeout, self.idle_timeout)
         socket_timeout = min(eff_timeout, eff_idle)
         received_headers = False
+        stream_started = False
         try:
             for redirects in range(11):
                 received_headers = False
+                stream_started = False
                 with self._pool.response(request, socket_timeout) as response:
                     received_headers = True
                     status = response.status
@@ -1975,6 +1999,7 @@ class OpenAIStreamClient:
                                              retryable=retryable,
                                              retry_after=_retry_after(response.headers.get('Retry-After')),
                                              quota_exhausted=quota_exhausted)
+                    stream_started = True
                     if 'text/event-stream' in response.headers.get('Content-Type', '').lower():
                         parse = {
                             'responses': self._parse_responses_sse,
@@ -1988,10 +2013,16 @@ class OpenAIStreamClient:
                         'gemini': self._parse_gemini_json,
                     }.get(self.api, self._parse_nonstream)
                     return parse(response.read(), on_delta)
+        except ModelTransportError as exc:
+            if stream_started and not isinstance(exc, ModelHTTPError):
+                exc.mid_stream = True
+            raise
         except (http.client.HTTPException, OSError, EOFError) as exc:
             where = 'stream broke' if received_headers else 'transport error'
             timed_out = isinstance(exc, (TimeoutError, socket.timeout)) or 'timed out' in str(exc).lower()
-            raise ModelTransportError(f"model {where}: {exc}", timed_out=timed_out) from None
+            raise ModelTransportError(
+                f"model {where}: {exc}", timed_out=timed_out, mid_stream=stream_started
+            ) from None
 
     def _progress(self, phase: str, chars: int) -> None:
         self.telemetry.progress_attempt(_ACTIVE_REQUEST.get(), phase, chars)

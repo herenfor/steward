@@ -93,7 +93,8 @@ def make_model(resolved: dict, telemetry: Telemetry) -> OpenAIStreamClient:
         auth_provider=auth.profile_bearer_provider(resolved),
         api=resolved.get("api"), service_tier=resolved.get("service_tier"),
         telemetry=telemetry, max_tokens=resolved.get("max_tokens"),
-        fold_tokens=resolved.get("fold_tokens"), reasoning_effort=resolved.get("reasoning_effort"),
+        fold_tokens=resolved.get("fold_tokens"), soft_fold_tokens=resolved.get("soft_fold_tokens"),
+        reasoning_effort=resolved.get("reasoning_effort"),
         timeout=resolved.get("timeout"), idle_timeout=resolved.get("idle_timeout"),
     )
 
@@ -530,6 +531,7 @@ async def execute_turn(handle: SessionHandle, prompt: str, resolved: dict, telem
         return await run_turn_inplace(
             handle.store, handle.branch_id, prompt, client, runner,
             baseline_tree=handle.entry.get("base_tree"), review=review, max_steps=max_steps,
+            run_timeout=resolved.get('run_timeout'),
             review_max_steps=resolved.get('review_max_steps') or DEFAULT_REVIEW_MAX_STEPS,
             review_effort=resolved.get('review_effort'),
             spill_dir=config.session_spill_dir(sid, handle.store_root) if sid else None, on_event=on_event,

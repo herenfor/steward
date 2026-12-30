@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import json
 import os
-import signal
+from pathlib import Path
 import sys
 import threading
 from typing import Any, BinaryIO
@@ -62,6 +62,7 @@ MCP_SERVER_TOOLS: tuple[dict[str, Any], ...] = (
                 "model": {"type": "string", "description": "Optional model or <profile>/<model> override."},
                 "continue_session": {"type": "boolean", "description": "Resume active workspace session (-c)."},
                 "new_turn": {"type": "boolean", "description": "Start a clean turn boundary when continuing (-c --new-turn)."},
+                "timeout_seconds": {"type": "integer", "description": "Optional overall wall-clock budget in seconds (--run-timeout)."},
             },
             "required": ["prompt", "cwd"],
         },
@@ -131,7 +132,16 @@ MCP_SERVER_TOOLS: tuple[dict[str, Any], ...] = (
 
 
 def _steward_cmd_prefix() -> list[str]:
-    return [sys.executable, "-m", "steward"]
+    launcher = Path(__file__).resolve().parent.parent / "bin" / "steward"
+    return [sys.executable, str(launcher)] if launcher.is_file() else [sys.executable, "-m", "steward"]
+
+
+def _event_tools(event: dict[str, Any]) -> list[str]:
+    raw = event.get("tools")
+    if isinstance(raw, (list, tuple)):
+        return [str(t) for t in raw if t]
+    single = event.get("name") or event.get("tool")
+    return [str(single)] if single else []
 
 
 def _progress_summary(event: dict[str, Any]) -> str | None:
@@ -139,14 +149,26 @@ def _progress_summary(event: dict[str, Any]) -> str | None:
     step = event.get("step")
     branch = event.get("role") or event.get("branch") or ""
     tag = f"[{branch}] " if branch and branch != "trunk" else ""
+    step_prefix = f"step {step}: " if step is not None else ""
     if kind == "step.started":
-        return f"{tag}step {step}: thinking..."
+        return f"{tag}{step_prefix}thinking..."
     if kind == "tool.started":
-        tools = event.get("tools") or ([event["tool"]] if event.get("tool") else [])
-        names = ", ".join(str(t) for t in tools[:4])
-        return f"{tag}step {step}: running {names}" if names else None
+        names = ", ".join(_event_tools(event)[:4])
+        return f"{tag}{step_prefix}running {names}" if names else None
     if kind == "step.committed":
-        return f"{tag}step {step} committed"
+        return f"{tag}step {step} committed" if step is not None else f"{tag}step committed"
+    if kind in {"step.heartbeat", "tool.heartbeat"}:
+        raw_ms = event.get("elapsed_ms")
+        secs = (
+            int(round(float(raw_ms) / 1000.0))
+            if raw_ms is not None
+            else int(round(float(event.get("elapsed_s") or event.get("elapsed") or 0)))
+        )
+        if kind == "step.heartbeat":
+            phase = str(event.get("phase") or "waiting")
+            return f"{tag}{step_prefix}{phase} ({secs}s)"
+        names = ", ".join(_event_tools(event)[:3]) or "tools"
+        return f"{tag}{step_prefix}running {names} ({secs}s)"
     if kind in {"worldline.split", "probe.started", "race.started", "review.started", "review.finished"}:
         return f"{tag}{kind}"
     return None
@@ -198,6 +220,9 @@ def _build_cli_argv(name: str, args: dict[str, Any]) -> tuple[list[str], bool]:
             cmd.extend(["--effort", str(effort)])
         if model := args.get("model"):
             cmd.extend(["--model", str(model)])
+        timeout_seconds = args.get("timeout_seconds")
+        if isinstance(timeout_seconds, (int, float)) and not isinstance(timeout_seconds, bool) and int(timeout_seconds) > 0:
+            cmd.extend(["--run-timeout", str(int(timeout_seconds))])
         cmd.extend(["-p", prompt])
         return cmd, True
 
@@ -392,6 +417,9 @@ def _read_message(stream: BinaryIO) -> tuple[dict[str, Any] | None, bool]:
         return json.loads(stripped.decode("utf-8")), False
 
 
+_terminate_proc = mcp.terminate_peripheral_worker
+
+
 def serve_stdio(
     stdin: BinaryIO | None = None,
     stdout: BinaryIO | None = None,
@@ -404,16 +432,20 @@ def serve_stdio(
     framed_mode = False
     active_lock = threading.Lock()
     active_procs: dict[Any, Any] = {}
+    closing = False
     workers: list[threading.Thread] = []
 
     def send(payload: dict[str, Any]) -> None:
         raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         with write_lock:
-            if framed_mode:
-                out_stream.write(f"Content-Length: {len(raw)}\r\n\r\n".encode("ascii") + raw)
-            else:
-                out_stream.write(raw + b"\n")
-            out_stream.flush()
+            try:
+                if framed_mode:
+                    out_stream.write(f"Content-Length: {len(raw)}\r\n\r\n".encode("ascii") + raw)
+                else:
+                    out_stream.write(raw + b"\n")
+                out_stream.flush()
+            except (BrokenPipeError, ValueError):
+                return
 
     def handle_call(req_id: Any, params: dict[str, Any]) -> None:
         tool_name = str(params.get("name") or "")
@@ -434,7 +466,13 @@ def serve_stdio(
 
         def reg(proc: Any) -> None:
             with active_lock:
-                active_procs[req_id] = proc
+                if closing:
+                    terminate_now = True
+                else:
+                    active_procs[req_id] = proc
+                    terminate_now = False
+            if terminate_now:
+                _terminate_proc(proc)
 
         def unreg(_proc: Any) -> None:
             with active_lock:
@@ -502,12 +540,15 @@ def serve_stdio(
             with active_lock:
                 proc = active_procs.get(target_id)
             if proc is not None and proc.poll() is None:
-                try:
-                    os.killpg(proc.pid, signal.SIGTERM)
-                except OSError:
-                    proc.terminate()
+                threading.Thread(target=_terminate_proc, args=(proc,), daemon=True).start()
         elif req_id is not None:
             send({"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": f"method not found: {method}"}})
+
+    with active_lock:
+        closing = True
+        remaining = list(active_procs.values())
+    for proc in remaining:
+        _terminate_proc(proc)
 
     for w in workers:
         w.join(timeout=2.0)

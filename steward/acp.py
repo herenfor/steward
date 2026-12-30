@@ -320,6 +320,7 @@ class _CapabilitySpec:
     read_dirs: tuple[str, ...] = ()
     write_dirs: tuple[str, ...] = ()
     fold_tokens: int | None = None  # None inherits the ambient window.
+    soft_fold_tokens: int | None = None
     packs: tuple[str, ...] = ()
     skills: tuple[str, ...] | None = None
     no_skills: bool = False
@@ -335,10 +336,11 @@ class _Epoch:
     selected: tuple[skills.Skill, ...]
     bus: mcp.McpBus | None
     fold_tokens: int | None
+    soft_fold_tokens: int | None
 
     def catalog(self) -> dict:
         return dict(skills=[s.name for s in self.selected], readDirs=list(self.spec.read_dirs),
-                    writeDirs=list(self.spec.write_dirs), foldTokens=self.fold_tokens,
+                    writeDirs=list(self.spec.write_dirs), foldTokens=self.fold_tokens, softFoldTokens=self.soft_fold_tokens,
                     packs=list(self.spec.packs), mcpServers=sorted(self.spec.servers))
 
 
@@ -353,6 +355,7 @@ class _Session:
     allowed_efforts: tuple[str, ...]
     dsbot: _Dsbot | None
     ambient_fold_tokens: int | None = None
+    ambient_soft_fold_tokens: int | None = None
     last_usage_tokens: int | None = None
     policy: ExecutionPolicy | None = None
     pack_checks: tuple[str, ...] = ()
@@ -586,6 +589,10 @@ class _Server:
         def paths(key, default):
             return tuple(config.path_list(params, key)) if key in params else default
 
+        def tokens(key, default):
+            value = params.get(key, default)
+            return None if type(value) is int and value == 0 else config.normalise_fold_tokens(value)
+
         ceiling = getattr(self.args, 'no_skills', False)
         has_skills, has_flag = 'skills' in params, 'noSkills' in params
         disabled = _flag(params, 'noSkills', base.no_skills)
@@ -606,12 +613,10 @@ class _Server:
             servers = mcp.parse_acp_servers(params['mcpServers'])
             if getattr(self.args, 'no_mcp', False) and params['mcpServers']:
                 raise ValueError('MCP disabled by --no-mcp')
-        fold_tokens = base.fold_tokens
-        if 'foldTokens' in params:
-            value = params['foldTokens']
-            fold_tokens = None if type(value) is int and value == 0 else config.normalise_fold_tokens(value)
         return _CapabilitySpec(read_dirs=paths('readDirs', base.read_dirs),
-                               write_dirs=paths('writeDirs', base.write_dirs), fold_tokens=fold_tokens,
+                               write_dirs=paths('writeDirs', base.write_dirs),
+                               fold_tokens=tokens('foldTokens', base.fold_tokens),
+                               soft_fold_tokens=tokens('softFoldTokens', base.soft_fold_tokens),
                                packs=paths('packs', base.packs), skills=targets, no_skills=disabled, servers=servers)
 
     def _resolve_policy(self, resolved, cwd, spill_dir, spec, cfg, *, write_workspace=None,
@@ -641,8 +646,8 @@ class _Server:
         return policy, checks, selected
 
     def reconfigure(self, session, params):
-        if unknown := set(params) - {'sessionId', 'readDirs', 'writeDirs', 'foldTokens', 'packs', 'skills',
-                                     'noSkills', 'mcpServers'}:
+        if unknown := set(params) - {'sessionId', 'readDirs', 'writeDirs', 'foldTokens', 'softFoldTokens',
+                                     'packs', 'skills', 'noSkills', 'mcpServers'}:
             raise ValueError(f'cannot reconfigure: {", ".join(sorted(unknown))}')
         active = session.active_epoch
         desired = session.pending_epoch or active
@@ -658,7 +663,8 @@ class _Server:
         additions = {n: s for n, s in spec.servers.items() if s != active.spec.servers.get(n)}
         bus = mcp.McpBus(additions, session_id=session.sid, store_root=self.store_root) if session.mcp_enabled else None
         candidate = _Epoch(desired.number + 1, spec, policy, checks, selected, bus,
-                           spec.fold_tokens or session.ambient_fold_tokens)
+                           spec.fold_tokens or session.ambient_fold_tokens,
+                           spec.soft_fold_tokens or session.ambient_soft_fold_tokens)
         session.discard_pending()
         session.pending_epoch = candidate
         idle = session.turn is None
@@ -691,8 +697,10 @@ class _Server:
         session.active_epoch, session.pending_epoch = new, None
         session.policy, session.pack_checks, session.mcp_bus = new.policy, new.checks, new.bus
         session.resolved['fold_tokens'] = new.fold_tokens
+        session.resolved['soft_fold_tokens'] = new.soft_fold_tokens
         if model is not None:
             model.fold_tokens = new.fold_tokens
+            model._soft_fold_tokens = new.soft_fold_tokens
         if not session.resolved['checks_configured']:
             session.resolved['verification_commands'] = () if is_read_only_permission(session.mode) else new.checks
         if old.bus is not None and old.bus.clients:
@@ -733,7 +741,7 @@ class _Server:
         resolved = config.resolve_profile(cfg, self.args.profile, {
             key: getattr(self.args, key, None) for key in (
                 "base_url", "api", "service_tier", "api_key", "model",
-                "effort", "max_tokens", "fold_tokens", "permissions", *config.TIMEOUT_FIELDS)})
+                "effort", "max_tokens", "fold_tokens", "soft_fold_tokens", "permissions", *config.TIMEOUT_FIELDS)})
         profile, mid = resolved["profile"], resolved["model"]
         pcfg = cfg["profiles"].get(profile, {})
         model_key = _model_key(profile, mid, pcfg, mid or profile)
@@ -749,7 +757,9 @@ class _Server:
         capability_params = {'mcpServers': params['mcpServers'], **meta} if 'mcpServers' in params else meta
         spec = self._spec(capability_params, initial)
         ambient_fold_tokens = source.ambient_fold_tokens if fork and source else resolved['fold_tokens']
+        ambient_soft_fold_tokens = source.ambient_soft_fold_tokens if fork and source else resolved['soft_fold_tokens']
         resolved['fold_tokens'] = spec.fold_tokens or ambient_fold_tokens
+        resolved['soft_fold_tokens'] = spec.soft_fold_tokens or ambient_soft_fold_tokens
         with ExitStack() as stack:
             if new:
                 cwd = _workspace(_required_str(params, "cwd"))
@@ -807,9 +817,10 @@ class _Server:
                          "base_node": branch.head_id, "base_tree": branch.tree_id}
                 lifecycle.session_policy(entry, policy)
             bus = stack.enter_context(mcp.McpBus(spec.servers, session_id=sid, store_root=root)) if mcp_enabled else None
-            epoch = _Epoch(0, spec, policy, pack_checks, selected, bus, resolved['fold_tokens'])
+            epoch = _Epoch(0, spec, policy, pack_checks, selected, bus, resolved['fold_tokens'], resolved['soft_fold_tokens'])
             session = _Session(store, cwd, entry, config.session_spill_dir(sid, root), resolved, model_key, allowed, dsbot,
-                               ambient_fold_tokens=ambient_fold_tokens, policy=policy,
+                               ambient_fold_tokens=ambient_fold_tokens, ambient_soft_fold_tokens=ambient_soft_fold_tokens,
+                               policy=policy,
                                pack_checks=pack_checks, checks_cleared=checks_cleared,
                                active_epoch=epoch, mcp_enabled=mcp_enabled,
                                ask_host_enabled=ask_host, milestones_enabled=milestones,
@@ -895,7 +906,8 @@ class _Server:
         profile = pool or session.resolved["profile"]
         pcfg = cfg["profiles"].get(profile, {})
         resolved = config.resolve_profile(cfg, profile, {
-            "model": mid, "fold_tokens": getattr(self.args, 'fold_tokens', None)})
+            "model": mid, "fold_tokens": getattr(self.args, 'fold_tokens', None),
+            "soft_fold_tokens": getattr(self.args, 'soft_fold_tokens', None)})
         mid = resolved["model"]
         models = config.profile_models(pcfg)
         entry = models.get(mid, {})
@@ -912,7 +924,7 @@ class _Server:
             desired = entry.get("reasoning_effort", pcfg.get("reasoning_effort",
                                 self.args.effort if self.args.effort is not None else desired))
         effort = config.converge_effort(desired, allowed)
-        model_fields = ("api", "service_tier", "fold_tokens", "max_tokens", *config.TIMEOUT_FIELDS)
+        model_fields = ("api", "service_tier", "fold_tokens", "soft_fold_tokens", "max_tokens", *config.TIMEOUT_FIELDS)
         if pool:
             session.cli_api = None  # A profile selection replaces the startup connection.
             fields = ("profile", "base_url", "api_key", "oauth", *model_fields)
@@ -923,11 +935,15 @@ class _Server:
             previous = models.get(session.resolved["model"], {})
             fields = [k for k in model_fields if k in entry or k in previous]
         session.resolved.update({k: resolved[k] for k in fields}, model=mid, reasoning_effort=effort)
-        if 'fold_tokens' in fields and (active := getattr(session, 'active_epoch', None)) is not None:
-            session.ambient_fold_tokens = resolved['fold_tokens']
-            fold_tokens = active.spec.fold_tokens or session.ambient_fold_tokens
-            session.resolved['fold_tokens'] = fold_tokens
-            session.active_epoch = replace(active, fold_tokens=fold_tokens)
+        if (active := getattr(session, 'active_epoch', None)) is not None:
+            if 'fold_tokens' in fields:
+                session.ambient_fold_tokens = resolved['fold_tokens']
+                session.resolved['fold_tokens'] = active.spec.fold_tokens or session.ambient_fold_tokens
+            if 'soft_fold_tokens' in fields:
+                session.ambient_soft_fold_tokens = resolved['soft_fold_tokens']
+                session.resolved['soft_fold_tokens'] = active.spec.soft_fold_tokens or session.ambient_soft_fold_tokens
+            session.active_epoch = replace(active, fold_tokens=session.resolved['fold_tokens'],
+                                           soft_fold_tokens=session.resolved['soft_fold_tokens'])
         session.model_key = _model_key(pool, mid, pcfg, value) if pool else value
         session.allowed_efforts = allowed
 
@@ -981,7 +997,7 @@ class _Server:
             last = model.telemetry.last_record(branch)
             used = last.prompt_tokens + last.completion_tokens
         session.last_usage_tokens = used
-        self.update(session.sid, "usage_update", used=used, size=model.fold_tokens or model.soft_fold_tokens)
+        self.update(session.sid, "usage_update", used=used, size=model.fold_tokens or SOFT_FOLD_TOKENS)
 
     def event(self, session: _Session, event: dict) -> None:
         call_id = event.get('call_id')
@@ -1005,7 +1021,7 @@ class _Server:
             status = "failed" if event["preview"].startswith(_FAILURE_PREFIXES) else "completed"
             title = {'title': prefix + event['name']} if prefix else {}
             self.update(session.sid, "tool_call_update", toolCallId=call_id, status=status, **title)
-        elif event["type"] == "step.committed" and event["folded"] and not prefix:
+        elif event['type'] in ('step.committed', 'lease.renewed') and event.get('folded') and not prefix:
             self.compaction(session)
 
     def _milestone_event(self, session, event):
@@ -1321,6 +1337,7 @@ class _Server:
             session.milestones.base_tree = tree
             session.observe('committed', store, branch_id, self.contract(session, {})['commands'])
         result = await loop.run_branch(store, branch_id, model, tools, runner, baseline_tree=tree,
+                                       run_timeout=session.resolved.get('run_timeout'),
                                        max_steps=self.args.max_steps, default_system_prompt=system_prompt, turn=turn,
                                        on_event=partial(self.event, session), on_safe_point=safe_point)
         if getattr(session, 'milestones', None):
@@ -1532,7 +1549,8 @@ class _Server:
                                                 "promptCapabilities": {"image": True},
                                                 "_meta": {"steering": {"supported": True}, "steward": {
                                                     'hotplug': True, 'deskProtocolVersion': 1,
-                                                    'writeDirs': True, 'foldTokens': True, 'readOnlyExec': True,
+                                                    'writeDirs': True, 'foldTokens': True, 'softFoldTokens': True,
+                                                    'readOnlyExec': True,
                                                     'askHost': True, 'milestones': True,
                                                     "contractVersion": 1, "readMounts": True, "methods": _METHODS, "hostBridge": {
                                                         "server": "dsbot", "tools": [_DSBOT_LIST, _DSBOT_CALL]}}}}}

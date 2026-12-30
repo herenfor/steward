@@ -16,6 +16,7 @@ import json
 import re
 import shutil
 import tempfile
+import time
 from collections import Counter
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -379,17 +380,19 @@ async def _reviewed_turn(store, branch_id, task, model, runner, *, baseline, spi
                          permissions, verification_commands, default_system_prompt, max_steps, review,
                          review_max_steps, repair_max_steps, review_effort, repair_effort,
                          author_effort=None, repair_workspace=None, destroy_author_workspace=False,
-                         on_event=None, mcp_bus=None):
+                         on_event=None, mcp_bus=None, run_timeout=None):
     author_tools_factory = mcp.bind_tools(tools_factory, mcp_bus)
     policy = (policy or ExecutionPolicy()).with_env(env)
+    turn_started = time.monotonic()
 
     async def run_stage(branch, effort, steps, stage_policy):
         bound = store.branch(branch)
         tools = (author_tools_factory or Tools)(
             db=store.db, workspace=bound.workspace, tree_id=bound.tree_id, spill_dir=spill, policy=stage_policy,
             permissions=permissions, verification_commands=verification_commands)
+        stage_timeout = None if run_timeout is None else max(1.0, run_timeout - (time.monotonic() - turn_started))
         return await loop.run_branch(store, branch, _stage_model(model, effort), tools, runner,
-                                     baseline_tree=baseline, max_steps=steps,
+                                     baseline_tree=baseline, max_steps=steps, run_timeout=stage_timeout,
                                      default_system_prompt=default_system_prompt, on_event=on_event)
 
     author = await run_stage(branch_id, author_effort, max_steps, policy)
@@ -527,6 +530,7 @@ async def run_turn_inplace(
     baseline_tree: str | None = None,
     review: bool = False,
     max_steps: int = 120,
+    run_timeout: float | None = None,
     review_max_steps: int = DEFAULT_REVIEW_MAX_STEPS,
     permissions: str = DEFAULT_PERMISSIONS,
     repair_max_steps: int = 25,
@@ -582,7 +586,7 @@ async def run_turn_inplace(
         store, branch_id, task, model, runner, baseline=baseline, spill=spill, env=env,
         policy=policy, tools_factory=tools_factory,
         permissions=permissions, verification_commands=verification_commands,
-        default_system_prompt=default_system_prompt, max_steps=max_steps, review=review,
+        default_system_prompt=default_system_prompt, max_steps=max_steps, review=review, run_timeout=run_timeout,
         review_max_steps=review_max_steps, repair_max_steps=repair_max_steps,
         review_effort=review_effort, repair_effort=repair_effort, on_event=on_event, mcp_bus=mcp_bus)
     final = repair or author

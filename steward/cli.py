@@ -129,7 +129,7 @@ def _resolved_for_run(args) -> dict:
         cfg, args.profile,
         {key: getattr(args, key, None) for key in (
             "base_url", "api", "service_tier", "api_key", "model", "effort", "max_tokens",
-            "fold_tokens", *config.TIMEOUT_FIELDS,
+            "fold_tokens", "soft_fold_tokens", *config.TIMEOUT_FIELDS,
             "verification_commands", "permissions",
         )},
     ) | {'explicit_split': args.split, 'explicit_probe': args.probe, 'max_worldlines': args.max_worldlines,
@@ -190,6 +190,8 @@ def _event_text(event: dict) -> str:
     if kind == "tool.started":
         arguments = json.dumps(event.get("arguments"), ensure_ascii=False)
         return f"{prefix}  -> {event.get('name')} {arguments[:_TEXT_PREVIEW]}"
+    if kind == "tool.heartbeat":
+        return f"{prefix}  ⋯ [{', '.join(event['tools'])} ({event['elapsed_ms'] / 1000:.1f}s)]"
     if kind == "tool.finished":
         preview = str(event.get("preview", "")).splitlines()
         first = preview[0] if preview else ""
@@ -718,11 +720,7 @@ def _print_config(cfg: dict) -> None:
             print(f"  permissions: {profile['permissions']}")
         if profile.get("service_tier"):
             print(f"  service_tier: {profile['service_tier']}")
-        if profile.get("max_tokens") is not None:
-            print(f"  max_tokens: {profile['max_tokens']}")
-        if profile.get("fold_tokens") is not None:
-            print(f"  fold_tokens: {profile['fold_tokens']}")
-        for key in config.TIMEOUT_FIELDS:
+        for key in ("max_tokens", "fold_tokens", "soft_fold_tokens", *config.TIMEOUT_FIELDS):
             if profile.get(key) is not None:
                 print(f"  {key}: {profile[key]}")
         print(f"  reasoning_effort: {profile.get('reasoning_effort')}")
@@ -732,7 +730,7 @@ def _print_config(cfg: dict) -> None:
             print("  models:")
             for mid, entry in profile["models"].items():
                 print(f"    {_model_line(mid, profile, {})}")
-                for field in ("api", "service_tier", "max_tokens", "fold_tokens", "reasoning_effort",
+                for field in ("api", "service_tier", "max_tokens", "fold_tokens", "soft_fold_tokens", "reasoning_effort",
                               *config.TIMEOUT_FIELDS):
                     if field in entry:
                         print(f"      {field}: {entry[field]}")
@@ -1090,6 +1088,7 @@ def _model_settings(target: dict, args) -> None:
         ("api", "" if args.api == "none" else args.api, config.normalise_api),
         ("service_tier", args.service_tier, config.normalise_service_tier),
         ("fold_tokens", args.fold_tokens, config.normalise_fold_tokens),
+        ("soft_fold_tokens", args.soft_fold_tokens, config.normalise_fold_tokens),
     ):
         if value is not None:
             parsed = normalise(value)
@@ -1099,6 +1098,8 @@ def _model_settings(target: dict, args) -> None:
                 target[field] = parsed
     if args.max_tokens is not None:
         target["max_tokens"] = args.max_tokens
+    if args.run_timeout is not None:
+        target["run_timeout"] = args.run_timeout
     if args.effort is not None:
         target["reasoning_effort"] = config.normalise_effort(args.effort)
     if args.efforts == "auto":
@@ -1158,7 +1159,8 @@ def _cmd_config(args) -> int:
     updates = any(
         value is not None
         for value in (args.base_url, args.api, args.service_tier, args.api_key,
-                      args.model, args.effort, args.max_tokens, args.fold_tokens, args.permissions)
+                      args.model, args.effort, args.max_tokens, args.fold_tokens, args.soft_fold_tokens,
+                      args.run_timeout, args.permissions)
     )
     selection = args.models is not None or args.add_model or args.remove_model or args.for_model
     tty = sys.stdin.isatty() and sys.stdout.isatty()
@@ -1865,6 +1867,8 @@ def _add_model_args(parser: argparse.ArgumentParser, *, top_level: bool = False)
                         help='Maximum parallel slices (0 disables splitting).')
     parser.add_argument('--worldline-timeout', type=_positive_seconds, default=default,
                         help='Hard timeout in seconds for each child worldline slice.')
+    parser.add_argument('--run-timeout', type=_positive_seconds, default=default,
+                        help='Time budget in seconds for the trunk run, excluding host waits.')
     parser.add_argument("--permissions", choices=VALID_PERMISSIONS, default=default, help="File access and tool permissions.")
     parser.add_argument("--base-url", default=default, help="Override OpenAI-compatible base URL.")
     parser.add_argument("--api", default=default, help="Wire API protocol (chat, responses, anthropic, or gemini).")
@@ -1876,7 +1880,9 @@ def _add_model_args(parser: argparse.ArgumentParser, *, top_level: bool = False)
                         help=f"Reasoning effort ({'/'.join(config.EFFORT_ORDER)}).")
     parser.add_argument("--max-tokens", type=_positive_int, default=default, help="Maximum model output tokens.")
     parser.add_argument("--fold-tokens", default=default,
-                        help="Causal fold high-water mark in tokens (e.g. 475k, 475000, none).")
+                        help="Physical context window in tokens (e.g. 475k, 475000, none).")
+    parser.add_argument("--soft-fold-tokens", default=default,
+                        help="Context folding threshold in tokens (default: up to 250k).")
     parser.add_argument("--timeout", type=_positive_seconds, default=default,
                         help="Per-request total stream timeout in seconds (defaults by effort).")
     parser.add_argument("--idle-timeout", type=_positive_seconds, default=default,
@@ -1983,8 +1989,10 @@ def _parser() -> argparse.ArgumentParser:
     config_parser = sub.add_parser("config", help="Manage OpenAI-compatible profiles.")
     config_parser.add_argument("--profile", default=argparse.SUPPRESS)
     config_parser.add_argument("--permissions", choices=(*VALID_PERMISSIONS, "none"), default=argparse.SUPPRESS)
-    for option in ("--base-url", "--api", "--service-tier", "--api-key", "--model", "--effort", "--fold-tokens"):
+    for option in ("--base-url", "--api", "--service-tier", "--api-key", "--model", "--effort",
+                   "--fold-tokens", "--soft-fold-tokens"):
         config_parser.add_argument(option, default=argparse.SUPPRESS)
+    config_parser.add_argument("--run-timeout", type=_positive_seconds, default=argparse.SUPPRESS)
     config_parser.add_argument("--discover", action="store_true", help="Fetch this endpoint's model list.")
     config_parser.add_argument("--models", help="Replace whitelist: CSV, all (with --discover), or clear.")
     config_parser.add_argument("--add-model", action="append", default=[], help="Add model IDs (CSV).")

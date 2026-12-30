@@ -39,6 +39,10 @@ CHECK_NOTE_PREFIX = ("To verify workspace changes, pass each configured command 
                      "bash verbatim. The configured commands are ")
 PIPELINE_HINT = ("[steward: head/tail can discard logs and hide upstream failures. "
                  "Run verification commands unpiped.]")
+BUDGET_WRAP_UP_HINT = (
+    "[steward: nearing the run budget. Wrap up the current work, run any remaining "
+    "checks, and report the result and any unresolved issues. Avoid new exploration.]"
+)
 ONE_STEP_HINT = (
     "[steward: 1 tool step remaining in current lease — run any final check if "
     "needed; a tool-free closing summary turn will follow automatically if the "
@@ -382,25 +386,42 @@ class ProgressTracker:
     seen_states: set[CausalState] = field(default_factory=set)
     state_revisits: int = 0
     error_streak: int = 0
+    tool_fail_streak: dict[str, int] = field(default_factory=dict)
+    progress_streak: int = 0
     stall_warned: bool = False
     stalls_after_warning: int = 0
     stop_requested: bool = False
+    wrap_up_warned: bool = False
 
     def observe(self, *, prev_state: CausalState, new_state: CausalState,
                 signatures: tuple[tuple[str, str], ...],
-                tool_messages: list[dict]) -> None:
+                tool_messages: list[dict], state_advanced: bool | None = None) -> str | None:
         if self.stop_requested:
-            return
+            return None
 
+        failed = [tool_result_failed(str(m.get('content', ''))) for m in tool_messages]
+        all_failed = bool(failed) and all(failed)
+        by_tool = {}
+        for (target, _), failure in zip(signatures, failed):
+            by_tool[target] = by_tool.get(target, True) and failure
+        advisory = None
+        for target, failures_only in by_tool.items():
+            streak = self.tool_fail_streak.get(target, 0) + 1 if failures_only else 0
+            self.tool_fail_streak[target] = streak
+            if streak >= 3 and streak % 3 == 0 and advisory is None:
+                advisory = (f'[steward: {target} failed in each of the last {streak} steps that used it. '
+                            'Check the arguments or try another approach.]')
+
+        unchanged = (new_state == prev_state) if state_advanced is None else (not state_advanced)
         duplicate = False
-        if signatures:
+        # A mixed batch gets per-tool advice, not a duplicate-batch stop.
+        if unchanged and signatures and (all_failed or not any(failed)):
             key = (prev_state, signatures)
             duplicate = key in self.seen_steps
             self.seen_steps.add(key)
 
         self.seen_states.add(prev_state)
         cycle = False
-        unchanged = new_state == prev_state
         if not unchanged:
             if new_state in self.seen_states:
                 self.state_revisits += 1
@@ -409,35 +430,36 @@ class ProgressTracker:
                 self.state_revisits = 0
                 self.seen_states.add(new_state)
 
-        results = [str(message.get("content", "")) for message in tool_messages]
-        all_failed = bool(results) and all(tool_result_failed(text) for text in results)
-        if unchanged and all_failed:
-            self.error_streak += 1
-        else:
-            self.error_streak = 0
-        error_stall = unchanged and all_failed and self.error_streak >= 3
-
-        if not (duplicate or cycle or error_stall):
+        self.error_streak = self.error_streak + 1 if unchanged and all_failed else 0
+        if not (duplicate or cycle or self.error_streak >= 3):
             self.stalls_after_warning = 0
-            return
+            self.progress_streak = self.progress_streak + 1 if not all_failed and not unchanged else 0
+            if self.progress_streak >= 2:
+                self.stall_warned = False
+            return advisory
+        self.progress_streak = 0
         if not self.stall_warned:
             self.stall_warned = True
             self.stalls_after_warning = 0
             append_tool_hint(tool_messages, STALL_HINT)
-            return
+            return None
         self.stalls_after_warning += 1
         if self.stalls_after_warning >= 2:
             self.stop_requested = True
+        return advisory
 
 
 def annotate_step_observations(tool_calls, tool_messages, receipts, *,
                                prev_state, new_state, step_index, max_steps,
-                               progress: ProgressTracker | None, commands) -> dict | None:
+                               progress: ProgressTracker | None, commands,
+                               state_advanced: bool | None = None, targets=None) -> dict | None:
     """Annotate the transcript, without changing the raw command receipts."""
+    advisory = None
     if progress is not None:
-        progress.observe(prev_state=prev_state, new_state=new_state, tool_messages=tool_messages,
-                         signatures=tuple((call.name, _canonical_arguments(call.arguments))
-                                          for call in tool_calls))
+        signatures = tuple((targets[i] if targets else call.name, _canonical_arguments(call.arguments))
+                           for i, call in enumerate(tool_calls))
+        advisory = progress.observe(prev_state=prev_state, new_state=new_state, tool_messages=tool_messages,
+                                    signatures=signatures, state_advanced=state_advanced)
 
     # Keep all hints after observe(): bash failure detection matches a trailing exit code.
     if (step_index is not None and max_steps is not None
@@ -456,8 +478,9 @@ def annotate_step_observations(tool_calls, tool_messages, receipts, *,
     for call, command, _, rc, _ in receipts:
         if (call.name == 'bash' and truncating_pipeline(command, rc)
                 and not any(check in command for check in commands)):
-            return {'role': 'context', 'content': PIPELINE_HINT}
-    return None
+            advisory = f'{advisory}\n\n{PIPELINE_HINT}' if advisory else PIPELINE_HINT
+            break
+    return {'role': 'context', 'content': advisory} if advisory else None
 
 
 _READ_TOTAL_RE = re.compile(r"(?:total (\d+) lines|Showing lines \d+-\d+ of (\d+)\.)")
@@ -822,8 +845,7 @@ def _recon_index(store, branch_id, tree, young, claim_paths, budget):
 
 def _cognitive_handoff(folds, young):
     if folds:
-        match = re.search(r'\n## Cognitive Handoff\n((?:(?:SUMMARY|RULED_OUT|NEXT): [^\n]*\n)*)## Command Receipts',
-                          folds[-1]['receipt'])
+        match = re.search(r'\n## Cognitive Handoff\n(.*?)\n## Command Receipts', folds[-1]['receipt'], re.S)
         return match[1].rstrip('\n').encode()[:1500].decode(errors='ignore') if match else ''
     for _, m in reversed(young):
         if m['role'] == 'assistant' and (note := m.get('content') or m.get('reasoning_content')):
@@ -1047,20 +1069,28 @@ async def _fold_handoff(store, branch_id, tree_id, model, messages, tool_definit
     head_tree = store.tree_id(branch_id)
     changed = (set(snapshots.changed_files(store.db, tree_id, head_tree))
                if tree_id and head_tree and head_tree != tree_id else set())
-    fields = {}
+    fields = dict.fromkeys(('SUMMARY', 'RULED_OUT', 'NEXT'), '')
+    current = None
     claim_paths = []
     for line in reply.text.splitlines():
-        label, _, value = line.partition(":")
-        if label in ('SUMMARY', 'RULED_OUT', 'NEXT') and value.strip():
+        line = line.strip()
+        label, colon, value = line.partition(":")
+        if colon and label in fields:
+            current = label
             fields[label] = value.strip()[:1000]
-        elif label == "CLAIM" and len(claim_paths) < 5:
+        elif colon and label == 'CLAIM':
+            current = None
+            if len(claim_paths) >= 5:
+                continue
             path, _, text = value.partition("|")
             path, text = path.strip(), text.strip()
             if path in files and 0 < len(text) <= 1000:
                 if head_tree and path not in changed:
                     store.record_claim(branch_id, text, [path])
                 claim_paths.append(path)
-    return '\n'.join(f'{k}: {fields[k]}' for k in ('SUMMARY', 'RULED_OUT', 'NEXT') if k in fields), claim_paths
+        elif current and line:
+            fields[current] = (fields[current] + '\n' + line).strip()[:1000]
+    return '\n'.join(f'{k}: {v}' for k, v in fields.items() if v), claim_paths
 
 
 def _soft_low(model, high):
@@ -1068,7 +1098,8 @@ def _soft_low(model, high):
 
 
 def _phase_cut(store, branch_id, tree_id, contract):
-    if tree_id == contract.baseline and contract.min_receipt_id is None:
+    if tree_id == contract.baseline and (
+            contract.min_receipt_id is None or (not contract.commands and not contract.pending)):
         return True
     receipts = store.receipts(branch_id)
     floor = contract.min_receipt_id or 0
@@ -1087,11 +1118,12 @@ def _phase_cut(store, branch_id, tree_id, contract):
 async def post_step_fold(store, branch_id, node_id, tree_id, model, system_prompt,
                          *, contract, remaining_steps=None, sent_messages: list[dict], result_count: int,
                          tool_definitions: list[dict] | None = None,
+                         keep_tail: bool = True, wrap_up_warned: bool = False,
                          limits=DEFAULT_FOLD_LIMITS) -> bool:
     soft = getattr(model, "soft_fold_tokens", None)
     if soft is None:
         return maybe_fold(store, branch_id, node_id, tree_id, system_prompt,
-                          getattr(model, "fold_high_water_bytes", None), contract=contract, limits=limits)
+                          getattr(model, "fold_high_water_bytes", None), contract=contract, keep_tail=keep_tail, limits=limits)
     messages = store.projection(branch_id, default_system_prompt=system_prompt)
     tokens = estimated_tokens(model, branch_id, messages)
     hard = model.hard_context_tokens
@@ -1099,16 +1131,17 @@ async def post_step_fold(store, branch_id, node_id, tree_id, model, system_promp
     if tokens < low:
         return False
     if tokens < soft:
-        if remaining_steps is not None and remaining_steps <= FOLD_TAIL_SPRINT_STEPS:
+        if wrap_up_warned or (remaining_steps is not None and remaining_steps <= FOLD_TAIL_SPRINT_STEPS):
             return False
-        if not _phase_cut(store, branch_id, tree_id, contract):
+        # A lease renewal has no tool results and is itself a phase boundary.
+        if result_count and not _phase_cut(store, branch_id, tree_id, contract):
             return False
 
     reasoning_mode = getattr(model, "reasoning_mode", "none")
     min_reclaim = max(1, (tokens - hard + 1) * 4) if hard else 1
     cut = next(_iter_fold_cuts(store, branch_id, system_prompt, (hard or soft) * 4,
                                min_reclaim=min_reclaim, reasoning_mode=reasoning_mode,
-                               keep_tail=True, preflight=False, limits=limits, contract=contract,
+                               keep_tail=keep_tail, preflight=False, limits=limits, contract=contract,
                                low_water_bytes=low * 4, include_live_diff=True, tools=None,
                                sent_messages=sent_messages, no_user_tail=True), None)
     if cut is None:
@@ -1116,7 +1149,9 @@ async def post_step_fold(store, branch_id, node_id, tree_id, model, system_promp
     checkpoint_node_id, fold_slice, tail, needed, dropped, prepared = cut
     ck_tree = prepared[3]
     # Handoff sees the exact cached prefix up to c_k; when tail is empty, include committed step results.
-    history = sent_messages[:len(messages) - len(tail)] if tail else [*sent_messages, *messages[-result_count:]]
+    history = sent_messages[:len(messages) - len(tail)] if tail else sent_messages
+    if not tail and result_count:
+        history = [*history, *messages[-result_count:]]
     history = hydrate_images(store, history)
     prompt = {"role": "context", "content": HANDOFF_PROMPT}
     handoff, claim_paths = '', []

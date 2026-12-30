@@ -303,7 +303,7 @@ def test_lifecycle_and_exact_causal_resume(workspace, monkeypatch):
                                                       "steering": {"supported": True}, "steward": {
                                                           "readMounts": True, "readOnlyExec": True,
                                                           "hotplug": True, "deskProtocolVersion": 1,
-                                                          "writeDirs": True, "foldTokens": True,
+                                                          "writeDirs": True, "foldTokens": True, "softFoldTokens": True,
                                                           "askHost": True, "milestones": True,
                                                           "contractVersion": 1, "methods": ["_steward/status", "_steward/contract",
                                                               "_steward/undo", "_steward/review", "_steward/race",

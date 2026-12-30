@@ -19,11 +19,18 @@ Steward separates domain knowledge, cross-process tool protocols, and in-process
 
 `route_tools(CustomTools, prefix="lab", split_writes=True)` binds the same policy as `RoutedTools(base, prefix="lab", split_writes=True)` for every branch. A nonempty domain catalog adds `lab_help` and `lab_call` by default (`split_writes=False`). Opting in reserves and declares all three names, including `lab_write`, regardless of write access. Frozen declarations pass through unchanged across `STEWARD_PROBE`, `STEWARD_SPLIT` and `recon -> race`.
 
-- Both routes take `tool` and optional `arguments`. Use `lab_write` when `effect.writes` is nonzero **or** `effect.approval is not None`, even for an approval-only operation. `lab_call` rejects either; `check` or `exclusive` alone does not require `lab_write`. The `[write]` tag in `lab_help` is a best-effort check with empty arguments, not authorization.
+- Both routes take `tool` and optional `arguments`. Use `lab_write` when `effect.writes` is nonzero **or** `effect.approval is not None`, even for an approval-only operation. `lab_call` rejects either; `check` or `exclusive` alone does not require `lab_write`. In `lab_help`, `[write]` marks tools whose empty-argument `effect(name, {})` writes or requires approval, `[write?]` marks tools whose empty-argument probe raises an exception, and `[read/write]` marks mixed tools that declare a condition via `Tools.write_hint(name)` or `write_hints={name: "..."}` (also surfaced in single-tool JSON `route`/`write_hint` and misroute errors); all tags are advisory, not authorization.
 - If you override `resolve_effect`, use a `TaskSpec` in the target's `Invocation` so `lab_call` can await the actual effect before execution. A `CommandSpec` cannot perform this check and is rejected on that route. Both routes preserve `Tools.resolve_call` target identity for ACP approval, write barriers and read invalidation. Probes run only `read`/`glob`/`grep`; external writes remain Trunk-only.
 - Routed calls and `bash` budget **8 KiB of UTF-8** including the spill locator and trailing `[exit code: N]`. To suggest a repair, override `Tools.bash_hint(command, output, exit_code)` (default `None`). Outside probes, up to three nonempty suggestions per step appear as separate single-line `role="context"` messages (240 characters per suggestion), never edits to tool results, receipts or logs.
 
 **Choose a lifetime:** run a foreground validator with `bash`, use session-owned `stdio` MCP for a reusable helper, or let an independent supervisor own a persistent service. For the last case, wrap a bounded request in a `TaskSpec` and declare mutations with `Effect(writes=Write.EXTERNAL)`. Backgrounding a shell command does not extend its process group's lifetime.
+
+### Heavy Artifact Hygiene & Hot-Read Caching
+
+- **Lazy materialization:** Avoid eagerly dumping multi-hundred-MB solver outputs, waveforms, or logs into the tracked workspace. Return compact summaries by default and materialize full dumps only on demand.
+- **In-memory parse caching:** For repeated read-only queries against large artifacts (reports, netlists, ASTs), key an in-process cache by `(path, mtime_ns, size)` so unchanged files are parsed once instead of on every tool call.
+- **Off-Bonsai scratch isolation:** Write bulky intermediates to an excluded directory (`workspace_exclusions`) or a dedicated `--write-dir` outside the tracked repository so Bonsai tree hashing, `materialize`, and `worldline` splits never copy them.
+- **Session store placement:** Set `STEWARD_STORE_DIR` to fast local scratch storage (away from quota-limited or networked `$HOME`) so `{sid}.db` snapshots and session spill logs stay fast and isolated from repository trees.
 
 ---
 

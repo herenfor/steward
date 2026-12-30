@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import difflib
 import json
 import os
 import re
@@ -627,6 +628,10 @@ class Tools:
         """Optional domain advice, separate from the immutable command observation."""
         return None
 
+    def write_hint(self, name: str) -> str | None:
+        """Optional condition explaining when a routed tool requires the write route."""
+        return None
+
     # -- invocation construction ------------------------------------------
 
     def attach_media(self, task_id: str, images: list[dict]) -> None:
@@ -874,7 +879,31 @@ class Tools:
 
     # -- path safety -------------------------------------------------------
 
-    def _workspace_alias(self, raw: str) -> str:
+    def _allowed_roots_hint(self, *, write: bool = False, mounts_only: bool = False) -> str:
+        roots: list[str] = []
+        if not mounts_only:
+            roots.append(str(self.workspace) if self.workspace is not None else 'snapshot-relative paths')
+        if not write:
+            roots.extend(str(m.canon) for m in self.read_roots)
+        roots.extend(str(m.canon) for m in self.write_roots)
+        if not write and not mounts_only and (self.spill_dir is not None or self.policy.published_log_roots):
+            roots.append('session spill logs')
+        return f"Allowed roots: {', '.join(roots)}" if roots else 'Allowed roots: (none)'
+
+    def _boundary_error(self, message: str, *, write: bool = False, mounts_only: bool = False) -> ValueError:
+        if any(marker in message for marker in ('outside workspace', 'snapshot-relative', 'not under an authorized mount')):
+            sep = ' ' if message.endswith('.') else '. '
+            message = f'{message}{sep}{self._allowed_roots_hint(write=write, mounts_only=mounts_only)}'
+        return ValueError(message)
+
+    def _workspace_relative(self, raw: str, workspace: Path | None, *, snapshot_root: Path | None = None,
+                            write: bool = False) -> str:
+        try:
+            return workspace_relative(raw, workspace, snapshot_root=snapshot_root)
+        except ValueError as exc:
+            raise self._boundary_error(str(exc), write=write) from exc
+
+    def _workspace_alias(self, raw: str, *, write: bool = False) -> str:
         """Translate Bash's canonical workspace before host resolution or authorization."""
         if self.workspace is None or self.logical_workspace in (None, self.workspace):
             return raw
@@ -885,7 +914,7 @@ class Tools:
         mapped = str(self.workspace / relative)
         if '..' in relative.parts:
             # Never turn a logical parent traversal into access to a sibling scratch tree.
-            workspace_relative(mapped, self.workspace)
+            self._workspace_relative(mapped, self.workspace, write=write)
         return mapped
 
     def _is_allowed_spill_file(self, path: Path) -> bool:
@@ -915,9 +944,9 @@ class Tools:
             if mount:
                 path = self._checked(mount.canon / rel)
             elif mounts_only or self.workspace is None:
-                raise ValueError(f'not under an authorized mount: {raw}')
+                raise self._boundary_error(f'not under an authorized mount: {raw}', mounts_only=mounts_only)
             else:
-                path = self._checked(self.workspace / workspace_relative(raw, self.workspace))
+                path = self._checked(self.workspace / self._workspace_relative(raw, self.workspace))
         if path.resolve(strict=True) != path:
             raise ValueError(f'refusing to follow a symlink: {raw}')
         return path
@@ -978,7 +1007,7 @@ class Tools:
         return path
 
     def _snapshot_path(self, raw: str) -> str:
-        relative = workspace_relative(raw, None, snapshot_root=self.snapshot_root)
+        relative = self._workspace_relative(raw, None, snapshot_root=self.snapshot_root)
         return str(self._checked(Path(relative)))
 
     def _physical_path(self, raw: str) -> Path:
@@ -986,7 +1015,7 @@ class Tools:
             raise ValueError("editing requires a physical workspace")
         raw = self._workspace_alias(raw)
         if is_read_only_permission(self.permissions):
-            return self._checked(self.workspace / workspace_relative(raw, self.workspace))
+            return self._checked(self.workspace / self._workspace_relative(raw, self.workspace))
         path = self._checked(self.workspace / Path(raw.strip().replace("\\", "/")).expanduser())
         resolved = path.resolve()
         if self._write_mount(resolved):
@@ -1004,7 +1033,7 @@ class Tools:
         return path
 
     def _write_path(self, raw: str) -> Path:
-        raw = self._workspace_alias(raw)
+        raw = self._workspace_alias(raw, write=True)
         mount, rel = self._mount_target(raw, write=True)
         if mount:
             if not rel:
@@ -1013,7 +1042,7 @@ class Tools:
         if self.workspace is None:
             raise ValueError("editing requires a physical workspace")
         if self.permissions != "full-access":
-            return self._checked(self.workspace / workspace_relative(raw, self.workspace))
+            return self._checked(self.workspace / self._workspace_relative(raw, self.workspace, write=True))
         path = self._checked(self.workspace / Path(raw.strip().replace("\\", "/")).expanduser())
         path = Path(os.path.normpath(path.parent.resolve() / path.name))
         if self._mount_target(str(path), write=True)[0]:
@@ -1089,7 +1118,7 @@ class Tools:
         if not read_only:
             raw = str(Path(raw).expanduser())
         try:
-            prefix = workspace_relative(raw, self.workspace)
+            prefix = self._workspace_relative(raw, self.workspace)
         except ValueError:
             if read_only:
                 raise
@@ -1137,7 +1166,7 @@ class Tools:
             if path.exists() and path.resolve(strict=True) != path or path.is_symlink():
                 raise ValueError(f'refusing to follow a symlink: {raw}')
         else:
-            path = self._checked(self.workspace / workspace_relative(raw, self.workspace))
+            path = self._checked(self.workspace / self._workspace_relative(raw, self.workspace))
         with self._open_binary(path, raw) as stream:
             if os.fstat(stream.fileno()).st_size > media.MAX_BYTES:
                 raise ValueError('media exceeds the 256 MiB read limit')
@@ -1604,7 +1633,7 @@ class RoutedTools(_ToolView):
 
     def __init__(self, base: Tools, *, prefix: str = 'extension', hot: Iterable[str] = (),
                  compact: Mapping[str, dict] | None = None, groups: Mapping[str, str] | None = None,
-                 split_writes: bool = False):
+                 split_writes: bool = False, write_hints: Mapping[str, str] | None = None):
         super().__init__(base)
         if not isinstance(prefix, str) or not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', prefix):
             raise ValueError('tool prefix must be an ASCII identifier')
@@ -1614,8 +1643,8 @@ class RoutedTools(_ToolView):
         self._routes = (self.call_name, self.write_name) if split_writes else (self.call_name,)
         meta = {self.help_name, *self._routes}
         self._hot = frozenset(hot)
-        compact, groups = compact or {}, groups or {}
-        configured = self._hot | compact.keys() | groups.keys()
+        compact, groups, write_hints = compact or {}, groups or {}, write_hints or {}
+        configured = self._hot | compact.keys() | groups.keys() | write_hints.keys()
         if reserved := (meta & _UNROUTED) | (configured & (_UNROUTED | meta)):
             raise ValueError(f'reserved tool names: {sorted(reserved)}')
 
@@ -1638,7 +1667,10 @@ class RoutedTools(_ToolView):
             raise ValueError(f'unknown domain tools: {sorted(unknown)}')
         if any(not isinstance(group, str) or not group.strip() for group in groups.values()):
             raise ValueError('tool groups must be non-empty strings')
+        if any(not isinstance(hint, str) or not hint.strip() for hint in write_hints.values()):
+            raise ValueError('write hints must be non-empty strings')
         self._groups = {name: group for name, group in groups.items() if name in self._catalog}
+        self._write_hints = {name: hint for name, hint in write_hints.items() if name in self._catalog}
         overrides = {name: _compact_definition(name, schema, self._catalog.get(name, {}))
                      for name, schema in compact.items()}
         if self._catalog:
@@ -1668,37 +1700,118 @@ class RoutedTools(_ToolView):
             return list(self._wire_definitions)
         return list(self._definitions)
 
+    def _write_hint(self, name: str) -> str:
+        return ' '.join((self._write_hints.get(name) or self._base.write_hint(name) or '').split())[:120]
+
+    def _tool_write_info(self, name: str) -> tuple[str, str]:
+        hint = self._write_hint(name)
+        if hint:
+            return 'mixed', hint
+        try:
+            effect = self._base.effect(name, {})
+        except Exception:
+            return 'unknown', ''
+        return ('write' if self._requires_write(effect) else 'read'), ''
+
+    def _write_route_suffix(self, target: str) -> str:
+        hint = self._write_hint(target)
+        return f' (not {self.call_name}; write when: {hint})' if hint else f' (not {self.call_name})'
+
+    def _suggest_tools(self, tool: str) -> list[str]:
+        tool_cf = tool.strip().casefold()
+        if not tool_cf:
+            return []
+        matches = sorted(
+            (name for name in self._catalog if tool_cf in name.casefold()),
+            key=lambda name: (len(name), name),
+        )[:3]
+        if len(matches) < 3 and len(tool_cf) <= 128 and len(self._catalog) <= 2000:
+            folded_map: dict[str, list[str]] = {}
+            for name in sorted(self._catalog):
+                folded_map.setdefault(name.casefold(), []).append(name)
+            seen = set(matches)
+            for key in difflib.get_close_matches(tool_cf, folded_map.keys(), n=3, cutoff=0.5):
+                for name in folded_map[key]:
+                    if name not in seen:
+                        matches.append(name)
+                        seen.add(name)
+                        if len(matches) == 3:
+                            return matches
+        return matches
+
+    def _help_line(self, name: str, *, max_desc: int = 160) -> str:
+        label = self._groups.get(name, '')
+        description = ' '.join(self._catalog[name]['function'].get('description', '').split())
+        tags = f' [{label}]' if label else ''
+        if name in self._hot:
+            tags += ' [hot]'
+        if self.split_writes:
+            mode, hint = self._tool_write_info(name)
+            if mode == 'write':
+                tags += ' [write]'
+            elif mode == 'mixed':
+                tags += ' [read/write]'
+                description = f'(write when: {hint}) {description}' if description else f'(write when: {hint})'
+            elif mode == 'unknown':
+                tags += ' [write?]'
+        return f'{name}{tags}: {description[:max_desc]}'
+
     def _help(self, arguments):
         tool = _opt_str(arguments, 'tool')
         if tool is not None:
             if tool not in self._catalog:
-                return f'Error: unknown domain tool: {tool}'
-            item = self._catalog[tool]
+                matches = self._suggest_tools(tool)
+                suffix = f". Did you mean: {', '.join(matches)}?" if matches else ''
+                return f'Error: unknown domain tool: {tool}{suffix}'
+            item = dict(self._catalog[tool])
             if tool in self._groups:
-                item = {**item, 'group': self._groups[tool]}
+                item['group'] = self._groups[tool]
+            if self.split_writes:
+                mode, hint = self._tool_write_info(tool)
+                item['route'] = (self.write_name if mode == 'write'
+                                 else self.call_name if mode == 'read'
+                                 else f'{self.call_name} (read) | {self.write_name} (write)')
+                if hint:
+                    item['write_hint'] = hint
             return json.dumps(item, ensure_ascii=False)
 
-        group = _opt_str(arguments, 'group', '').casefold()
-        query = _opt_str(arguments, 'query', '').casefold()
+        group = _opt_str(arguments, 'group', '').strip().casefold()
+        tokens = _opt_str(arguments, 'query', '').casefold().split()
         lines = []
         for name, item in sorted(self._catalog.items()):
             label = self._groups.get(name, '')
             if group and group != label.casefold():
                 continue
             description = ' '.join(item['function'].get('description', '').split())
-            if query not in f'{name} {label} {description}'.casefold():
+            haystack = f'{name} {label} {description}'.casefold()
+            if not all(tok in haystack for tok in tokens):
                 continue
-            tags = f' [{label}]' if label else ''
-            if name in self._hot:
-                tags += ' [hot]'
-            if self.split_writes:
-                with suppress(Exception):  # Some effects require a concrete payload.
-                    if self._requires_write(self._base.effect(name, {})):
-                        tags += ' [write]'
-            lines.append(f'{name}{tags}: {description[:160]}')
-        header = 'Groups: ' + ', '.join(sorted(set(self._groups.values()))) if self._groups else ''
+            lines.append(self._help_line(name))
+        group_names = sorted(set(self._groups.values()))
+        header = 'Groups: ' + ', '.join(group_names) if group_names else ''
         if not lines:
-            text = f'No matching tools.\n{header}' if header else 'No matching tools.'
+            parts = ['No matching tools.']
+            if header:
+                parts.append(header)
+            if group:
+                fallback = [name for name in sorted(self._catalog)
+                            if self._groups.get(name, '').casefold() == group]
+                if not fallback and group_names and len(group) <= 128 and len(group_names) <= 2000:
+                    folded_groups = {g.casefold(): g for g in group_names}
+                    close = [folded_groups[k]
+                             for k in difflib.get_close_matches(group, folded_groups.keys(), n=3, cutoff=0.5)]
+                    if close:
+                        parts.append(f"Did you mean group: {', '.join(close)}?")
+                if not fallback:
+                    fallback = sorted(self._catalog)
+            else:
+                fallback = sorted(self._catalog)
+            if fallback:
+                shown = [self._help_line(name, max_desc=100) for name in fallback[:30]]
+                if len(fallback) > 30:
+                    shown.append(f'... ({len(fallback) - 30} more)')
+                parts.append('Available tools:\n' + '\n'.join(shown))
+            text = '\n'.join(parts)
         else:
             if header:
                 lines.insert(0, header)
@@ -1728,7 +1841,10 @@ class RoutedTools(_ToolView):
 
     def _checked_effect(self, name: str, target: str, effect: Effect) -> Effect:
         if self.split_writes and name == self.call_name and self._requires_write(effect):
-            raise ValueError(f"{target} mutates state or requires approval; call it via {self.write_name}")
+            raise ValueError(
+                f"{target} mutates state or requires approval; call it via {self.write_name}"
+                f"{self._write_route_suffix(target)}"
+            )
         return effect
 
     def effect(self, name, arguments):
@@ -1784,7 +1900,10 @@ class RoutedTools(_ToolView):
         if guard and getattr(self._base.resolve_effect, '__func__', None) is not Tools.resolve_effect:
             # A direct invocation may bypass the loop's asynchronous preflight.
             if isinstance(spec, CommandSpec):
-                raise ValueError(f'{target} requires async effect resolution before CommandSpec; call it via {self.write_name}')
+                raise ValueError(
+                    f'{target} requires async effect resolution before CommandSpec; '
+                    f'call it via {self.write_name}{self._write_route_suffix(target)}'
+                )
 
             async def guarded():
                 await self.resolve_effect(name, route_arguments)
@@ -1803,15 +1922,17 @@ class RoutedTools(_ToolView):
         return Invocation(spec, finish)
 
 
-def route_tools(factory, *, prefix='extension', hot=(), compact=None, groups=None, split_writes: bool = False):
+def route_tools(factory, *, prefix='extension', hot=(), compact=None, groups=None, split_writes: bool = False,
+                write_hints=None):
     """Bind routing configuration once for all branch views of a tools factory."""
     hot = tuple(hot)
     compact = dict(compact) if compact is not None else None
     groups = dict(groups) if groups is not None else None
+    write_hints = dict(write_hints) if write_hints is not None else None
 
     def build(**kwargs):
         return RoutedTools(factory(**kwargs), prefix=prefix, hot=hot, compact=compact, groups=groups,
-                           split_writes=split_writes)
+                           split_writes=split_writes, write_hints=write_hints)
 
     return build
 

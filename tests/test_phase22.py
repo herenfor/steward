@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 from agent_runtime.batch import BatchRunner
-from steward import Tools, Write, cli, config, llm, packs, session, snapshots
+from steward import Tools, Write, cli, config, context, llm, loop, packs, session, snapshots
 from steward.dag import EFFECT_INTENT
 from steward.llm import ModelReply, ToolCall
 from steward.paths import make_execution_policy, mount_read_roots, mount_write_roots
@@ -215,6 +215,33 @@ def test_cli_flag_overlay_and_external_effect_reporting(workspace, tmp_path, mon
         assert [op['edited_paths'] for op in history.operations if not op['failed']] == [[b], [a], [a]]
 
 
+def test_failed_external_writes_do_not_count_as_progress(workspace, tmp_path):
+    from test_v2_kernel import ScriptedModel
+
+    ext = tmp_path / 'ext'
+    ext.mkdir()
+    target = ext / 'data'
+    target.write_text('initial')
+    policy = make_execution_policy(write_roots=[ext])
+    with session.open_session(cwd=workspace, policy=policy) as handle:
+        store, branch = handle.store, handle.branch_id
+        store.append_user(branch, 'edit')
+        tools = Tools(db=store.db, workspace=workspace, policy=policy)
+        progress = context.ProgressTracker()
+        args = dict(file_path=str(target), new_string='fixed')
+        calls = [ToolCall(str(i), 'edit', dict(args, old_string=f'absent-{i}')) for i in range(3)]
+        calls += [ToolCall(str(i), 'write', dict(file_path=str(target), content=str(i))) for i in range(3, 5)]
+        model = ScriptedModel([ModelReply(tool_calls=[call]) for call in calls])
+        for i in range(5):
+            result = asyncio.run(loop.step(store, branch, model, tools, BatchRunner(1), _progress=progress))
+            assert progress.error_streak == (i + 1 if i < 3 else 0)
+            assert progress.stall_warned == (i in (2, 3))
+            if i == 2:
+                messages = store.node(result.head_id)['messages']
+                assert messages[-1]['role'] == 'tool' and context.STALL_HINT in messages[-1]['content']
+        assert len(store.effects(branch).operations) == 5
+
+
 def test_acp_write_dirs_and_fold_tokens_open_fork_reset(workspace, tmp_path, monkeypatch):
     ext, other = tmp_path / 'export', tmp_path / 'other'
     ext.mkdir()
@@ -225,12 +252,13 @@ def test_acp_write_dirs_and_fold_tokens_open_fork_reset(workspace, tmp_path, mon
                                ModelReply(text='done'), ModelReply(text='after remove'), ModelReply(text='after reset'))
 
     async def exercise():
-        async with server('--fold-tokens', '400k') as wire:
+        async with server('--fold-tokens', '400k', '--soft-fold-tokens', '120k') as wire:
             init = (await wire.call('initialize'))['agentCapabilities']['_meta']['steward']
-            assert init['writeDirs'] and init['foldTokens']
+            assert init['writeDirs'] and init['foldTokens'] and init['softFoldTokens']
             for bad in ({'writeDirs': [str(workspace)]}, {'writeDirs': str(ext)}, {'foldTokens': 7900}, {'foldTokens': False}):
                 await wire.invalid('session/new', cwd=str(workspace), _meta={'steward': bad})
-            sid = await wire.new(workspace, _meta={'steward': {'writeDirs': [str(ext)], 'foldTokens': '512k'}})
+            sid = await wire.new(workspace, _meta={'steward': {'writeDirs': [str(ext)], 'foldTokens': '512k',
+                                                               'softFoldTokens': '312k'}})
 
             async def status(sid):
                 return await wire.call('_steward/status', sessionId=sid)
@@ -248,12 +276,13 @@ def test_acp_write_dirs_and_fold_tokens_open_fork_reset(workspace, tmp_path, mon
             await wire.invalid('session/fork', sessionId=sid, cwd=str(ext))
             child = (await wire.call('session/fork', sessionId=sid, cwd=str(tmp_path / 'child')))['sessionId']
             check(await status(child), [str(ext)], 512_000)
+            assert (await status(child))['capabilities']['softFoldTokens'] == 312_000
             source_grant = {'steward': {'writeDirs': [str(workspace)], 'foldTokens': '1m'}}
             await wire.invalid('session/fork', sessionId=sid, cwd=str(workspace / 'nested'), _meta=source_grant)
             override = (await wire.call('session/fork', sessionId=sid, cwd=str(tmp_path / 'override'),
                                         _meta=source_grant))['sessionId']
             check(await status(override), [str(workspace)], 1_000_000)
-            for bad in ({'writeDirs': [str(workspace)]}, {'foldTokens': 7999}, {'foldTokens': 8000.5}):
+            for bad in ({'writeDirs': [str(workspace)]}, {'foldTokens': 7999}, {'foldTokens': 8000.5}, {'softFoldTokens': 7999}):
                 await wire.invalid('_steward/reconfigure', sessionId=sid, **bad)
                 assert (await status(sid))['capabilities']['epoch'] == 0
             reply = await wire.call('_steward/reconfigure', sessionId=sid, writeDirs=[], foldTokens='1m')
@@ -263,7 +292,8 @@ def test_acp_write_dirs_and_fold_tokens_open_fork_reset(workspace, tmp_path, mon
             await wire.prompt(sid, 'remove')
             for reset in (0, None, '', 'none'):
                 await wire.call('_steward/reconfigure', sessionId=sid, foldTokens='512k')
-                await wire.call('_steward/reconfigure', sessionId=sid, foldTokens=reset)
+                reply = await wire.call('_steward/reconfigure', sessionId=sid, foldTokens=reset, softFoldTokens=reset)
+                assert reply['softFoldTokens'] == 120_000
                 check(await status(sid), [], 400_000)
             await wire.prompt(sid, 'reset')
             await wire.call('session/close', sessionId=sid)
@@ -276,6 +306,7 @@ def test_acp_write_dirs_and_fold_tokens_open_fork_reset(workspace, tmp_path, mon
 
     asyncio.run(exercise())
     assert [model.fold_tokens for model, _ in requests] == [512_000, 512_000, 1_000_000, 400_000]
+    assert [model.soft_fold_tokens for model, _ in requests] == [312_000, 312_000, 312_000, 120_000]
     first = requests[0][1]
     assert packs.WRITE_MOUNT_NOTE_PREFIX + str(ext) in str(first['messages'])
     assert packs.WRITE_MOUNT_NOTE_PREFIX + 'none' in str(requests[2][1]['messages'])
@@ -361,7 +392,7 @@ def test_acp_queued_reconfigure_updates_the_live_model_at_a_committed_step(works
                 assert (reply['status'], reply['activeEpoch'], reply['pendingEpoch']) == ('queued', 0, 1)
                 alias.unlink()
                 alias.symlink_to(moved, target_is_directory=True)
-                reply = await wire.call('_steward/reconfigure', sessionId=sid, foldTokens='1m')
+                reply = await wire.call('_steward/reconfigure', sessionId=sid, foldTokens='1m', softFoldTokens='500k')
                 assert (reply['status'], reply['activeEpoch'], reply['pendingEpoch']) == ('queued', 0, 2)
                 assert reply['writeDirs'] == [str(alias)]
                 caps = (await wire.call('_steward/status', sessionId=sid))['capabilities']
@@ -375,5 +406,6 @@ def test_acp_queued_reconfigure_updates_the_live_model_at_a_committed_step(works
     assert target.read_text() == 'yes'
     assert [size for _, size, _ in requests] == [None, 1_000_000, 1_000_000]
     first_model, _, first = requests[0]
+    assert first_model.soft_fold_tokens == 500_000
     assert all(model is first_model and p['messages'][0] == first['messages'][0] and p['tools'] == first['tools']
                for model, _, p in requests)

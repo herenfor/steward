@@ -481,3 +481,135 @@ def test_composed_routers_unwrap_identity_through_audit_and_acp(workspace):
         assert intent['tool'] == 'publish' and result['messages'][-1]['_steward_effect']['tool'] == 'publish'
     finally:
         asyncio.run(server.close(live))
+
+
+def test_split_write_hints_introspection_and_misroute_messages(base, monkeypatch):
+    assert base.write_hint('lookup') is None
+    for bad in ({'missing': 'x'}, {'read': 'x'}, {'lab_write': 'x'}, {'lookup': ''}, {'lookup': '   '}, {'lookup': 1}):
+        with pytest.raises(ValueError):
+            RoutedTools(base, prefix='lab', split_writes=True, write_hints=bad)
+
+    effect = base.effect
+
+    def dynamic(name, arguments):
+        if name == 'legacy':
+            return Effect(Write.TREE) if arguments['commit'] else Effect()
+        return effect(name, arguments)
+
+    monkeypatch.setattr(base, 'effect', dynamic)
+    long_hint = '  when\n\tapply=True ' + ('x' * 140)
+    monkeypatch.setattr(base, 'write_hint', lambda name: long_hint if name in ('lookup', 'tool_a') else None)
+
+    plain = RoutedTools(base, prefix='lab', split_writes=False, write_hints={'tool_a': 'when apply=True'})
+    assert 'route' not in json.loads(plain._help({'tool': 'save'}))
+    assert 'write_hint' not in json.loads(plain._help({'tool': 'tool_a'}))
+
+    factory = route_tools(Domain, prefix='lab', split_writes=True, write_hints={'tool_a': 'when apply=True'})
+    opts = dict(db=base.db, spill_dir=None)
+    assert wire(factory(**opts).definitions()) == wire(route_tools(Domain, prefix='lab', split_writes=True)(**opts).definitions())
+
+    view = RoutedTools(base, prefix='lab', split_writes=True, write_hints={'tool_a': 'when apply=True'})
+    assert '[write]' in view._help({'query': 'save'})
+    assert '[write?]' in view._help({'query': 'legacy'}) and '[write]' not in view._help({'query': 'legacy'})
+    assert '[read/write]' in view._help({'query': 'tool_a'}) and '(write when: when apply=True) ' in view._help({'query': 'tool_a'})
+    lookup_line = view._help({'query': 'lookup'})
+    expected_long = ' '.join(long_hint.split())[:120]
+    assert '[read/write]' in lookup_line and f'(write when: {expected_long})' in lookup_line
+
+    assert json.loads(view._help({'tool': 'save'}))['route'] == 'lab_write'
+    assert 'write_hint' not in json.loads(view._help({'tool': 'save'}))
+    assert json.loads(view._help({'tool': 'verify'}))['route'] == 'lab_call'
+    assert json.loads(view._help({'tool': 'legacy'}))['route'] == 'lab_call (read) | lab_write (write)'
+    assert 'write_hint' not in json.loads(view._help({'tool': 'legacy'}))
+    mixed_json = json.loads(view._help({'tool': 'tool_a'}))
+    assert mixed_json['route'] == 'lab_call (read) | lab_write (write)' and mixed_json['write_hint'] == 'when apply=True'
+
+    with pytest.raises(ValueError, match=r'save mutates state or requires approval; call it via lab_write \(not lab_call\)$'):
+        view.effect('lab_call', {'tool': 'save'})
+    with pytest.raises(ValueError, match=r'tool_a mutates state or requires approval; call it via lab_write \(not lab_call; write when: when apply=True\)$'):
+        view.effect('lab_call', {'tool': 'tool_a'})
+
+    async def async_effect(name, arguments):
+        return Effect()
+
+    monkeypatch.setattr(base, 'resolve_effect', async_effect)
+    monkeypatch.setattr(base, 'invocation', lambda *_: Invocation(CommandSpec('cmd', ['true'], 2), base._finish_task))
+    with pytest.raises(ValueError, match=r'call it via lab_write \(not lab_call; write when: '):
+        view.invocation('lab_call', {'tool': 'lookup'}, 'cmd')
+    with pytest.raises(ValueError, match=r'call it via lab_write \(not lab_call\)$'):
+        view.invocation('lab_call', {'tool': 'verify'}, 'cmd')
+
+
+def test_help_fuzzy_suggestions_tokenized_query_and_empty_fallback(base):
+    view = RoutedTools(base, prefix='lab', groups=GROUPS)
+    assert view._help({'tool': 'look'}) == 'Error: unknown domain tool: look. Did you mean: lookup?'
+    assert view._help({'tool': 'svae'}) == 'Error: unknown domain tool: svae. Did you mean: save?'
+    assert view._help({'tool': 'item_0'}) == 'Error: unknown domain tool: item_0. Did you mean: item_00, item_01, item_02?'
+    assert view._help({'tool': '   '}) == 'Error: unknown domain tool:    '
+    assert view._help({'tool': 'zzzzzz'}) == 'Error: unknown domain tool: zzzzzz'
+    assert view._help({'tool': 'x' * 140}) == 'Error: unknown domain tool: ' + 'x' * 140
+
+    multi = view._help({'query': 'records   search'})
+    assert 'lookup' in multi and 'item_01' in multi and 'save' not in multi
+
+    in_group = view._help({'group': 'Search', 'query': 'no_such_match'})
+    assert in_group.startswith('No matching tools.\nGroups: Search, Storage\nAvailable tools:\n')
+    assert 'lookup' in in_group and 'item_01' in in_group and 'save' not in in_group and 'more)' not in in_group
+
+    bad_group = view._help({'group': 'Serch'})
+    assert bad_group.startswith('No matching tools.\nGroups: Search, Storage\nDid you mean group: Search?\nAvailable tools:\n')
+    assert f'... ({len(CATALOG) - 30} more)' in bad_group
+
+
+def test_sandbox_allowed_roots_hint_never_leaks_protected(handle, tmp_path):
+    from steward.paths import make_execution_policy
+
+    read_dir = tmp_path / 'ref_docs'
+    write_dir = tmp_path / 'out_dir'
+    spill_dir = tmp_path / 'private-spill-root'
+    secret_file = handle.cwd / 'secret.env'
+    outside = tmp_path / 'outside' / 'file.txt'
+    read_dir.mkdir()
+    write_dir.mkdir()
+    secret_file.write_text('top-secret\n')
+    outside.parent.mkdir()
+    outside.write_text('nope\n')
+
+    policy = make_execution_policy(read_roots=[read_dir], write_roots=[write_dir])
+    read_canon, write_canon = str(read_dir.resolve()), str(write_dir.resolve())
+    ws = str(handle.cwd)
+
+    ro = Tools(db=handle.store.db, workspace=handle.cwd, policy=policy, spill_dir=spill_dir,
+               protected=[secret_file], permissions='read-only')
+    read_err = asyncio.run(ro.invocation('read', {'file_path': str(outside)}, 'r').spec.tool())
+    assert 'outside workspace' in read_err and 'Allowed roots:' in read_err
+    assert ws in read_err and read_canon in read_err and write_canon in read_err and 'session spill logs' in read_err
+    assert str(spill_dir) not in read_err and str(secret_file) not in read_err and str(handle.store.path) not in read_err
+    assert 'Allowed roots:' in asyncio.run(ro.invocation('glob', {'path': str(outside.parent)}, 'g').spec.tool())
+
+    ww = Tools(db=handle.store.db, workspace=handle.cwd, policy=policy, spill_dir=spill_dir,
+               protected=[secret_file], permissions='workspace-write')
+    write_err = asyncio.run(ww.invocation('write', {'file_path': str(outside), 'content': 'x'}, 'w').spec.tool())
+    assert 'outside workspace' in write_err and 'Allowed roots:' in write_err
+    assert ws in write_err and write_canon in write_err
+    assert read_canon not in write_err and 'session spill logs' not in write_err
+    assert str(spill_dir) not in write_err and str(secret_file) not in write_err
+
+    diskless = Tools(db=handle.store.db, workspace=None, tree_id=handle.entry['base_tree'], policy=policy,
+                     spill_dir=spill_dir, protected=[secret_file], permissions='read-only')
+    snap_err = asyncio.run(diskless.invocation('read', {'file_path': str(outside)}, 's').spec.tool())
+    assert 'snapshot-relative' in snap_err and 'Allowed roots:' in snap_err
+    assert 'snapshot-relative paths' in snap_err and read_canon in snap_err and 'session spill logs' in snap_err
+    assert str(spill_dir) not in snap_err and str(secret_file) not in snap_err
+
+    with pytest.raises(ValueError) as exc_info:
+        ro.resolve_read_path(str(outside), mounts_only=True)
+    mount_err = str(exc_info.value)
+    assert 'not under an authorized mount' in mount_err and 'Allowed roots:' in mount_err
+    assert read_canon in mount_err and write_canon in mount_err
+    assert ws not in mount_err and 'session spill logs' not in mount_err and str(spill_dir) not in mount_err
+
+    prot_err = asyncio.run(ro.invocation('read', {'file_path': 'secret.env'}, 'p').spec.tool())
+    assert 'protected path' in prot_err and 'Allowed roots:' not in prot_err
+    ro_mount_err = asyncio.run(ww.invocation('write', {'file_path': str(read_dir / 'x'), 'content': 'no'}, 'm').spec.tool())
+    assert 'read-only mount' in ro_mount_err and 'Allowed roots:' not in ro_mount_err

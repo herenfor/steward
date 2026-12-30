@@ -514,8 +514,9 @@ def test_soft_fold_waits_for_check_and_anchors_verified_claims(tmp_path):
         ModelReply(tool_calls=[ToolCall("edit", "edit", {
             "file_path": "app.py", "old_string": "two", "new_string": "three"})]),
         ModelReply(text="done"),
-    ], fold_tokens=475_000)
-    assert model.soft_fold_tokens == 360_800
+    ], fold_tokens=475_000, soft_fold_tokens=360_800)
+    assert _FoldClient([], fold_tokens=475_000).soft_fold_tokens == 250_000
+    assert model.soft_fold_tokens == 360_800 and model.hard_context_tokens == 451_000
     with Store(tmp_path / "s.db") as store:
         branch = store.create_root(ws)
         store.append_user(branch, "check the app")
@@ -1075,6 +1076,9 @@ def test_budget_hint_only_on_penultimate_tool_step(tmp_path):
                       for message in node["messages"] if message["role"] == "tool"]
         hint = "[steward: 1 tool step remaining in current lease"
         assert sum(hint in text for text in tool_texts) == 1
+        wrap = {'role': 'context', 'content': context.BUDGET_WRAP_UP_HINT}
+        tool_steps = [n['messages'] for n in nodes if any(m['role'] == 'tool' for m in n['messages'])]
+        assert [i for i, messages in enumerate(tool_steps, 1) if wrap in messages] == [8]
         assert not any("no workspace edits yet" in text for text in tool_texts)
         assert not any("step(s) remaining" in text for text in tool_texts)
         user_count = sum(1 for node in nodes for message in node["messages"]
@@ -1642,6 +1646,25 @@ def test_single_revert_and_markdown_closing_status_behave_cleanly(tmp_path):
         assert finalized[0]["state"] == "INCOMPLETE"
         last_msg = store.raw_chain(branch)[-1]["messages"][-1]
         assert last_msg["reasoning_content"] == "closing thought"
+
+
+def test_parallel_failures_warn_per_resolved_target_without_stopping(tmp_path, monkeypatch):
+    ws = tmp_path / 'ws'
+    ws.mkdir()
+    (ws / 'ok').write_text('ok')
+    with Store(tmp_path / 's.db') as store:
+        branch = store.create_root(ws)
+        store.append_user(branch, 'inspect')
+        tools = Tools(db=store.db, workspace=ws)
+        monkeypatch.setattr(tools, 'resolve_call', lambda name, args: (args['file_path'].split('-')[0], args))
+        calls = [ToolCall(path, 'read', {'file_path': path}) for path in ('missing-a', 'missing-b', 'ok')]
+        batch = ModelReply(tool_calls=calls)
+        model = ScriptedModel([batch] * 6 + [ModelReply(text='done')])
+        result = _run(run_branch(store, branch, model, tools, BatchRunner(3)))
+        assert result.state == 'COMPLETE' and result.steps == 7
+        notes = [m['content'] for m in store.projection(branch) if m['role'] == 'context' and 'missing' in m['content']]
+        assert len(notes) == 2 and '3' in notes[0] and '6' in notes[1]
+        assert context.STALL_HINT not in str(model.calls)
 
 
 def test_progress_damper_stops_repeated_tool_errors(tmp_path):

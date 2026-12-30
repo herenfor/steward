@@ -66,7 +66,10 @@ def validate_server(name: str, spec: dict) -> dict:
     transport = spec.get("transport", "http" if "url" in spec else None)
     if not isinstance(enabled, bool):
         raise ValueError(f"MCP server {name}: enabled must be a boolean")
-    result = dict(enabled=enabled, transport=transport)
+    timeout = spec.get("timeout", 120)
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not (1 <= timeout <= 1800):
+        raise ValueError(f"MCP server {name}: timeout must be between 1 and 1800 seconds")
+    result = dict(enabled=enabled, transport=transport, timeout=timeout)
     if transport == "http":
         url, headers = spec.get("url"), _string_map(spec.get("headers", {}), "headers")
         if any(not _HEADER.fullmatch(k) or re.search(r"[\x00-\x08\x0a-\x1f\x7f]|[^\x00-\xff]", v)
@@ -220,8 +223,8 @@ class _Client:
 
 
 class StdioMcpClient(_Client):
-    def __init__(self, name: str, spec: dict, *, session_id: str | None = None, timeout: float = 120, store_root=None):
-        super().__init__(name, timeout)
+    def __init__(self, name: str, spec: dict, *, session_id: str | None = None, timeout: float | None = None, store_root=None):
+        super().__init__(name, spec.get("timeout", 120) if timeout is None else timeout)
         self.spec, self.session_id = spec, session_id
         self.store_root = store_root
         self._proc = None
@@ -404,8 +407,8 @@ def _read_sse(response, rpc_id):
 
 
 class HttpMcpClient(_Client):
-    def __init__(self, name: str, spec: dict, *, timeout: float = 120):
-        super().__init__(name, timeout)
+    def __init__(self, name: str, spec: dict, *, timeout: float | None = None):
+        super().__init__(name, spec.get("timeout", 120) if timeout is None else timeout)
         self.url = spec["url"]
         auth._transport_url(self.url)
         self._headers = {k.lower(): v for k, v in spec.get("headers", {}).items()}
@@ -415,8 +418,7 @@ class HttpMcpClient(_Client):
         self._auth_generation = None
         self._active = None
 
-    def _send(self, method, message=None, *, authorization=None, timeout=None):
-        _check_abort()
+    def _build_request(self, method, message=None, *, authorization=None):
         headers = self._headers | {"content-type": "application/json", "accept": "application/json, text/event-stream",
                                    "mcp-protocol-version": self._protocol}
         for key in ("authorization", "mcp-session-id", "content-length", "transfer-encoding", "host"):
@@ -426,6 +428,23 @@ class HttpMcpClient(_Client):
         req = Request(self.url, json.dumps(message).encode() if message is not None else None, headers, method=method)
         if authorization is not None:
             req.add_unredirected_header("Authorization", authorization)
+        return req
+
+    def _notify_cancelled(self, req_id, *, authorization=None):
+        payload = {"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": req_id}}
+        req = self._build_request("POST", payload, authorization=authorization)
+        token = _ACTIVE_ABORT.set(None)
+        try:
+            with suppress(Exception):
+                with self._pool.response(req, 1.5, replayable=False):
+                    pass
+        finally:
+            _ACTIVE_ABORT.reset(token)
+
+    def _send(self, method, message=None, *, authorization=None, timeout=None):
+        _check_abort()
+        req = self._build_request(method, message, authorization=authorization)
+        req_id = message.get("id") if isinstance(message, dict) else None
         try:
             replayable = not message or message['method'] != 'tools/call'
             with self._pool.response(req, self.timeout if timeout is None else timeout, replayable=replayable) as response:
@@ -455,8 +474,12 @@ class HttpMcpClient(_Client):
                 raise McpError("MCP HTTP response did not contain a matching reply")
         except _SseReply as done:
             return done.args[0]
-        except (OSError, ValueError, http.client.HTTPException, ModelTransportError):
-            raise McpError(f"MCP HTTP exchange failed for {self.name}") from None
+        except BaseException as exc:
+            if req_id is not None and (getattr(_ACTIVE_ABORT.get(), "cancelled", False) or isinstance(exc, TimeoutError)):
+                self._notify_cancelled(req_id, authorization=authorization)
+            if isinstance(exc, (OSError, ValueError, http.client.HTTPException, ModelTransportError)):
+                raise McpError(f"MCP HTTP exchange failed for {self.name}") from None
+            raise
 
     def _resolve_auth(self, *, retry=False):
         authorization = self._headers.get('authorization')
@@ -568,10 +591,15 @@ def _call_fields(tool, arguments, uri):
 
 class McpBus:
     def __init__(self, servers: dict[str, dict], *, session_id: str | None = None, store_root=None):
+        validated = validate_servers(servers)
+        self.timeouts = {name: spec["timeout"] for name, spec in validated.items()}
         self.clients = {
-            name: (StdioMcpClient(name, spec, session_id=session_id, store_root=store_root) if spec["transport"] == "stdio"
-                   else HttpMcpClient(name, spec))
-            for name, spec in validate_servers(servers).items()
+            name: (
+                StdioMcpClient(name, spec, session_id=session_id, timeout=spec["timeout"], store_root=store_root)
+                if spec["transport"] == "stdio"
+                else HttpMcpClient(name, spec, timeout=spec["timeout"])
+            )
+            for name, spec in validated.items()
         }
         self._tools: dict[str, dict[str, dict]] = {}
 
@@ -777,7 +805,8 @@ class McpTools(_ToolView):
             self.attach_media(task_id, attachments)
             return text
 
-        return Invocation(TaskSpec(task_id, run, 120), self._finish_task)
+        server_timeout = bus.timeouts.get(server, 120)
+        return Invocation(TaskSpec(task_id, run, server_timeout), self._finish_task)
 
 
 def bind_tools(factory, bus: McpBus | None):
@@ -818,3 +847,33 @@ def spawn_peripheral_worker(argv: list[str]):
         bufsize=1,
         start_new_session=True,
     )
+
+
+def terminate_peripheral_worker(proc, grace: float = 1.5) -> None:
+    """Terminate a peripheral stdio worker process group (SIGTERM -> grace -> SIGKILL)."""
+    if proc is None or proc.poll() is not None:
+        return
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except OSError:
+        try:
+            proc.terminate()
+        except OSError:
+            return
+    try:
+        proc.wait(timeout=grace)
+        return
+    except subprocess.TimeoutExpired:
+        pass
+    if proc.poll() is None:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            try:
+                proc.kill()
+            except OSError:
+                return
+        try:
+            proc.wait(timeout=1.0)
+        except subprocess.TimeoutExpired:
+            pass

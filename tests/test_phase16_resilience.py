@@ -79,6 +79,7 @@ def test_timeout_config_env_cli_and_acp_overrides(monkeypatch):
         "timeout": 1111,
         "idle_timeout": 222,
         "worldline_timeout": 1333,
+        "run_timeout": 2400,
         "profiles": {
             "p1": {"base_url": "http://127.0.0.1:8000/v1", "model": "m1"},
             "p2": {
@@ -91,6 +92,7 @@ def test_timeout_config_env_cli_and_acp_overrides(monkeypatch):
         },
     }
     r1 = config.resolve_profile(cfg, None, {})
+    assert r1['run_timeout'] == 2400
     assert (r1["timeout"], r1["idle_timeout"], r1["worldline_timeout"]) == (1111.0, 222.0, 1333.0)
 
     r2 = config.resolve_profile(cfg, "p2", {})
@@ -99,13 +101,17 @@ def test_timeout_config_env_cli_and_acp_overrides(monkeypatch):
     monkeypatch.setenv("STEWARD_TIMEOUT", "1400")
     monkeypatch.setenv("STEWARD_IDLE_TIMEOUT", "350")
     monkeypatch.setenv("STEWARD_WORLDLINE_TIMEOUT", "2100")
+    monkeypatch.setenv("STEWARD_RUN_TIMEOUT", "3100")
+    monkeypatch.setenv("STEWARD_SOFT_FOLD_TOKENS", "330k")
     r_env = config.resolve_profile(cfg, None, {})
+    assert (r_env['run_timeout'], r_env['soft_fold_tokens']) == (3100, 330_000)
     assert (r_env["timeout"], r_env["idle_timeout"], r_env["worldline_timeout"]) == (1400.0, 350.0, 2100.0)
 
     # CLI flags parse on both `run` and `acp`
     parser = cli._parser()
     run_args = parser.parse_args(["run", "--timeout", "1600", "--idle-timeout", "480", "--worldline-timeout", "2200", "go"])
-    acp_args = parser.parse_args(["acp", "--timeout", "1700", "--idle-timeout", "500", "--worldline-timeout", "2300"])
+    acp_args = parser.parse_args(["acp", "--timeout", "1700", "--idle-timeout", "500", "--worldline-timeout", "2300",
+                                  "--run-timeout", "2700"])
     assert (run_args.timeout, run_args.idle_timeout, run_args.worldline_timeout) == (1600.0, 480.0, 2200.0)
     assert (acp_args.timeout, acp_args.idle_timeout, acp_args.worldline_timeout) == (1700.0, 500.0, 2300.0)
     leading = ["--timeout", "30", "--idle-timeout", "15", "--worldline-timeout", "60"]
@@ -113,14 +119,20 @@ def test_timeout_config_env_cli_and_acp_overrides(monkeypatch):
     assert (args.timeout, args.idle_timeout, args.worldline_timeout) == (30, 15, 60)
     assert parser.parse_args([*leading, "acp", "--timeout", "40"]).timeout == 40
 
-    cfg["profiles"]["p1"]["models"] = {"m1": {}, "fast": {"timeout": 20, "idle_timeout": 5, "worldline_timeout": 90}}
+    cfg["profiles"]["p1"]["models"] = {"m1": {}, "fast": {"timeout": 20, "idle_timeout": 5, "worldline_timeout": 90,
+                                                         "run_timeout": 200, "soft_fold_tokens": "150k"}}
     monkeypatch.setattr(config, "load_config", lambda: cfg)
+    args = parser.parse_args(['run', '--run-timeout', '150', '--fold-tokens', '800k', '--soft-fold-tokens', '400k', 'go'])
+    resolved = cli._resolved_for_run(args)
+    model = session.make_model(resolved, llm.Telemetry())
+    assert (resolved['run_timeout'], model.hard_context_tokens, model.soft_fold_tokens) == (150, 776_000, 400_000)
     server = acp._Server(acp_args, lambda _: None)
     active = SimpleNamespace(resolved=r1, cli_api=None)
-    for selector, expected in [("fast", (20, 5, 90)), ("m1", (1700, 500, 2300)),
-                               ("p2", (1800, 420, 1900)), ("p1/fast", (20, 5, 90))]:
+    for selector, expected in [("fast", (20, 5, 90, 200)), ("m1", (1700, 500, 2300, 2700)),
+                               ("p2", (1800, 420, 1900, 2700)), ("p1/fast", (20, 5, 90, 200))]:
         server._switch_model(active, selector)
         assert tuple(active.resolved[key] for key in config.TIMEOUT_FIELDS) == expected
+    assert active.resolved['soft_fold_tokens'] == 150_000
 
     # Explicit overrides propagate into OpenAIStreamClient & win over effort tiering
     r_cli = config.resolve_profile(cfg, "p2", {"timeout": 1600.0, "idle_timeout": 480.0, "worldline_timeout": 2200.0, "effort": "xhigh"})
@@ -441,6 +453,68 @@ def test_loopback_gateway_quota_pool_retry_bounded_and_remote_fails_fast(monkeyp
     assert remote_attempts == 1
 
 
+def test_trunk_time_budget_pauses_for_host_and_wraps_once(tmp_path, monkeypatch):
+    ws = tmp_path / 'ws'
+    ws.mkdir()
+    clock = SimpleNamespace(now=100)
+    monkeypatch.setattr(loop, 'time', SimpleNamespace(monotonic=lambda: clock.now, time=loop.time.time))
+    ticks = iter([280, 285, 290, 292])  # Includes 100s waiting for the host during step one.
+    requests = []
+
+    async def complete(messages, tools, branch_id):
+        requests.append(messages)
+        if not tools:
+            assert 'time_limit_approaching' in messages[-1]['content']
+            return ModelReply(text='Done.\nSTEWARD_STATUS: COMPLETE')
+        clock.now = next(ticks)
+        return ModelReply(tool_calls=[ToolCall(str(clock.now), 'glob', {'pattern': str(clock.now)})])
+
+    with Store(tmp_path / 's.db') as store:
+        trunk = store.create_root(ws)
+        store.append_user(trunk, 'inspect')
+        tools = Tools(db=store.db, workspace=ws)
+
+        def on_event(event):
+            if event['type'] == 'tool.finished':
+                tools.host_wait_seconds = 100
+
+        result = asyncio.run(loop.run_branch(store, trunk, SimpleNamespace(complete=complete), tools, BatchRunner(1),
+                                             run_timeout=100, on_event=on_event))
+        assert (result.steps, result.state, result.error) == (4, 'COMPLETE', None)
+        hint = {'role': 'context', 'content': context.BUDGET_WRAP_UP_HINT}
+        assert [messages.count(hint) for messages in requests] == [0, 0, 1, 1, 1]
+
+
+def test_tool_heartbeat_spans_only_the_running_segment(tmp_path, monkeypatch):
+    monkeypatch.setattr(loop, 'HEARTBEAT_INTERVAL_SECONDS', 0.001)
+    events = []
+    pulse = asyncio.Event()
+
+    def emit(event):
+        if event['type'] == 'tool.heartbeat':
+            events.append(event)
+            if len(events) == 2:
+                pulse.set()
+
+    async def run(specs):
+        await asyncio.wait_for(pulse.wait(), 1)
+        return await BatchRunner(2).run(specs)
+
+    async def exercise():
+        with Store(tmp_path / 's.db') as store:
+            branch = store.create_root(None)
+            tools = Tools(db=store.db, workspace=None, tree_id=store.tree_id(branch))
+            calls = [ToolCall('g', 'glob', {'pattern': '*'}), ToolCall('r', 'read', {'file_path': 'x'})]
+            await loop._execute_segments(store, branch, tools.tree_id, tools, SimpleNamespace(run=run), calls, branch, emit)
+            assert len(events) >= 2 and events[1]['elapsed_ms'] > events[0]['elapsed_ms'] > 0
+            assert all(e['branch_id'] == branch and e['tools'] == ['glob', 'read'] for e in events)
+            count = len(events)
+            await asyncio.sleep(0.005)
+            assert len(events) == count
+
+    asyncio.run(exercise())
+
+
 def test_soft_deadline_during_lease_renewal(tmp_path, monkeypatch):
     monkeypatch.setattr(loop, "EXPLORE_LEASE_STEPS", 1)
     clock = SimpleNamespace(monotonic=lambda: 0, time=loop.time.time)
@@ -541,3 +615,64 @@ def test_bash_default_timeout_and_package_install_guidance(tmp_path):
             assert pkg in desc
         inv = t._bash_invocation({"command": "echo ok"}, "t1")
         assert inv.spec.timeout == pytest.approx(300.0)
+
+
+def test_mid_stream_drop_and_heavy_prompt_5xx_cap_retries_at_one(monkeypatch):
+    clock = [1000.0]
+    monkeypatch.setattr(llm.time, "monotonic", lambda: clock[0])
+
+    async def no_sleep(_):
+        return None
+
+    monkeypatch.setattr(llm.asyncio, "sleep", no_sleep)
+
+    # 1. Mid-reply SSE TLS drop (timed_out=False, ttft_ms set / >=30s) caps at 1 retry (2 attempts, never 6).
+    client = OpenAIStreamClient("http://127.0.0.1:3425/v1", "auto/gpt-6.3-astra", api="responses", max_retries=5)
+    calls = 0
+
+    def mid_reply_drop(_payload):
+        nonlocal calls
+        calls += 1
+        clock[0] += 45.0
+        raise ModelTransportError(
+            "provider error: neartoken: connection lost mid-reply (local error: tls: bad record MAC)",
+            retryable=True,
+            ttft_ms=1200.0,
+            timed_out=False,
+        )
+
+    client._stream_once = mid_reply_drop
+    with pytest.raises(ModelTransportError, match="bad record MAC"):
+        asyncio.run(client.complete([{"role": "user", "content": "analyze"}], branch_id="b-mid"))
+    assert calls == 2
+    assert all(a.mid_stream is True for a in client.telemetry.attempts)
+
+    # 2. Heavy context (>=64K gauge or >=256KB prompt) caps HTTP 502 retries at 1, while HTTP 429 still retries fully.
+    heavy_client = OpenAIStreamClient("http://127.0.0.1:3425/v1", "auto/gpt-6.3-astra", max_retries=5)
+    heavy_msg = [{"role": "user", "content": "x" * 270_000}]
+    calls_502 = 0
+
+    def gateway_502(_payload):
+        nonlocal calls_502
+        calls_502 += 1
+        raise ModelHTTPError("model HTTP 502: Bad Gateway", status=502, retryable=True)
+
+    heavy_client._stream_once = gateway_502
+    with pytest.raises(ModelHTTPError, match="502"):
+        asyncio.run(heavy_client.complete(heavy_msg, branch_id="b-heavy"))
+    assert calls_502 == 2
+
+    # Pre-execution HTTP 429 rate-limit (unbilled) on a heavy prompt still gets full retry budget.
+    calls_429 = 0
+
+    def rate_limited(_payload):
+        nonlocal calls_429
+        calls_429 += 1
+        if calls_429 <= 4:
+            raise ModelHTTPError("model HTTP 429: rate limited", status=429, retryable=True)
+        return ModelReply(text="recovered after 429")
+
+    heavy_client._stream_once = rate_limited
+    reply = asyncio.run(heavy_client.complete(heavy_msg, branch_id="b-heavy-429"))
+    assert reply.text == "recovered after 429"
+    assert calls_429 == 5

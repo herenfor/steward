@@ -161,7 +161,7 @@ def test_run_review_repair_fold_and_standalone_review(workspace, monkeypatch, ca
     monkeypatch.setattr(OpenAIStreamClient, "_stream_once", lambda *args: next(replies))
     assert cli.main(["run", "write the app", "--review", "--cwd", str(workspace), "--base-url", "http://offline",
                      "--model", "author", "--effort", "high", "--service-tier", "flex", "--api", "chat",
-                     "--fold-tokens", "475k", "--output", "json"]) == 0
+                     "--fold-tokens", "475k", "--soft-fold-tokens", "360800", "--output", "json"]) == 0
     result = json.loads(capsys.readouterr().out)
     sid, main, review = result["session_id"], result["branch_id"], result["review"]["branch_id"]
     assert review and review != main
