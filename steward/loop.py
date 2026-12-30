@@ -657,7 +657,8 @@ async def step(store: Store, branch_id: str, model, tools: Tools, runner: BatchR
     drop_tail = progress.stall_warned or any_failed
     folded |= await context.post_step_fold(store, branch_id, node_id, batch.tree_id, model,
                                            default_system_prompt, contract=contract, remaining_steps=remaining,
-                                           keep_tail=not drop_tail, wrap_up_warned=progress.wrap_up_warned,
+                                           keep_tail=not drop_tail, writable=bool(tools.writable),
+                                           wrap_up_warned=progress.wrap_up_warned,
                                            sent_messages=sent_messages, result_count=1 + len(batch.messages),
                                            tool_definitions=definitions, limits=_fold_limits())
     _emit(on_event, {"type": "step.committed", "branch_id": branch_id,

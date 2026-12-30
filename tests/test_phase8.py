@@ -460,3 +460,38 @@ def test_new_turn_strips_recon_index_and_skips_empty_header(repo):
     assert store.folds(b2)[-1]['receipt'].endswith('## Recon Evidence Index (checkpoint snapshot)')
     assert not context.fold_before_new_turn(store, store.branch(b2), model, None)
     assert len(store.folds(b2)) == 1
+
+
+def test_readonly_waits_for_soft_ceiling_and_preserves_parallel_batch_hot_tail(repo):
+    store, _, ws = repo
+    for idx in range(4):
+        (ws / f'early_{idx}.ts').write_text(''.join(f'export const e{idx}_{n} = "{ "a" * 90 }";\n' for n in range(500)))
+    for idx in range(6):
+        (ws / f'hot_{idx}.ts').write_text(''.join(f'export const h{idx}_{n} = "{ "b" * 64 }";\n' for n in range(95)))
+    branch = store.create_root(ws, DEFAULT_SYSTEM_PROMPT)
+    store.append_user(branch, 'perform blind read-only audit')
+    tools = Tools(db=store.db, workspace=ws, permissions='read-only')
+    assert not tools.writable
+
+    early_batch = [ToolCall(f'e{i}', 'read', {'file_path': f'early_{i}.ts'}) for i in range(4)]
+    hot_batch = [ToolCall(f'h{i}', 'read', {'file_path': f'hot_{i}.ts'}) for i in range(6)]
+    model = OpenAIStreamClient('http://offline', 'test', api='responses')
+    model._stream_once = Mock(side_effect=[
+        ModelReply(reasoning='early recon', tool_calls=early_batch, usage=Usage(prompt_tokens=195_000)),
+        ModelReply(reasoning='hot parallel read', tool_calls=hot_batch, usage=Usage(prompt_tokens=250_500)),
+        ModelReply(text='SUMMARY: Audited early_0..3; inspecting hot_0..5 in hot tail.'),
+    ])
+    runner = BatchRunner(4)
+
+    # At 195K (>= 180K low, < 250K soft), a read-only session must NOT prematurely phase-cut.
+    s1 = asyncio.run(loop.step(store, branch, model, tools, runner, step_index=1, max_steps=30))
+    assert not s1.folded and not store.folds(branch)
+
+    # At 250.5K (>= 250K soft), it folds AND retains the ~50KB parallel batch (> old 24KB cap) in hot tail.
+    s2 = asyncio.run(loop.step(store, branch, model, tools, runner, step_index=2, max_steps=30))
+    assert s2.folded and len(store.folds(branch)) == 1
+    assert store.folds(branch)[0]['checkpoint_node_id'] == s1.head_id
+    tail_nodes = list(dict.fromkeys(nid for nid, _ in store.young_messages(branch)))
+    assert tail_nodes == [s2.head_id]
+    tail_bytes = sum(context._serialized_bytes(m) for _, m in store.young_messages(branch))
+    assert tail_bytes > 40_000

@@ -887,7 +887,8 @@ _SLICE_LENS = re.compile(r'^\[(?:W|P)\d+/\d+\] ')
 
 
 def _prepare_receipt(store, branch_id, checkpoint_node_id, young, kept_task, *, contract=None,
-                     include_live_diff=True, available=None, tail_bytes=0, required_tail=False):
+                     include_live_diff=True, available=None, tail_bytes=0, required_tail=False,
+                     max_tail_bytes: int = DEFAULT_FOLD_LIMITS.max_tail_bytes):
     chain = store.raw_chain(branch_id)
     end = next(i for i, node in enumerate(chain, 1) if node['id'] == checkpoint_node_id)
     prefix = chain[:end]
@@ -942,7 +943,7 @@ def _prepare_receipt(store, branch_id, checkpoint_node_id, young, kept_task, *, 
     budget = 56_000
     if available is not None:
         allowance = max(0, available - skeleton)
-        if not required_tail and tail_bytes > min(24_000, allowance // 3):
+        if not required_tail and tail_bytes > min(max_tail_bytes, allowance // 3):
             return None
         budget = min(budget, max(0, allowance - tail_bytes))
     return sections, skeleton, budget, tree_id, receipts, diffs, files, folds
@@ -981,10 +982,11 @@ def _render_receipt(store, branch_id, young, prepared, handoff='', claim_paths=(
 
 
 def fold_receipt(store, branch_id, checkpoint_node_id, young, kept_task, handoff='', *, contract=None,
-                 claim_paths=(), include_live_diff=True, available=None, tail_bytes=0, required_tail=False):
+                 claim_paths=(), include_live_diff=True, available=None, tail_bytes=0, required_tail=False,
+                 max_tail_bytes: int = DEFAULT_FOLD_LIMITS.max_tail_bytes):
     prepared = _prepare_receipt(store, branch_id, checkpoint_node_id, young, kept_task, contract=contract,
                                 include_live_diff=include_live_diff, available=available, tail_bytes=tail_bytes,
-                                required_tail=required_tail)
+                                required_tail=required_tail, max_tail_bytes=max_tail_bytes)
     return None if prepared is None else _render_receipt(
         store, branch_id, young, prepared, handoff, claim_paths, include_live_diff)
 
@@ -1029,11 +1031,13 @@ def _iter_fold_cuts(store: Store, branch_id: str, default_system_prompt: str | N
         tail = [m for group in node_groups[split_at:] for _, m in group]
         if no_user_tail and tail_count > 0:
             cut_idx = len(projection) - len(tail)
-            if (any(m.get('role') == 'user' for m in tail)
-                    or (sent_messages is not None and any(m.get('role') == 'user' for m in sent_messages[cut_idx:]))):
+            if (any(m.get('role') in {'user', 'context'} for m in tail)
+                    or (sent_messages is not None
+                        and any(m.get('role') in {'user', 'context'} for m in sent_messages[cut_idx:]))):
                 continue
         tail_bytes = sum(_serialized_bytes(m, reasoning_mode) for m in tail)
-        cap = 24_000 if low_water_bytes is not None else high_water_bytes if tail_count == 1 else max_tail_bytes
+        cap = (min(max_tail_bytes, low_water_bytes // 6) if low_water_bytes is not None
+               else high_water_bytes if tail_count == 1 else max_tail_bytes)
         if tail_count > min_tail and tail_bytes > cap:
             continue
         fold_slice = [item for group in node_groups[:split_at] for item in group]
@@ -1052,7 +1056,8 @@ def _iter_fold_cuts(store: Store, branch_id: str, default_system_prompt: str | N
         available = min(low_water_bytes // 2, total - needed) - pinned if low_water_bytes is not None else None
         prepared = _prepare_receipt(store, branch_id, checkpoint_node_id, fold_slice, kept_task,
                                     contract=contract, include_live_diff=include_live_diff,
-                                    available=available, tail_bytes=tail_bytes, required_tail=tail_count == min_tail)
+                                    available=available, tail_bytes=tail_bytes, required_tail=tail_count == min_tail,
+                                    max_tail_bytes=max_tail_bytes)
         if prepared is None or dropped - prepared[1] < needed:
             continue
         yield checkpoint_node_id, fold_slice, tail, needed, dropped, prepared
@@ -1160,7 +1165,7 @@ def _phase_cut(store, branch_id, tree_id, contract):
 async def post_step_fold(store, branch_id, node_id, tree_id, model, system_prompt,
                          *, contract, remaining_steps=None, sent_messages: list[dict], result_count: int,
                          tool_definitions: list[dict] | None = None,
-                         keep_tail: bool = True, wrap_up_warned: bool = False,
+                         keep_tail: bool = True, writable: bool = True, wrap_up_warned: bool = False,
                          limits=DEFAULT_FOLD_LIMITS) -> bool:
     soft = getattr(model, "soft_fold_tokens", None)
     if soft is None:
@@ -1176,7 +1181,7 @@ async def post_step_fold(store, branch_id, node_id, tree_id, model, system_promp
         if wrap_up_warned or (remaining_steps is not None and remaining_steps <= FOLD_TAIL_SPRINT_STEPS):
             return False
         # A lease renewal has no tool results and is itself a phase boundary.
-        if result_count and not _phase_cut(store, branch_id, tree_id, contract):
+        if result_count and (not writable or not _phase_cut(store, branch_id, tree_id, contract)):
             return False
 
     reasoning_mode = getattr(model, "reasoning_mode", "none")
