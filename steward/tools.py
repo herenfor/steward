@@ -53,6 +53,10 @@ DEFAULT_SYSTEM_PROMPT = """You are a pragmatic software engineer working in the 
 TOOL_NAMES = ("read", "edit", "write", "glob", "grep", "bash")
 EXCLUSIVE_TOOLS = frozenset({"edit", "write", "bash"})
 _PROBE_ERROR = 'read-only probe worldline; only read, glob, and grep are allowed.'
+NOGIT_BASH_HINT = (
+    "[steward: this snapshot workspace has no .git repository; "
+    "kernel snapshots track changes automatically — use read/grep/glob directly.]"
+)
 SENSITIVE_ENV_KEYS = frozenset({
     "STEWARD_API_KEY",
     "OPENAI_API_KEY",
@@ -485,6 +489,12 @@ class Tools:
         env = {k: v for k, v in os.environ.items() if k not in SENSITIVE_ENV_KEYS}
         env.update(self.policy.env)
         env.update(overrides or {})
+        if (self.workspace is not None and not (self.workspace / ".git").exists()
+                and "GIT_CEILING_DIRECTORIES" not in env):
+            ceilings = [str(self.workspace.parent)]
+            if self.logical_workspace is not None and self.logical_workspace.parent != self.workspace.parent:
+                ceilings.append(str(self.logical_workspace.parent))
+            env["GIT_CEILING_DIRECTORIES"] = os.pathsep.join(ceilings)
         if prepend_path and self.path_prepend:
             prefix = os.pathsep.join(map(str, self.path_prepend))
             env['PATH'] = prefix + (os.pathsep + env['PATH'] if env.get('PATH') else '')
@@ -626,6 +636,10 @@ class Tools:
 
     def bash_hint(self, command: str, output: str, exit_code: int) -> str | None:
         """Optional domain advice, separate from the immutable command observation."""
+        if (exit_code != 0 and self.workspace is not None
+                and not (self.workspace / ".git").exists()
+                and "not a git repository" in (output or "").lower()):
+            return NOGIT_BASH_HINT
         return None
 
     def write_hint(self, name: str) -> str | None:

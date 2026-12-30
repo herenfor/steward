@@ -9,15 +9,20 @@ tool surface under ~550 tokens (4 tools total).
 from __future__ import annotations
 
 import json
+import math
 import os
 from pathlib import Path
 import sys
 import threading
+import time
 from typing import Any, BinaryIO
+import uuid
 
 from . import __version__, mcp
 
 SUPPORTED_MCP_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
+DEFAULT_MCP_WAIT_SECONDS = 110
+MCP_JOB_SCHEMA = "steward.mcp.job.v1"
 
 MCP_SERVER_TOOLS: tuple[dict[str, Any], ...] = (
     {
@@ -63,6 +68,14 @@ MCP_SERVER_TOOLS: tuple[dict[str, Any], ...] = (
                 "continue_session": {"type": "boolean", "description": "Resume active workspace session (-c)."},
                 "new_turn": {"type": "boolean", "description": "Start a clean turn boundary when continuing (-c --new-turn)."},
                 "timeout_seconds": {"type": "integer", "description": "Optional overall wall-clock budget in seconds (--run-timeout)."},
+                "max_steps": {
+                    "type": "integer",
+                    "description": "Optional total tool-step budget shared across trunk and any --split slices (--max-steps, default 120; e.g. 200-320 for deep 3-4 slice refactors).",
+                },
+                "wait_seconds": {
+                    "type": "integer",
+                    "description": "Max seconds to wait in this MCP call before returning a live RUNNING job handle (default 110s, safely under ~3-min host MCP RPC timeouts; continue waiting via steward_manage action='wait').",
+                },
             },
             "required": ["prompt", "cwd"],
         },
@@ -93,6 +106,14 @@ MCP_SERVER_TOOLS: tuple[dict[str, Any], ...] = (
                 "no_share_deps": {"type": "boolean", "description": "Do not share host node_modules/.venv when candidates mutate dependencies."},
                 "effort": {"type": "string", "enum": ["none", "minimal", "low", "medium", "high", "xhigh", "max"]},
                 "model": {"type": "string"},
+                "max_steps": {
+                    "type": "integer",
+                    "description": "Optional per-candidate tool-step budget (--max-steps, default 120).",
+                },
+                "wait_seconds": {
+                    "type": "integer",
+                    "description": "Max seconds to wait in this MCP call before returning a live RUNNING job handle (default 110s, safely under ~3-min host MCP RPC timeouts; continue waiting via steward_manage action='wait').",
+                },
             },
             "required": ["prompt", "cwd", "checks"],
         },
@@ -117,13 +138,24 @@ MCP_SERVER_TOOLS: tuple[dict[str, Any], ...] = (
     },
     {
         "name": "steward_manage",
-        "description": "Inspect Steward session status/diff, safely undo Steward edits while preserving user saves, or run doctor.",
+        "description": (
+            "Inspect Steward session status/diff, safely undo Steward edits while preserving "
+            "user saves, run doctor, or wait/cancel a RUNNING background MCP job."
+        ),
         "inputSchema": {
             "type": "object",
             "properties": {
-                "action": {"type": "string", "enum": ["status", "diff", "undo", "doctor"]},
-                "cwd": {"type": "string", "description": "Absolute workspace directory path (optional for doctor)."},
+                "action": {"type": "string", "enum": ["status", "diff", "undo", "doctor", "wait", "cancel"]},
+                "cwd": {"type": "string", "description": "Absolute workspace directory path (optional for doctor; fallback lookup for wait/cancel)."},
                 "session_id": {"type": "string", "description": "Optional target session_id."},
+                "job_id": {
+                    "type": "string",
+                    "description": "Background job_id returned by steward_run/steward_race when state is RUNNING (optional for wait/cancel if cwd is provided).",
+                },
+                "wait_seconds": {
+                    "type": "integer",
+                    "description": "Seconds to wait when action='wait' (default 110).",
+                },
             },
             "required": ["action"],
         },
@@ -188,6 +220,33 @@ def _git_diff_bundle(cwd: str, max_bytes: int = 32_768) -> str:
     return f"Git status:\n{stat_out.strip()}\n\nDiff:\n{patch}"
 
 
+def _positive_int_arg(value: Any) -> int | None:
+    if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value):
+        parsed = int(value)
+        if parsed > 0:
+            return parsed
+    return None
+
+
+def _parse_wait_seconds(args: dict[str, Any]) -> float:
+    raw = args.get("wait_seconds")
+    if raw is None or isinstance(raw, bool):
+        return float(DEFAULT_MCP_WAIT_SECONDS)
+    if isinstance(raw, (int, float)) and math.isfinite(raw):
+        return float(max(1, min(1800, int(raw))))
+    raise ValueError("wait_seconds must be an integer between 1 and 1800")
+
+
+def _normalize_cwd(cwd: str) -> str:
+    raw = str(cwd or "").strip()
+    if not raw:
+        return ""
+    try:
+        return str(Path(raw).expanduser().resolve())
+    except OSError:
+        return os.path.normpath(os.path.abspath(os.path.expanduser(raw)))
+
+
 def _build_cli_argv(name: str, args: dict[str, Any]) -> tuple[list[str], bool]:
     """Return ``(argv, expects_jsonl)`` for an MCP tool invocation."""
     prefix = _steward_cmd_prefix()
@@ -220,9 +279,10 @@ def _build_cli_argv(name: str, args: dict[str, Any]) -> tuple[list[str], bool]:
             cmd.extend(["--effort", str(effort)])
         if model := args.get("model"):
             cmd.extend(["--model", str(model)])
-        timeout_seconds = args.get("timeout_seconds")
-        if isinstance(timeout_seconds, (int, float)) and not isinstance(timeout_seconds, bool) and int(timeout_seconds) > 0:
-            cmd.extend(["--run-timeout", str(int(timeout_seconds))])
+        if (timeout_val := _positive_int_arg(args.get("timeout_seconds"))) is not None:
+            cmd.extend(["--run-timeout", str(timeout_val)])
+        if (max_steps_val := _positive_int_arg(args.get("max_steps"))) is not None:
+            cmd.extend(["--max-steps", str(max_steps_val)])
         cmd.extend(["-p", prompt])
         return cmd, True
 
@@ -248,6 +308,8 @@ def _build_cli_argv(name: str, args: dict[str, Any]) -> tuple[list[str], bool]:
             cmd.extend(["--effort", str(effort)])
         if model := args.get("model"):
             cmd.extend(["--model", str(model)])
+        if (max_steps_val := _positive_int_arg(args.get("max_steps"))) is not None:
+            cmd.extend(["--max-steps", str(max_steps_val)])
         cmd.extend(["-p", prompt])
         return cmd, True
 
@@ -339,6 +401,35 @@ def _format_tool_output(last_json: dict[str, Any] | None, raw_stdout: list[str],
     return combined or f"[steward exited with code {rc}]", rc != 0
 
 
+def _finalize_parsed_output(
+    last_result_json: dict[str, Any] | None,
+    last_completed_event: dict[str, Any] | None,
+    raw_lines: list[str],
+    raw_stderr: str,
+    rc: int,
+) -> tuple[str, bool]:
+    if last_result_json is None and last_completed_event is not None and not raw_lines:
+        if last_completed_event.get("mode") == "race":
+            last_result_json = {
+                "schema": "steward.race.v1",
+                "state": last_completed_event.get("state") or ("COMPLETE" if rc == 0 else "FAILED"),
+                "session_id": last_completed_event.get("session_id") or "",
+                "winner_branch": last_completed_event.get("winner_branch"),
+                "steps": last_completed_event.get("steps"),
+                "files_changed": last_completed_event.get("files_changed") or [],
+            }
+        else:
+            last_result_json = {
+                "schema": "steward.result.v1",
+                "state": last_completed_event.get("state") or ("COMPLETE" if rc == 0 else "FAILED"),
+                "session_id": last_completed_event.get("session_id") or "",
+                "verified": None,
+                "files_changed": last_completed_event.get("files_changed") or [],
+                "text": "",
+            }
+    return _format_tool_output(last_result_json, raw_lines, raw_stderr, rc)
+
+
 def _execute_tool_subprocess(
     argv: list[str],
     *,
@@ -349,52 +440,15 @@ def _execute_tool_subprocess(
 ) -> tuple[str, bool]:
     proc = mcp.spawn_peripheral_worker(argv)
     register_proc(proc)
-    stderr_chunks: list[str] = []
-
-    def _drain_stderr():
-        assert proc.stderr is not None
-        for line in proc.stderr:
-            if sum(len(c) for c in stderr_chunks) < 16_384:
-                stderr_chunks.append(line)
-
-    err_thread = threading.Thread(target=_drain_stderr, daemon=True)
-    err_thread.start()
-
-    raw_lines: list[str] = []
-    last_result_json: dict[str, Any] | None = None
-    progress_count = 0
+    job = _ManagedJob(job_id="sync", tool="sync", cwd="", norm_cwd="", argv=argv, expects_jsonl=expects_jsonl, proc=proc)
+    if on_progress is not None:
+        job._waiters["sync"] = on_progress
     try:
-        assert proc.stdout is not None
-        for line in proc.stdout:
-            clean = line.rstrip("\r\n")
-            if not clean:
-                continue
-            if expects_jsonl or clean.startswith("{"):
-                try:
-                    obj = json.loads(clean)
-                except ValueError:
-                    raw_lines.append(clean)
-                    continue
-                if isinstance(obj, dict):
-                    if obj.get("schema") == "steward.event.v1":
-                        msg = _progress_summary(obj)
-                        if msg and on_progress is not None:
-                            progress_count += 1
-                            on_progress(progress_count, msg)
-                        continue
-                    last_result_json = obj
-                    continue
-            raw_lines.append(clean)
-        rc = proc.wait()
+        job.start_readers()
+        job.done_event.wait()
     finally:
         unregister_proc(proc)
-        err_thread.join(timeout=1.0)
-        if proc.stdout is not None:
-            proc.stdout.close()
-        if proc.stderr is not None:
-            proc.stderr.close()
-
-    return _format_tool_output(last_result_json, raw_lines, "".join(stderr_chunks), rc)
+    return job.format_result()
 
 
 def _read_message(stream: BinaryIO) -> tuple[dict[str, Any] | None, bool]:
@@ -420,6 +474,345 @@ def _read_message(stream: BinaryIO) -> tuple[dict[str, Any] | None, bool]:
 _terminate_proc = mcp.terminate_peripheral_worker
 
 
+class _ManagedJob:
+    """Live background Steward CLI worker managed across windowed MCP calls."""
+
+    def __init__(
+        self,
+        *,
+        job_id: str,
+        tool: str,
+        cwd: str,
+        norm_cwd: str,
+        argv: list[str],
+        expects_jsonl: bool,
+        proc: Any,
+    ) -> None:
+        self.job_id = job_id
+        self.tool = tool
+        self.cwd = cwd
+        self.norm_cwd = norm_cwd
+        self.argv = argv
+        self.expects_jsonl = expects_jsonl
+        self.proc = proc
+        self.started_at = time.monotonic()
+
+        self._lock = threading.Lock()
+        self.done_event = threading.Event()
+        self.finished = False
+        self.cancelled = False
+        self.returncode: int | None = None
+        self.session_id: str | None = None
+        self.latest_progress: str | None = None
+        self.progress_count = 0
+
+        self.raw_lines: list[str] = []
+        self.stderr_chunks: list[str] = []
+        self.last_result_json: dict[str, Any] | None = None
+        self.last_completed_event: dict[str, Any] | None = None
+        self._waiters: dict[Any, Any] = {}
+
+        self._stderr_thread: threading.Thread | None = None
+        self._stdout_thread: threading.Thread | None = None
+
+    def start_readers(self) -> None:
+        def _drain_stderr() -> None:
+            try:
+                assert self.proc.stderr is not None
+                total = 0
+                for line in self.proc.stderr:
+                    if total < 16_384:
+                        with self._lock:
+                            self.stderr_chunks.append(line)
+                        total += len(line)
+            except Exception:
+                pass
+            finally:
+                try:
+                    if self.proc.stderr is not None:
+                        self.proc.stderr.close()
+                except Exception:
+                    pass
+
+        def _drain_stdout() -> None:
+            try:
+                assert self.proc.stdout is not None
+                for line in self.proc.stdout:
+                    clean = line.rstrip("\r\n")
+                    if not clean:
+                        continue
+                    self._handle_stdout_line(clean)
+            except Exception:
+                pass
+            finally:
+                rc = self.proc.wait()
+                if self._stderr_thread is not None:
+                    self._stderr_thread.join(timeout=1.0)
+                try:
+                    if self.proc.stdout is not None:
+                        self.proc.stdout.close()
+                except Exception:
+                    pass
+                with self._lock:
+                    self.returncode = rc
+                    self.finished = True
+                self.done_event.set()
+
+        self._stderr_thread = threading.Thread(target=_drain_stderr, daemon=True)
+        self._stdout_thread = threading.Thread(target=_drain_stdout, daemon=True)
+        self._stderr_thread.start()
+        self._stdout_thread.start()
+
+    def _handle_stdout_line(self, clean: str) -> None:
+        if self.expects_jsonl or clean.startswith("{"):
+            try:
+                obj = json.loads(clean)
+            except ValueError:
+                with self._lock:
+                    self.raw_lines.append(clean)
+                return
+            if isinstance(obj, dict):
+                if obj.get("schema") == "steward.event.v1":
+                    sid = obj.get("session_id")
+                    msg = _progress_summary(obj)
+                    callbacks: list[Any] = []
+                    step_num = 0
+                    with self._lock:
+                        if isinstance(sid, str) and sid.strip():
+                            self.session_id = sid.strip()
+                        if obj.get("type") == "turn.completed":
+                            self.last_completed_event = obj
+                        if msg:
+                            self.latest_progress = msg
+                            self.progress_count += 1
+                            step_num = self.progress_count
+                            callbacks = list(self._waiters.values())
+                    for cb in callbacks:
+                        try:
+                            cb(step_num, msg)
+                        except Exception:
+                            pass
+                    return
+                with self._lock:
+                    sid = obj.get("session_id")
+                    if isinstance(sid, str) and sid.strip():
+                        self.session_id = sid.strip()
+                    self.last_result_json = obj
+                return
+        with self._lock:
+            self.raw_lines.append(clean)
+
+    def format_running(self) -> str:
+        with self._lock:
+            session_id = self.session_id
+            latest_progress = self.latest_progress
+        elapsed = max(0.0, time.monotonic() - self.started_at)
+        payload = {
+            "schema": MCP_JOB_SCHEMA,
+            "state": "RUNNING",
+            "job_id": self.job_id,
+            "tool": self.tool,
+            "cwd": self.cwd,
+            "session_id": session_id,
+            "elapsed_seconds": round(elapsed, 1),
+            "latest_progress": latest_progress,
+            "next_action": (
+                f"Steward is still running. Call steward_manage(action='wait', job_id='{self.job_id}') "
+                f"to await the next window, or steward_manage(action='cancel', job_id='{self.job_id}') to stop it."
+            ),
+        }
+        return json.dumps(payload, ensure_ascii=False)
+
+    def format_cancelled(self) -> str:
+        return json.dumps(
+            {
+                "schema": MCP_JOB_SCHEMA,
+                "state": "CANCELLED",
+                "job_id": self.job_id,
+            },
+            ensure_ascii=False,
+        )
+
+    def format_result(self) -> tuple[str, bool]:
+        with self._lock:
+            last_json = self.last_result_json
+            completed = self.last_completed_event
+            raw_lines = list(self.raw_lines)
+            stderr_text = "".join(self.stderr_chunks)
+            rc = self.returncode if self.returncode is not None else 1
+        return _finalize_parsed_output(last_json, completed, raw_lines, stderr_text, rc)
+
+
+class _JobManager:
+    """Manages windowed non-killing background jobs inside ``serve_stdio``."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._jobs: dict[str, _ManagedJob] = {}
+        self._req_to_job: dict[Any, _ManagedJob] = {}
+        self._closing = False
+
+    def _find_active_by_cwd_locked(self, norm_cwd: str) -> _ManagedJob | None:
+        if not norm_cwd:
+            return None
+        for job in reversed(list(self._jobs.values())):
+            if job.norm_cwd != norm_cwd:
+                continue
+            with job._lock:
+                active = not job.finished and not job.cancelled
+            if active:
+                return job
+        return None
+
+    def _lookup_job_locked(self, *, job_id: str, cwd: str) -> _ManagedJob | None:
+        if job_id:
+            return self._jobs.get(job_id)
+        norm_cwd = _normalize_cwd(cwd)
+        if not norm_cwd:
+            return None
+        active = self._find_active_by_cwd_locked(norm_cwd)
+        if active is not None:
+            return active
+        for job in reversed(list(self._jobs.values())):
+            if job.norm_cwd == norm_cwd:
+                return job
+        return None
+
+    def run_or_attach(
+        self,
+        *,
+        tool: str,
+        cwd: str,
+        argv: list[str],
+        expects_jsonl: bool,
+        req_id: Any,
+        on_progress: Any,
+        wait_seconds: float,
+    ) -> tuple[str, bool]:
+        norm_cwd = _normalize_cwd(cwd)
+        with self._lock:
+            if self._closing:
+                return "Error: MCP server is shutting down", True
+            job = self._find_active_by_cwd_locked(norm_cwd)
+            if job is None:
+                if norm_cwd:
+                    for stale_id in [jid for jid, j in self._jobs.items() if j.norm_cwd == norm_cwd]:
+                        self._jobs.pop(stale_id, None)
+                proc = mcp.spawn_peripheral_worker(argv)
+                job_id = f"job_{uuid.uuid4().hex[:12]}"
+                job = _ManagedJob(
+                    job_id=job_id,
+                    tool=tool,
+                    cwd=cwd,
+                    norm_cwd=norm_cwd,
+                    argv=argv,
+                    expects_jsonl=expects_jsonl,
+                    proc=proc,
+                )
+                self._jobs[job_id] = job
+                with job._lock:
+                    job._waiters[req_id] = on_progress
+                self._req_to_job[req_id] = job
+                job.start_readers()
+            else:
+                with job._lock:
+                    job._waiters[req_id] = on_progress
+                self._req_to_job[req_id] = job
+        return self._wait_attached(job, req_id=req_id, wait_seconds=wait_seconds)
+
+    def wait_job(
+        self,
+        *,
+        job_id: str,
+        cwd: str,
+        req_id: Any,
+        on_progress: Any,
+        wait_seconds: float,
+    ) -> tuple[str, bool]:
+        if not job_id and not cwd:
+            raise ValueError("steward_manage action='wait' requires 'job_id' or 'cwd'")
+        with self._lock:
+            if self._closing:
+                return "Error: MCP server is shutting down", True
+            job = self._lookup_job_locked(job_id=job_id, cwd=cwd)
+            if job is None:
+                target = f"job_id={job_id!r}" if job_id else f"cwd={cwd!r}"
+                raise ValueError(f"no active or uncollected job found for {target}")
+            with job._lock:
+                job._waiters[req_id] = on_progress
+            self._req_to_job[req_id] = job
+        return self._wait_attached(job, req_id=req_id, wait_seconds=wait_seconds)
+
+    def _wait_attached(self, job: _ManagedJob, *, req_id: Any, wait_seconds: float) -> tuple[str, bool]:
+        try:
+            finished = job.done_event.wait(timeout=wait_seconds)
+            if not finished:
+                with job._lock:
+                    was_cancelled = job.cancelled
+                if was_cancelled:
+                    job.done_event.wait(timeout=2.5)
+                    return job.format_cancelled(), True
+                return job.format_running(), False
+
+            with job._lock:
+                was_cancelled = job.cancelled
+            if was_cancelled:
+                return job.format_cancelled(), True
+
+            with self._lock:
+                if self._jobs.get(job.job_id) is job:
+                    self._jobs.pop(job.job_id, None)
+            return job.format_result()
+        finally:
+            with self._lock:
+                if self._req_to_job.get(req_id) is job:
+                    self._req_to_job.pop(req_id, None)
+                with job._lock:
+                    job._waiters.pop(req_id, None)
+
+    def cancel_job(self, *, job_id: str, cwd: str) -> tuple[str, bool]:
+        if not job_id and not cwd:
+            raise ValueError("steward_manage action='cancel' requires 'job_id' or 'cwd'")
+        with self._lock:
+            job = self._lookup_job_locked(job_id=job_id, cwd=cwd)
+            if job is None:
+                target = f"job_id={job_id!r}" if job_id else f"cwd={cwd!r}"
+                raise ValueError(f"no active or uncollected job found for {target}")
+            self._jobs.pop(job.job_id, None)
+            with job._lock:
+                job.cancelled = True
+        _terminate_proc(job.proc)
+        job.done_event.wait(timeout=2.0)
+        return job.format_cancelled(), False
+
+    def cancel_request(self, req_id: Any) -> bool:
+        with self._lock:
+            job = self._req_to_job.get(req_id)
+            if job is None:
+                return False
+            self._jobs.pop(job.job_id, None)
+            with job._lock:
+                job.cancelled = True
+        threading.Thread(target=_terminate_proc, args=(job.proc,), daemon=True).start()
+        return True
+
+    def shutdown(self) -> None:
+        with self._lock:
+            self._closing = True
+            seen: dict[str, _ManagedJob] = dict(self._jobs)
+            for job in self._req_to_job.values():
+                seen.setdefault(job.job_id, job)
+            self._jobs.clear()
+            jobs = list(seen.values())
+            for job in jobs:
+                with job._lock:
+                    job.cancelled = True
+        for job in jobs:
+            _terminate_proc(job.proc)
+        for job in jobs:
+            job.done_event.wait(timeout=1.5)
+
+
 def serve_stdio(
     stdin: BinaryIO | None = None,
     stdout: BinaryIO | None = None,
@@ -434,6 +827,8 @@ def serve_stdio(
     active_procs: dict[Any, Any] = {}
     closing = False
     workers: list[threading.Thread] = []
+    job_manager = _JobManager()
+    use_job_manager = executor is _execute_tool_subprocess
 
     def send(payload: dict[str, Any]) -> None:
         raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
@@ -479,14 +874,43 @@ def serve_stdio(
                 active_procs.pop(req_id, None)
 
         try:
-            argv, expects_jsonl = _build_cli_argv(tool_name, arguments)
-            text, is_error = executor(
-                argv,
-                expects_jsonl=expects_jsonl,
-                on_progress=emit_progress,
-                register_proc=reg,
-                unregister_proc=unreg,
-            )
+            if tool_name == "steward_manage" and str(arguments.get("action") or "").strip() in {"wait", "cancel"}:
+                action = str(arguments.get("action") or "").strip()
+                job_id = str(arguments.get("job_id") or "").strip()
+                cwd = str(arguments.get("cwd") or "").strip()
+                if action == "wait":
+                    wait_seconds = _parse_wait_seconds(arguments)
+                    text, is_error = job_manager.wait_job(
+                        job_id=job_id,
+                        cwd=cwd,
+                        req_id=req_id,
+                        on_progress=emit_progress,
+                        wait_seconds=wait_seconds,
+                    )
+                else:
+                    text, is_error = job_manager.cancel_job(job_id=job_id, cwd=cwd)
+            elif use_job_manager and tool_name in {"steward_run", "steward_race"}:
+                argv, expects_jsonl = _build_cli_argv(tool_name, arguments)
+                wait_seconds = _parse_wait_seconds(arguments)
+                cwd = str(arguments.get("cwd") or "").strip()
+                text, is_error = job_manager.run_or_attach(
+                    tool=tool_name,
+                    cwd=cwd,
+                    argv=argv,
+                    expects_jsonl=expects_jsonl,
+                    req_id=req_id,
+                    on_progress=emit_progress,
+                    wait_seconds=wait_seconds,
+                )
+            else:
+                argv, expects_jsonl = _build_cli_argv(tool_name, arguments)
+                text, is_error = executor(
+                    argv,
+                    expects_jsonl=expects_jsonl,
+                    on_progress=emit_progress,
+                    register_proc=reg,
+                    unregister_proc=unreg,
+                )
         except Exception as exc:
             text, is_error = f"Error: {exc}", True
 
@@ -496,60 +920,62 @@ def serve_stdio(
             "result": {"content": [{"type": "text", "text": text}], "isError": bool(is_error)},
         })
 
-    while True:
-        try:
-            msg, is_framed = _read_message(in_stream)
-        except ValueError as exc:
-            send({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": f"parse error: {exc}"}})
-            continue
-        if msg is None:
-            break
-        framed_mode = is_framed
-        if not isinstance(msg, dict):
-            continue
-        method = msg.get("method")
-        req_id = msg.get("id")
-        params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
+    try:
+        while True:
+            try:
+                msg, is_framed = _read_message(in_stream)
+            except ValueError as exc:
+                send({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": f"parse error: {exc}"}})
+                continue
+            if msg is None:
+                break
+            framed_mode = is_framed
+            if not isinstance(msg, dict):
+                continue
+            method = msg.get("method")
+            req_id = msg.get("id")
+            params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
 
-        if method == "initialize":
-            requested = str(params.get("protocolVersion") or "")
-            negotiated = requested if requested in SUPPORTED_MCP_VERSIONS else SUPPORTED_MCP_VERSIONS[1]
-            send({
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "result": {
-                    "protocolVersion": negotiated,
-                    "capabilities": {"tools": {}},
-                    "serverInfo": {"name": "steward", "version": __version__},
-                },
-            })
-        elif method in {"notifications/initialized", "initialized"}:
-            continue
-        elif method == "ping":
-            if req_id is not None:
-                send({"jsonrpc": "2.0", "id": req_id, "result": {}})
-        elif method == "tools/list":
-            send({"jsonrpc": "2.0", "id": req_id, "result": {"tools": list(MCP_SERVER_TOOLS)}})
-        elif method == "tools/call":
-            worker = threading.Thread(target=handle_call, args=(req_id, params), daemon=True)
-            worker.start()
-            workers = [w for w in workers if w.is_alive()]
-            workers.append(worker)
-        elif method == "notifications/cancelled":
-            target_id = params.get("requestId")
-            with active_lock:
-                proc = active_procs.get(target_id)
-            if proc is not None and proc.poll() is None:
-                threading.Thread(target=_terminate_proc, args=(proc,), daemon=True).start()
-        elif req_id is not None:
-            send({"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": f"method not found: {method}"}})
-
-    with active_lock:
-        closing = True
-        remaining = list(active_procs.values())
-    for proc in remaining:
-        _terminate_proc(proc)
-
-    for w in workers:
-        w.join(timeout=2.0)
+            if method == "initialize":
+                requested = str(params.get("protocolVersion") or "")
+                negotiated = requested if requested in SUPPORTED_MCP_VERSIONS else SUPPORTED_MCP_VERSIONS[1]
+                send({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "protocolVersion": negotiated,
+                        "capabilities": {"tools": {}},
+                        "serverInfo": {"name": "steward", "version": __version__},
+                    },
+                })
+            elif method in {"notifications/initialized", "initialized"}:
+                continue
+            elif method == "ping":
+                if req_id is not None:
+                    send({"jsonrpc": "2.0", "id": req_id, "result": {}})
+            elif method == "tools/list":
+                send({"jsonrpc": "2.0", "id": req_id, "result": {"tools": list(MCP_SERVER_TOOLS)}})
+            elif method == "tools/call":
+                worker = threading.Thread(target=handle_call, args=(req_id, params), daemon=True)
+                worker.start()
+                workers = [w for w in workers if w.is_alive()]
+                workers.append(worker)
+            elif method == "notifications/cancelled":
+                target_id = params.get("requestId")
+                with active_lock:
+                    proc = active_procs.get(target_id)
+                if proc is not None and proc.poll() is None:
+                    threading.Thread(target=_terminate_proc, args=(proc,), daemon=True).start()
+                job_manager.cancel_request(target_id)
+            elif req_id is not None:
+                send({"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": f"method not found: {method}"}})
+    finally:
+        with active_lock:
+            closing = True
+            remaining = list(active_procs.values())
+        for proc in remaining:
+            _terminate_proc(proc)
+        job_manager.shutdown()
+        for w in workers:
+            w.join(timeout=2.0)
     return 0

@@ -251,8 +251,11 @@ def test_static_notes_restore_together_after_fold(repo):
     assert result.state == 'COMPLETE' and len(store.folds(trunk)) == 1
     for messages in seen:
         blocks = [b for m in messages if m['role'] == 'context' for b in m['content'].split('\n\n')]
-        assert blocks.count(PROBE_CONTEXT_NOTE) == blocks.count(SPLIT_CONTEXT_NOTE) == 1
-    assert seen[0][-1] == seen[2][-1] and seen[1][-1]['role'] == 'tool'
+        assert blocks.count(PROBE_CONTEXT_NOTE) == 1
+        assert sum(b.startswith(SPLIT_CONTEXT_NOTE) for b in blocks) == 1
+    assert seen[0][-1]['role'] == seen[2][-1]['role'] == 'context' and seen[1][-1]['role'] == 'tool'
+    assert PROBE_CONTEXT_NOTE in seen[2][-1]['content'] and SPLIT_CONTEXT_NOTE in seen[2][-1]['content']
+    assert '39 steps left' in seen[0][-1]['content'] and '37 steps left' in seen[2][-1]['content']
 
 
 @pytest.mark.parametrize('mounted', [False, True])

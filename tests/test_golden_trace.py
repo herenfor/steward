@@ -162,6 +162,7 @@ def test_soft_fold_handoff_and_anchored_claim(repo):
     assert model.telemetry.token_gauge(branch) is None
     fold, = store.folds(branch)
     assert fold['receipt'] == ('[Earlier work folded: 3 messages | epoch #1]\n## Mission & Ledger\n'
+                               f'{context.NOGIT_NOTE}\n'
                                'verification=missing; changed_files=0 (+0/-0)\n## Cognitive Handoff\n'
                                'SUMMARY: Inspected big.\n## Command Receipts\n'
                                '## Recon Evidence Index (checkpoint snapshot)\nbig | inspected: 1-2 | claim')
@@ -190,12 +191,14 @@ def test_preflight_at_hard_limit_rebuilds_transient_hints(repo):
     model.telemetry.clear_gauge.assert_called_once_with(branch)
     assert model.telemetry.token_gauge(branch) is None
     receipt = ('[Earlier work folded: 2 messages | epoch #1]\n## Mission & Ledger\n'
+               f'{context.NOGIT_NOTE}\n'
                'verification=missing; changed_files=0 (+0/-0)\n## Cognitive Handoff\nSUMMARY: '
                + old['content'][:240] + '\n## Command Receipts\n## Recon Evidence Index (checkpoint snapshot)')
+    check_only = {"role": "context", "content": context.CHECK_NOTE_PREFIX + json.dumps([CHECK], ensure_ascii=False)}
     rebuilt = [system, user("Original task."), user(receipt), user("Continue."),
-               {**CONTEXT, "content": CONTEXT["content"] + "\n\n" + hint}]
+               {**check_only, "content": check_only["content"] + "\n\n" + hint}]
     assert model.requests == [(branch, rebuilt, tools.definitions())]
-    assert store.node(result.head_id)["messages"] == [CONTEXT, {"role": "assistant", "content": "Done."}]
+    assert store.node(result.head_id)["messages"] == [check_only, {"role": "assistant", "content": "Done."}]
 
 
 class WireClient(OpenAIStreamClient):

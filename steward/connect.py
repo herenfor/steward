@@ -43,6 +43,12 @@ _SLASH_COMMANDS: dict[str, tuple[str, str]] = {
             f"{_MANAGED_MARK}\n"
             "Delegate the user's request to Steward using the `steward_run` MCP tool "
             "(passing `cwd`, deterministic `checks` when available, and a self-contained `prompt`). "
+            "Because `max_steps` (default `120`) is shared across trunk + `--split` slices "
+            "(`(remaining - 6) // K` per slice), raise `max_steps` (e.g. `200-320`) alongside "
+            "`timeout_seconds` for heavy 3-4 slice `split=true` refactors. Long MCP runs "
+            "automatically yield a `state: \"RUNNING\"` handle around ~110s so ~3-minute host MCP "
+            "timeouts never kill Steward mid-step; whenever `state: \"RUNNING\"` is returned, call "
+            "`steward_manage(action=\"wait\", job_id=...)` until completion. "
             "Once `steward_run` returns `state: COMPLETE` with `verified: true`, report the "
             "delivery summary and `files_changed` directly without re-reading all modified files "
             "into this outer conversation.\n"
@@ -53,9 +59,12 @@ _SLASH_COMMANDS: dict[str, tuple[str, str]] = {
         (
             f"{_MANAGED_MARK}\n"
             "Identify a tight deterministic test or build check for the bug, then call the "
-            "`steward_race` MCP tool (`cwd`, `checks`, `recon=true`, and optional distinct "
-            "`strategies`) so Steward races isolated candidates and materializes only the first "
-            "passing winner.\n"
+            "`steward_race` MCP tool (`cwd`, `checks`, `recon=true`, optional per-candidate "
+            "`max_steps`, and optional distinct `strategies`) so Steward races isolated candidates "
+            "and materializes only the first passing winner. Long MCP races automatically yield a "
+            "`state: \"RUNNING\"` handle around ~110s so ~3-minute host MCP timeouts never kill "
+            "Steward mid-step; whenever `state: \"RUNNING\"` is returned, call "
+            "`steward_manage(action=\"wait\", job_id=...)` until completion.\n"
         ),
     ),
     "steward-review": (

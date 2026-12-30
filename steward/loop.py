@@ -539,7 +539,7 @@ async def step(store: Store, branch_id: str, model, tools: Tools, runner: BatchR
     remaining = max_steps - step_index if max_steps is not None and step_index is not None else None
     split_elig, probe_elig = _worldline_offers(_turn, trunk_steps, remaining)
     while True:
-        extra_notes = _turn.context_notes(split_elig) if _turn else None
+        extra_notes = _turn.context_notes(split_elig, remaining=remaining) if _turn else None
         messages, pending_note = context.prepare_step_messages(
             store, branch_id, default_system_prompt, tools, contract, _lease_hint, extra_notes)
         messages.extend(correction)
@@ -767,13 +767,15 @@ async def _lease_checkpoint(store: Store, branch_id: str, model, tools: Tools,
     tree_id, ledger = await _live_ledger(
         store, branch_id, tools, wrote_workspace, contract, branch.tree_id)
 
-    split_eligible, probe_eligible = _worldline_offers(turn, trunk_steps, max_steps - steps)
+    remaining = max_steps - steps
+    split_eligible, probe_eligible = _worldline_offers(turn, trunk_steps, remaining)
     while True:
         question = {"role": "context", "content": context.lease_checkpoint_prompt(
             steps, max_steps, wrote_workspace, ledger.has_changes, ledger.verified,
             last_bash_exit=ledger.last_bash_exit, blast_radius=ledger.blast_radius,
-            allow_split=split_eligible, allow_probe=probe_eligible)}
-        extra_notes = turn.context_notes(split_eligible) if turn else None
+            allow_split=split_eligible, allow_probe=probe_eligible,
+            max_worldlines=turn.max_worldlines if turn else 4)}
+        extra_notes = turn.context_notes(split_eligible, remaining=remaining) if turn else None
         messages, note = context.prepare_step_messages(store, branch_id, default_system_prompt, tools, contract, None,
                                                        extra_notes)
         messages.append(question)
@@ -790,7 +792,7 @@ async def _lease_checkpoint(store: Store, branch_id: str, model, tools: Tools,
     sent, reply = await request_with_recovery(model, messages, None, branch_id=branch_id)
     if turn and not reply.tool_calls:
         prefix = [note, question] if note else [question]
-        result = await turn.respond(store, model, tools, runner, reply, prefix, max_steps - steps,
+        result = await turn.respond(store, model, tools, runner, reply, prefix, remaining,
                                     default_system_prompt, on_event, lease=True, sent=sent, trunk_steps=trunk_steps)
         if result:
             if result.state != 'RUNNING':

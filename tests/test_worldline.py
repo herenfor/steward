@@ -992,3 +992,127 @@ def test_active_split_extends_lease_limit_without_spurious_checkpoint(repo, monk
     result = run(repo, respond, max_steps=40)
     assert result.state == 'COMPLETE' and result.text == 'done without spurious checkpoint'
     assert trunk_checkpoints == 0 and result.steps > loop.EDIT_INITIAL_LEASE_STEPS
+
+
+def test_parse_slice_checks():
+    tasks = [
+        'scope A; own=a.py,tests/test_a.py; check=pytest -q tests/test_a.py',
+        'scope B; own=+pkg/b.py; check=PYTHONPATH=. pytest -q -k "a=b"',
+        'scope C; CHECK = python -m unittest; own=c.py',
+        'scope D; own=d.py',
+        'scope E; own=e.py; check=   ',
+    ]
+    assert worldline.parse_slice_checks(tasks) == [
+        'pytest -q tests/test_a.py',
+        'PYTHONPATH=. pytest -q -k "a=b"',
+        'python -m unittest',
+        None,
+        None,
+    ]
+
+
+def test_split_budget_note_and_single_injection_no_spam(repo, monkeypatch):
+    budget_112 = worldline.split_budget_note(112, 4)
+    assert '112 steps left' in budget_112 and '6 reserved' in budget_112
+    assert 'K=2 -> 53 steps/slice, K=3 -> 35, K=4 -> 26' in budget_112
+    assert 'WITHHELD' in budget_112
+
+    budget_23 = worldline.split_budget_note(23, 4)
+    assert 'K=2 -> 8 steps/slice' in budget_23 and 'K=3' not in budget_23 and 'K=4' not in budget_23
+    assert worldline.split_budget_note(17, 4) == ''
+    assert worldline.split_budget_note(None, 4) == ''
+    assert worldline.split_budget_note(112, 1) == ''
+
+    lease_with_split = context.lease_checkpoint_prompt(
+        8, 120, False, False, False, blast_radius='changed_files=0 (+0/-0)', allow_split=True)
+    assert '112 steps left' in lease_with_split and 'K=2 -> 53 steps/slice, K=3 -> 35, K=4 -> 26' in lease_with_split
+    lease_without_split = context.lease_checkpoint_prompt(
+        8, 120, False, False, False, blast_radius='changed_files=0 (+0/-0)', allow_split=False)
+    assert 'Split step budget:' not in lease_without_split
+
+    store, trunk, _ = repo
+    monkeypatch.setattr(loop, 'EXPLORE_LEASE_STEPS', 3)
+    requests = []
+    checkpoint_prompts = []
+
+    def respond(bid, messages, definitions):
+        if definitions is None:
+            checkpoint_prompts.append(messages[-1]['content'])
+            return ModelReply(text='continuing serially\nSTEWARD_STATUS: RENEW')
+        requests.append(messages)
+        if len(requests) <= 4:
+            return tool('read', file_path='code.py', offset=len(requests))
+        return ModelReply(text='done')
+
+    result = run(repo, respond, max_steps=120)
+    assert result.state == 'COMPLETE' and len(checkpoint_prompts) == 1
+    # Step 1 emits SPLIT_CONTEXT_NOTE + live budget (119 steps left); steps 2..4 do NOT re-inject.
+    first_split_block = next(
+        b for b in requests[0][-1]['content'].split('\n\n') if b.startswith(SPLIT_CONTEXT_NOTE)
+    )
+    assert '119 steps left' in first_split_block and 'K=2 -> 56 steps/slice, K=3 -> 37, K=4 -> 28' in first_split_block
+    for a, b in zip(requests[:3], requests[1:3]):
+        assert b[:len(a)] == a
+    split_blocks = [
+        b for m in store.projection(trunk) if m['role'] == 'context'
+        for b in m['content'].split('\n\n') if b.startswith(SPLIT_CONTEXT_NOTE)
+    ]
+    assert len(split_blocks) == 1
+    # Transient lease checkpoint shows live remaining steps (120 - 3 = 117) without spamming stored context.
+    assert '117 steps left' in checkpoint_prompts[0]
+    assert 'K=2 -> 55 steps/slice, K=3 -> 37, K=4 -> 27' in checkpoint_prompts[0]
+
+
+def test_child_lens_budget_and_fold_preserves_active_slice(repo):
+    store, trunk, tools = repo
+    store.append_user(trunk, 'Solve the entire repository task')
+    tasks = [
+        'Refactor alpha; own=+alpha.py; check=test -s alpha.py',
+        'Refactor beta; own=+beta.py; check=test -s beta.py',
+    ]
+    seen_lenses = {}
+    folded_receipts = {}
+
+    def respond(bid, messages, definitions):
+        if bid == trunk:
+            if any('Worldline collapse' in (m.get('content') or '') for m in messages):
+                return ModelReply(text='trunk done')
+            return ModelReply(text='STEWARD_SPLIT: ' + json.dumps(tasks))
+        if bid not in seen_lenses:
+            lens = next(m['content'] for m in reversed(messages) if m['role'] == 'context')
+            seen_lenses[bid] = lens
+            return tool('write', file_path='alpha.py' if '[W1/2]' in lens else 'beta.py', content='ok\n')
+        if bid not in folded_receipts:
+            # Force two fold epochs on the child branch so both initial and repeated folds are tested.
+            store.append_node(bid, [{'role': 'assistant', 'content': 'log ' * 10_000}])
+            assert context.maybe_fold(store, bid, store.branch(bid).head_id, store.tree_id(bid),
+                                      DEFAULT_SYSTEM_PROMPT, high_water_bytes=2000, min_reclaim=1, keep_tail=False)
+            store.append_node(bid, [{'role': 'assistant', 'content': 'more ' * 10_000}])
+            assert context.maybe_fold(store, bid, store.branch(bid).head_id, store.tree_id(bid),
+                                      DEFAULT_SYSTEM_PROMPT, high_water_bytes=2000, min_reclaim=1, keep_tail=False)
+            folded_receipts[bid] = [f['receipt'] for f in store.folds(bid)]
+        return ModelReply(text='slice done')
+
+    # max_steps=59 -> step 1 leaves remaining=58 -> (58 - 6) // 2 = 26 tool steps per slice.
+    result = run(repo, respond, max_steps=59)
+    assert result.state == 'COMPLETE' and len(seen_lenses) == 2
+    for bid, lens in seen_lenses.items():
+        assert 'no .git; budget=26 tool steps; unverified INCOMPLETE slices are WITHHELD at collapse' in lens
+        assert 'before step 26' in lens
+        epoch1, epoch2 = folded_receipts[bid]
+        for receipt in (epoch1, epoch2):
+            assert f'\nActive task:\nSolve the entire repository task\nActive slice: {lens}\n' in receipt
+
+    # Probe lens ([P1/1]) is also preserved across folds, while trunk folds omit Active slice.
+    probe = store.fork(store.branch(trunk).head_id, workspace=None, source_branch=trunk, carry_history=True)
+    probe_lens = '[P1/1] Read-only diskless probe: inspect parser contract'
+    store.append_node(probe, [{'role': 'context', 'content': probe_lens}])
+    store.append_node(probe, [{'role': 'assistant', 'content': 'z' * 20_000}])
+    assert context.maybe_fold(store, probe, store.branch(probe).head_id, store.tree_id(probe),
+                              DEFAULT_SYSTEM_PROMPT, high_water_bytes=2000, min_reclaim=1, keep_tail=False)
+    assert f'\nActive slice: {probe_lens}\n' in store.folds(probe)[-1]['receipt']
+
+    store.append_node(trunk, [{'role': 'assistant', 'content': 't' * 20_000}])
+    assert context.maybe_fold(store, trunk, store.branch(trunk).head_id, store.tree_id(trunk),
+                              DEFAULT_SYSTEM_PROMPT, high_water_bytes=2000, min_reclaim=1, keep_tail=False)
+    assert '\nActive slice:' not in store.folds(trunk)[-1]['receipt']

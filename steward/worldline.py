@@ -105,6 +105,39 @@ def _owned_path(raw):
     return path
 
 
+def split_budget_note(remaining: int | None, max_worldlines: int = 4) -> str:
+    if remaining is None or max_worldlines < 2:
+        return ''
+    options = []
+    for k in range(2, max_worldlines + 1):
+        per_slice = (remaining - _TRUNK_RESERVE) // k
+        if per_slice >= _MIN_SLICE_BUDGET:
+            options.append(f'K={k} -> {per_slice} steps/slice' if not options else f'K={k} -> {per_slice}')
+    if not options:
+        return ''
+    return (
+        f'Split step budget: {remaining} steps left ({_TRUNK_RESERVE} reserved for post-collapse trunk verification; '
+        f'{", ".join(options)}). Child steps count against the shared run budget and unverified INCOMPLETE slices '
+        'are WITHHELD (discarded) at collapse — pick K (or stay serial on trunk) so each slice fits within its step budget.'
+    )
+
+
+def parse_slice_checks(tasks) -> list[str | None]:
+    """Return raw `check=<cmd>` strings per slice, or None when absent/empty."""
+    checks: list[str | None] = []
+    for task in tasks:
+        fields = [s.strip() for s in task.split(';')]
+        found = [s.partition('=')[2].strip() for s in fields if re.match(r'check\s*=', s, re.I)]
+        checks.append(next((c for c in reversed(found) if c), None))
+    return checks
+
+
+def _within_owned(changes, owned) -> bool:
+    if not owned:
+        return True
+    return all((p := Path(c)) in owned or not owned.isdisjoint(p.parents) for c in changes)
+
+
 def parse_slice_plans(tasks, known_files=()):
     """Return normalized write sets; leave legacy free-form tasks and check text opaque."""
     plans, files, directories = [], set(), set()
@@ -285,10 +318,13 @@ class SplitTurn:
         self.offered = True
         return True
 
-    def context_notes(self, split_eligible):
+    def context_notes(self, split_eligible, remaining: int | None = None):
         self.probe_offered |= self.allow_probe
-        return (SPLIT_CONTEXT_NOTE if split_eligible else None,
-                PROBE_CONTEXT_NOTE if self.allow_probe else None)
+        split_note = None
+        if split_eligible:
+            budget = split_budget_note(remaining, self.max_worldlines)
+            split_note = f'{SPLIT_CONTEXT_NOTE}\n{budget}' if budget else SPLIT_CONTEXT_NOTE
+        return (split_note, PROBE_CONTEXT_NOTE if self.allow_probe else None)
 
     def observe(self, db, before, batch, calls, tools):
         if not self.allow_split:
@@ -420,10 +456,11 @@ class SplitTurn:
                 else:
                     path = paths[i - 1]
                     bid = store.fork_in_place(node, path, source_branch=self.trunk, system_prompt=system, tree_id=tree)
-                    lens = (f'[W{i}/{len(tasks)}] Isolated snapshot workspace: sibling [W*] notices report separate '
-                            'sibling disks that auto-merge at collapse (not visible on your disk). '
-                            'Modify only files for this slice and run slice-local checks '
-                            f'(leave full-suite checks to trunk): {focus}')
+                    lens = (f'[W{i}/{len(tasks)}] Isolated snapshot workspace '
+                            f'(no .git; budget={budget} tool steps; unverified INCOMPLETE slices are WITHHELD at collapse): '
+                            'sibling [W*] notices report separate sibling disks that auto-merge at collapse '
+                            '(not visible on your disk). Modify only files for this slice and run slice-local checks '
+                            f'before step {budget} (leave full-suite checks to trunk): {focus}')
                 children.append(bid)
                 store.append_node(bid, [{'role': 'context', 'content': lens}], tree_id=tree)
                 if hasattr(model, 'inherit_rejections'):
@@ -531,25 +568,36 @@ class SplitTurn:
 
 def _merge(store, base, tasks, children, results):
     admitted, lines = [], [COLLAPSE_NOTE]
-    for i, (focus, bid, (_, reason)) in enumerate(zip(tasks, children, results), 1):
+    slice_checks = parse_slice_checks(tasks)
+    try:
+        slice_plans = parse_slice_plans(tasks, known_files=set(snapshots.list_files(store.db, base)))
+    except PolicyDeclined:
+        slice_plans = [set() for _ in tasks]
+    for i, (focus, bid, (_, reason), parsed_check, owned) in enumerate(
+            zip(tasks, children, results, slice_checks, slice_plans), 1):
         child = store.branch(bid)
         tree = child.tree_id
         changes = snapshots.changed_files(store.db, base, tree)
         local_receipts = [r for r in store.receipts(bid) if r['execution_branch_id'] == bid]
         receipt = local_receipts[-1] if local_receipts else None
-        verified_timeout = False
-        if child.state == 'INCOMPLETE' and reason == 'timeout' and tree != base:
+        verified_incomplete = False
+        if child.state == 'INCOMPLETE' and reason in ('timeout', 'step_limit_reached') and tree != base:
             contract = store.verification_contract(bid)
-            if contract and contract.commands:
-                checks = context.branch_checks(store, bid, tree, contract.commands, local=True)
-                verified_timeout = context.check_status(checks)[0] == 'passed'
-        if child.state != 'COMPLETE' and not verified_timeout:
+            cmds = contract.commands if contract and contract.commands else ((parsed_check,) if parsed_check else ())
+            if cmds and _within_owned(changes, owned):
+                checks = context.branch_checks(store, bid, tree, cmds, local=True)
+                verified_incomplete = context.check_status(checks)[0] == 'passed'
+        if child.state != 'COMPLETE' and not verified_incomplete:
             label = f'WITHHELD ({child.state} — slice changes were NOT applied to workspace)'
         elif tree == base:
             label = 'COMPLETE (no changes)'
         else:
             admitted.append((i, tree))
-            label = 'Admitted (timed out after verified local receipt)' if verified_timeout else 'Admitted'
+            if verified_incomplete:
+                why = 'timed out' if reason == 'timeout' else 'step limit reached'
+                label = f'Admitted ({why} after verified local receipt)'
+            else:
+                label = 'Admitted'
         if receipt:
             freshness = 'on final snapshot' if receipt['tree_id'] == tree else 'on earlier snapshot'
             evidence = f"{receipt['command']!r} exit={receipt['exit_code']} ({freshness})"

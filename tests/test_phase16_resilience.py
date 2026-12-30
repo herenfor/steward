@@ -546,7 +546,7 @@ def test_worldline_soft_closing_and_hard_timeout_admission(tmp_path, monkeypatch
     monkeypatch.setattr(worldline, "time", SimpleNamespace(monotonic=lambda: 0))
     ws = tmp_path / "repo"
     ws.mkdir()
-    (ws / "base.txt").write_text("base\n")
+    (ws / "base.txt").write_text("".join(f"line {i}\n" for i in range(1, 12)))
     db = tmp_path / "session.db"
     spill = tmp_path / "spill"
     with Store(db) as store:
@@ -676,3 +676,98 @@ def test_mid_stream_drop_and_heavy_prompt_5xx_cap_retries_at_one(monkeypatch):
     reply = asyncio.run(heavy_client.complete(heavy_msg, branch_id="b-heavy-429"))
     assert reply.text == "recovered after 429"
     assert calls_429 == 5
+
+
+def test_worldline_step_limit_verified_rescue_and_scope_guard(tmp_path, monkeypatch):
+    monkeypatch.setenv("STEWARD_BASH_LOGIN", "0")
+    ws = tmp_path / "repo"
+    ws.mkdir()
+    (ws / "base.txt").write_text("".join(f"line {i}\n" for i in range(1, 12)))
+    with Store(tmp_path / "session.db") as store:
+        trunk = store.create_root(ws, "system")
+        store.append_user(trunk, "Split task with local slice checks")
+        tools = Tools(db=store.db, workspace=ws, tree_id=store.tree_id(trunk), spill_dir=tmp_path / "spill")
+        tasks = [
+            "Rescued slice (kernel-rejected COMPLETE); own=+pkg; check=test -s pkg/w1.txt",
+            "Rescued slice (explicit INCOMPLETE); own=+w2.txt; check=test -s w2.txt",
+            "Stale check slice; own=+w3.txt; check=test -s w3.txt",
+            "Out of scope slice; own=+w4.txt; check=test -s w4.txt",
+            "No check slice; own=+w5.txt",
+            "Failing check slice; own=+w6.txt; check=test -f missing.txt",
+        ]
+        child_steps: dict[str, int] = {}
+
+        class StepLimitModel:
+            async def complete(self, messages, tools=None, *, branch_id):
+                if branch_id == trunk:
+                    if any(worldline.COLLAPSE_NOTE in (m.get("content") or "") for m in messages):
+                        return ModelReply(text="trunk done")
+                    return ModelReply(text="STEWARD_SPLIT: " + json.dumps(tasks))
+                name = store.branch(branch_id).workspace.name
+                if tools is None:
+                    assert "step_limit_reached" in messages[-1]["content"]
+                    # W1 attempts COMPLETE after an unrelated non-zero command on the same tree
+                    # (kernel forces INCOMPLETE), while W2 explicitly declares INCOMPLETE.
+                    # Both are rescued via their passing `; check=` receipts on final snapshots.
+                    if name == "w1":
+                        return ModelReply(text="Core work done.\nSTEWARD_STATUS: COMPLETE")
+                    return ModelReply(text="Ran out of steps.\nSTEWARD_STATUS: INCOMPLETE")
+                n = child_steps.get(name, 0) + 1
+                child_steps[name] = n
+                if n < 6:
+                    return ModelReply(tool_calls=[ToolCall(f"r{n}", "read", {"file_path": "base.txt", "offset": n, "limit": 1})])
+                if name == "w1":
+                    return ModelReply(tool_calls=[
+                        ToolCall("w", "write", {"file_path": "pkg/w1.txt", "content": "verified\n"}),
+                        ToolCall("c", "bash", {"command": "test -s pkg/w1.txt"}),
+                        ToolCall("noise", "bash", {"command": "false"}),
+                    ])
+                if name == "w2":
+                    return ModelReply(tool_calls=[
+                        ToolCall("w", "write", {"file_path": "w2.txt", "content": "rescued\n"}),
+                        ToolCall("c", "bash", {"command": "test -s w2.txt"}),
+                    ])
+                if name == "w3":
+                    return ModelReply(tool_calls=[
+                        ToolCall("w", "write", {"file_path": "w3.txt", "content": "v1\n"}),
+                        ToolCall("c", "bash", {"command": "test -s w3.txt"}),
+                        ToolCall("w2", "write", {"file_path": "w3.txt", "content": "v2\n"}),
+                    ])
+                if name == "w4":
+                    return ModelReply(tool_calls=[
+                        ToolCall("w", "write", {"file_path": "w4.txt", "content": "ok\n"}),
+                        ToolCall("rogue", "write", {"file_path": "rogue.txt", "content": "oops\n"}),
+                        ToolCall("c", "bash", {"command": "test -s w4.txt"}),
+                    ])
+                if name == "w5":
+                    return ModelReply(tool_calls=[
+                        ToolCall("w", "write", {"file_path": "w5.txt", "content": "unverified\n"}),
+                        ToolCall("c", "bash", {"command": "echo ok"}),
+                    ])
+                return ModelReply(tool_calls=[
+                    ToolCall("w", "write", {"file_path": "w6.txt", "content": "failed\n"}),
+                    ToolCall("c", "bash", {"command": "test -f missing.txt"}),
+                ])
+
+        turn = worldline.SplitTurn(trunk, explicit_split=True, max_worldlines=6)
+        # max_steps=43 -> step 1 leaves remaining=42 -> (42 - 6) // 6 = 6 steps per slice.
+        outcome = asyncio.run(loop.run_branch(
+            store, trunk, StepLimitModel(), tools, BatchRunner(2), max_steps=43, turn=turn,
+        ))
+        assert outcome.state == "COMPLETE", outcome.error
+        collapse_msg = next(
+            m["content"] for m in store.projection(trunk)
+            if m["role"] == "context" and worldline.COLLAPSE_NOTE in m["content"]
+        )
+        assert "W1 Admitted (step limit reached after verified local receipt)" in collapse_msg
+        assert "W2 Admitted (step limit reached after verified local receipt)" in collapse_msg
+        assert "W3 WITHHELD (INCOMPLETE" in collapse_msg and "on earlier snapshot" in collapse_msg
+        assert "W4 WITHHELD (INCOMPLETE" in collapse_msg and "'rogue.txt'" in collapse_msg
+        assert "W5 WITHHELD (INCOMPLETE" in collapse_msg
+        assert "W6 WITHHELD (INCOMPLETE" in collapse_msg and "exit=1" in collapse_msg
+        assert (ws / "pkg" / "w1.txt").read_text() == "verified\n"
+        assert (ws / "w2.txt").read_text() == "rescued\n"
+        assert not (ws / "w3.txt").exists()
+        assert not (ws / "w4.txt").exists() and not (ws / "rogue.txt").exists()
+        assert not (ws / "w5.txt").exists()
+        assert not (ws / "w6.txt").exists()

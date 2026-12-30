@@ -614,10 +614,11 @@ def test_new_turn_folds_before_prompt_and_preserves_active_task(tmp_path):
         assert result.folded == 1 and len(model.requests) == 2
         receipt = store.folds(branch)[0]["receipt"]
         assert f'\nActive task:\n{previous}\n' in receipt
+        assert NOGIT_NOTE in receipt
         assert 'SUMMARY: Verified prior work.' in receipt
         assert '## Live Workspace Diff' not in receipt
-        assert model.requests[-1]["messages"][-2]["content"] == prompt
-        assert [m["content"] for _, m in store.young_messages(branch)] == [prompt, NOGIT_NOTE, "done"]
+        assert model.requests[-1]["messages"][-1]["content"] == prompt
+        assert [m["content"] for _, m in store.young_messages(branch)] == [prompt, "done"]
 
 
 def test_new_turn_over_hard_guard_keeps_unsent_prompt_verbatim(tmp_path):
@@ -4025,3 +4026,86 @@ def test_speculative_race_shared_recon_and_cache_group_prefix(tmp_path):
         assert "VAL = 0" in serialized
         assert "disabled during shared read-only recon" not in serialized
     assert len(cand_keys) == len({bid for bid, _, _ in cand_calls})
+
+
+def test_nogit_workspace_sets_git_ceiling_and_blocks_parent_git(tmp_path, monkeypatch):
+    import subprocess
+
+    monkeypatch.delenv("GIT_CEILING_DIRECTORIES", raising=False)
+    parent = tmp_path / "parent_repo"
+    sub = parent / "isolated_ws"
+    nested = sub / "nested"
+    nested.mkdir(parents=True)
+    subprocess.run(["git", "init", "-q", str(parent)], check=True)
+    logical = tmp_path / "logical_parent" / "ws"
+    logical.mkdir(parents=True)
+
+    with Store(tmp_path / "s.db") as store:
+        tools = Tools(db=store.db, workspace=sub, spill_dir=tmp_path / "spill")
+        assert tools.subprocess_env()["GIT_CEILING_DIRECTORIES"] == str(sub.parent)
+
+        # Logical workspace in a distinct parent gets added to the ceiling list too.
+        bound = Tools(db=store.db, workspace=sub, logical_workspace=logical, spill_dir=tmp_path / "spill2")
+        assert bound.subprocess_env()["GIT_CEILING_DIRECTORIES"] == os.pathsep.join(
+            (str(sub.parent), str(logical.parent))
+        )
+
+        # Explicit caller/host GIT_CEILING_DIRECTORIES is preserved.
+        assert tools.subprocess_env(overrides={"GIT_CEILING_DIRECTORIES": "/custom"})["GIT_CEILING_DIRECTORIES"] == "/custom"
+        monkeypatch.setenv("GIT_CEILING_DIRECTORIES", "/host-ceiling")
+        assert tools.subprocess_env()["GIT_CEILING_DIRECTORIES"] == "/host-ceiling"
+        monkeypatch.delenv("GIT_CEILING_DIRECTORIES", raising=False)
+
+        # Real git commands in sub (and nested subdir) must NOT climb into parent/.git.
+        out = _call(tools, "bash", {"command": "git status"})
+        assert "not a git repository" in out.lower()
+        assert out.endswith("[exit code: 128]")
+
+        nested_out = _call(tools, "bash", {"command": "cd nested && git status"})
+        assert "not a git repository" in nested_out.lower()
+        assert nested_out.endswith("[exit code: 128]")
+
+        # A workspace that has its own .git does NOT set GIT_CEILING_DIRECTORIES and works normally.
+        git_tools = Tools(db=store.db, workspace=parent, spill_dir=tmp_path / "spill3")
+        assert "GIT_CEILING_DIRECTORIES" not in git_tools.subprocess_env()
+        top = _call(git_tools, "bash", {"command": "git rev-parse --show-toplevel"})
+        assert top.endswith("[exit code: 0]") and str(parent.resolve()) in top
+
+        # If sub itself is later initialized with git, ceiling=sub.parent still allows sub/.git to work.
+        subprocess.run(["git", "init", "-q", str(sub)], check=True)
+        own = _call(tools, "bash", {"command": "git rev-parse --show-toplevel"})
+        assert own.endswith("[exit code: 0]") and str(sub.resolve()) in own
+
+
+def test_nogit_workspace_bash_git_status_emits_snapshot_hint(tmp_path, monkeypatch):
+    from steward.tools import NOGIT_BASH_HINT
+
+    monkeypatch.delenv("GIT_CEILING_DIRECTORIES", raising=False)
+    ws = tmp_path / "snapshot_ws"
+    ws.mkdir()
+    git_ws = tmp_path / "git_ws"
+    git_ws.mkdir()
+    (git_ws / ".git").mkdir()
+
+    with Store(tmp_path / "s.db") as store:
+        branch = store.create_root(ws)
+        store.append_user(branch, "check status")
+        tools = Tools(db=store.db, workspace=ws, spill_dir=tmp_path / "spill")
+        git_tools = Tools(db=store.db, workspace=git_ws, spill_dir=tmp_path / "spill2")
+
+        assert tools.bash_hint("git status", "FATAL: Not A Git Repository\n[exit code: 128]", 128) == NOGIT_BASH_HINT
+        assert tools.bash_hint("echo ok", "not a git repository\n[exit code: 0]", 0) is None
+        assert tools.bash_hint("false", "some other error\n[exit code: 1]", 1) is None
+        assert git_tools.bash_hint("git status", "fatal: not a git repository\n[exit code: 128]", 128) is None
+
+        model = ScriptedModel([ModelReply(tool_calls=[ToolCall("g1", "bash", {"command": "git status"})])])
+        result = _run(step(store, branch, model, tools, BatchRunner(1)))
+        messages = store.node(result.head_id)["messages"]
+        tool_msg = next(m for m in messages if m["role"] == "tool")
+        assert "not a git repository" in tool_msg["content"].lower()
+        assert tool_msg["content"].endswith("[exit code: 128]")
+        assert NOGIT_BASH_HINT not in tool_msg["content"]
+        assert messages[-1] == {"role": "context", "content": f"[Domain hint for bash: {NOGIT_BASH_HINT}]"}
+        receipt, = store.receipts(branch)
+        assert receipt["exit_code"] == 128
+        assert NOGIT_BASH_HINT not in receipt["output"]

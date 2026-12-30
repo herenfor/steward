@@ -238,3 +238,54 @@ def test_step_limit_without_declared_completion_skips_blind_review(repo, tmp_pat
     assert 'closing turn' in prompt and 'Kernel ledger: has_changes=True' in prompt
     assert 'Required final line' in prompt
     assert prompt.splitlines()[-2:] == ['- STEWARD_STATUS: COMPLETE', '- STEWARD_STATUS: INCOMPLETE']
+
+
+def test_nogit_note_persists_in_fold_receipt_and_is_not_reinjected(repo, tmp_path):
+    store, branch, tools = repo
+    contract = VerificationContract(None, (CHECK,))
+    folded_msg = {'role': 'user', 'content': f'[Earlier work folded: 3 messages | epoch #1]\n{context.NOGIT_NOTE}'}
+    assert context.pending_context_note([folded_msg], tools, VerificationContract(None, ())) is None
+    assert context.pending_context_note([folded_msg], tools, contract) == {'role': 'context', 'content': CHECK_NOTE}
+
+    store.append_user(branch, 'Inspect café across folds.')
+    call = ToolCall('r', 'read', {'file_path': 'café'})
+    client = offline(
+        'chat',
+        ModelReply(text='epoch 1 ' * 500, tool_calls=[call], usage=Usage(prompt_tokens=250_010)),
+        ModelReply(text='SUMMARY: Fold 1.'),
+        ModelReply(text='epoch 2 ' * 500, tool_calls=[call], usage=Usage(prompt_tokens=250_010)),
+        ModelReply(text='SUMMARY: Fold 2.'),
+        ModelReply(text='Done.'),
+    )
+    result = asyncio.run(loop.run_branch(store, branch, client, tools, BatchRunner(1), max_steps=6))
+    assert (result.state, result.folded) == ('COMPLETE', 2)
+
+    folds = store.folds(branch)
+    assert len(folds) == 2
+    for fold in folds:
+        assert fold['receipt'].startswith('[Earlier work folded:')
+        assert context.NOGIT_NOTE in fold['receipt'].splitlines()
+
+    step1, _handoff1, step2, _handoff2, final = payloads(client)
+    assert items(step1)[-1] == wire_user('chat', context.NOGIT_NOTE)
+    assert not any(m == wire_user('chat', context.NOGIT_NOTE) for m in items(step2))
+    assert not any(m == wire_user('chat', context.NOGIT_NOTE) for m in items(final))
+    nogit_context_nodes = [
+        m for node in store.raw_chain(branch) for m in node['messages']
+        if m.get('role') == 'context' and context.NOGIT_NOTE in m.get('content', '')
+    ]
+    assert len(nogit_context_nodes) == 1
+
+    # A normal git repo must never emit NOGIT_NOTE in a fold receipt even if tool output quotes it.
+    git_ws = tmp_path / 'git-ws'
+    git_ws.mkdir()
+    (git_ws / '.git').mkdir()
+    with Store(tmp_path / 'git.db') as git_store:
+        gb = git_store.create_root(git_ws)
+        git_store.append_user(gb, 'inspect context.py')
+        head = git_store.append_node(gb, [
+            {'role': 'assistant', 'content': 'read it'},
+            {'role': 'tool', 'tool_call_id': 'c1', 'content': f'NOGIT_NOTE = {context.NOGIT_NOTE!r}'},
+        ])
+        receipt = context.fold_receipt(git_store, gb, head, git_store.young_messages(gb), None)
+        assert context.NOGIT_NOTE not in receipt

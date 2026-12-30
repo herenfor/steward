@@ -332,7 +332,10 @@ def test_connect_four_harnesses_uninstall_and_compliance(tmp_path, monkeypatch):
     assert json.loads((agy_plugin / "mcp_config.json").read_text()) == {
         "mcpServers": {"steward": {"command": "/usr/local/bin/steward", "args": ["mcp-serve"]}}
     }
-    assert (agy_plugin / "skills" / "steward" / "SKILL.md").is_file()
+    agy_skill = (agy_plugin / "skills" / "steward" / "SKILL.md").read_text(encoding="utf-8")
+    assert 'steward_manage(action="wait", job_id=...)' in agy_skill
+    assert "(remaining - 6) // K" in agy_skill
+    assert "max_steps" in agy_skill
     assert not loose_agy.exists()
 
     # Verify Claude Code preserved user's MCP server & theme, added 40m timeout & 3 slash commands.
@@ -342,6 +345,12 @@ def test_connect_four_harnesses_uninstall_and_compliance(tmp_path, monkeypatch):
     assert claude_cfg["mcpServers"]["steward"]["timeout"] == 2400000
     for cmd_name in ("steward.md", "steward-race.md", "steward-review.md"):
         assert (fake_home / ".claude" / "commands" / cmd_name).is_file()
+    claude_steward_cmd = (fake_home / ".claude" / "commands" / "steward.md").read_text(encoding="utf-8")
+    claude_race_cmd = (fake_home / ".claude" / "commands" / "steward-race.md").read_text(encoding="utf-8")
+    assert 'steward_manage(action="wait", job_id=...)' in claude_steward_cmd
+    assert "(remaining - 6) // K" in claude_steward_cmd
+    assert 'steward_manage(action="wait", job_id=...)' in claude_race_cmd
+    assert "max_steps" in claude_race_cmd
 
     # Verify Codex valid TOML preserved user keys & set tool_timeout_sec = 2400.0 + 3 prompts.
     codex_cfg = tomllib.loads((fake_home / ".codex" / "config.toml").read_text())
@@ -350,6 +359,7 @@ def test_connect_four_harnesses_uninstall_and_compliance(tmp_path, monkeypatch):
     assert codex_cfg["mcp_servers"]["steward"]["tool_timeout_sec"] == 2400.0
     for p_name in ("steward.md", "steward-race.md", "steward-review.md"):
         assert (fake_home / ".codex" / "prompts" / p_name).is_file()
+    assert 'steward_manage(action="wait", job_id=...)' in (fake_home / ".codex" / "prompts" / "steward.md").read_text(encoding="utf-8")
 
     # Verify DSH global SKILL.md + materialized bundle plugin + cordis.patch.yml preservation.
     assert (fake_home / ".dsh" / "skills" / "steward" / "SKILL.md").is_file()
@@ -467,15 +477,31 @@ def test_mcp_server_progress_timeout_and_eof_teardown(tmp_path):
     assert mcp_server._progress_summary({"type": "tool.heartbeat", "tools": ["bash", "grep", "read", "write"], "elapsed_ms": 42000}) == "running bash, grep, read (42s)"
     assert mcp_server._progress_summary({"type": "tool.heartbeat", "name": "bash", "elapsed_ms": 60000}) == "running bash (60s)"
 
-    # timeout_seconds schema and --run-timeout forwarding for steward_run.
+    # timeout_seconds, max_steps, and wait_seconds schema & argv forwarding.
     run_schema = next(t for t in mcp_server.MCP_SERVER_TOOLS if t["name"] == "steward_run")["inputSchema"]["properties"]
+    race_schema = next(t for t in mcp_server.MCP_SERVER_TOOLS if t["name"] == "steward_race")["inputSchema"]["properties"]
+    manage_schema = next(t for t in mcp_server.MCP_SERVER_TOOLS if t["name"] == "steward_manage")["inputSchema"]["properties"]
     assert run_schema["timeout_seconds"]["type"] == "integer"
-    argv_t, _ = mcp_server._build_cli_argv("steward_run", {"prompt": "fix", "cwd": str(tmp_path), "timeout_seconds": 300})
-    idx = argv_t.index("--run-timeout")
-    assert argv_t[idx + 1] == "300"
+    assert run_schema["max_steps"]["type"] == "integer"
+    assert run_schema["wait_seconds"]["type"] == "integer"
+    assert race_schema["max_steps"]["type"] == "integer"
+    assert race_schema["wait_seconds"]["type"] == "integer"
+    assert {"wait", "cancel"} <= set(manage_schema["action"]["enum"])
+    argv_t, _ = mcp_server._build_cli_argv(
+        "steward_run", {"prompt": "fix", "cwd": str(tmp_path), "timeout_seconds": 300, "max_steps": 260}
+    )
+    assert argv_t[argv_t.index("--run-timeout") + 1] == "300"
+    assert argv_t[argv_t.index("--max-steps") + 1] == "260"
+    argv_r, _ = mcp_server._build_cli_argv(
+        "steward_race", {"prompt": "fix", "cwd": str(tmp_path), "checks": ["pytest -q"], "max_steps": 200}
+    )
+    assert argv_r[argv_r.index("--max-steps") + 1] == "200"
     for ignored in (None, 0, -5, True):
-        argv_no, _ = mcp_server._build_cli_argv("steward_run", {"prompt": "fix", "cwd": str(tmp_path), "timeout_seconds": ignored})
+        argv_no, _ = mcp_server._build_cli_argv(
+            "steward_run", {"prompt": "fix", "cwd": str(tmp_path), "timeout_seconds": ignored, "max_steps": ignored}
+        )
         assert "--run-timeout" not in argv_no
+        assert "--max-steps" not in argv_no
 
     # _terminate_proc escalates to SIGKILL when a child ignores SIGTERM.
     stubborn = subprocess.Popen(

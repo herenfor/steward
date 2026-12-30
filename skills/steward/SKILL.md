@@ -13,22 +13,23 @@ description: >-
 
 ## 1. Outer-Agent Delegation Rules (Read First)
 
-1. **Prefer MCP tools over shell**: When `steward_run`, `steward_race`, `steward_review`, and `steward_manage` MCP tools are available in your tool list (Claude Code, Codex, Antigravity, or DSH plugin), **call the MCP tool directly** instead of `bash`. MCP runs outside per-command network/filesystem sandboxes, honors 40-minute worldline budgets, and streams live progress.
-2. **CLI fallback**: Only fall back to `~/.local/bin/steward ... --cwd <repo_dir> --output json` when MCP tools are not mounted. In hosts with short shell timeouts, set command timeout `>= 900000` ms or run asynchronously; in `csh` / LSF / `module load` clusters where login profiles reset `PATH`, set `STEWARD_BASH_LOGIN=0`.
-3. **No post-completion regurgitation**: When Steward returns `state: "COMPLETE"` with `verified: true` (or `APPROVED`), **trust `files_changed` and the returned delivery summary**. Do **not** re-read every modified file back into your outer context unless diagnosing a follow-up integration issue.
-4. **Always attach `--check` (`checks`)**: Pass repeatable deterministic test/build commands whenever available so Steward enforces physical per-tree verification receipts before reporting `COMPLETE`.
-5. **Skip Steward** for trivial 1–2 file lookups or single-line edits faster to apply directly.
-6. **Credentials & diagnostics**: Never read `~/.config/steward/config.json` or `auth.json` (`steward.auth.v1`) directly. Inspect readiness with `steward_manage(action="doctor")` or `~/.local/bin/steward doctor --output json`, `~/.local/bin/steward config --show`, and `~/.local/bin/steward mcp list --output json` (`steward.mcp.v1`). Wire harnesses or sign in via `~/.local/bin/steward connect`.
+1. **Prefer MCP tools over shell & honor windowed `RUNNING` handles**: When `steward_run`, `steward_race`, `steward_review`, and `steward_manage` MCP tools are available in your tool list (Claude Code, Codex, Antigravity, or DSH plugin), **call the MCP tool directly** instead of `bash`. MCP runs outside per-command network/filesystem sandboxes, honors 40-minute worldline budgets, and streams live progress. Long `steward_run` / `steward_race` MCP calls automatically yield a `state: "RUNNING"` handle (`steward.mcp.job.v1`) at ~110s (`wait_seconds`, default `110`) so ~3-minute host MCP RPC timeouts never kill Steward mid-step; whenever `state: "RUNNING"` is returned, call `steward_manage(action="wait", job_id=...)` until completion (or `action="cancel"` to stop it).
+2. **Budget `max_steps` for deep `--split` refactors**: `max_steps` (`--max-steps`, default `120`) is shared across trunk + `--split` slices (`(remaining - 6) // K` per slice). Raise `max_steps` (e.g. `200-320`) alongside `timeout_seconds` (`--run-timeout`) for heavy 3–4 slice refactors; on `steward_race`, `max_steps` sets the per-candidate step budget.
+3. **CLI fallback**: Only fall back to `~/.local/bin/steward ... --cwd <repo_dir> --output json` when MCP tools are not mounted. In hosts with short shell timeouts, set command timeout `>= 900000` ms or run asynchronously; in `csh` / LSF / `module load` clusters where login profiles reset `PATH`, set `STEWARD_BASH_LOGIN=0`.
+4. **No post-completion regurgitation**: When Steward returns `state: "COMPLETE"` with `verified: true` (or `APPROVED`), **trust `files_changed` and the returned delivery summary**. Do **not** re-read every modified file back into your outer context unless diagnosing a follow-up integration issue.
+5. **Always attach `--check` (`checks`)**: Pass repeatable deterministic test/build commands whenever available so Steward enforces physical per-tree verification receipts before reporting `COMPLETE`.
+6. **Skip Steward** for trivial 1–2 file lookups or single-line edits faster to apply directly.
+7. **Credentials & diagnostics**: Never read `~/.config/steward/config.json` or `auth.json` (`steward.auth.v1`) directly. Inspect readiness with `steward_manage(action="doctor")` or `~/.local/bin/steward doctor --output json`, `~/.local/bin/steward config --show`, and `~/.local/bin/steward mcp list --output json` (`steward.mcp.v1`). Wire harnesses or sign in via `~/.local/bin/steward connect`.
 
 ## 2. Mode Selection Matrix
 
 | Task Shape | MCP Tool | CLI Equivalent | Key Options & Guidance |
 | :--- | :--- | :--- | :--- |
-| **Multi-file feature / refactor** | `steward_run` | `steward run` | Adaptive parallel worldlines (`merge_trees`); pass `split=true` (`--split`, `--max-worldlines`) when Trunk defines shared interfaces first and fans out disjoint slices; add `review=true` (`--review`) for auto blind review. |
+| **Multi-file feature / refactor** | `steward_run` | `steward run` | Adaptive parallel worldlines (`merge_trees`); pass `split=true` (`--split`, `--max-worldlines`) when Trunk defines shared interfaces first and fans out disjoint slices; raise `max_steps` (e.g. `200-320`) + `timeout_seconds` for heavy 3–4 slice refactors; add `review=true` (`--review`) for auto blind review. |
 | **Large SDK / EDA / manual task** | `steward_run` | `steward run --read-dir` / `--pack` | Mounts external docs/packs (`pack.json`, `steward.pack.v1`) Off-Bonsai and unlocks diskless `STEWARD_PROBE` (`--probe`) research branches. |
-| **Ambiguous bug + tight test** | `steward_race` | `steward race` | Races 2–4 isolated candidates (`--recon` shared recon; pass `--no-share-deps` if mutating `node_modules`/`.venv`). **Only use when `checks` (`--check`) is tight.** |
+| **Ambiguous bug + tight test** | `steward_race` | `steward race` | Races 2–4 isolated candidates (`--recon` shared recon; optional `max_steps` per candidate; pass `--no-share-deps` if mutating `node_modules`/`.venv`). **Only use when `checks` (`--check`) is tight.** |
 | **Zero-history blind diff audit** | `steward_review` | `steward review` | Audits uncommitted `git diff` or Steward session baseline in `read-only` isolation (`APPROVED` vs `NEEDS_FIX`). |
-| **Status / diff / safe rollback** | `steward_manage` | `steward status` / `diff` / `undo` | `undo` inverts Steward edits without deleting concurrent user saves (`--workspace-only` crosses external effects). |
+| **Wait / cancel / status / diff / undo** | `steward_manage` | `steward status` / `diff` / `undo` | `action="wait"` / `"cancel"` continues or stops a background `state: "RUNNING"` MCP job (`steward.mcp.job.v1`); `undo` inverts Steward edits without deleting concurrent user saves (`--workspace-only` crosses external effects). |
 
 ## 3. CLI & Capability Reference
 

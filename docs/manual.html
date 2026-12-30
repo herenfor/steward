@@ -1288,7 +1288,7 @@ steward config --show   # 安全查看配置（自动脱敏 api_key）</pre>
               <tr>
                 <td><code>steward mcp-serve</code></td>
                 <td>无额外参数（JSON-RPC 2.0 stdio）</td>
-                <td>将 Steward 作为 4 工具极简本地 stdio MCP 服务暴露给上层编码宿主（<code>steward_run</code> / <code>steward_race</code> / <code>steward_review</code> / <code>steward_manage</code>），绕过断网命令沙箱并推送实时步数心跳。</td>
+                <td>将 Steward 作为 4 工具极简本地 stdio MCP 服务暴露给上层编码宿主（<code>steward_run</code> / <code>steward_race</code> / <code>steward_review</code> / <code>steward_manage</code>），绕过断网命令沙箱并推送实时步数心跳。<code>steward_run</code> / <code>steward_race</code> 支持透传 <code>max_steps</code>（<code>--max-steps</code>，在 <code>--split</code> 下按 <code>(remaining - 6) // K</code> 共享）与分窗非终止等待 <code>wait_seconds</code>（默认 <code>110s</code>），超时返回 <code>steward.mcp.job.v1</code>（<code>state: "RUNNING"</code>）句柄并保持后台进程存活，随后通过 <code>steward_manage(action="wait"|"cancel", job_id=...)</code> 续等或中止，同时在 <code>notifications/cancelled</code> 与 <code>stdin</code> EOF 时回收全部子进程组。</td>
               </tr>
               <tr>
                 <td><code>steward connect</code></td>
@@ -1393,7 +1393,7 @@ steward config --show   # 安全查看配置（自动脱敏 api_key）</pre>
               </tr>
               <tr>
                 <td>退出码与 JSON Schema</td>
-                <td><code>0</code> 成功 · <code>1</code> 未完结/失败/需修复 · <code>2</code> 参数错误 · <code>130/143</code> 中断保留<br><code>steward.result.v1</code> · <code>steward.race.v1</code> · <code>steward.review.v1</code> · <code>steward.event.v1</code> · <code>steward.reap.v1</code> · <code>steward.mcp.v1</code> · <code>steward.auth.v1</code> · <code>steward.doctor.v1</code> · <code>steward.gc.v1</code> · <code>steward.trace.v1</code> · <code>steward.usage.v1</code> · <code>steward.pack.v1</code></td>
+                <td><code>0</code> 成功 · <code>1</code> 未完结/失败/需修复 · <code>2</code> 参数错误 · <code>130/143</code> 中断保留<br><code>steward.result.v1</code> · <code>steward.race.v1</code> · <code>steward.review.v1</code> · <code>steward.event.v1</code> · <code>steward.reap.v1</code> · <code>steward.mcp.v1</code> · <code>steward.mcp.job.v1</code> · <code>steward.auth.v1</code> · <code>steward.doctor.v1</code> · <code>steward.gc.v1</code> · <code>steward.trace.v1</code> · <code>steward.usage.v1</code> · <code>steward.pack.v1</code></td>
                 <td>所有结构化输出均为纯 UTF-8 JSON，可直接被外层 Agent 或 CI 流水线消费。</td>
               </tr>
               <tr>

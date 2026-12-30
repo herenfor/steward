@@ -91,9 +91,22 @@ def closing_prompt(stop_reason: str, has_changes: bool,
 
 def lease_checkpoint_prompt(steps: int, max_steps: int, wrote_workspace: bool,
                             has_changes: bool, verified_on_current_tree: bool, *,
-                            blast_radius: str, last_bash_exit: int | None = None, allow_split=False, allow_probe=False) -> str:
+                            blast_radius: str, last_bash_exit: int | None = None, allow_split=False,
+                            allow_probe=False, max_worldlines: int = 4) -> str:
     mode = "workspace_modified" if wrote_workspace else "read_only"
     note = _ledger_note(has_changes, verified_on_current_tree, last_bash_exit, blast_radius)
+    split_section = ""
+    if allow_split:
+        from .worldline import split_budget_note
+
+        budget_line = split_budget_note(max_steps - steps, max_worldlines) if max_steps > steps else ""
+        split_section = (
+            '- STEWARD_STATUS: SPLIT — for independent slices reply with exactly two lines:\n'
+            'STEWARD_SPLIT: ["scope A; own=a.py,tests/test_a.py; check=pytest -q tests/test_a.py", '
+            '"scope B; own=+pkg/b.py; check=pytest -q tests/test_b.py"]\n'
+            'STEWARD_STATUS: SPLIT\n'
+            + (f'{budget_line}\n' if budget_line else '')
+        )
     return (
         "[steward: lease checkpoint — tool use is temporarily paused for a "
         f"stage review. Kernel ledger: steps_used={steps}/{max_steps}; "
@@ -107,10 +120,7 @@ def lease_checkpoint_prompt(steps: int, max_steps: int, wrote_workspace: bool,
         "the next lease window) above this line.\n"
         "- STEWARD_STATUS: INCOMPLETE — blocked by an external requirement or "
         "user decision needed; output a clear handoff summary above this line.\n"
-        + ('- STEWARD_STATUS: SPLIT — for independent slices reply with exactly two lines:\n'
-           'STEWARD_SPLIT: ["scope A; own=a.py,tests/test_a.py; check=pytest -q tests/test_a.py", '
-           '"scope B; own=+pkg/b.py; check=pytest -q tests/test_b.py"]\n'
-           'STEWARD_STATUS: SPLIT\n' if allow_split else '')
+        + split_section
         + ('- STEWARD_STATUS: PROBE — for diskless read-only research reply with exactly two lines:\n'
            'STEWARD_PROBE: ["focused research topic"]\nSTEWARD_STATUS: PROBE\n' if allow_probe else '')
         + "Do not call tools.]"
@@ -206,11 +216,27 @@ def renewed_lease_hint(steps: int, max_steps: int, new_limit: int, note: str) ->
     )
 
 
+def _has_folded_nogit(messages) -> bool:
+    return any(
+        msg.get("role") == "user"
+        and isinstance(msg.get("content"), str)
+        and msg["content"].lstrip().startswith("[Earlier work folded:")
+        and NOGIT_NOTE in msg["content"]
+        for msg in messages
+    )
+
+
+def _message_has_nogit_context(msg) -> bool:
+    return (msg.get("role") == "context"
+            and isinstance(msg.get("content"), str)
+            and NOGIT_NOTE in msg["content"].split("\n\n"))
+
+
 def pending_context_note(messages, tools, contract, extra_note=None) -> dict | None:
     from .mcp import MCP_CATALOG_PREFIX
     from .packs import MOUNT_NOTE_PREFIX, WRITE_MOUNT_NOTE_PREFIX
     from .skills import SKILL_NOTE_PREFIX
-    from .worldline import PROBE_CONTEXT_NOTE
+    from .worldline import PROBE_CONTEXT_NOTE, SPLIT_CONTEXT_NOTE
 
     verifier = tools.has_verifier()
     blocks = [block for msg in messages if msg.get("role") == "context"
@@ -218,7 +244,7 @@ def pending_context_note(messages, tools, contract, extra_note=None) -> dict | N
     notes = []
     nogit = getattr(tools, "snapshot_nogit", False) or (
         tools.workspace is not None and not (tools.workspace / ".git").exists())
-    if verifier and nogit and NOGIT_NOTE not in blocks:
+    if verifier and nogit and NOGIT_NOTE not in blocks and not _has_folded_nogit(messages):
         notes.append(NOGIT_NOTE)
     if verifier and contract.commands:
         check = CHECK_NOTE_PREFIX + json.dumps(contract.commands, ensure_ascii=False)
@@ -251,6 +277,8 @@ def pending_context_note(messages, tools, contract, extra_note=None) -> dict | N
         if extra in notes or extra.startswith(catalogs):
             continue
         if extra == PROBE_CONTEXT_NOTE and any(PROBE_CONTEXT_NOTE in b for b in blocks + notes):
+            continue
+        if extra.startswith(SPLIT_CONTEXT_NOTE) and any(b.startswith(SPLIT_CONTEXT_NOTE) for b in blocks + notes):
             continue
         if extra in blocks:
             continue
@@ -855,6 +883,7 @@ def _cognitive_handoff(folds, young):
 
 _LIVE_DIFF_HEADER = '## Live Workspace Diff (baseline -> checkpoint)'
 _RECON_INDEX_HEADER = '## Recon Evidence Index (checkpoint snapshot)'
+_SLICE_LENS = re.compile(r'^\[(?:W|P)\d+/\d+\] ')
 
 
 def _prepare_receipt(store, branch_id, checkpoint_node_id, young, kept_task, *, contract=None,
@@ -878,6 +907,9 @@ def _prepare_receipt(store, branch_id, checkpoint_node_id, young, kept_task, *, 
         verification = 'not_configured'
     tasks = [m['content'] for n in prefix for m in n['messages'] if m['role'] == 'user']
     active = next((t for t in reversed(tasks) if is_genuine_user_task(t)), '')
+    slice_lens = next((m['content'] for n in reversed(prefix) for m in reversed(n['messages'])
+                       if m['role'] == 'context' and isinstance(m.get('content'), str)
+                       and _SLICE_LENS.match(m['content'])), '')
     folds = store.folds(branch_id)
     diffs = _diffs(store, contract.baseline, tree_id)
     aggregate, _, files = tree_blast_radius(store, contract.baseline, tree_id, diffs=diffs).partition(': ')
@@ -885,6 +917,12 @@ def _prepare_receipt(store, branch_id, checkpoint_node_id, young, kept_task, *, 
     mission = f'[Earlier work folded: {count} messages | epoch #{len(folds)+1}]\n## Mission & Ledger'
     if active and active != tasks[0]:
         mission += '\nActive task:\n' + active.encode()[:4000].decode(errors='ignore')
+    if slice_lens:
+        mission += '\nActive slice: ' + slice_lens.encode()[:4000].decode(errors='ignore')
+    if (any(_message_has_nogit_context(m) for n in prefix for m in n['messages'])
+            or any(_message_has_nogit_context(m) for _, m in young)
+            or any(NOGIT_NOTE in f['receipt'] for f in folds)):
+        mission += '\n' + NOGIT_NOTE
     mission += f'\nverification={verification}; '
     commands = '## Command Receipts'
     if history.operations:
@@ -1001,7 +1039,11 @@ def _iter_fold_cuts(store: Store, branch_id: str, default_system_prompt: str | N
         fold_slice = [item for group in node_groups[:split_at] for item in group]
         checkpoint_node_id = fold_slice[-1][0] if fold_slice else folds[-1]['checkpoint_node_id']
         needed = min_reclaim
-        if tools and (note := pending_context_note(tail, tools, contract)):
+        post_tail = tail
+        if (any(_message_has_nogit_context(m) for _, m in fold_slice)
+                or any(NOGIT_NOTE in f['receipt'] for f in folds)):
+            post_tail = [{'role': 'user', 'content': f'[Earlier work folded:]\n{NOGIT_NOTE}'}, *tail]
+        if tools and (note := pending_context_note(post_tail, tools, contract)):
             needed += _serialized_bytes(note) - (_serialized_bytes(current_note) if current_note else 0)
         dropped = prev_fold_bytes + sum(_serialized_bytes(m, reasoning_mode) for _, m in fold_slice if m is not kept_task)
         if dropped <= needed:
