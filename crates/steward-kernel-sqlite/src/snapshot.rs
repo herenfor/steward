@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{Read, Seek, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -21,6 +22,16 @@ pub const COMPRESS_THRESHOLD: usize = 4 * 1024;
 pub const CHECKPOINT_INTERVAL: u32 = 32;
 const RACY_WINDOW_NS: u64 = 1_000_000_000;
 const CAPTURE_CHANGED: &str = "workspace changed during snapshot capture";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OverlaySpec {
+    pub base_tree_id: String,
+    pub upper_dir: PathBuf,
+    pub merged_dev_ino: (u64, u64),
+    pub upper_dev_ino: (u64, u64),
+    pub base_entries: Arc<BTreeMap<String, TreeEntry>>,
+    pub tracked: Arc<HashSet<String>>,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TreeEntry {
@@ -299,6 +310,466 @@ fn capture_once(
     }
     transaction.commit().map_err(sql_error)?;
     Ok(tree_id)
+}
+
+#[cfg(target_os = "linux")]
+fn overlay_xattr(path: &Path, suffix: &str) -> Result<Option<Vec<u8>>, ()> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    unsafe extern "C" {
+        fn lgetxattr(
+            path: *const std::ffi::c_char,
+            name: *const std::ffi::c_char,
+            value: *mut std::ffi::c_void,
+            size: usize,
+        ) -> isize;
+    }
+    let c_path = CString::new(path.as_os_str().as_bytes()).map_err(|_| ())?;
+    for prefix in ["user.overlay.", "trusted.overlay."] {
+        let c_name = CString::new(format!("{prefix}{suffix}")).map_err(|_| ())?;
+        let mut buf = [0u8; 256];
+        let n = unsafe { lgetxattr(c_path.as_ptr(), c_name.as_ptr(), buf.as_mut_ptr().cast(), buf.len()) };
+        if n >= 0 {
+            return Ok(Some(buf[..n as usize].to_vec()));
+        }
+        match std::io::Error::last_os_error().raw_os_error() {
+            Some(61 | 95) => continue, // ENODATA | ENOTSUP/EOPNOTSUPP
+            Some(34) => {
+                // ERANGE: query exact size and retry dynamically.
+                let needed = unsafe { lgetxattr(c_path.as_ptr(), c_name.as_ptr(), std::ptr::null_mut(), 0) };
+                if needed < 0 || needed > 65536 {
+                    return Err(());
+                }
+                let mut dyn_buf = vec![0u8; needed as usize];
+                let n2 = unsafe {
+                    lgetxattr(c_path.as_ptr(), c_name.as_ptr(), dyn_buf.as_mut_ptr().cast(), dyn_buf.len())
+                };
+                if n2 >= 0 {
+                    dyn_buf.truncate(n2 as usize);
+                    return Ok(Some(dyn_buf));
+                }
+                return Err(());
+            }
+            _ => return Err(()),
+        }
+    }
+    Ok(None)
+}
+
+#[cfg(target_os = "linux")]
+struct OverlayDelta {
+    deletions_exact: HashSet<String>,
+    deletions_prefix: Vec<String>,
+    files: Vec<FileMeta>,
+}
+
+#[cfg(target_os = "linux")]
+fn scan_overlay_upper(
+    merged_root: &Path,
+    upper_root: &Path,
+    excluded: &HashSet<PathBuf>,
+    tracked: &HashSet<String>,
+) -> Result<Option<OverlayDelta>, StoreError> {
+    if merged_root.ancestors().any(|p| excluded.contains(p)) {
+        return Err(StoreError::InvalidPath(format!(
+            "protected workspace: {}",
+            merged_root.display()
+        )));
+    }
+    let mut scan = Scan::new();
+    let mut rules = Vec::new();
+    scan.load_rules(&mut rules, merged_root, "");
+    let mut delta = OverlayDelta {
+        deletions_exact: HashSet::new(),
+        deletions_prefix: Vec::new(),
+        files: Vec::new(),
+    };
+    if !scan_overlay_upper_dir(
+        merged_root,
+        upper_root,
+        upper_root,
+        &mut rules,
+        excluded,
+        tracked,
+        &mut scan,
+        &mut delta,
+    )? {
+        return Ok(None);
+    }
+    delta.files.sort_by(|l, r| l.path.cmp(&r.path));
+    delta.deletions_prefix.sort();
+    let mut compact_prefixes: Vec<String> = Vec::with_capacity(delta.deletions_prefix.len());
+    for pref in delta.deletions_prefix {
+        if !compact_prefixes.last().is_some_and(|prev| pref.starts_with(prev)) {
+            compact_prefixes.push(pref);
+        }
+    }
+    delta.deletions_prefix = compact_prefixes;
+    Ok(Some(delta))
+}
+
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+fn scan_overlay_upper_dir(
+    merged_root: &Path,
+    upper_root: &Path,
+    current_upper: &Path,
+    rules: &mut Vec<IgnoreRule>,
+    excluded: &HashSet<PathBuf>,
+    tracked: &HashSet<String>,
+    scan: &mut Scan,
+    delta: &mut OverlayDelta,
+) -> Result<bool, StoreError> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+
+    for child in fs::read_dir(current_upper).map_err(scan_error)? {
+        let child = child.map_err(scan_error)?;
+        let upper_path = child.path();
+        let rel_os = upper_path
+            .strip_prefix(upper_root)
+            .map_err(|e| StoreError::InvalidPath(e.to_string()))?;
+        let Some(rel_raw) = rel_os.to_str() else {
+            continue;
+        };
+        let relative = rel_raw.replace(std::path::MAIN_SEPARATOR, "/");
+        let file_name = child.file_name();
+        if file_name == ".gitignore" || file_name == ".stewardignore" {
+            return Ok(false);
+        }
+        let merged_path = merged_root.join(&relative);
+        if excluded.contains(&merged_path) {
+            delta.deletions_exact.insert(relative.clone());
+            delta.deletions_prefix.push(format!("{relative}/"));
+            continue;
+        }
+        let u_meta = fs::symlink_metadata(&upper_path).map_err(scan_error)?;
+        let ft = u_meta.file_type();
+        if (ft.is_char_device() && u_meta.rdev() == 0) || ft.is_symlink() {
+            delta.deletions_exact.insert(relative.clone());
+            delta.deletions_prefix.push(format!("{relative}/"));
+            continue;
+        }
+        if u_meta.is_dir() {
+            delta.deletions_exact.insert(relative.clone());
+            let Ok(opaque) = overlay_xattr(&upper_path, "opaque") else {
+                return Ok(false);
+            };
+            let Ok(redirect) = overlay_xattr(&upper_path, "redirect") else {
+                return Ok(false);
+            };
+            let is_opaque = opaque.as_deref() == Some(b"y");
+            let is_redirect = redirect.is_some_and(|v| !v.is_empty());
+            if is_opaque || is_redirect {
+                delta.deletions_prefix.push(format!("{relative}/"));
+            }
+            let ignored = is_ignored(&relative, rules, true);
+            if !ignored
+                || may_reinclude(&relative, rules)
+                || tracked
+                    .iter()
+                    .any(|item| item.starts_with(&format!("{relative}/")))
+            {
+                let inherited = rules.len();
+                if !ignored {
+                    scan.load_rules(rules, &merged_path, &relative);
+                }
+                if is_redirect {
+                    let mut sub = Scan::new();
+                    scan_dir(merged_root, &merged_path, rules, excluded, tracked, &mut sub)?;
+                    delta.files.extend(sub.files);
+                } else if !scan_overlay_upper_dir(
+                    merged_root,
+                    upper_root,
+                    &upper_path,
+                    rules,
+                    excluded,
+                    tracked,
+                    scan,
+                    delta,
+                )? {
+                    rules.truncate(inherited);
+                    return Ok(false);
+                }
+                rules.truncate(inherited);
+            } else {
+                delta.deletions_prefix.push(format!("{relative}/"));
+            }
+        } else if u_meta.is_file() {
+            delta.deletions_prefix.push(format!("{relative}/"));
+            if !is_ignored(&relative, rules, false) || tracked.contains(&relative) {
+                if normalise_path(&relative).as_deref() != Ok(relative.as_str()) {
+                    if tracked.contains(&relative) {
+                        return Err(StoreError::InvalidPath(relative));
+                    }
+                    delta.deletions_exact.insert(relative);
+                    continue;
+                }
+                let m_meta = fs::symlink_metadata(&merged_path).map_err(scan_error)?;
+                if m_meta.is_file() && !m_meta.file_type().is_symlink() {
+                    delta.files.push(file_meta(&merged_path, relative, &m_meta)?);
+                } else {
+                    delta.deletions_exact.insert(relative);
+                }
+            } else {
+                delta.deletions_exact.insert(relative);
+            }
+        } else {
+            delta.deletions_exact.insert(relative.clone());
+            delta.deletions_prefix.push(format!("{relative}/"));
+        }
+    }
+    Ok(true)
+}
+
+#[cfg(target_os = "linux")]
+fn capture_overlay_once(
+    connection: &mut Connection,
+    pool: Option<&mut Connection>,
+    workspace: &Path,
+    spec: &OverlaySpec,
+    base_tree_id: Option<&str>,
+    protected: &[PathBuf],
+) -> Result<Option<String>, StoreError> {
+    if base_tree_id.is_none() {
+        return Ok(None);
+    }
+    let root = validate_workspace(workspace)?;
+    let upper_root = validate_workspace(&spec.upper_dir)?;
+    let Ok(root_meta) = fs::symlink_metadata(&root) else {
+        return Ok(None);
+    };
+    let Ok(upper_meta) = fs::symlink_metadata(&upper_root) else {
+        return Ok(None);
+    };
+    if (metadata_dev(&root_meta), metadata_ino(&root_meta)) != spec.merged_dev_ino
+        || (metadata_dev(&upper_meta), metadata_ino(&upper_meta)) != spec.upper_dev_ino
+    {
+        return Ok(None);
+    }
+    let reuse_cache = crate::journal::reuse_stat_cache(&root)?;
+    let mut excluded = excluded_paths(connection, &root, protected)?;
+    if let Some(pool) = pool.as_deref() {
+        excluded.extend(pool_paths(pool)?);
+    }
+    let delta_base_id = base_tree_id.or(Some(spec.base_tree_id.as_str()));
+    let custom_delta_base = match delta_base_id {
+        Some(id) if id != spec.base_tree_id => Some(load_entries(connection, id)?),
+        _ => None,
+    };
+    let tracked_cow;
+    let tracked: &HashSet<String> = if let Some(extra) = &custom_delta_base {
+        let mut set = (*spec.tracked).clone();
+        set.extend(extra.keys().filter(|p| can_keep_tracked(p)).cloned());
+        tracked_cow = set;
+        &tracked_cow
+    } else {
+        &spec.tracked
+    };
+
+    let Some(delta) = scan_overlay_upper(&root, &upper_root, &excluded, tracked)? else {
+        return Ok(None);
+    };
+
+    let any_excluded = spec.base_entries.keys().any(|k| excluded.contains(&root.join(k)));
+    let any_deleted = (!delta.deletions_exact.is_empty()
+        && delta.deletions_exact.iter().any(|k| spec.base_entries.contains_key(k)))
+        || (!delta.deletions_prefix.is_empty()
+            && delta.deletions_prefix.iter().any(|pref| {
+                spec.base_entries
+                    .range(pref.clone()..)
+                    .next()
+                    .is_some_and(|(k, _)| k.starts_with(pref))
+            }));
+    if reuse_cache && delta.files.is_empty() && !any_deleted && !any_excluded {
+        let mut budget = WorkspaceScanBudget::new();
+        for entry in spec.base_entries.values() {
+            budget.include(&root, &entry.path, entry.size)?;
+        }
+        let Some(recheck) = scan_overlay_upper(&root, &upper_root, &excluded, tracked)? else {
+            return Ok(None);
+        };
+        if recheck.files.is_empty()
+            && recheck.deletions_exact == delta.deletions_exact
+            && recheck.deletions_prefix == delta.deletions_prefix
+        {
+            return Ok(Some(spec.base_tree_id.clone()));
+        }
+        return Err(StoreError::Backend(CAPTURE_CHANGED.into()));
+    }
+    let delta_base_entries: &BTreeMap<String, TreeEntry> =
+        custom_delta_base.as_ref().unwrap_or(&spec.base_entries);
+
+    let captured_ns = now_ns();
+    let transaction = connection.transaction().map_err(sql_error)?;
+    let blobs = pool.as_deref().unwrap_or(&transaction);
+    let mut batch = BlobBatch::default();
+    let cache = if reuse_cache {
+        read_cache(&transaction, &root)?
+    } else {
+        transaction
+            .execute(
+                "DELETE FROM workspace_stat_cache WHERE workspace=?1",
+                [root.to_string_lossy()],
+            )
+            .map_err(sql_error)?;
+        HashMap::new()
+    };
+
+    let mut staged_entries = Vec::with_capacity(delta.files.len());
+    let mut updates = Vec::new();
+    for file in &delta.files {
+        let external = file.size > MAX_BLOB_BYTES;
+        let prior = cache.get(&file.path);
+        let reusable = prior.filter(|cached| {
+            file_matches_cached(file, cached)
+                && file.mtime_ns.saturating_add(RACY_WINDOW_NS) < cached.captured_ns
+        });
+        let sha256 = if let Some(cached) = reusable
+            && (external || blob_exists(blobs, &cached.sha256)?)
+        {
+            cached.sha256.clone()
+        } else {
+            let (hash, payload) = read_stable(&file.absolute, file)?;
+            if let Some(bytes) = payload {
+                batch.stage(blobs, &hash, bytes)?;
+            }
+            updates.push((file, hash.clone(), captured_ns));
+            hash
+        };
+        staged_entries.push(TreeEntry {
+            path: file.path.clone(),
+            sha256,
+            size: file.size,
+            mode: file.mode,
+            external,
+        });
+    }
+
+    let Some(recheck) = scan_overlay_upper(&root, &upper_root, &excluded, tracked)? else {
+        return Ok(None);
+    };
+    if delta.files != recheck.files
+        || delta.deletions_exact != recheck.deletions_exact
+        || delta.deletions_prefix != recheck.deletions_prefix
+    {
+        return Err(StoreError::Backend(CAPTURE_CHANGED.into()));
+    }
+
+    let mut merged_entries = (*spec.base_entries).clone();
+    if any_excluded || !delta.deletions_exact.is_empty() || !delta.deletions_prefix.is_empty() {
+        merged_entries.retain(|k, _| {
+            !excluded.contains(&root.join(k))
+                && !delta.deletions_exact.contains(k)
+                && !delta.deletions_prefix.iter().any(|pref| k.starts_with(pref))
+        });
+    }
+    for entry in staged_entries {
+        merged_entries.insert(entry.path.clone(), entry);
+    }
+
+    let mut budget = WorkspaceScanBudget::new();
+    for entry in merged_entries.values() {
+        budget.include(&root, &entry.path, entry.size)?;
+    }
+
+    let entries: Vec<TreeEntry> = merged_entries.into_values().collect();
+    let full_json = encode_keyframe(&entries);
+    batch.put_blobs_batch(&transaction, pool)?;
+    let tree_id = sha256_hex(full_json.as_bytes());
+    let current_paths: HashSet<String> = entries.iter().map(|e| e.path.clone()).collect();
+    if !tree_exists(&transaction, &tree_id)? {
+        let base_depth = delta_base_id
+            .map(|id| tree_depth(&transaction, id))
+            .transpose()?
+            .unwrap_or(0);
+        if let Some(base) = delta_base_id.filter(|_| base_depth + 1 < CHECKPOINT_INTERVAL) {
+            let upserts = entries
+                .iter()
+                .filter(|e| delta_base_entries.get(&e.path) != Some(*e))
+                .cloned()
+                .collect::<Vec<_>>();
+            let deletes = delta_base_entries
+                .keys()
+                .filter(|p| !current_paths.contains(*p))
+                .map(|p| format!("\"{}\"", json_escape(p)))
+                .collect::<Vec<_>>()
+                .join(",");
+            let depth = base_depth + 1;
+            let delta_json = format!(
+                r#"{{"base":"{}","depth":{},"upserts":{},"deletes":[{}]}}"#,
+                json_escape(base),
+                depth,
+                encode_keyframe(&upserts),
+                deletes
+            );
+            transaction
+                .execute(
+                    "INSERT INTO artifact_trees(tree_id,entries) VALUES (?1,?2)",
+                    params![tree_id, delta_json],
+                )
+                .map_err(sql_error)?;
+        } else {
+            transaction
+                .execute(
+                    "INSERT INTO artifact_trees(tree_id,entries) VALUES (?1,?2)",
+                    params![tree_id, full_json],
+                )
+                .map_err(sql_error)?;
+        }
+    }
+    for (file, hash, captured) in updates {
+        transaction.execute(
+            "INSERT OR REPLACE INTO workspace_stat_cache(workspace,path,dev,ino,size,mode,mtime_ns,ctime_ns,sha256,captured_ns) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+            params![root.to_string_lossy(), file.path, file.dev, file.ino, file.size, file.mode, file.mtime_ns, file.ctime_ns, hash, captured],
+        ).map_err(sql_error)?;
+    }
+    for path in cache.keys().filter(|path| !current_paths.contains(*path)) {
+        transaction
+            .execute(
+                "DELETE FROM workspace_stat_cache WHERE workspace=?1 AND path=?2",
+                params![root.to_string_lossy(), path],
+            )
+            .map_err(sql_error)?;
+    }
+    transaction.commit().map_err(sql_error)?;
+    Ok(Some(tree_id))
+}
+
+pub(crate) fn capture_overlay_or_full(
+    connection: &mut Connection,
+    mut pool: Option<&mut Connection>,
+    workspace: &Path,
+    spec: Option<&OverlaySpec>,
+    base_tree_id: Option<&str>,
+    protected: &[PathBuf],
+) -> Result<String, StoreError> {
+    #[cfg(target_os = "linux")]
+    if let Some(spec) = spec {
+        let mut retries = 0;
+        loop {
+            match capture_overlay_once(
+                connection,
+                pool.as_deref_mut(),
+                workspace,
+                spec,
+                base_tree_id,
+                protected,
+            ) {
+                Ok(Some(tree_id)) => return Ok(tree_id),
+                Ok(None) => break,
+                Err(StoreError::Backend(message))
+                    if message.starts_with(CAPTURE_CHANGED) && retries < 3 =>
+                {
+                    retries += 1;
+                    thread::sleep(Duration::from_millis(15));
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = spec;
+    capture_with_pool(connection, pool, workspace, base_tree_id, protected)
 }
 
 pub(crate) fn without_venv(connection: &Connection, tree_id: &str) -> Result<String, StoreError> {
@@ -956,6 +1427,10 @@ impl ForkWrites {
     }
 }
 
+pub(crate) fn dev_ino(meta: &fs::Metadata) -> (u64, u64) {
+    (metadata_dev(meta), metadata_ino(meta))
+}
+
 fn same_fork_output(current: &fs::Metadata, original: &fs::Metadata) -> bool {
     current.file_type() == original.file_type()
         && metadata_dev(current) == metadata_dev(original)
@@ -1022,6 +1497,140 @@ pub fn materialize_scratch(
     materialize_files(
         db, tree_id, &targets, &[], strict_external, MaterializeDurability::Scratch, None,
     )
+}
+
+pub fn prepare_overlay_scratch(
+    db: &impl SnapshotSource,
+    tree_id: &str,
+    lower_tree_id: &str,
+    lower_workspace: &Path,
+    uppers: &[PathBuf],
+    hide_paths: &[String],
+    strict_external: bool,
+) -> Result<(Vec<String>, Vec<String>, bool), StoreError> {
+    if uppers.is_empty() {
+        return Err(StoreError::InvalidPath("expected overlay upper targets".into()));
+    }
+    let lower_root = validate_workspace(lower_workspace)?;
+    let mut roots = BTreeSet::new();
+    for upper in uppers {
+        reject_symlink_ancestors(upper)?;
+        let root = std::path::absolute(upper).map_err(io_error)?;
+        if root.components().any(|c| c == std::path::Component::ParentDir)
+            || root.starts_with(&lower_root)
+            || lower_root.starts_with(&root)
+            || !roots.insert(root)
+        {
+            return Err(StoreError::InvalidPath("invalid or overlapping overlay upper target".into()));
+        }
+        if upper.try_exists().map_err(io_error)?
+            && (!upper.is_dir() || fs::read_dir(upper).map_err(io_error)?.next().is_some())
+        {
+            return Err(StoreError::InvalidPath("overlay upper directory must be empty".into()));
+        }
+    }
+    if roots.iter().any(|p| p.ancestors().skip(1).any(|a| roots.contains(a))) {
+        return Err(StoreError::InvalidPath("nested overlay upper targets".into()));
+    }
+    for root in &roots {
+        fs::create_dir_all(root).map_err(io_error)?;
+        reject_symlink_ancestors(root)?;
+    }
+
+    let connection = db.session();
+    let target_entries = db.cached_tree_entries(tree_id)?;
+    let lower_entries = if lower_tree_id == tree_id {
+        Arc::clone(&target_entries)
+    } else {
+        Arc::new(load_entries(connection, lower_tree_id)?)
+    };
+
+    let has_target_at_or_under = |candidate: &str| -> bool {
+        if target_entries.contains_key(candidate) {
+            return true;
+        }
+        let prefix = format!("{candidate}/");
+        target_entries
+            .range(prefix.clone()..)
+            .next()
+            .is_some_and(|(k, _)| k.starts_with(&prefix))
+    };
+
+    let mut raw_whiteouts = BTreeSet::new();
+    for path in lower_entries.keys() {
+        if !target_entries.contains_key(path) {
+            raw_whiteouts.insert(path.clone());
+        }
+    }
+    for raw in hide_paths {
+        let h = normalise_path(raw).map_err(StoreError::InvalidPath)?;
+        if lower_root.join(&h).symlink_metadata().is_ok() {
+            raw_whiteouts.insert(h);
+        }
+    }
+
+    let mut whiteouts = BTreeSet::new();
+    for candidate in raw_whiteouts {
+        if has_target_at_or_under(&candidate)
+            || prefixes(&candidate).any(|anc| target_entries.contains_key(anc) || whiteouts.contains(anc))
+        {
+            continue;
+        }
+        whiteouts.insert(candidate);
+    }
+
+    let cache = if target_entries.values().any(|e| e.external) {
+        Some(read_cache(connection, &lower_root)?)
+    } else {
+        None
+    };
+
+    let mut delta_paths = Vec::new();
+    let mut intact = Vec::with_capacity(target_entries.len());
+    for (p, e) in target_entries.iter() {
+        let same_in_lower = lower_entries.get(p) == Some(e) && (!e.external || {
+            let disk = lower_root.join(p);
+            matches!(
+                (fs::symlink_metadata(&disk), cache.as_ref().and_then(|c| c.get(p))),
+                (Ok(meta), Some(cached))
+                    if meta.is_file()
+                        && cached.sha256 == e.sha256
+                        && metadata_dev(&meta) == cached.dev
+                        && metadata_ino(&meta) == cached.ino
+                        && meta.len() == e.size
+                        && metadata_mode(&meta) == cached.mode
+                        && metadata_mode(&meta) == e.mode
+                        && metadata_mtime(&meta) == cached.mtime_ns
+                        && metadata_ctime(&meta) == cached.ctime_ns
+            )
+        });
+        if same_in_lower {
+            intact.push(p.clone());
+        } else {
+            delta_paths.push(p.clone());
+        }
+    }
+    if !delta_paths.is_empty() {
+        let upper_refs: Vec<_> = uppers.iter().map(PathBuf::as_path).collect();
+        let materialized = materialize_files(
+            db,
+            tree_id,
+            &upper_refs,
+            &delta_paths,
+            strict_external,
+            MaterializeDurability::Scratch,
+            None,
+        )?;
+        intact.extend(materialized);
+        intact.sort_unstable();
+    }
+
+    let complete = intact.len() == target_entries.len();
+    Ok((
+        intact,
+        whiteouts.into_iter().collect(),
+        complete,
+    ))
 }
 
 pub fn materialize(
@@ -1363,6 +1972,21 @@ pub fn tree_stats(db: &impl SnapshotSource) -> Result<TreeStats, StoreError> {
     stats.cached_paths = cache.0 as u64;
     stats.cached_workspaces = cache.1 as u64;
     Ok(stats)
+}
+
+pub(crate) fn load_entries_map(
+    connection: &Connection,
+    tree_id: &str,
+) -> Result<BTreeMap<String, TreeEntry>, StoreError> {
+    load_entries(connection, tree_id)
+}
+
+pub(crate) fn tracked_from_entries(entries: &BTreeMap<String, TreeEntry>) -> HashSet<String> {
+    entries
+        .keys()
+        .filter(|p| can_keep_tracked(p))
+        .cloned()
+        .collect()
 }
 
 fn load_entries(
@@ -1752,10 +2376,18 @@ fn read_stable(path: &Path, expected: &FileMeta) -> Result<(String, Option<Vec<u
         None
     };
     let mut buffer = [0u8; 64 * 1024];
+    let mut total_read = 0u64;
     loop {
         let count = file.read(&mut buffer).map_err(io_error)?;
         if count == 0 {
             break;
+        }
+        total_read = total_read.saturating_add(count as u64);
+        if total_read > expected.size {
+            return Err(StoreError::Backend(format!(
+                "{CAPTURE_CHANGED}: {}",
+                path.display()
+            )));
         }
         hasher.update(&buffer[..count]);
         if let Some(data) = payload.as_mut() {

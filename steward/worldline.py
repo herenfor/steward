@@ -400,9 +400,11 @@ class SplitTurn:
     async def _run_children(self, store, model, tools, runner, node, tree, tasks, budget, prompt, on_event,
                             *, paths=None, bus=None):
         from . import llm, loop, workflows
+        from .tools import slice_build_policy
 
         system = store.branch(self.trunk).system_prompt
         probe = paths is None
+        slice_policy = tools.policy if probe else slice_build_policy(tools.policy, len(tasks))
         hard_timeout = (float(self.timeout) if self.timeout is not None
                         else default_worldline_timeout(getattr(model, 'reasoning_effort', None)))
         soft_margin = min(180.0, hard_timeout * 0.2)
@@ -423,7 +425,7 @@ class SplitTurn:
                 frozen = tools.definitions() if probe else tools._wire_definitions
                 local = (self.child_tools or Tools)(
                     db=store.db, workspace=path, tree_id=tree, permissions=tools.permissions if probe else 'workspace-write',
-                    allowed=tools.allowed, spill_dir=tools.spill_dir, policy=tools.policy, verification_commands=(),
+                    allowed=tools.allowed, spill_dir=tools.spill_dir, policy=slice_policy, verification_commands=(),
                     **({'logical_workspace': tools.workspace} if not probe and self.child_tools is None and tools.workspace is not None else {}),
                     **({'wire_definitions': frozen} if frozen is not None else {}),
                     **({'read_only_probe': True, 'snapshot_root': tools.workspace or tools.snapshot_root} if probe else {}))
@@ -510,7 +512,7 @@ class SplitTurn:
             raise
 
     async def coordinate(self, store, model, tools, runner, messages, tasks, remaining, prompt, on_event):
-        from . import loop, session
+        from . import loop, overlay, session
 
         budget = (remaining - _TRUNK_RESERVE) // len(tasks)
         if budget < _MIN_SLICE_BUDGET:
@@ -533,10 +535,16 @@ class SplitTurn:
                 raise Declined('no staging directory outside the workspace')
             bus = _WorldlineBus(store.db, child_base)
             paths = [root / f'w{i}' for i in range(1, len(tasks) + 1)]
-            if set(snapshots.materialize_scratch(store.db, child_base, paths)) != files:
+            written = snapshots.materialize_scratch(
+                store.db, child_base, paths,
+                lower_workspace=cwd, lower_tree_id=base,
+                share_deps=True, protected=tools.protected,
+            )
+            if set(written) != files:
                 raise Declined('incomplete external file materialization')
-            for path in paths:
-                session.clone_heavy_deps(cwd, path)
+            if not (paths and overlay.is_mounted(paths[0])):
+                for path in paths:
+                    session.clone_heavy_deps(cwd, path)
             split = store.append_node(self.trunk, [*messages[:-1], {**messages[-1], 'worldline_split': True}],
                                       tree_id=base)
             self.splits_used += 1
@@ -563,7 +571,7 @@ class SplitTurn:
             store.set_state(self.trunk, 'INCOMPLETE')
             raise
         finally:
-            shutil.rmtree(root, ignore_errors=True)
+            snapshots.cleanup_scratch_root(root, db=store.db if store.is_alive() else None)
 
 
 def _merge(store, base, tasks, children, results):

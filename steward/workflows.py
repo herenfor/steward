@@ -714,6 +714,9 @@ async def speculative_race(store: Store, base_node: str, task: str, model,
                            setup_workspace: Callable[[Path], None] | None = None,
                            on_event: Callable[[dict], None] | None = None,
                            base_tree: str | None = None,
+                           lower_tree_id: str | None = None,
+                           share_deps: bool = True,
+                           protected: tuple[Path, ...] | set[Path] = (),
                            verification_commands: tuple[str, ...] = (),
                            default_system_prompt: str = DEFAULT_SYSTEM_PROMPT,
                            prefix_context_notes: tuple[str, ...] = ()) -> RaceResult:
@@ -763,16 +766,28 @@ async def speculative_race(store: Store, base_node: str, task: str, model,
             on_event=on_event,
             prefix_context_notes=prefix_context_notes,
         )
-    if resolved_base_tree is not None:
-        snapshots.materialize_scratch(store.db, resolved_base_tree, paths, strict_external=True)
     if logical_workspace is None:
         # Historical nodes can resolve to a retired Split or race workspace.
         origin = store.branch(source_branch).workspace
         if origin is not None and origin.is_dir():
             logical_workspace = origin
+    if resolved_base_tree is not None:
+        snapshots.materialize_scratch(
+            store.db,
+            resolved_base_tree,
+            paths,
+            lower_workspace=logical_workspace,
+            lower_tree_id=lower_tree_id,
+            share_deps=share_deps,
+            protected=protected,
+            strict_external=True,
+        )
+    used_overlay = bool(paths and snapshots.overlay.is_mounted(paths[0]))
     if not isinstance(runner, reap.ScratchRunner):
         runner = reap.ScratchRunner(runner)
 
+    from .tools import slice_build_policy
+    candidate_policy = slice_build_policy(policy, len(paths))
     candidates = []
     for index, (path, label) in enumerate(zip(paths, labels)):
         if recon_branch is not None:
@@ -793,11 +808,11 @@ async def speculative_race(store: Store, base_node: str, task: str, model,
             branch = store.fork(fork_node, workspace=path, system_prompt=default_system_prompt,
                                 source_branch=recon_branch or source_branch)
         bound_ws = store.branch(branch).workspace or path.resolve()
-        if setup_workspace is not None:
+        if setup_workspace is not None and not used_overlay:
             setup_workspace(bound_ws)
         tools = (tools_factory or Tools)(db=store.db, workspace=bound_ws, tree_id=resolved_base_tree,
                                          logical_workspace=logical_workspace,
-                                         spill_dir=spill, policy=policy, permissions=permissions,
+                                         spill_dir=spill, policy=candidate_policy, permissions=permissions,
                                          verification_commands=verification_commands)
         tools.writable &= Write.TREE
         candidate_messages = mcp.missing_context_notes(store, branch, default_system_prompt, prefix_context_notes)
@@ -899,7 +914,7 @@ async def speculative_race(store: Store, base_node: str, task: str, model,
         if cleanup_losers:
             workspace = store.branch(branch).workspace
             if workspace is not None:
-                shutil.rmtree(workspace, ignore_errors=True)
+                snapshots.cleanup_scratch_workspace(workspace, db=store.db if store.is_alive() else None)
                 cleaned.append(str(workspace))
     winner_tree = store.tree_id(winner) if winner else None
     winner_diff = (snapshots.tree_diff(store.db, resolved_base_tree, winner_tree)

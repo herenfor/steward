@@ -413,3 +413,171 @@ def test_incomplete_fence_blocks_capture_publication_and_release(workspace, monk
         assert (workspace / 'note').read_text() == 'live'
         retained = list((config.store_dir() / 'race').glob('steward-race-*/c*/note'))
         assert len(retained) == 2 and all(p.read_text() == 'unsafe\n' for p in retained)
+
+
+def _require_overlay(monkeypatch):
+    from steward import overlay
+
+    monkeypatch.setenv('STEWARD_OVERLAY', 'require')
+    if not overlay.ensure_namespace():
+        pytest.skip('unprivileged Linux user+mount namespace OverlayFS unavailable')
+    return overlay
+
+
+def test_overlay_scratch_zero_copy_whiteouts_and_cow_isolation(workspace, tmp_path, monkeypatch):
+    overlay = _require_overlay(monkeypatch)
+    (workspace / '.git').mkdir()
+    (workspace / '.git/config').write_text('[core]\n')
+    (workspace / '.steward-tmp-lock').mkdir()
+    (workspace / '.steward-tmp-lock/secret').write_text('hidden')
+    (workspace / 'protected_dir').mkdir()
+    (workspace / 'protected_dir/key.txt').write_text('top-secret')
+    (workspace / '.gitignore').write_text('target/\nnode_modules/\n')
+    (workspace / 'target/debug').mkdir(parents=True)
+    (workspace / 'target/debug/warm.bin').write_text('warm-cache')
+    (workspace / 'node_modules/pkg').mkdir(parents=True)
+    (workspace / 'node_modules/pkg/index.js').write_text('module.exports = 1;\n')
+    (workspace / 'src').mkdir()
+    (workspace / 'src/a.txt').write_text('alpha')
+
+    staging = tmp_path / 'ovl-stage'
+    c0, c1 = staging / 'c0', staging / 'c1'
+    with KernelBridge(':memory:') as db:
+        base = snapshots.capture(db, workspace, protected=['protected_dir'])
+        written = snapshots.materialize_scratch(
+            db, base, [c0, c1],
+            lower_workspace=workspace, lower_tree_id=base,
+            share_deps=True, protected=['protected_dir'],
+        )
+        try:
+            assert set(written) == {'.gitignore', 'note', 'src/a.txt'}
+            assert overlay.is_mounted(c0) and overlay.is_mounted(c1)
+            assert not (c0 / '.git').exists()
+            assert not (c0 / '.steward-tmp-lock').exists()
+            assert not (c0 / 'protected_dir').exists()
+            assert (c0 / 'target/debug/warm.bin').read_text() == 'warm-cache'
+            assert (c0 / 'node_modules/pkg/index.js').read_text() == 'module.exports = 1;\n'
+            assert not (staging / '.ovl/u0/target').exists()
+
+            tl = tools.Tools(db=db, workspace=c0, logical_workspace=workspace,
+                             protected={'protected_dir'})
+            with reap.TrackedBatchRunner(1, session_id='ovl-test') as runner:
+                out = bash(
+                    tl,
+                    'set -e; [ "$PWD" = "$STEWARD_WORKSPACE" ]; '
+                    '[ "$STEWARD_SANDBOX_BACKEND" = linux-userns-bind ]; '
+                    'pwd -P; echo mutated > target/debug/warm.bin; echo beta > src/a.txt',
+                    reap.ScratchRunner(runner),
+                )
+            assert out.startswith(f'{workspace}\n'), out
+            assert (c0 / 'target/debug/warm.bin').read_text().strip() == 'mutated'
+            assert (workspace / 'target/debug/warm.bin').read_text() == 'warm-cache'
+            assert (c1 / 'target/debug/warm.bin').read_text() == 'warm-cache'
+            assert (workspace / 'src/a.txt').read_text() == 'alpha'
+        finally:
+            snapshots.cleanup_scratch_root(staging, db=db)
+    assert not staging.exists()
+
+
+def test_overlay_no_share_deps_and_historical_delta(workspace, tmp_path, monkeypatch):
+    overlay = _require_overlay(monkeypatch)
+    (workspace / 'node_modules/pkg').mkdir(parents=True)
+    (workspace / 'node_modules/pkg/index.js').write_text('v1')
+    (workspace / 'keep.txt').write_text('unchanged')
+    (workspace / 'old.txt').write_text('from-t1')
+
+    staging = tmp_path / 'hist-stage'
+    c0 = staging / 'c0'
+    with KernelBridge(':memory:') as db:
+        t1 = snapshots.capture(db, workspace)
+        (workspace / 'note').write_text('live-t2')
+        (workspace / 'old.txt').unlink()
+        (workspace / 'extra_t2.txt').write_text('only-in-t2')
+        t2 = snapshots.capture(db, workspace, base_tree_id=t1)
+        snapshots.materialize_scratch(
+            db, t1, [c0],
+            lower_workspace=workspace, lower_tree_id=t2,
+            share_deps=False,
+        )
+        try:
+            assert overlay.is_mounted(c0)
+            assert not (c0 / 'node_modules').exists()
+            assert not (c0 / 'extra_t2.txt').exists()
+            assert (c0 / 'old.txt').read_text() == 'from-t1'
+            assert (c0 / 'note').read_text() == 'live'
+            assert not (staging / '.ovl/u0/keep.txt').exists()
+            assert snapshots.capture(db, c0, base_tree_id=t1) == t1
+        finally:
+            snapshots.cleanup_scratch_root(staging, db=db)
+
+
+def test_overlay_delta_capture_bit_exact_tree_id_across_mutations(workspace, tmp_path, monkeypatch):
+    _require_overlay(monkeypatch)
+    (workspace / '.gitignore').write_text('ignored_dir/\n*.ign\n')
+    (workspace / 'src').mkdir()
+    (workspace / 'src/a.txt').write_text('a1')
+    (workspace / 'src/b.txt').write_text('b1')
+    (workspace / 'pkg/sub').mkdir(parents=True)
+    (workspace / 'pkg/x.py').write_text('x = 1\n')
+    (workspace / 'pkg/sub/y.py').write_text('y = 2\n')
+    (workspace / 'mod1').mkdir()
+    (workspace / 'mod1/m.py').write_text('m = 3\n')
+
+    staging = tmp_path / 'mut-stage'
+    c0, c1 = staging / 'c0', staging / 'c1'
+    with KernelBridge(':memory:') as db:
+        base = snapshots.capture(db, workspace)
+        snapshots.materialize_scratch(db, base, [c0, c1], lower_workspace=workspace, lower_tree_id=base)
+        try:
+            (c0 / 'src/a.txt').write_text('a2-exec')
+            (c0 / 'src/a.txt').chmod(0o755)
+            (c0 / 'src/b.txt').unlink()
+            shutil.rmtree(c0 / 'pkg')
+            (c0 / 'pkg').mkdir()
+            (c0 / 'pkg/fresh.py').write_text('fresh = True\n')
+            shutil.move(str(c0 / 'mod1'), str(c0 / 'mod2'))
+            (c0 / 'ignored_dir').mkdir()
+            (c0 / 'ignored_dir/skip.txt').write_text('skip')
+            (c0 / 'noise.ign').write_text('skip')
+
+            fast_tree = snapshots.capture(db, c0, base_tree_id=base)
+            db.request('unregister_overlays', workspaces=[str(c0.resolve())])
+            full_tree = snapshots.capture(db, c0)
+            assert fast_tree == full_tree
+            assert set(snapshots.list_files(db, fast_tree)) == {
+                '.gitignore', 'mod2/m.py', 'note', 'pkg/fresh.py', 'src/a.txt',
+            }
+
+            (c1 / '.gitignore').write_text('ignored_dir/\n')
+            (c1 / 'kept.ign').write_text('now-tracked')
+            c1_fast = snapshots.capture(db, c1, base_tree_id=base)
+            db.request('unregister_overlays', workspaces=[str(c1.resolve())])
+            assert c1_fast == snapshots.capture(db, c1)
+        finally:
+            snapshots.cleanup_scratch_root(staging, db=db)
+
+
+def test_overlay_stewardignore_and_special_file_equivalence(workspace, tmp_path, monkeypatch):
+    _require_overlay(monkeypatch)
+    (workspace / '.stewardignore').write_text('ignored.txt\n')
+    (workspace / 'ignored.txt').write_text('now-hidden')
+    (workspace / 'pipe_target').write_text('regular-file')
+
+    staging = tmp_path / 'eq-stage'
+    c0 = staging / 'c0'
+    with KernelBridge(':memory:') as db:
+        base = snapshots.capture(db, workspace)
+        snapshots.materialize_scratch(db, base, [c0], lower_workspace=workspace, lower_tree_id=base)
+        try:
+            (c0 / 'pipe_target').unlink()
+            os.mkfifo(c0 / 'pipe_target')
+            t_fifo_fast = snapshots.capture(db, c0, base_tree_id=base)
+            assert 'pipe_target' not in snapshots.list_files(db, t_fifo_fast)
+
+            (c0 / '.stewardignore').unlink()
+            t_unignored_fast = snapshots.capture(db, c0, base_tree_id=t_fifo_fast)
+            db.request('unregister_overlays', workspaces=[str(c0.resolve())])
+            assert t_unignored_fast == snapshots.capture(db, c0)
+            assert 'ignored.txt' in snapshots.list_files(db, t_unignored_fast)
+        finally:
+            snapshots.cleanup_scratch_root(staging, db=db)

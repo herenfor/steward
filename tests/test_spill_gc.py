@@ -382,3 +382,70 @@ def test_gc_prunes_only_expired_fenced_unindexed_sessions(workspace, capsys, mon
     assert not ns.exists() and not config.session_db_path('prune').exists()
     assert {p.stem for p in config.sessions_dir().glob('*.db')} == {'owner', 'recent', 'indexed'}
     assert list(config.load_index()) == [str(workspace)]
+
+
+def test_streaming_large_logs_delayed_cr_sgr_utf8_and_bounded_memory(workspace, tmp_path, monkeypatch):
+    from steward import logstream, paths, tools
+
+    spill_root = tmp_path / 'spill'
+    logs_dir = spill_root / 'logs'
+    logs_dir.mkdir(parents=True)
+
+    # 1. Delayed CR ('old\rnew\r\r\n' -> 'new') + UTF-8 split across SGR ('\xc3\x1b[31m\xa9' -> 'é')
+    tricky = logs_dir / 'bash-00000000000000000000000000000001.log'
+    tricky.write_bytes(b'old\rnew\r\r\n\xc3\x1b[31m\xa9-ok\r\n' + (b'progress\r' * 80_000) + b'DONE\n')
+    mount_dir = tmp_path / 'eda-mount'
+    mount_dir.mkdir()
+    big_rpt = mount_dir / 'timing.rpt'
+    big_ws_log = workspace / 'sim.log'
+    # > 2 MiB (3.2 MiB) logs in both workspace and --read-dir mount, plus 8 MiB single-line JSON
+    block = b'[INFO] synth step ok slack=+0.120\n' * 95_000
+    payload = block + b'ERROR: setup slack=-0.241ns (VIOLATED)\n' + b'[INFO] done\n'
+    big_rpt.write_bytes(payload)
+    big_ws_log.write_bytes(payload)
+    mega_json = workspace / 'netlist.json'
+    mega_json.write_bytes(b'{"cells":[' + (b'"u_gate",' * 600_000) + b'"NEEDLE_CELL"]}\n')
+
+    policy = paths.make_execution_policy(read_roots=[mount_dir])
+    with Store(config.session_db_path('stream-test')) as store:
+        view = tools.Tools(db=store.db, workspace=workspace, spill_dir=spill_root, policy=policy)
+        out_tricky = view._read({'file_path': str(tricky), 'offset': 1, 'limit': 10})
+        assert '1: new\n2: é-ok\n3: DONE' in out_tricky
+
+        # > 2 MiB workspace + --read-dir grep (both explicit file and directory scan)
+        assert 'VIOLATED' in view._grep({'pattern': 'VIOLATED', 'path': 'sim.log'})
+        assert 'VIOLATED' in view._grep({'pattern': 'VIOLATED', 'include': '*.log'})
+        assert 'VIOLATED' in asyncio.run(view._search('grep', {'pattern': 'VIOLATED', 'path': str(big_rpt)}))
+        assert 'VIOLATED' in asyncio.run(view._search('grep', {'pattern': 'VIOLATED', 'path': str(mount_dir)}))
+
+        # Bounded heap (< 512 KiB) on 8 MiB single-line JSON read + grep + CR progress preview
+        tracemalloc.start()
+        try:
+            tracemalloc.reset_peak()
+            with tricky.open('rb') as fh:
+                prev, _ = tools._bash_preview(fh, tricky)
+            assert 'DONE' in prev
+            assert tracemalloc.get_traced_memory()[1] < 512 * 1024
+
+            tracemalloc.reset_peak()
+            rd_mega = view._read({'file_path': 'netlist.json', 'offset': 1, 'limit': 5})
+            assert '[line truncated from ' in rd_mega
+            assert tracemalloc.get_traced_memory()[1] < 512 * 1024
+
+            tracemalloc.reset_peak()
+            gr_mega = view._grep({'pattern': 'NEEDLE_CELL', 'path': 'netlist.json'})
+            assert 'netlist.json:1: {"cells":[' in gr_mega and '[line truncated]' in gr_mega
+            assert tracemalloc.get_traced_memory()[1] < 512 * 1024
+        finally:
+            tracemalloc.stop()
+
+    # Dynamic stride doubling (> 2,048 checkpoints) + strict 16-file LRU + zero .idx files on disk
+    builder = logstream._IndexBuilder()
+    for _ in range(5000):
+        builder.feed_chunk(b'line\n' * 600)
+    idx = builder.finish()
+    assert idx.total_lines == 3_000_000
+    assert len(idx.offsets) <= logstream.MAX_CHECKPOINTS
+    assert idx.stride == 2048
+    assert len(logstream._INDEX_CACHE) <= logstream.MAX_CACHED_FILES
+    assert not list(tmp_path.rglob('*.idx')) and not list(workspace.rglob('*.idx'))

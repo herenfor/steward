@@ -18,6 +18,8 @@ import threading
 from pathlib import Path
 from typing import Any
 
+from . import overlay
+
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 _BINARY_LOCK = threading.Lock()
 _BINARY_PATH: Path | None = None
@@ -164,6 +166,12 @@ class KernelBridge:
         self._lock = threading.Lock()
         self._closed = False
         self._initializing = True
+        if not read_only:
+            with overlay._LOCK:
+                try:
+                    overlay.ensure_namespace()
+                except ValueError:
+                    pass
         binary = resolve_binary()
         args = [str(binary), self.db_path]
         if blob_pool is not None:

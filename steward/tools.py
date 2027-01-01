@@ -24,7 +24,7 @@ import tempfile
 import threading
 import time
 import uuid
-from collections import deque
+from collections import Counter, deque
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, replace
 from enum import IntFlag
@@ -36,7 +36,7 @@ from typing import Callable, Iterable, Mapping
 from agent_runtime.batch import CommandSpec, TaskSpec
 from agent_runtime.task_state import Cleanup, TaskRecord, TaskState
 
-from . import config, media, snapshots
+from . import config, logstream, media, snapshots
 from .bridge import resolve_binary
 from .llm import ToolCall
 from .paths import (DEFAULT_PERMISSIONS, READ_FLAGS, ExecutionPolicy, ReadMount, absolute_parent, file_parent,
@@ -75,7 +75,7 @@ MAX_GREP_FILE_BYTES = 2 * 1024 * 1024
 MAX_MOUNT_ENTRIES = 50_000
 MAX_MOUNT_DEPTH = 32
 MAX_MOUNT_GREP_FILES = 10_000
-MAX_MOUNT_GREP_BYTES = 64 * 1024 * 1024
+MAX_MOUNT_GREP_BYTES = 512 * 1024 * 1024
 SOFT_SCAN_DEADLINE_S = 15.0
 BASH_HEAD_BYTES = 2 * 1024
 BASH_TAIL_BYTES = 6 * 1024
@@ -120,49 +120,29 @@ def _terminal_line(raw: bytes) -> bytes:
     return _SGR.sub(b"", frame)
 
 
+def slice_build_policy(policy: ExecutionPolicy | None, fanout: int) -> ExecutionPolicy:
+    """Cap default Cargo/CMake build parallelism across K concurrent slices when unset."""
+    base = policy or ExecutionPolicy()
+    if fanout < 2:
+        return base
+    jobs = str(max(1, (os.cpu_count() or 4) // fanout))
+    extra = {
+        k: jobs
+        for k in ("CARGO_BUILD_JOBS", "CMAKE_BUILD_PARALLEL_LEVEL")
+        if k not in os.environ and k not in base.env_dict()
+    }
+    return base.with_env(extra) if extra else base
+
+
 def _bash_preview(stream, spill: Path, max_bytes: int = MAX_BASH_BYTES) -> tuple[str, bool]:
-    opening: list[bytes] = []
-    tail: deque[bytes] = deque()
-    size = opening_size = tail_size = 0
-    for total, raw in enumerate(stream, 1):
-        # Count the rendered UTF-8 bytes (replacement characters may expand the input).
-        line = _terminal_line(raw).decode(errors='replace').encode() + b"\n"
-        size += len(line)
-        if total == 1:
-            first = line[:BASH_HEAD_BYTES]
-        if size <= max_bytes:
-            opening.append(line)
-            opening_size = size
-        tail.append(line[-BASH_TAIL_BYTES:])
-        tail_size += len(tail[-1])
-        while tail_size > BASH_TAIL_BYTES:
-            tail_size -= len(tail.popleft())
-
-    if size <= max_bytes:
-        return b"".join(opening).decode(), False
-    while opening_size > BASH_HEAD_BYTES:
-        opening_size -= len(opening.pop())
-    prefix = (b"".join(opening).decode() if opening
-              else first.decode("utf-8", "ignore") + "…\n")
-    start = len(opening) + 1
-    tip = _SPILL_GREP_TIP
-
-    def marker(end):
-        return (f"...[truncated lines {start}-{end} of {total}; read offset={start}; "
-                f"full output at {spill}]...{tip}\n")
-
-    # Reserve the widest possible line range, then drop whole lines so the
-    # offset still maps to the raw spill. Only a giant final line needs slicing.
-    room = min(BASH_TAIL_BYTES, max_bytes - len((prefix + marker(total)).encode()))
-    if room <= 0:
-        start = 1
-        tip = ''
-        return marker(total), True
-    if len(line) > room:
-        return prefix + marker(total) + line[-room:].decode(errors='ignore'), True
-    while tail_size > room:
-        tail_size -= len(tail.popleft())
-    return prefix + marker(total - len(tail)) + b''.join(tail).decode(), True
+    return logstream.bash_preview_stream(
+        stream,
+        spill,
+        max_bytes=max_bytes,
+        head_bytes=BASH_HEAD_BYTES,
+        tail_bytes=BASH_TAIL_BYTES,
+        tip=_SPILL_GREP_TIP,
+    )
 
 
 def _line_body(line: str) -> str:
@@ -1198,22 +1178,41 @@ class Tools:
 
         spill = self._spill_path(file_path)
         mount, rel = self._mount_target(file_path) if spill is None else (None, "")
+        markdown = Path(file_path).suffix.lower() in {".md", ".markdown", ".mdx"}
         if mount:
             if not rel:
                 raise ValueError("not a file")
-            lines = self._iter_lines(self._open_binary(mount.canon / rel, file_path), False)
-        elif spill is None and self.workspace is None:
+            return logstream.read_stream_paged(
+                self._open_binary(mount.canon / rel, file_path),
+                is_spill=False,
+                offset=offset,
+                limit=limit,
+                max_read_bytes=MAX_READ_BYTES,
+                max_line_chars=MAX_LINE_CHARS,
+                outline=outline,
+                markdown=markdown,
+                outline_fn=_outline_symbol,
+            )
+        if spill is None and self.workspace is None:
             if self.tree_id is None:
                 raise ValueError("no snapshot is available for this view")
             relative = self._snapshot_path(file_path)
             lines = iter(snapshots.read_text(self.db, self.tree_id, relative).splitlines())
         else:
             path = spill or self._physical_path(file_path)
-            lines = self._iter_lines(
-                self._open_binary(path, file_path), spill is not None)
+            return logstream.read_stream_paged(
+                self._open_binary(path, file_path),
+                is_spill=spill is not None,
+                offset=offset,
+                limit=limit,
+                max_read_bytes=MAX_READ_BYTES,
+                max_line_chars=MAX_LINE_CHARS,
+                outline=outline,
+                markdown=markdown,
+                outline_fn=_outline_symbol,
+            )
 
         if outline:
-            markdown = Path(file_path).suffix.lower() in {".md", ".markdown", ".mdx"}
             return _format_outline(lines, offset=offset, limit=limit, markdown=markdown)
 
         selected: list[tuple[int, str]] = []
@@ -1262,14 +1261,6 @@ class Tools:
         except BaseException:
             os.close(fd)
             raise
-
-    @staticmethod
-    def _iter_lines(stream, is_spill: bool):
-        with stream:
-            for raw in stream:
-                if is_spill:
-                    raw = _terminal_line(raw)
-                yield raw.decode("utf-8", errors="replace" if is_spill else "strict").rstrip("\r\n")
 
     # -- edit and write ----------------------------------------------------
 
@@ -1498,8 +1489,18 @@ class Tools:
         spill = self._spill_path(base) if base else None
         if spill is not None:
             with self._open_binary(spill, base) as stream:
-                match_count, used, truncated = self._grep_block(
-                    str(spill), self._iter_lines(stream, True), regex, context, chunks, used, match_count)
+                match_count, used, truncated = logstream.grep_stream_file(
+                    stream,
+                    str(spill),
+                    regex,
+                    context,
+                    chunks,
+                    used,
+                    match_count,
+                    is_spill=True,
+                    max_matches=MAX_GREP_MATCHES,
+                    max_grep_bytes=MAX_GREP_BYTES,
+                )
         else:
             search_prefix, files = self._search_files(base or ".")
             if include:
@@ -1508,17 +1509,42 @@ class Tools:
                     if include(relative) or include(relative.removeprefix(search_prefix.rstrip("/") + "/"))
                 )
             if self.workspace is None:
-                targets = self._grep_snapshot(list(files), _required_literals(regex.pattern))
+                for display, text in self._grep_snapshot(list(files), _required_literals(regex.pattern)):
+                    if text is None:
+                        continue
+                    match_count, used, truncated = self._grep_block(
+                        display, text.splitlines(), regex, context, chunks, used, match_count)
+                    if truncated:
+                        break
             else:
-                targets = ((relative, self._grep_text(relative, explicit=relative == search_prefix)) for relative in files)
-
-            for display, text in targets:
-                if text is None:
-                    continue
-                match_count, used, truncated = self._grep_block(
-                    display, text.splitlines(), regex, context, chunks, used, match_count)
-                if truncated:
-                    break
+                deadline = time.monotonic() + SOFT_SCAN_DEADLINE_S
+                for relative in files:
+                    explicit = relative == search_prefix
+                    if not explicit and time.monotonic() >= deadline:
+                        truncated = True
+                        break
+                    path = self.workspace / PurePosixPath(relative)
+                    try:
+                        stream = self._open_binary(path, relative)
+                    except (FileNotFoundError, PermissionError):
+                        if explicit:
+                            raise
+                        continue
+                    with stream:
+                        match_count, used, truncated = logstream.grep_stream_file(
+                            stream,
+                            relative,
+                            regex,
+                            context,
+                            chunks,
+                            used,
+                            match_count,
+                            is_spill=False,
+                            max_matches=MAX_GREP_MATCHES,
+                            max_grep_bytes=MAX_GREP_BYTES,
+                        )
+                    if truncated:
+                        break
         if not chunks:
             return "(no matches)"
         result = "\n".join(chunks)
@@ -1566,31 +1592,18 @@ class Tools:
         return match_count, used, match_count >= MAX_GREP_MATCHES
 
     def _grep_snapshot(self, files: list[str], literals: list[str]) -> Iterable[tuple[str, str]]:
-        chunk_size = 1024 if literals else 64
+        chunk_size = 128 if literals else 64
         for start in range(0, len(files), chunk_size):
             blobs, matched = snapshots.grep_candidates(
                 self.db, self.tree_id, paths=files[start:start + chunk_size],
                 literals=literals, max_bytes=MAX_GREP_FILE_BYTES)
+            remaining = Counter(sha for _, sha in matched)
             for relative, sha in matched:
-                yield relative, blobs[sha]
-
-    def _grep_text(self, relative: str, *, explicit: bool) -> str | None:
-        path = self.workspace / PurePosixPath(relative)
-        try:
-            with self._open_binary(path, relative) as stream:
-                if os.fstat(stream.fileno()).st_size > MAX_GREP_FILE_BYTES:
-                    return None
-                data = stream.read(MAX_GREP_FILE_BYTES + 1)
-        except (FileNotFoundError, PermissionError):
-            if explicit:
-                raise
-            return None
-        if b"\0" in data:
-            return None
-        try:
-            return data.decode("utf-8")
-        except UnicodeDecodeError:
-            return None
+                text = blobs[sha]
+                remaining[sha] -= 1
+                if remaining[sha] <= 0:
+                    blobs.pop(sha, None)
+                yield relative, text
 
 
 class _ToolView:
@@ -2230,12 +2243,24 @@ def _scan_mount_glob(mount, rel, pattern, protected):
 
 def _scan_mount_grep(mount, rel, arguments, protected):
     regex, include, context = _grep_options(arguments)
-    byte_lits = [s.encode("utf-8") for s in _required_literals(regex.pattern)]
     chunks = []
     files = scanned = used = matches = 0
+    deadline = time.monotonic() + SOFT_SCAN_DEADLINE_S
+    base = mount.canon / rel
+    explicit_file = bool(rel) and base.is_file() and not base.is_symlink()
+
+    def tick():
+        if time.monotonic() >= deadline:
+            raise _PartialScan("deadline")
+
+    def charge_bytes(n: int) -> None:
+        nonlocal scanned
+        scanned += n
+        if (not explicit_file or MAX_MOUNT_GREP_BYTES <= 0) and scanned > MAX_MOUNT_GREP_BYTES:
+            raise _PartialScan("byte limit")
 
     def visit(parent, name, path):
-        nonlocal files, scanned, used, matches
+        nonlocal files, used, matches
         if include and not (include(str(path)) or include(str(path.relative_to(mount.canon / rel)))):
             return
         if files >= MAX_MOUNT_GREP_FILES:
@@ -2244,22 +2269,22 @@ def _scan_mount_grep(mount, rel, arguments, protected):
         fd = os.open(name, READ_FLAGS, dir_fd=parent)
         with os.fdopen(fd, "rb") as stream:
             info = os.fstat(fd)
-            if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_GREP_FILE_BYTES:
+            if not stat.S_ISREG(info.st_mode):
                 return
-            remaining = MAX_MOUNT_GREP_BYTES - scanned
-            if info.st_size > remaining:
-                raise _PartialScan("byte limit")
-            data = stream.read(min(remaining, MAX_GREP_FILE_BYTES) + 1)
-        scanned += len(data)
-        if scanned > MAX_MOUNT_GREP_BYTES:
-            raise _PartialScan("byte limit")
-        if len(data) > MAX_GREP_FILE_BYTES or b"\0" in data or not all(lit in data for lit in byte_lits):
-            return
-        try:
-            text = data.decode("utf-8")
-        except UnicodeDecodeError:
-            return
-        matches, used, truncated = Tools._grep_block(str(path), text.splitlines(), regex, context, chunks, used, matches)
+            matches, used, truncated = logstream.grep_stream_file(
+                stream,
+                str(path),
+                regex,
+                context,
+                chunks,
+                used,
+                matches,
+                is_spill=False,
+                max_matches=MAX_GREP_MATCHES,
+                max_grep_bytes=MAX_GREP_BYTES,
+                on_chunk_bytes=charge_bytes,
+                tick=tick,
+            )
         if truncated:
             raise _PartialScan("grep output limit")
 

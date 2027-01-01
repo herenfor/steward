@@ -12,7 +12,7 @@ use steward_kernel::{BranchState, Event, EventKind, EventStore, WorkspaceRef};
 use steward_kernel_sqlite::{
     AppendExtras, ConflictKind, MAX_BLOB_BYTES, MergeConflict, ReceiptInput, SqliteStore,
     SqliteStoreError, TreeEntry, changed_files, clone_tree_cow, diff_batch, entries, file_diff,
-    list_files, materialize, materialize_scratch, materialize_strict,
+    list_files, materialize, materialize_scratch, materialize_strict, prepare_overlay_scratch,
     read_bytes, read_text, tree_diff, tree_stats,
 };
 
@@ -231,9 +231,29 @@ pub enum Request {
     },
     MaterializeScratch {
         tree_id: String,
+        #[serde(default)]
         targets: Vec<PathBuf>,
         #[serde(default)]
         strict_external: bool,
+        #[serde(default)]
+        overlay: Option<WireOverlayPrep>,
+    },
+    PrepareOverlayScratch {
+        tree_id: String,
+        lower_tree_id: String,
+        lower_workspace: PathBuf,
+        uppers: Vec<PathBuf>,
+        #[serde(default)]
+        hide_paths: Vec<String>,
+        #[serde(default)]
+        strict_external: bool,
+    },
+    RegisterOverlays {
+        base_tree_id: String,
+        mounts: Vec<WireOverlayMount>,
+    },
+    UnregisterOverlays {
+        workspaces: Vec<PathBuf>,
     },
     CloneTreeCow {
         source: PathBuf,
@@ -254,6 +274,21 @@ pub enum Request {
 pub struct MergeSlice {
     pub slice: usize,
     pub tree_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct WireOverlayPrep {
+    pub lower_tree_id: String,
+    pub lower_workspace: PathBuf,
+    pub uppers: Vec<PathBuf>,
+    #[serde(default)]
+    pub hide_paths: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct WireOverlayMount {
+    pub workspace: PathBuf,
+    pub upper_dir: PathBuf,
 }
 
 #[derive(Debug, Deserialize)]
@@ -729,11 +764,72 @@ impl Bridge {
             } => Ok(
                 serde_json::json!({"diff": tree_diff(&self.store, base_tree.as_deref(), head_tree.as_deref()).map_err(display_error)?}),
             ),
-            Request::MaterializeScratch { tree_id, targets, strict_external } => {
+            Request::MaterializeScratch {
+                tree_id,
+                targets,
+                strict_external,
+                overlay,
+            } => {
                 self.store.ensure_writable().map_err(display_error)?;
-                let paths = materialize_scratch(&self.store, &tree_id, &targets, strict_external)
+                if let Some(ovl) = overlay {
+                    let prep = prepare_overlay_scratch(
+                        &self.store,
+                        &tree_id,
+                        &ovl.lower_tree_id,
+                        &ovl.lower_workspace,
+                        &ovl.uppers,
+                        &ovl.hide_paths,
+                        strict_external,
+                    );
+                    if prep.is_err() {
+                        self.store.clear_tree_cache();
+                    }
+                    let (paths, whiteouts, complete) = prep.map_err(display_error)?;
+                    Ok(serde_json::json!({"paths": paths, "whiteouts": whiteouts, "complete": complete}))
+                } else {
+                    let paths = materialize_scratch(&self.store, &tree_id, &targets, strict_external)
+                        .map_err(display_error)?;
+                    Ok(serde_json::json!({"paths": paths}))
+                }
+            }
+            Request::PrepareOverlayScratch {
+                tree_id,
+                lower_tree_id,
+                lower_workspace,
+                uppers,
+                hide_paths,
+                strict_external,
+            } => {
+                self.store.ensure_writable().map_err(display_error)?;
+                let prep = prepare_overlay_scratch(
+                    &self.store,
+                    &tree_id,
+                    &lower_tree_id,
+                    &lower_workspace,
+                    &uppers,
+                    &hide_paths,
+                    strict_external,
+                );
+                if prep.is_err() {
+                    self.store.clear_tree_cache();
+                }
+                let (paths, whiteouts, complete) = prep.map_err(display_error)?;
+                Ok(serde_json::json!({"paths": paths, "whiteouts": whiteouts, "complete": complete}))
+            }
+            Request::RegisterOverlays { base_tree_id, mounts } => {
+                self.store.ensure_writable().map_err(display_error)?;
+                let pairs: Vec<(PathBuf, PathBuf)> = mounts
+                    .into_iter()
+                    .map(|m| (m.workspace, m.upper_dir))
+                    .collect();
+                self.store
+                    .register_overlays_batch(base_tree_id, &pairs)
                     .map_err(display_error)?;
-                Ok(serde_json::json!({"paths": paths}))
+                Ok(serde_json::json!({}))
+            }
+            Request::UnregisterOverlays { workspaces } => {
+                self.store.unregister_overlays(&workspaces);
+                Ok(serde_json::json!({}))
             }
             Request::CloneTreeCow { source, target } => {
                 self.store.ensure_writable().map_err(display_error)?;

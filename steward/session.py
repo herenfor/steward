@@ -729,7 +729,8 @@ async def run_race(handle: SessionHandle, prompt: str, resolved: dict, *, strate
                 policy=policy, tools_factory=mcp.bind_tools(tools_factory, bus),
                 spill_dir=config.session_spill_dir(handle.session_id, handle.store_root), cleanup_losers=True,
                 setup_workspace=(lambda path: clone_heavy_deps(cwd, path)) if share_deps else None, on_event=lease.emit,
-                base_tree=live_tree, permissions=permissions, verification_commands=checks,
+                base_tree=live_tree, lower_tree_id=live_tree, share_deps=share_deps, protected=protected,
+                permissions=permissions, verification_commands=checks,
                 default_system_prompt=base.system_prompt or DEFAULT_SYSTEM_PROMPT,
                 prefix_context_notes=(mcp.MCP_NOTE,) if bus else (),
             )
@@ -823,7 +824,7 @@ async def run_race(handle: SessionHandle, prompt: str, resolved: dict, *, strate
     finally:
         lease.heartbeat.stop()
         if race_root is not None and (scratch is None or not scratch.pending):
-            shutil.rmtree(race_root, ignore_errors=True)
+            snapshots.cleanup_scratch_root(race_root, db=store.db if store.is_alive() else None)
 
 
 def last_user_task(store: Store, branch_id: str) -> str:

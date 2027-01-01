@@ -502,7 +502,8 @@ def test_race_private_dependencies_materialization_cleanup_and_status(isolated_h
                                 "assert marker.read_text().strip() == 'venv-ok'; "
                                 "marker.write_text('private'); "
                                 "assert not pathlib.Path('.git').exists(); "
-                                "assert not pathlib.Path('target').exists(); "
+                                "t = pathlib.Path('target/artifact.bin'); "
+                                "t.exists() and t.write_text('candidate-bin'); "
                                 "pathlib.Path('obsolete.txt').unlink(); "
                                 "print('WS=' + os.getcwd())\""
                             ),
@@ -1690,13 +1691,14 @@ def test_zombie_running_owner_reaped_and_race_live_status_same_device(
                         if c == 1:
                             return ModelReply(tool_calls=[
                                 ToolCall("e1", "edit", {"file_path": "app.py", "old_string": "1", "new_string": "2"}),
-                                ToolCall("b1", "bash", {"command": "python3 -c 'import os; print(\"DEV=\" + str(os.stat(\".\").st_dev))'"}),
+                                ToolCall("b1", "bash", {"command": "python3 -c 'import ctypes, os; b=(ctypes.c_long*16)(); ctypes.CDLL(None).statfs(b\".\", b); print(f\"DEV={os.stat(\".\").st_dev}:{b[0] & 0xffffffff}\")'"}),
                             ])
                         for m in messages:
                             if m.get("role") == "tool" and "DEV=" in str(m.get("content", "")):
                                 for ln in str(m["content"]).splitlines():
                                     if ln.startswith("DEV="):
-                                        candidate_devs.append(int(ln[4:]))
+                                        dev_s, fs_s = ln[4:].split(":")
+                                        candidate_devs.append((int(dev_s), int(fs_s)))
                         # Inspect `steward status` from outside while all 3 race branches exist!
                         with Store(cli.config.session_db_path(cli.config.lookup_session(ws_race)["session_id"])) as obs_store:
                             obs_entry = cli.config.lookup_session(ws_race)
@@ -1713,7 +1715,10 @@ def test_zombie_running_owner_reaped_and_race_live_status_same_device(
     monkeypatch.setattr(cli, "_make_model", make_race_model)
     assert cli.main(["race", "bump val", "-n", "3", "--cwd", str(ws_race), "--output", "json"]) == 0
     capsys.readouterr()
-    assert candidate_devs and candidate_devs[0] == os.stat(ws_race).st_dev
+    assert candidate_devs and (
+        candidate_devs[0][0] == os.stat(ws_race).st_dev
+        or candidate_devs[0][1] == 0x794C7630  # OVERLAYFS_SUPER_MAGIC
+    )
     assert mid_race_statuses
     mid = mid_race_statuses[0]
     assert mid["state"] == "RUNNING"

@@ -912,8 +912,11 @@ def _prepare_receipt(store, branch_id, checkpoint_node_id, young, kept_task, *, 
                        if m['role'] == 'context' and isinstance(m.get('content'), str)
                        and _SLICE_LENS.match(m['content'])), '')
     folds = store.folds(branch_id)
-    diffs = _diffs(store, contract.baseline, tree_id)
-    aggregate, _, files = tree_blast_radius(store, contract.baseline, tree_id, diffs=diffs).partition(': ')
+    changed = snapshots.changed_files(store.db, contract.baseline, tree_id) if tree_id != contract.baseline else []
+    diffs = _diffs(store, contract.baseline, tree_id, max_files=64, max_bytes=2 * 1024 * 1024)
+    aggregate, _, files = tree_blast_radius(
+        store, contract.baseline, tree_id, diffs=diffs, files=changed,
+    ).partition(': ')
     count = len(young) - int(any(m is kept_task for _, m in young))
     mission = f'[Earlier work folded: {count} messages | epoch #{len(folds)+1}]\n## Mission & Ledger'
     if active and active != tasks[0]:

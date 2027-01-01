@@ -528,7 +528,7 @@ tr.search-hidden { display: none; }
       <div class="brand-mark"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 7 7" width="24" height="24" shape-rendering="crispEdges" aria-hidden="true"><path fill="#F3D5C0" fill-rule="evenodd" d="M1 2H2V1H4V2H5V3H4V4H5V3H6V6H5V5H2V6H1ZM2 3V4H3V3Z"/><path fill="#BBD9B5" fill-rule="evenodd" d="M5 1H6V2H5Z"/><path fill="#2D2520" fill-rule="evenodd" d="M2 3H3V4H2ZM4 3H5V4H4Z"/></svg></div>
       <div>
         <h1>Steward</h1>
-        <span>v2.13.1 · 因果微内核手册</span>
+        <span>v2.14.0 · 因果微内核手册</span>
       </div>
     </div>
     <div>
@@ -1403,7 +1403,7 @@ steward config --show   # 安全查看配置（自动脱敏 api_key）</pre>
               </tr>
               <tr>
                 <td>运行时环境变量</td>
-                <td><code>STEWARD_HOME</code> · <code>STEWARD_STORE_DIR</code> · <code>STEWARD_USAGE_MIRROR</code> · <code>STEWARD_BLOB_STORAGE</code> · <code>STEWARD_SQLITE_JOURNAL</code> · <code>STEWARD_STAT_CACHE</code> · <code>STEWARD_KERNEL_BIN</code> · <code>STEWARD_SANDBOX</code> · <code>STEWARD_MAX_DEP_FILES</code> · <code>STEWARD_MAX_DEP_COPY_BYTES</code> · <code>STEWARD_BASH_LOGIN</code> · <code>STEWARD_CAUSAL_HEADERS</code> · <code>STEWARD_NO_PROGRESS</code> · <code>STEWARD_BASE_URL</code> · <code>STEWARD_MODEL</code> · <code>STEWARD_API_KEY</code> · <code>STEWARD_API</code> · <code>STEWARD_SERVICE_TIER</code> · <code>STEWARD_EFFORT</code> · <code>STEWARD_MAX_TOKENS</code> · <code>STEWARD_FOLD_TOKENS</code> · <code>STEWARD_TIMEOUT</code> · <code>STEWARD_IDLE_TIMEOUT</code> · <code>STEWARD_WORLDLINE_TIMEOUT</code> · <code>STEWARD_MAX_WORKSPACE_FILES</code> · <code>STEWARD_MAX_WORKSPACE_INLINE_BYTES</code> · <code>STEWARD_PERMISSIONS</code></td>
+                <td><code>STEWARD_HOME</code> · <code>STEWARD_STORE_DIR</code> · <code>STEWARD_USAGE_MIRROR</code> · <code>STEWARD_BLOB_STORAGE</code> · <code>STEWARD_SQLITE_JOURNAL</code> · <code>STEWARD_STAT_CACHE</code> · <code>STEWARD_KERNEL_BIN</code> · <code>STEWARD_SANDBOX</code> · <code>STEWARD_OVERLAY</code> · <code>STEWARD_MAX_DEP_FILES</code> · <code>STEWARD_MAX_DEP_COPY_BYTES</code> · <code>STEWARD_BASH_LOGIN</code> · <code>STEWARD_CAUSAL_HEADERS</code> · <code>STEWARD_NO_PROGRESS</code> · <code>STEWARD_BASE_URL</code> · <code>STEWARD_MODEL</code> · <code>STEWARD_API_KEY</code> · <code>STEWARD_API</code> · <code>STEWARD_SERVICE_TIER</code> · <code>STEWARD_EFFORT</code> · <code>STEWARD_MAX_TOKENS</code> · <code>STEWARD_FOLD_TOKENS</code> · <code>STEWARD_TIMEOUT</code> · <code>STEWARD_IDLE_TIMEOUT</code> · <code>STEWARD_WORLDLINE_TIMEOUT</code> · <code>STEWARD_MAX_WORKSPACE_FILES</code> · <code>STEWARD_MAX_WORKSPACE_INLINE_BYTES</code> · <code>STEWARD_PERMISSIONS</code></td>
                 <td>覆盖目录拓扑（<code>STEWARD_STORE_DIR</code> 分离热存储域）、存储与缓存策略（<code>auto|pool|inline</code>、<code>WAL|DELETE|TRUNCATE|MEMORY</code>、<code>auto|on|off</code>）、快照扫描预算（默认 50,000 个非忽略文件、1 GiB 内联内容和 16 GiB 总大小；两个正整数环境变量仅在显式扩容时覆盖）、桥接二进制定位、集群登录 Shell 继承与单次模型参数覆盖。</td>
               </tr>
             </tbody>

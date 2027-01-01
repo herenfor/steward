@@ -9,8 +9,10 @@ from __future__ import annotations
 import base64
 import os
 from pathlib import Path, PurePosixPath
+import shutil
 from typing import Iterable, Sequence
 
+from . import overlay
 from .bridge import KernelBridge
 from .config import sensitive_paths
 
@@ -185,13 +187,52 @@ def materialize(db: KernelBridge, tree_id: str, target: str | os.PathLike[str], 
                       paths=selected, strict_external=strict_external)["paths"]
 
 
-def materialize_scratch(db: KernelBridge, tree_id: str, targets: Sequence[str | os.PathLike[str]], *,
-                        strict_external: bool = False) -> list[str]:
-    """Fan out one snapshot into private, empty, disposable workspaces (no fsync)."""
+def materialize_scratch(
+    db: KernelBridge,
+    tree_id: str,
+    targets: Sequence[str | os.PathLike[str]],
+    *,
+    strict_external: bool = False,
+    lower_workspace: str | os.PathLike[str] | None = None,
+    lower_tree_id: str | None = None,
+    share_deps: bool = True,
+    protected: Iterable[str | os.PathLike[str]] = (),
+) -> list[str]:
+    """Fan out one snapshot into private disposable workspaces (zero-copy OverlayFS when available)."""
     if isinstance(targets, (str, bytes, os.PathLike)):
         raise ValueError('expected a sequence of scratch targets')
-    return db.request('materialize_scratch', tree_id=tree_id, targets=[str(Path(t)) for t in targets],
-                      strict_external=strict_external, timeout=max(db.timeout, 60 * len(targets)))["paths"]
+    target_paths = [Path(t) for t in targets]
+    if lower_workspace is not None:
+        eff_lower_tree = lower_tree_id
+        if eff_lower_tree is None and overlay.overlay_mode() == "require":
+            eff_lower_tree = capture(db, lower_workspace, protected=protected)
+        if eff_lower_tree is not None:
+            paths, used_overlay = overlay.mount_scratch_overlays(
+                db,
+                tree_id=tree_id,
+                lower_workspace=Path(lower_workspace),
+                lower_tree_id=eff_lower_tree,
+                targets=target_paths,
+                share_deps=share_deps,
+                protected=protected,
+                strict_external=strict_external,
+            )
+            if used_overlay:
+                return paths
+    return db.request('materialize_scratch', tree_id=tree_id, targets=[str(t) for t in target_paths],
+                      strict_external=strict_external, timeout=max(db.timeout, 60 * len(target_paths)))["paths"]
+
+
+def cleanup_scratch_workspace(path: str | os.PathLike[str], *, db: KernelBridge | None = None) -> None:
+    target = Path(path)
+    overlay.unmount_workspace(target, db=db, promote_upper=True)
+    shutil.rmtree(target, ignore_errors=True)
+
+
+def cleanup_scratch_root(root: str | os.PathLike[str], *, db: KernelBridge | None = None) -> None:
+    target = Path(root)
+    overlay.unmount_under(target, db=db)
+    shutil.rmtree(target, ignore_errors=True)
 
 
 def tree_stats(db: KernelBridge) -> dict:

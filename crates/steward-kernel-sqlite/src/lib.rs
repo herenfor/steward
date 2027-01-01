@@ -3,10 +3,12 @@ mod journal;
 pub mod maintenance;
 mod snapshot;
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use steward_kernel::{
@@ -17,10 +19,10 @@ use steward_kernel::{
 
 pub use snapshot::{
     CHECKPOINT_INTERVAL, COMPRESS_THRESHOLD, ConflictKind, DiffBatch, DiffEntry, Excerpt,
-    GrepCandidates, MAX_BLOB_BYTES, MergeConflict, MergeResult, TreeEntry, TreeStats, capture,
-    changed_files, database_files, diff_batch, entries, file_diff, grep_candidates, ignore_patterns,
-    clone_tree_cow, list_files, materialize, materialize_scratch, materialize_strict, merge_trees,
-    read_bytes, read_text, tree_diff,
+    GrepCandidates, MAX_BLOB_BYTES, MergeConflict, MergeResult, OverlaySpec, TreeEntry, TreeStats,
+    capture, changed_files, clone_tree_cow, database_files, diff_batch, entries, file_diff,
+    grep_candidates, ignore_patterns, list_files, materialize, materialize_scratch,
+    materialize_strict, merge_trees, prepare_overlay_scratch, read_bytes, read_text, tree_diff,
     tree_stats, workspace_files,
 };
 
@@ -52,6 +54,8 @@ pub enum WorkspaceInput {
 pub struct SqliteStore {
     pub(crate) connection: Connection,
     pool: Option<Connection>,
+    overlays: BTreeMap<PathBuf, OverlaySpec>,
+    tree_cache: RefCell<Option<(String, Arc<BTreeMap<String, TreeEntry>>)>>,
 }
 
 #[derive(Debug)]
@@ -73,6 +77,12 @@ pub struct AppendExtras {
 pub trait SnapshotSource {
     fn session(&self) -> &Connection;
     fn blobs(&self) -> &Connection;
+    fn cached_tree_entries(
+        &self,
+        tree_id: &str,
+    ) -> Result<Arc<BTreeMap<String, TreeEntry>>, StoreError> {
+        Ok(Arc::new(snapshot::load_entries_map(self.session(), tree_id)?))
+    }
 }
 
 impl SnapshotSource for Connection {
@@ -90,6 +100,19 @@ impl SnapshotSource for SqliteStore {
     }
     fn blobs(&self) -> &Connection {
         self.pool.as_ref().unwrap_or(&self.connection)
+    }
+    fn cached_tree_entries(
+        &self,
+        tree_id: &str,
+    ) -> Result<Arc<BTreeMap<String, TreeEntry>>, StoreError> {
+        if let Some((cached_id, map)) = self.tree_cache.borrow().as_ref()
+            && cached_id == tree_id
+        {
+            return Ok(Arc::clone(map));
+        }
+        let loaded = Arc::new(snapshot::load_entries_map(&self.connection, tree_id)?);
+        *self.tree_cache.borrow_mut() = Some((tree_id.to_owned(), Arc::clone(&loaded)));
+        Ok(loaded)
     }
 }
 
@@ -120,7 +143,12 @@ impl SqliteStore {
         } else {
             None
         };
-        Ok(Self { connection, pool })
+        Ok(Self {
+            connection,
+            pool,
+            overlays: BTreeMap::new(),
+            tree_cache: RefCell::new(None),
+        })
     }
     pub fn ensure_writable(&self) -> Result<(), SqliteStoreError> {
         if self.connection.is_readonly(rusqlite::MAIN_DB)? {
@@ -188,7 +216,12 @@ impl SqliteStore {
             )?;
         }
         migration.commit()?;
-        Ok(Self { connection, pool })
+        Ok(Self {
+            connection,
+            pool,
+            overlays: BTreeMap::new(),
+            tree_cache: RefCell::new(None),
+        })
     }
 
     pub fn create_root_input(
@@ -677,6 +710,81 @@ impl SqliteStore {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
+    pub fn clear_tree_cache(&self) {
+        *self.tree_cache.borrow_mut() = None;
+    }
+
+    pub fn register_overlays_batch(
+        &mut self,
+        base_tree_id: String,
+        mounts: &[(PathBuf, PathBuf)],
+    ) -> Result<(), SqliteStoreError> {
+        let mut resolved = Vec::with_capacity(mounts.len());
+        for (workspace, upper_dir) in mounts {
+            let root = fs::canonicalize(workspace).map_err(io_error)?;
+            let upper = fs::canonicalize(upper_dir).map_err(io_error)?;
+            let rm = fs::symlink_metadata(&root).map_err(io_error)?;
+            let um = fs::symlink_metadata(&upper).map_err(io_error)?;
+            resolved.push((
+                root,
+                upper,
+                snapshot::dev_ino(&rm),
+                snapshot::dev_ino(&um),
+            ));
+        }
+        let result = (|| -> Result<(Arc<BTreeMap<String, TreeEntry>>, Arc<std::collections::HashSet<String>>), SqliteStoreError> {
+            if let Some(existing) = self
+                .overlays
+                .values()
+                .find(|s| s.base_tree_id == base_tree_id)
+            {
+                Ok((Arc::clone(&existing.base_entries), Arc::clone(&existing.tracked)))
+            } else {
+                let entries = self.cached_tree_entries(&base_tree_id)?;
+                let tracked = Arc::new(snapshot::tracked_from_entries(&entries));
+                Ok((entries, tracked))
+            }
+        })();
+        self.clear_tree_cache();
+        let (base_entries, tracked) = result?;
+        for (root, upper, merged_dev_ino, upper_dev_ino) in resolved {
+            self.overlays.insert(
+                root,
+                OverlaySpec {
+                    base_tree_id: base_tree_id.clone(),
+                    upper_dir: upper,
+                    merged_dev_ino,
+                    upper_dev_ino,
+                    base_entries: Arc::clone(&base_entries),
+                    tracked: Arc::clone(&tracked),
+                },
+            );
+        }
+        Ok(())
+    }
+
+    pub fn register_overlay(
+        &mut self,
+        workspace: &Path,
+        upper_dir: &Path,
+        base_tree_id: String,
+    ) -> Result<(), SqliteStoreError> {
+        self.register_overlays_batch(
+            base_tree_id,
+            &[(workspace.to_path_buf(), upper_dir.to_path_buf())],
+        )
+    }
+
+    pub fn unregister_overlays(&mut self, workspaces: &[PathBuf]) {
+        for ws in workspaces {
+            if let Ok(canon) = fs::canonicalize(ws) {
+                self.overlays.remove(&canon);
+            }
+            self.overlays.remove(ws);
+        }
+        self.clear_tree_cache();
+    }
+
     pub fn capture(
         &mut self,
         workspace: &Path,
@@ -684,10 +792,15 @@ impl SqliteStore {
         protected: &[PathBuf],
     ) -> Result<String, SqliteStoreError> {
         self.ensure_writable()?;
-        Ok(snapshot::capture_with_pool(
+        let spec = fs::canonicalize(workspace)
+            .ok()
+            .and_then(|canon| self.overlays.get(&canon))
+            .cloned();
+        Ok(snapshot::capture_overlay_or_full(
             &mut self.connection,
             self.pool.as_mut(),
             workspace,
+            spec.as_ref(),
             base_tree_id,
             protected,
         )?)
