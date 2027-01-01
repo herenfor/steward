@@ -35,6 +35,7 @@ DOCS = (
     "docs/assets/empirical-study-v2.8/chart-3-rust-scaling.svg",
     "docs/assets/empirical-study-v2.8/chart-4-ab-split.svg",
     "docs/tool-output-and-harness-study.md", "docs/tool-output-and-harness-study.zh.md",
+    "docs/overlayfs-and-logstream-study.md", "docs/overlayfs-and-logstream-study.zh.md",
     "docs/assets/tool-output-study/chart-1-cross-harness-outputs.svg",
     "docs/assets/tool-output-study/chart-2-spill-and-l2-wire.svg",
     "docs/runtime.md", "skills/steward/SKILL.md",

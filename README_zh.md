@@ -119,6 +119,7 @@ steward trace  --cwd /path/to/repo --html /tmp/steward-trace.html
 
 | 实证维度（均保留完整成败样本） | 核心结果 | 详细报告 |
 | :--- | :--- | :--- |
+| **内核 `OverlayFS` 与 `O(1)` 流式大日志（`v2.14.0`）** | `100k` 文件 `cat` **`0.62s`**（较公开 `LayerFS` `23.8s` 快 **`38.4×`**），`MultiLib-C` `C1a`/`C8` ABI 安全 **`5/5`**（对比 `.lww` `0/5`）；`60k` 文件 `node_modules` `K=4` 派生 **`0.74 ms`**（快 **`1,654×`**）；`120 MiB` 大日志深翻页快 **`2,362×`**（`4.7 ms`，峰值堆 `< 0.45 MB`）；`10` 会话 `40` 分支总物理内存仅 **`229 MB` PSS**。 | [OverlayFS 与大日志专题](docs/overlayfs-and-logstream-study.zh.md) |
 | **同模型自举 vs 单流 Shell Agent** | 同一 Responses 模型下，3 次自举（含 3 次盲审 + 2 次返修，21 文件）总等效计费 **`1,441K`**，低于单次无盲审 `Codex CLI` 实现（`1,547K`），单轮合批达 `3.0+` 工具/请求。 | [基准账单](docs/benchmarks.md) |
 | **开源 Python PR 纯基座盲测（Issue #5）** | `@Gu995` 同模型盲测 `pallets/click` 与 `Textualize/rich` 真实 PR：耗时 **`-30.5%`**、总输入 **`-51.9%`**、计费 **`-38.5%`**；`rich` 延迟导入达标 **`9/9`**（对照组 `600s` 超时仅 `2/9`）。 | [工具输出与跨底座专题](docs/tool-output-and-harness-study.zh.md) |
 | **`8 KiB` + Spill vs `~50 KB` 线缆压测** | 本机 `732` 次 Spill 中 **`91.9%` 无需回查**，中段报错 `20/20`（`100%`）经 `read`/`grep` 闭环；第三方线缆解包证实 `50 KB` 预算在 `55.9 KB` 中段故障上**省 `0` 步**，却令定位上下文膨胀 **`3.39×`**、峰值膨胀 **`1.96×`**。 | [工具输出与跨底座专题](docs/tool-output-and-harness-study.zh.md) |
@@ -148,7 +149,7 @@ cargo test
 ## 文档导航
 
 - **上手与机器契约**：[多宿主接入与推荐使用指南（`docs/harness-integration.zh.md`）](docs/harness-integration.zh.md) · [交互式离线操作手册（`docs/manual.html`）](docs/manual.html) · [Agent 零漂移机器契约（`llms.txt`）](llms.txt) · [完整文档索引（`docs/README.md`）](docs/README.md)
-- **实证研究专题**：[v2.8.0 系统实证研究](docs/empirical-study-v2.8.zh.md)（[EN](docs/empirical-study-v2.8.md)） · [v2.9.0 工具输出预算、Spill 检索与跨底座专题](docs/tool-output-and-harness-study.zh.md)（[EN](docs/tool-output-and-harness-study.md)） · [基准汇总](docs/benchmarks.md) · [跨底座 9 组受控评测](docs/benchmark-cross-harness-3051c4d.md)
+- **实证研究专题**：[v2.14.0 内核 OverlayFS、流式大日志与跨文件系统专题](docs/overlayfs-and-logstream-study.zh.md)（[EN](docs/overlayfs-and-logstream-study.md)） · [v2.9.0 工具输出预算、Spill 检索与跨底座专题](docs/tool-output-and-harness-study.zh.md)（[EN](docs/tool-output-and-harness-study.md)） · [v2.8.0 系统实证研究](docs/empirical-study-v2.8.zh.md)（[EN](docs/empirical-study-v2.8.md)） · [基准汇总](docs/benchmarks.md) · [跨底座 9 组受控评测](docs/benchmark-cross-harness-3051c4d.md)
 - **架构与协议规范**：[开发手记](docs/engineering-notes.md) · [ACP v1 协议契约](docs/acp-contract.md)（[宿主集成](docs/acp-integration.md)） · [MCP 与 OAuth 2.1 契约](docs/mcp-and-auth-contract.md) · [Domain Pack 契约](docs/domain-pack-contract.md) · [Rust 内核契约](docs/rust-kernel-contract.md) · [执行层语义](docs/runtime.md)
 
 ## 许可证

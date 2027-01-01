@@ -16,6 +16,7 @@ Active normative contracts and manuals live at the top level of `docs/` (and are
 - **[`benchmarks.md`](benchmarks.md)** & **[`benchmark-cross-harness-3051c4d.md`](benchmark-cross-harness-3051c4d.md)** — Cross-harness & real-world industrial field benchmarks.
 - **[`empirical-study-v2.8.md`](empirical-study-v2.8.md)** ([简体中文](empirical-study-v2.8.zh.md)) — Full v2.8.0 empirical study (15.4B field telemetry, 215 production runs, 32 audited blind reviews, Rust scaling microbenchmarks, and `Serial` vs `--split` A/B).
 - **[`tool-output-and-harness-study.md`](tool-output-and-harness-study.md)** ([简体中文](tool-output-and-harness-study.zh.md)) — `v2.9.0` special study on cross-harness tool-output tail distributions (`107,678` tool results across 4 harnesses), RL `| head` / `| tail` conditioning, `201`-session spill-retrieval trajectories, and Issue #5 same-model A/B + Brotli wire-level `8 KiB` vs `~50 KB` log forensics.
+- **[`overlayfs-and-logstream-study.md`](overlayfs-and-logstream-study.md)** ([简体中文](overlayfs-and-logstream-study.zh.md)) — `v2.14.0` kernel `OverlayFS` + `O(delta log N)` Bonsai snapshot capture and `O(1)` streaming large-log benchmark study (`tools/bench_overlay.py` & `tools/bench_large_logs.py`), comparing against `Steward Copy` and cited `LayerFS` / `AgentFS` workloads across `100k` files, `MultiLib-C` `C1a`/`C8` ABI safety, warm Cargo builds, `60k`-file `node_modules`, `120 MiB` EDA logs, and multi-session OS PSS memory.
 
 ## 2. Historical Subdirectories
 
