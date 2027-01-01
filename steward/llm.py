@@ -377,15 +377,33 @@ class Telemetry:
     """In-memory request ledger; one entry per successful model request."""
 
     def __init__(self, *, on_change: Callable[[], None] | None = None,
-                 on_record: Callable[[RequestRecord], None] | None = None) -> None:
+                 on_record: Callable[[RequestRecord], None] | None = None,
+                 on_error: Callable[[AttemptRecord], None] | None = None) -> None:
         self._lock = threading.Lock()
         self.records: list[RequestRecord] = []
         self.attempts: list[AttemptRecord] = []
         self._last: dict[str, list[dict]] = {}
         self._gauge: dict[str, tuple[int, int]] = {}
         self._in_flight: dict[str, dict[str, Any]] = {}
+        self._phases: dict[str, float] = {
+            "tool_exec_ms": 0.0, "bash_exec_ms": 0.0, "snapshot_ms": 0.0, "scratch_fork_ms": 0.0,
+        }
+        self._overlay_mounts = 0
+        self._copy_mounts = 0
         self.on_change = on_change
         self.on_record = on_record
+        self.on_error = on_error
+
+    def add_phase(self, phase: str, elapsed_ms: float) -> None:
+        with self._lock:
+            self._phases[phase] = self._phases.get(phase, 0.0) + elapsed_ms
+
+    def add_scratch_mount(self, count: int, *, overlay: bool) -> None:
+        with self._lock:
+            if overlay:
+                self._overlay_mounts += count
+            else:
+                self._copy_mounts += count
 
     def begin_attempt(self, req_id: str, branch_id: str | None, attempt: int) -> None:
         now_ms = int(time.time() * 1000)
@@ -420,6 +438,11 @@ class Telemetry:
                 self._in_flight.pop(req_id, None)
             if record is not None:
                 self.attempts.append(record)
+        if record is not None and not record.ok and self.on_error is not None:
+            try:
+                self.on_error(record)
+            except Exception:
+                pass
 
     def in_flight_for(self, branch_id: str | None = None) -> dict[str, Any] | None:
         now = time.monotonic()
@@ -431,6 +454,11 @@ class Telemetry:
     def observe_attempt(self, record: AttemptRecord) -> None:
         with self._lock:
             self.attempts.append(record)
+        if not record.ok and self.on_error is not None:
+            try:
+                self.on_error(record)
+            except Exception:
+                pass
 
     def last_record(self, branch_id: str | None) -> RequestRecord | None:
         with self._lock:
@@ -480,6 +508,9 @@ class Telemetry:
             attempts_done = list(self.attempts)
             active = list(self._in_flight.values())
             in_flight = _summarize_in_flight(active, now)
+            phases = dict(self._phases)
+            ovl_mounts = self._overlay_mounts
+            cpy_mounts = self._copy_mounts
         prompt = sum(record.prompt_tokens for record in records)
         cached = sum(record.cached_tokens for record in records)
         completion = sum(record.completion_tokens for record in records)
@@ -518,6 +549,17 @@ class Telemetry:
             "reasoning_tokens": sum(record.reasoning_tokens for record in records),
             "service_tier": next((r.service_tier for r in reversed(records) if r.service_tier), None),
             "in_flight": in_flight,
+            "timings_ms": {
+                "llm_ms": round(sum(record.elapsed_ms for record in records), 3),
+                **{k: round(v, 3) for k, v in phases.items()},
+            },
+            "scratch": {
+                "overlay_mounts": ovl_mounts,
+                "copy_mounts": cpy_mounts,
+                "backend": ("overlay" if ovl_mounts and not cpy_mounts
+                            else "copy" if cpy_mounts and not ovl_mounts
+                            else "mixed" if (ovl_mounts and cpy_mounts) else None),
+            },
         }
 
 

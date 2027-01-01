@@ -21,6 +21,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlparse
 from urllib.request import ProxyHandler, Request, build_opener, urlopen
 
+from . import telemetry as _telemetry
 from .llm import (
     VALID_REASONING_EFFORTS as VALID_EFFORTS,
     infer_url_api_and_root,
@@ -80,11 +81,12 @@ def sensitive_paths() -> tuple[Path, ...]:
     roots = {_configured_state_dir(), _private_state_dir()}
     if override := _store_override():
         roots.add(override)
+    extra = (tel_dir.resolve(),) if (tel_dir := _telemetry._telemetry_override()) is not None else ()
     # Protect the data subtrees individually. Race workspaces also live under
     # the store and must remain usable by their own tools.
-    return (cfg, cfg.with_name('config.lock'), cfg.with_name('config.tmp'),
+    return (cfg, cfg.with_name('config.lock'), cfg.with_name('config.tmp'), *extra,
             *(root / name for root in roots for name in (
-                'sessions', 'usage', 'runs.jsonl', 'blobs', 'spill', 'storage.lock',
+                'sessions', 'telemetry', 'usage', 'runs.jsonl', 'blobs', 'spill', 'storage.lock',
                 'auth.json', 'auth.lock', 'auth.tmp')))
 
 
@@ -116,7 +118,7 @@ def store_dir() -> Path:
 
 
 def _prepare_state(root: Path, *, owner: int | None = None, active: bool = True) -> None:
-    paths = (root, root / 'sessions', root / 'usage', root / 'blobs') if active else (root,)
+    paths = (root, root / 'sessions', root / 'blobs') if active else (root,)
     for index, path in enumerate(paths):
         if not path.is_symlink():
             path.mkdir(mode=0o700, parents=(index == 0 and owner is None), exist_ok=True)
@@ -259,36 +261,12 @@ def session_spill_dir(session_id: str, root: Path | None = None) -> Path:
     return (root or store_dir()) / 'spill' / f's-{sid}'
 
 
-def _ensure_usage_dir(root: Path) -> Path:
-    usage = root / "usage"
-    for index, path in enumerate((root, usage)):
-        if not path.is_symlink():
-            path.mkdir(mode=0o700, parents=(index == 0), exist_ok=True)
-        info = path.lstat()
-        mode = stat.S_IMODE(info.st_mode)
-        if not stat.S_ISDIR(info.st_mode):
-            raise PermissionError(f"unsafe usage directory {path}")
-        if mode != 0o700:
-            path.chmod(0o700)
-        if not os.access(path, os.W_OK):
-            raise PermissionError(path)
-    return usage
+def telemetry_dir(root: Path | None = None) -> Path:
+    return _telemetry.telemetry_dir(root)
 
 
-def mirror_usage_dir(store_root: Path | None = None) -> Path | None:
-    toggle = os.environ.get("STEWARD_USAGE_MIRROR", "").strip().lower()
-    if toggle in {"0", "false", "off", "no"}:
-        return None
-    if store_root is None and _store_override() is None:
-        return None
-    try:
-        state_root = state_dir().resolve()
-        active_root = (Path(store_root) if store_root is not None else store_dir()).resolve()
-        if state_root == active_root:
-            return None
-        return _ensure_usage_dir(state_root)
-    except OSError:
-        return None
+def errors_path(root: Path | None = None) -> Path:
+    return _telemetry.errors_path(root)
 
 
 def canonical_usage_model(model: str | None) -> str:
@@ -301,11 +279,11 @@ def canonical_usage_model(model: str | None) -> str:
 
 
 def usage_dir(root: Path | None = None) -> Path:
-    return (root or store_dir()) / "usage"
+    return _telemetry.usage_dir(root)
 
 
 def session_usage_path(session_id: str, root: Path | None = None) -> Path:
-    return usage_dir(root) / f"{validate_session_id(session_id)}.jsonl"
+    return _telemetry.session_usage_path(session_id, root)
 
 
 def index_path(root: Path | None = None) -> Path:
@@ -313,7 +291,7 @@ def index_path(root: Path | None = None) -> Path:
 
 
 def runs_path(root: Path | None = None) -> Path:
-    return (root or store_dir()) / "runs.jsonl"
+    return _telemetry.runs_path(root)
 
 
 def session_db_path(session_id: str, root: Path | None = None) -> Path:
@@ -493,6 +471,8 @@ def _profile_oauth(profile: dict) -> dict | None:
 
 def _prepare_config(cfg, profiles):
     _reject_dynamic_tokens(cfg)
+    if "telemetry" in cfg and cfg["telemetry"] is not None:
+        cfg["telemetry"] = _telemetry.normalise_toggle(cfg["telemetry"])
     if 'skills' in cfg:
         from .skills import validate_registry
 
@@ -998,113 +978,22 @@ def _sanitize(value: Any) -> Any:
     return value
 
 
-def _write_usage_line(path: Path, payload: bytes) -> None:
-    data = memoryview(payload)
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-    try:
-        while data:
-            written = os.write(fd, data)
-            if not written:
-                raise OSError("empty write to usage ledger")
-            data = data[written:]
-    finally:
-        os.close(fd)
+def append_usage(session_id: str, record: dict, root: Path | None = None) -> None:
+    _telemetry.append_usage(session_id, record, root)
 
 
-def append_usage(
-    session_id: str,
-    record: dict,
-    root: Path | None = None,
-    *,
-    mirror_dir: Path | None = None,
-) -> None:
-    if not isinstance(record, dict):
-        raise ValueError("usage record must be a JSON object")
-    primary = session_usage_path(session_id, root)
-    payload = (json.dumps(_sanitize(record), ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
-    _write_usage_line(primary, payload)
-    if mirror_dir is not None:
-        try:
-            mdir = Path(mirror_dir)
-            usage_target = _ensure_usage_dir(mdir.parent if mdir.name == "usage" else mdir)
-            mirror_path = usage_target / primary.name
-            if mirror_path.resolve() != primary.resolve():
-                _write_usage_line(mirror_path, payload)
-        except OSError:
-            pass
+def append_error(record: dict, root: Path | None = None) -> None:
+    _telemetry.append_error(record, root)
 
 
 def append_run(record: dict, root: Path | None = None) -> None:
     """Append one flight-recorder line; secret-looking keys are dropped."""
-    if not isinstance(record, dict):
-        raise ValueError("run record must be a JSON object")
-    row = _sanitize(record)
-    row.setdefault("timestamp", time.strftime("%Y-%m-%dT%H:%M:%S%z"))
-    line = json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n"
-    path = runs_path(root)
-    with path.open("a", encoding="utf-8") as stream:
-        stream.write(line)
-        stream.flush()
-        os.fsync(stream.fileno())
-    try:
-        os.chmod(path, 0o600)
-    except OSError:
-        pass
+    _telemetry.append_run(record, root)
 
 
-def read_runs() -> list[dict]:
-    path = runs_path()
-    if not path.exists():
-        return []
-    rows = []
-    try:
-        for line in path.read_text(encoding="utf-8").splitlines():
-            if not line.strip():
-                continue
-            try:
-                value = json.loads(line)
-            except ValueError:
-                continue
-            if isinstance(value, dict):
-                rows.append(value)
-    except OSError:
-        return []
-    return rows
+def read_runs(root: Path | None = None) -> list[dict]:
+    return _telemetry.read_runs(root)
 
 
-def summarise_runs() -> dict:
-    rows = read_runs()
-    total = len(rows)
-    completed = sum(1 for row in rows if row.get("state") == "COMPLETE")
-    steps = [row.get("steps", 0) for row in rows if isinstance(row.get("steps"), int)]
-    prompt = sum((row.get("telemetry") or {}).get("prompt_tokens", 0)
-                 for row in rows if isinstance(row.get("telemetry"), dict))
-    cached = sum((row.get("telemetry") or {}).get("cached_tokens", 0)
-                 for row in rows if isinstance(row.get("telemetry"), dict))
-    completion = sum((row.get("telemetry") or {}).get("completion_tokens", 0)
-                     for row in rows if isinstance(row.get("telemetry"), dict))
-    append_rates = [
-        row["telemetry"].get("append_only_rate")
-        for row in rows
-        if isinstance(row.get("telemetry"), dict)
-        and isinstance(row["telemetry"].get("append_only_rate"), (int, float))
-    ]
-    vetoes = Counter(row.get("review_verdict") for row in rows
-                     if row.get("review_verdict"))
-    return {
-        "total_runs": total,
-        "completed": completed,
-        "completion_rate": round(completed / total, 4) if total else 0.0,
-        "average_steps": round(sum(steps) / len(steps), 2) if steps else 0.0,
-        "total_prompt_tokens": prompt,
-        "total_completion_tokens": completion,
-        "total_tokens": prompt + completion,
-        "total_cached_tokens": cached,
-        "cache_hit_rate": round(cached / prompt, 4) if prompt else 0.0,
-        "average_append_only_rate": (
-            round(sum(append_rates) / len(append_rates), 4) if append_rates else None
-        ),
-        "total_folds": sum(row.get("folded", 0) for row in rows
-                           if isinstance(row.get("folded"), int)),
-        "review_verdicts": dict(vetoes),
-    }
+def summarise_runs(root: Path | None = None) -> dict:
+    return _telemetry.summarise_runs(root)

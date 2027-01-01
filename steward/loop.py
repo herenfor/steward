@@ -24,7 +24,7 @@ from typing import Callable
 from agent_runtime.batch import BatchRunner
 from agent_runtime.task_state import TaskRecord
 
-from . import context, snapshots, worldline
+from . import context, snapshots, telemetry as _telemetry, worldline
 from .race_apply import WorkspaceConflict
 from .context import (
     ProgressTracker as _ProgressTracker,
@@ -426,6 +426,8 @@ async def _execute_segments(store: Store, branch_id: str, base_tree: str | None,
         if specs and on_event is not None and (HEARTBEAT_INTERVAL_SECONDS or 0) > 0:
             names = [item.call.name for item in segment if item.invocation is not None]
             heartbeat = asyncio.create_task(_tool_heartbeat(on_event, branch_id, names, time.monotonic()))
+        has_bash = any(item.call.name == "bash" for item in segment if item.invocation is not None)
+        seg_t0 = time.monotonic()
         try:
             records = (await runner.run(specs)).records if specs else []
         except asyncio.CancelledError:
@@ -434,6 +436,11 @@ async def _execute_segments(store: Store, branch_id: str, base_tree: str | None,
             records = None
             batch_error = f"Error: tool batch failed: {exc}"
         finally:
+            if specs:
+                seg_ms = max(0.0, (time.monotonic() - seg_t0) * 1000.0)
+                _telemetry.record_phase("tool_exec_ms", seg_ms)
+                if has_bash:
+                    _telemetry.record_phase("bash_exec_ms", seg_ms)
             if heartbeat is not None:
                 heartbeat.cancel()
                 await asyncio.gather(heartbeat, return_exceptions=True)

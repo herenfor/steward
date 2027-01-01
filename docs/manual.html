@@ -528,7 +528,7 @@ tr.search-hidden { display: none; }
       <div class="brand-mark"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 7 7" width="24" height="24" shape-rendering="crispEdges" aria-hidden="true"><path fill="#F3D5C0" fill-rule="evenodd" d="M1 2H2V1H4V2H5V3H4V4H5V3H6V6H5V5H2V6H1ZM2 3V4H3V3Z"/><path fill="#BBD9B5" fill-rule="evenodd" d="M5 1H6V2H5Z"/><path fill="#2D2520" fill-rule="evenodd" d="M2 3H3V4H2ZM4 3H5V4H4Z"/></svg></div>
       <div>
         <h1>Steward</h1>
-        <span>v2.14.0 · 因果微内核手册</span>
+        <span>v2.15.0 · 因果微内核手册</span>
       </div>
     </div>
     <div>
@@ -1277,8 +1277,8 @@ steward config --show   # 安全查看配置（自动脱敏 api_key）</pre>
               </tr>
               <tr>
                 <td><code>steward config</code></td>
-                <td><code>--profile</code> · <code>--permissions</code> · <code>--base-url</code> · <code>--api</code> · <code>--service-tier</code> · <code>--api-key</code> · <code>--model</code> · <code>--discover</code> · <code>--models</code> · <code>--add-model</code> · <code>--remove-model</code> · <code>--for-model</code> · <code>--efforts</code> · <code>--effort</code> · <code>--max-tokens</code> · <code>--fold-tokens</code> · <code>--soft-fold-tokens</code> · <code>--run-timeout</code> · <code>--set-default</code> · <code>--show</code> · <code>--check</code></td>
-                <td>管理多凭据池 Profile、按需拉取上游模型、TUI/脚本白名单勾选与单模型覆盖。</td>
+                <td><code>--profile</code> · <code>--permissions</code> · <code>--telemetry</code> · <code>--base-url</code> · <code>--api</code> · <code>--service-tier</code> · <code>--api-key</code> · <code>--model</code> · <code>--discover</code> · <code>--models</code> · <code>--add-model</code> · <code>--remove-model</code> · <code>--for-model</code> · <code>--efforts</code> · <code>--effort</code> · <code>--max-tokens</code> · <code>--fold-tokens</code> · <code>--soft-fold-tokens</code> · <code>--run-timeout</code> · <code>--set-default</code> · <code>--show</code> · <code>--check</code></td>
+                <td>管理多凭据池 Profile、本地遥测采集开关、按需拉取上游模型、TUI/脚本白名单勾选与单模型覆盖。</td>
               </tr>
               <tr>
                 <td><code>steward mcp</code></td>
@@ -1346,9 +1346,14 @@ steward config --show   # 安全查看配置（自动脱敏 api_key）</pre>
                 <td>列出工作区会话索引表。</td>
               </tr>
               <tr>
+                <td><code>steward telemetry</code></td>
+                <td><code>status</code> · <code>on</code> / <code>enable</code> · <code>off</code> / <code>disable</code> · <code>summary</code> · <code>errors</code>（<code>--limit</code> · <code>--session</code>）· <code>clear</code>（<code>-y</code> / <code>--yes</code>）· <code>migrate</code> · <code>--output text|json</code></td>
+                <td>独立管理纯本地统计与故障诊断采集器（默认开启、永不上传，统一存放于 <code>&lt;state_dir&gt;/telemetry/{runs.jsonl,errors.jsonl,usage/*.jsonl}</code>，支持旧版账单无损自动迁移与一键清空）。</td>
+              </tr>
+              <tr>
                 <td><code>steward stats</code></td>
                 <td><code>--output</code></td>
-                <td>汇总历史飞行记录仪账单（完成率、缓存命中率、追加率、折叠与盲审统计）。</td>
+                <td>汇总历史飞行记录仪账单与内核分阶段耗时（<code>llm_ms</code> / <code>tool_exec_ms</code> / <code>bash_exec_ms</code> / <code>snapshot_ms</code> / <code>scratch_fork_ms</code>、OverlayFS 挂载数与异常诊断计数）。</td>
               </tr>
               <tr>
                 <td><code>steward acp</code></td>
@@ -1393,7 +1398,7 @@ steward config --show   # 安全查看配置（自动脱敏 api_key）</pre>
               </tr>
               <tr>
                 <td>退出码与 JSON Schema</td>
-                <td><code>0</code> 成功 · <code>1</code> 未完结/失败/需修复 · <code>2</code> 参数错误 · <code>130/143</code> 中断保留<br><code>steward.result.v1</code> · <code>steward.race.v1</code> · <code>steward.review.v1</code> · <code>steward.event.v1</code> · <code>steward.reap.v1</code> · <code>steward.mcp.v1</code> · <code>steward.mcp.job.v1</code> · <code>steward.auth.v1</code> · <code>steward.doctor.v1</code> · <code>steward.gc.v1</code> · <code>steward.trace.v1</code> · <code>steward.usage.v1</code> · <code>steward.pack.v1</code></td>
+                <td><code>0</code> 成功 · <code>1</code> 未完结/失败/需修复 · <code>2</code> 参数错误 · <code>130/143</code> 中断保留<br><code>steward.result.v1</code> · <code>steward.race.v1</code> · <code>steward.review.v1</code> · <code>steward.event.v1</code> · <code>steward.reap.v1</code> · <code>steward.mcp.v1</code> · <code>steward.mcp.job.v1</code> · <code>steward.auth.v1</code> · <code>steward.doctor.v1</code> · <code>steward.gc.v1</code> · <code>steward.trace.v1</code> · <code>steward.telemetry.v1</code> · <code>steward.telemetry.run.v1</code> · <code>steward.telemetry.error.v1</code> · <code>steward.usage.v1</code> · <code>steward.pack.v1</code></td>
                 <td>所有结构化输出均为纯 UTF-8 JSON，可直接被外层 Agent 或 CI 流水线消费。</td>
               </tr>
               <tr>
@@ -1403,7 +1408,7 @@ steward config --show   # 安全查看配置（自动脱敏 api_key）</pre>
               </tr>
               <tr>
                 <td>运行时环境变量</td>
-                <td><code>STEWARD_HOME</code> · <code>STEWARD_STORE_DIR</code> · <code>STEWARD_USAGE_MIRROR</code> · <code>STEWARD_BLOB_STORAGE</code> · <code>STEWARD_SQLITE_JOURNAL</code> · <code>STEWARD_STAT_CACHE</code> · <code>STEWARD_KERNEL_BIN</code> · <code>STEWARD_SANDBOX</code> · <code>STEWARD_OVERLAY</code> · <code>STEWARD_MAX_DEP_FILES</code> · <code>STEWARD_MAX_DEP_COPY_BYTES</code> · <code>STEWARD_BASH_LOGIN</code> · <code>STEWARD_CAUSAL_HEADERS</code> · <code>STEWARD_NO_PROGRESS</code> · <code>STEWARD_BASE_URL</code> · <code>STEWARD_MODEL</code> · <code>STEWARD_API_KEY</code> · <code>STEWARD_API</code> · <code>STEWARD_SERVICE_TIER</code> · <code>STEWARD_EFFORT</code> · <code>STEWARD_MAX_TOKENS</code> · <code>STEWARD_FOLD_TOKENS</code> · <code>STEWARD_TIMEOUT</code> · <code>STEWARD_IDLE_TIMEOUT</code> · <code>STEWARD_WORLDLINE_TIMEOUT</code> · <code>STEWARD_MAX_WORKSPACE_FILES</code> · <code>STEWARD_MAX_WORKSPACE_INLINE_BYTES</code> · <code>STEWARD_PERMISSIONS</code></td>
+                <td><code>STEWARD_HOME</code> · <code>STEWARD_STORE_DIR</code> · <code>STEWARD_TELEMETRY</code> · <code>STEWARD_TELEMETRY_DIR</code> · <code>STEWARD_BLOB_STORAGE</code> · <code>STEWARD_SQLITE_JOURNAL</code> · <code>STEWARD_STAT_CACHE</code> · <code>STEWARD_KERNEL_BIN</code> · <code>STEWARD_SANDBOX</code> · <code>STEWARD_OVERLAY</code> · <code>STEWARD_MAX_DEP_FILES</code> · <code>STEWARD_MAX_DEP_COPY_BYTES</code> · <code>STEWARD_BASH_LOGIN</code> · <code>STEWARD_CAUSAL_HEADERS</code> · <code>STEWARD_NO_PROGRESS</code> · <code>STEWARD_BASE_URL</code> · <code>STEWARD_MODEL</code> · <code>STEWARD_API_KEY</code> · <code>STEWARD_API</code> · <code>STEWARD_SERVICE_TIER</code> · <code>STEWARD_EFFORT</code> · <code>STEWARD_MAX_TOKENS</code> · <code>STEWARD_FOLD_TOKENS</code> · <code>STEWARD_TIMEOUT</code> · <code>STEWARD_IDLE_TIMEOUT</code> · <code>STEWARD_WORLDLINE_TIMEOUT</code> · <code>STEWARD_MAX_WORKSPACE_FILES</code> · <code>STEWARD_MAX_WORKSPACE_INLINE_BYTES</code> · <code>STEWARD_PERMISSIONS</code></td>
                 <td>覆盖目录拓扑（<code>STEWARD_STORE_DIR</code> 分离热存储域）、存储与缓存策略（<code>auto|pool|inline</code>、<code>WAL|DELETE|TRUNCATE|MEMORY</code>、<code>auto|on|off</code>）、快照扫描预算（默认 50,000 个非忽略文件、1 GiB 内联内容和 16 GiB 总大小；两个正整数环境变量仅在显式扩容时覆盖）、桥接二进制定位、集群登录 Shell 继承与单次模型参数覆盖。</td>
               </tr>
             </tbody>

@@ -817,6 +817,12 @@ class Tools:
             env["GIT_PAGER"] = "cat"
         if "PAGER" not in self.env:
             env["PAGER"] = "cat"
+        fanout = getattr(self, "_build_fanout", 1)
+        if fanout >= 2:
+            jobs = str(max(1, (os.cpu_count() or 4) // fanout))
+            for k in ("CARGO_BUILD_JOBS", "CMAKE_BUILD_PARALLEL_LEVEL"):
+                if k not in env and k not in self.env:
+                    env[k] = jobs
         env["STEWARD_WORKSPACE"] = str(self.workspace)
         env["PWD"] = str(self.workspace)
         spec = CommandSpec(task_id, argv, timeout_ms / 1000.0, env=env, grace=2.0, resources=resources)

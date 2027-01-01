@@ -10,9 +10,10 @@ import base64
 import os
 from pathlib import Path, PurePosixPath
 import shutil
+import time
 from typing import Iterable, Sequence
 
-from . import overlay
+from . import overlay, telemetry
 from .bridge import KernelBridge
 from .config import sensitive_paths
 
@@ -96,19 +97,27 @@ def capture(db: KernelBridge, workspace: str | os.PathLike[str], *,
     The kernel also excludes the DB, sidecars and pool. Large repositories may
     opt in to higher file and inline-byte limits through Steward's environment.
     """
-    result = db.request(
-        "capture",
-        workspace_dir=str(Path(workspace)),
-        base_tree_id=base_tree_id,
-        protected=[str(path) for path in sensitive_in_workspace(Path(workspace), protected=protected)],
-    )
-    return result["tree_id"]
+    t0 = time.perf_counter()
+    try:
+        result = db.request(
+            "capture",
+            workspace_dir=str(Path(workspace)),
+            base_tree_id=base_tree_id,
+            protected=[str(path) for path in sensitive_in_workspace(Path(workspace), protected=protected)],
+        )
+        return result["tree_id"]
+    finally:
+        telemetry.record_phase("snapshot_ms", (time.perf_counter() - t0) * 1000.0)
 
 
 def merge_trees(db: KernelBridge, base_tree: str, slices: Sequence[tuple[int, str]]) -> dict:
     """Merge immutable slice trees against their common base, without a workspace."""
-    return db.request("merge_trees", base_tree=base_tree,
-                      slices=[{"slice": i, "tree_id": tree} for i, tree in slices])
+    t0 = time.perf_counter()
+    try:
+        return db.request("merge_trees", base_tree=base_tree,
+                          slices=[{"slice": i, "tree_id": tree} for i, tree in slices])
+    finally:
+        telemetry.record_phase("snapshot_ms", (time.perf_counter() - t0) * 1000.0)
 
 
 def race_base(db: KernelBridge, tree_id: str) -> str:
@@ -207,6 +216,7 @@ def materialize_scratch(
         if eff_lower_tree is None and overlay.overlay_mode() == "require":
             eff_lower_tree = capture(db, lower_workspace, protected=protected)
         if eff_lower_tree is not None:
+            t_ovl = time.perf_counter()
             paths, used_overlay = overlay.mount_scratch_overlays(
                 db,
                 tree_id=tree_id,
@@ -218,9 +228,17 @@ def materialize_scratch(
                 strict_external=strict_external,
             )
             if used_overlay:
+                telemetry.record_phase("scratch_fork_ms", (time.perf_counter() - t_ovl) * 1000.0)
+                telemetry.record_scratch_mount(len(target_paths), overlay=True)
                 return paths
-    return db.request('materialize_scratch', tree_id=tree_id, targets=[str(t) for t in target_paths],
-                      strict_external=strict_external, timeout=max(db.timeout, 60 * len(target_paths)))["paths"]
+    t_cp = time.perf_counter()
+    try:
+        out = db.request('materialize_scratch', tree_id=tree_id, targets=[str(t) for t in target_paths],
+                         strict_external=strict_external, timeout=max(db.timeout, 60 * len(target_paths)))["paths"]
+        telemetry.record_scratch_mount(len(target_paths), overlay=False)
+        return out
+    finally:
+        telemetry.record_phase("scratch_fork_ms", (time.perf_counter() - t_cp) * 1000.0)
 
 
 def cleanup_scratch_workspace(path: str | os.PathLike[str], *, db: KernelBridge | None = None) -> None:

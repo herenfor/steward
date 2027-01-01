@@ -40,7 +40,10 @@ if _PLATFORM["ok"]:
 
     from agent_runtime.batch import BatchRunner
 
-    from . import acp, auth, config, connect as connect_mod, gc, loop, mcp, mcp_server, packs, reap, session, skills, trace
+    from . import (
+        acp, auth, config, connect as connect_mod, gc, loop, mcp, mcp_server, packs, reap, session, skills,
+        telemetry as telemetry_mod, trace,
+    )
     from .bridge import bridge_version, resolve_binary
     from .config import _mount_filesystem, filesystem_type as _state_filesystem
     from .dag import Store
@@ -703,6 +706,8 @@ def _print_config(cfg: dict) -> None:
 
     print(f"config: {config.config_path()}")
     print(f"default_profile: {cfg.get('default_profile', 'default')}")
+    tel_on, tel_src = telemetry_mod.resolve_status(cfg)
+    print(f"telemetry: {'on' if tel_on else 'off'} (source={tel_src}, local-only)")
     for key in config.TIMEOUT_FIELDS:
         if cfg.get(key) is not None:
             print(f"{key}: {cfg[key]}")
@@ -1156,6 +1161,7 @@ def _cmd_config(args) -> int:
             return 1
         print("\n".join(models) if models else "(no models returned)")
         return 0
+    tel_toggle = getattr(args, "telemetry", None)
     updates = any(
         value is not None
         for value in (args.base_url, args.api, args.service_tier, args.api_key,
@@ -1164,11 +1170,16 @@ def _cmd_config(args) -> int:
     )
     selection = args.models is not None or args.add_model or args.remove_model or args.for_model
     tty = sys.stdin.isatty() and sys.stdout.isatty()
-    if not (updates or selection or args.discover or args.set_default or args.efforts is not None):
+    if not (updates or selection or args.discover or args.set_default or args.efforts is not None or tel_toggle is not None):
         if tty:
             return _interactive_config(cfg, profile)
-        print("no config changes requested; use --base-url/--model/--api-key or --show", file=sys.stderr)
+        print("no config changes requested; use --base-url/--model/--api-key/--telemetry or --show", file=sys.stderr)
         return 2
+    if tel_toggle is not None:
+        cfg["telemetry"] = telemetry_mod.normalise_toggle(tel_toggle)
+        if not (updates or selection or args.discover or args.set_default or args.efforts is not None):
+            print(f"saved {config.save_config(cfg)}")
+            return 0
     profile_cfg = cfg["profiles"].setdefault(_profile_name(profile), {})
     remote = _discover(cfg, args.profile, {"base_url": args.base_url, "api_key": args.api_key, "api": args.api}) if args.discover else {}
     if args.discover and not selection and not tty:
@@ -1376,23 +1387,117 @@ def _cmd_undo(args) -> int:
             return _interrupt_exit_code(exc) if isinstance(exc, KeyboardInterrupt) else 1
 
 
-def _cmd_stats(args) -> int:
-    summary = config.summarise_runs()
-    if args.output == "json":
+def _print_telemetry_summary(summary: dict, *, output: str) -> None:
+    if output == "json":
         print(json.dumps(summary, ensure_ascii=False))
+        return
+    print(f"runs: {summary['total_runs']}")
+    print(f"completed: {summary['completed']} ({summary['completion_rate']:.2%})")
+    print(f"average steps: {summary['average_steps']}")
+    print(f"total tokens: {summary['total_tokens']}")
+    print(f"prompt tokens: {summary['total_prompt_tokens']}")
+    print(f"completion tokens: {summary['total_completion_tokens']}")
+    print(f"cached tokens: {summary['total_cached_tokens']}")
+    print(f"cache hit rate: {summary['cache_hit_rate']:.2%}")
+    rate = summary["average_append_only_rate"]
+    print(f"append-only rate: {'n/a' if rate is None else f'{rate:.2%}'}")
+    print(f"folds: {summary['total_folds']}")
+    print(f"review verdicts: {summary['review_verdicts']}")
+    if isinstance(timings := summary.get("timings_ms"), dict):
+        print(
+            f"timings (ms): llm={timings.get('llm_ms', 0.0):.1f}, "
+            f"tool_exec={timings.get('tool_exec_ms', 0.0):.1f}, "
+            f"bash={timings.get('bash_exec_ms', 0.0):.1f}, "
+            f"snapshot={timings.get('snapshot_ms', 0.0):.1f}, "
+            f"scratch_fork={timings.get('scratch_fork_ms', 0.0):.1f}"
+        )
+    if "overlay_mounts" in summary or "copy_mounts" in summary:
+        print(f"scratch mounts: overlay={summary.get('overlay_mounts', 0)}, copy={summary.get('copy_mounts', 0)}")
+    if "error_events" in summary:
+        print(f"diagnostic errors logged: {summary['error_events']}")
+
+
+def _cmd_stats(args) -> int:
+    _print_telemetry_summary(config.summarise_runs(), output=args.output)
+    return 0
+
+
+def _cmd_telemetry(args) -> int:
+    action = getattr(args, "telemetry_action", "status") or "status"
+    if action in {"on", "enable", "off", "disable"}:
+        enable = action in {"on", "enable"}
+        cfg = config.load_config()
+        cfg["telemetry"] = enable
+        saved_path = config.save_config(cfg)
+        migrated = telemetry_mod.migrate_legacy_telemetry() if enable else None
+        report = telemetry_mod.status_report(cfg=cfg)
+        report["config_path"] = str(saved_path)
+        if migrated is not None:
+            report["migrated"] = migrated
+        if args.output == "json":
+            print(json.dumps(report, ensure_ascii=False))
+        else:
+            state_txt = "enabled" if enable else "disabled"
+            print(f"telemetry: {state_txt} in {saved_path} (local-only, never uploaded)")
+            if report["source"] == "env":
+                print("note: STEWARD_TELEMETRY environment variable is currently overriding config.json", file=sys.stderr)
+            print(f"directory: {report['telemetry_dir']}")
+        return 0
+    if action == "migrate":
+        res = {"schema": telemetry_mod.TELEMETRY_SCHEMA, "action": "migrate", **telemetry_mod.migrate_legacy_telemetry()}
+        if args.output == "json":
+            print(json.dumps(res, ensure_ascii=False))
+        else:
+            print(f"telemetry dir: {res['telemetry_dir']}")
+            print(f"migrated runs.jsonl: {res['migrated_runs']}")
+            print(f"migrated usage files: {res['migrated_usage_files']}")
+        return 0
+    if action == "summary":
+        _print_telemetry_summary(telemetry_mod.summarise_runs(), output=args.output)
+        return 0
+    if action == "errors":
+        rows = telemetry_mod.read_errors(limit=args.limit, session_id=getattr(args, "session", None))
+        if args.output == "json":
+            print(json.dumps({"schema": telemetry_mod.TELEMETRY_SCHEMA, "count": len(rows), "errors": rows},
+                             ensure_ascii=False))
+        elif not rows:
+            print("No diagnostic errors recorded.")
+        else:
+            for row in rows:
+                ts = row.get("timestamp") or row.get("ts_ms")
+                sid = row.get("session_id") or "-"
+                kind = row.get("kind") or "error"
+                mdl = row.get("model") or "-"
+                msg = row.get("error") or row.get("error_type") or ""
+                print(f"[{ts}] {kind} session={sid} model={mdl} {msg}")
+        return 0
+    if action == "clear":
+        target_dir = telemetry_mod._readonly_telemetry_dir()
+        if not getattr(args, "yes", False):
+            if not (sys.stdin.isatty() and sys.stdout.isatty()):
+                print("steward telemetry clear: pass --yes (-y) to confirm non-interactive deletion", file=sys.stderr)
+                return 2
+            ans = _BUILTIN_INPUT(f"Clear local telemetry records in {target_dir}? [y/N]: ").strip().lower()
+            if ans not in {"y", "yes"}:
+                print("cancelled")
+                return 0
+        res = telemetry_mod.clear_telemetry()
+        if args.output == "json":
+            print(json.dumps(res, ensure_ascii=False))
+        else:
+            print(f"cleared {res['removed_files']} telemetry files ({res['freed_bytes']} bytes) in {res['telemetry_dir']}")
+        return 0
+    report = telemetry_mod.status_report()
+    if args.output == "json":
+        print(json.dumps(report, ensure_ascii=False))
     else:
-        print(f"runs: {summary['total_runs']}")
-        print(f"completed: {summary['completed']} ({summary['completion_rate']:.2%})")
-        print(f"average steps: {summary['average_steps']}")
-        print(f"total tokens: {summary['total_tokens']}")
-        print(f"prompt tokens: {summary['total_prompt_tokens']}")
-        print(f"completion tokens: {summary['total_completion_tokens']}")
-        print(f"cached tokens: {summary['total_cached_tokens']}")
-        print(f"cache hit rate: {summary['cache_hit_rate']:.2%}")
-        rate = summary["average_append_only_rate"]
-        print(f"append-only rate: {'n/a' if rate is None else f'{rate:.2%}'}")
-        print(f"folds: {summary['total_folds']}")
-        print(f"review verdicts: {summary['review_verdicts']}")
+        print(f"telemetry: {'on' if report['enabled'] else 'off'} (source={report['source']}, local-only, never uploaded)")
+        print(f"directory: {report['telemetry_dir']}")
+        print(f"runs.jsonl: {report['runs_bytes']} B")
+        print(f"errors.jsonl: {report['errors_bytes']} B")
+        print(f"usage files: {report['usage_sessions']} ({report['usage_bytes']} B)")
+        if report["legacy_pending"]:
+            print("legacy data: pending migration (run `steward telemetry migrate` or next enabled turn)")
     return 0
 
 
@@ -1600,10 +1705,13 @@ def _cmd_doctor(args) -> int:
         if not cfg["ready"]:
             cfg["hint"] = "Run steward config to set the base URL, model, and API key."
     bash = {"path": bash_path, "ok": bool(bash_path)}
+    tel_report = telemetry_mod.status_report()
+    tel_info = {**_location(Path(tel_report["telemetry_dir"])), "enabled": tel_report["enabled"],
+                "source": tel_report["source"], "local_only": True, "ok": True}
     payload = {"schema": "steward.doctor.v1", "version": __version__, "platform": platform_info,
                "python": python, "bash": bash, "kernel_bridge": kernel, "state_dir": state, "config": cfg,
                'config_file': _location(cfg_path), 'auth': vault, 'store': state, 'blob_pool': pool,
-               'cwd': _location(Path.cwd())}
+               'telemetry': tel_info, 'cwd': _location(Path.cwd())}
     if args.output in {"json", "jsonl"}:
         print(json.dumps(payload, ensure_ascii=False))
     else:
@@ -1617,7 +1725,7 @@ def _cmd_doctor(args) -> int:
             print(_render_pixel_banner(_MARK_GRID, {0: title, 1: sub}, color=color, indent=""))
         else:
             print(f"Steward {__version__}")
-        for name in ('platform', 'python', 'bash', 'kernel_bridge', 'config', 'auth', 'store', 'blob_pool', 'cwd'):
+        for name in ('platform', 'python', 'bash', 'kernel_bridge', 'config', 'auth', 'store', 'blob_pool', 'telemetry', 'cwd'):
             check = payload[name]
             if name == "config":
                 status = "ready" if check["ready"] else "not ready"
@@ -1639,7 +1747,7 @@ def _cmd_trace(args) -> int:
         return 1
     with handle:
         payload = trace.build_session_trace(handle.store, active_branch_id=handle.branch_id,
-                                            entry=handle.entry, runs_path=config.runs_path(handle.store_root))
+                                            entry=handle.entry, runs_path=config.runs_path())
     html_path: Path | None = None
     if getattr(args, "html", None):
         html_path = Path(args.html).expanduser().resolve()
@@ -1756,8 +1864,11 @@ def _cmd_repl(args) -> int:
             store.reconnect()
             started = time.monotonic()
             store.running_here.clear()
-            telemetry = Telemetry(on_record=session.make_usage_sink(
-                handle.session_id, handle.cwd, resolved, main_branch_id=handle.branch_id, store_root=handle.store_root))
+            telemetry = Telemetry(
+                on_record=session.make_usage_sink(
+                    handle.session_id, handle.cwd, resolved, main_branch_id=handle.branch_id, store_root=handle.store_root),
+                on_error=session.make_error_sink(handle.session_id, handle.cwd, resolved),
+            )
             try:
                 result = _run_async(session.execute_turn(
                     handle, text, resolved, telemetry, review=args.review, max_steps=args.max_steps,
@@ -1989,6 +2100,8 @@ def _parser() -> argparse.ArgumentParser:
     config_parser = sub.add_parser("config", help="Manage OpenAI-compatible profiles.")
     config_parser.add_argument("--profile", default=argparse.SUPPRESS)
     config_parser.add_argument("--permissions", choices=(*VALID_PERMISSIONS, "none"), default=argparse.SUPPRESS)
+    config_parser.add_argument("--telemetry", choices=("on", "off"), default=None,
+                               help="Enable or disable local-only telemetry and diagnostics collection.")
     for option in ("--base-url", "--api", "--service-tier", "--api-key", "--model", "--effort",
                    "--fold-tokens", "--soft-fold-tokens"):
         config_parser.add_argument(option, default=argparse.SUPPRESS)
@@ -2061,6 +2174,21 @@ def _parser() -> argparse.ArgumentParser:
     reap_parser.add_argument("--undo", action="store_true",
                              help="After fencing, revert session edits while preserving concurrent user saves.")
     reap_parser.add_argument("--output", choices=("text", "json", "jsonl"), default=argparse.SUPPRESS)
+
+    telemetry_parser = sub.add_parser(
+        "telemetry", help="Manage local-only telemetry, diagnostics, and usage collection (never uploaded)."
+    )
+    telemetry_parser.add_argument(
+        "telemetry_action", nargs="?", default="status",
+        choices=("status", "on", "off", "enable", "disable", "summary", "errors", "clear", "migrate"),
+        help="Telemetry action (default: status).",
+    )
+    telemetry_parser.add_argument("--limit", type=_positive_int, default=20,
+                                  help="Maximum diagnostic error entries to return (default: 20).")
+    telemetry_parser.add_argument("--session", default=argparse.SUPPRESS, help="Filter diagnostic errors by session id.")
+    telemetry_parser.add_argument("-y", "--yes", action="store_true",
+                                  help="Skip confirmation prompt when clearing local telemetry.")
+    telemetry_parser.add_argument("--output", choices=("text", "json"), default=argparse.SUPPRESS)
 
     for name in ("review", "diff", "status", "sessions", "undo", "stats"):
         child = sub.add_parser(name)
@@ -2166,6 +2294,12 @@ def _main(argv: list[str] | None) -> int:
         return _cmd_undo(args)
     if args.command == "stats":
         return _cmd_stats(args)
+    if args.command == "telemetry":
+        try:
+            return _cmd_telemetry(args)
+        except (ValueError, OSError) as exc:
+            print(f"steward telemetry: {exc}", file=sys.stderr)
+            return 1
     parser.error(f"unknown command: {args.command}")
     return 2
 

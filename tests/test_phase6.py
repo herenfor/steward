@@ -164,8 +164,10 @@ def test_permissions_and_sensitive_files(repo, tmp_path, mode):
     store, ws = repo
     sensitive = config.sensitive_paths()
     assert config.config_path() in sensitive and not (ws / '.steward').exists()
-    paths = [config.config_path(), config.session_db_path('other'), config.session_usage_path('other'), config.runs_path()]
+    paths = [config.config_path(), config.session_db_path('other'), config.session_usage_path('other'),
+             config.runs_path(), config.errors_path()]
     for path in paths:
+        path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text('confidential')
     custom = tmp_path / 'private'
     custom.mkdir()

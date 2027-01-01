@@ -786,8 +786,6 @@ async def speculative_race(store: Store, base_node: str, task: str, model,
     if not isinstance(runner, reap.ScratchRunner):
         runner = reap.ScratchRunner(runner)
 
-    from .tools import slice_build_policy
-    candidate_policy = slice_build_policy(policy, len(paths))
     candidates = []
     for index, (path, label) in enumerate(zip(paths, labels)):
         if recon_branch is not None:
@@ -812,8 +810,9 @@ async def speculative_race(store: Store, base_node: str, task: str, model,
             setup_workspace(bound_ws)
         tools = (tools_factory or Tools)(db=store.db, workspace=bound_ws, tree_id=resolved_base_tree,
                                          logical_workspace=logical_workspace,
-                                         spill_dir=spill, policy=candidate_policy, permissions=permissions,
+                                         spill_dir=spill, policy=policy, permissions=permissions,
                                          verification_commands=verification_commands)
+        tools._build_fanout = len(paths)
         tools.writable &= Write.TREE
         candidate_messages = mcp.missing_context_notes(store, branch, default_system_prompt, prefix_context_notes)
         if recon_branch:

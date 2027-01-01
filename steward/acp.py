@@ -21,7 +21,7 @@ from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_ope
 from agent_runtime.batch import TaskSpec
 
 from . import (__version__, config, context, host, llm, loop, mcp, packs, reap, session as lifecycle,
-               skills, snapshots, workflows, worldline)
+               skills, snapshots, telemetry as _telemetry, workflows, worldline)
 from .dag import Store, VerificationContract, effect_history
 from .llm import SOFT_FOLD_TOKENS, OpenAIStreamClient, Telemetry, _ACTIVE_BRANCH, _to_daemon_thread
 from .paths import ExecutionPolicy, ReadMount, is_read_only_permission
@@ -421,9 +421,12 @@ class _Session:
             raise ValueError("operation requires a writable mode")
 
     def model(self, *, main: bool) -> OpenAIStreamClient:
-        telemetry = Telemetry(on_record=lifecycle.make_usage_sink(
-            self.sid, self.cwd, self.resolved, main_branch_id=self.branch_id if main else None,
-            store_root=self.store.store_root if self.store is not None else None))
+        telemetry = Telemetry(
+            on_record=lifecycle.make_usage_sink(
+                self.sid, self.cwd, self.resolved, main_branch_id=self.branch_id if main else None,
+                store_root=self.store.store_root if self.store is not None else None),
+            on_error=lifecycle.make_error_sink(self.sid, self.cwd, self.resolved),
+        )
         return lifecycle.make_model(self.resolved, telemetry)  # Shares the CLI's OAuth bearer slot.
 
     def flush_live(self, active: bool) -> None:
@@ -1294,10 +1297,16 @@ class _Server:
         lifecycle.append_run({"session_id": sid, "branch_id": branch_id, "cwd": str(session.cwd),
                               "model": resolved["model"], "reasoning_effort": resolved["reasoning_effort"],
                               "state": result.state, "steps": result.steps, "error": result.error,
-                              "elapsed_ms": (time.monotonic() - started) * 1000, "telemetry": summary}, self.store_root)
+                              "elapsed_ms": (time.monotonic() - started) * 1000,
+                              "timings_ms": summary.get("timings_ms"), "scratch": summary.get("scratch"),
+                              "telemetry": summary}, self.store_root)
         return {**response, "usage": _usage(summary)}
 
     async def run_turn(self, session: _Session, text: str, images: list[dict[str, str]], branch, model, runner):
+        with _telemetry.telemetry_scope(getattr(model, "telemetry", None)):
+            return await self._run_turn_inner(session, text, images, branch, model, runner)
+
+    async def _run_turn_inner(self, session: _Session, text: str, images: list[dict[str, str]], branch, model, runner):
         store, branch_id = session.store, session.branch_id
         read_only = is_read_only_permission(session.mode)
         policy = getattr(session, 'policy', None) or self.policy

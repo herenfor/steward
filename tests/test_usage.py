@@ -44,7 +44,7 @@ def rows_for(sid, cwd, window):
 
 def test_append_usage_path_modes_sanitization_and_short_write(tmp_path, monkeypatch):
     # Don't resolve via config first: count opens during cold state setup too.
-    path = tmp_path / "home/state/usage/abc-1.jsonl"
+    path = tmp_path / "home/state/telemetry/usage/abc-1.jsonl"
     assert not path.parent.exists()
     real_open, real_write = os.open, os.write
     opens, writes = [], []
@@ -235,7 +235,7 @@ def test_repl_binds_current_configuration_per_turn(workspace, monkeypatch):
     assert [(r['telemetry']['calls'], r['telemetry']['prompt_tokens']) for r in config.read_runs()] == [(2, 16), (1, 5)]
 
 
-def test_usage_mirror_store_override_pinning_and_model_canonicalization(tmp_path, monkeypatch):
+def test_usage_store_override_pinning_and_model_canonicalization(tmp_path, monkeypatch):
     identity = tmp_path / "identity"
     hot = tmp_path / "hot"
     monkeypatch.setenv("STEWARD_HOME", str(identity))
@@ -243,10 +243,9 @@ def test_usage_mirror_store_override_pinning_and_model_canonicalization(tmp_path
 
     sink = session.make_usage_sink("mir-1", "/ws", {"model": "auto/gpt-6.3-astra", "fold_tokens": 200_000},
                                    main_branch_id="b1", store_root=hot)
-    # Changing env after sink creation must not switch mirror or store domains.
+    # Changing env after sink creation must not switch telemetry or store domains.
     monkeypatch.setenv("STEWARD_HOME", str(tmp_path / "other-identity"))
     monkeypatch.setenv("STEWARD_STORE_DIR", str(tmp_path / "other-hot"))
-    (hot / "usage").mkdir(parents=True, exist_ok=True)
     rec = RequestRecord(
         branch_id="b1", prompt_tokens=100, cached_tokens=80, uncached_tokens=20, completion_tokens=10,
         elapsed_ms=12.5, attempts=1, finish_reason="stop", text_chars=2, tool_calls=0,
@@ -255,26 +254,73 @@ def test_usage_mirror_store_override_pinning_and_model_canonicalization(tmp_path
     )
     sink(rec)
 
-    primary = hot / "usage/mir-1.jsonl"
-    mirrored = identity / "state/usage/mir-1.jsonl"
-    assert primary.is_file() and mirrored.is_file()
-    assert primary.read_text() == mirrored.read_text()
-    assert stat.S_IMODE(mirrored.parent.stat().st_mode) == 0o700
-    assert stat.S_IMODE(mirrored.stat().st_mode) == 0o600
+    canonical = identity / "state/telemetry/usage/mir-1.jsonl"
+    assert canonical.is_file()
+    assert not (hot / "usage").exists() and not (hot / "telemetry").exists()
+    assert stat.S_IMODE(canonical.parent.stat().st_mode) == 0o700
+    assert stat.S_IMODE(canonical.stat().st_mode) == 0o600
     assert not (identity / "state/sessions").exists()
     assert not (tmp_path / "other-identity").exists()
-    row = json.loads(mirrored.read_text())
+    row = json.loads(canonical.read_text())
     assert row["model"] == "gpt-6.3-astra"
 
-    # Toggle off & read-only mirror resilience
-    monkeypatch.setenv("STEWARD_HOME", str(identity))
-    monkeypatch.setenv("STEWARD_STORE_DIR", str(hot))
-    monkeypatch.setenv("STEWARD_USAGE_MIRROR", "0")
-    assert config.mirror_usage_dir(hot) is None
-    monkeypatch.delenv("STEWARD_USAGE_MIRROR")
-    (identity / "state/usage").chmod(0o500)
-    try:
-        config.append_usage("mir-2", {"ok": True}, hot, mirror_dir=identity / "state/usage")
-        assert (hot / "usage/mir-2.jsonl").is_file()
-    finally:
-        (identity / "state/usage").chmod(0o700)
+
+def test_telemetry_toggle_off_on_cli_errors_timings_clear_and_migration(workspace, tmp_path, monkeypatch, capsys):
+    from steward import telemetry as tel_mod
+    from steward.llm import AttemptRecord
+
+    state_root = tmp_path / "home/state"
+    # 1. Seed pre-v2.15 legacy runs.jsonl and usage/*.jsonl and verify lossless migration
+    (state_root / "usage").mkdir(parents=True, exist_ok=True)
+    (state_root / "runs.jsonl").write_text('{"session_id":"old-1","state":"COMPLETE","steps":2,"telemetry":{"prompt_tokens":50,"cached_tokens":40,"completion_tokens":10}}\n')
+    (state_root / "usage/old-1.jsonl").write_text('{"schema":"steward.usage.v1","request_id":"r-old","prompt_tokens":50}\n')
+
+    assert cli.main(["telemetry", "migrate", "--output", "json"]) == 0
+    mig = json.loads(capsys.readouterr().out)
+    assert mig["migrated_runs"] is True and mig["migrated_usage_files"] == 1
+    assert not (state_root / "runs.jsonl").exists() and not (state_root / "usage").exists()
+    assert (state_root / "telemetry/runs.jsonl").is_file()
+    assert (state_root / "telemetry/usage/old-1.jsonl").is_file()
+
+    # 2. Disable telemetry persistently via CLI -> zero new usage/runs/errors written during a turn
+    assert cli.main(["telemetry", "off", "--output", "json"]) == 0
+    off_rep = json.loads(capsys.readouterr().out)
+    assert off_rep["enabled"] is False and off_rep["source"] == "config"
+    assert cli.main(["telemetry", "clear", "--yes", "--output", "json"]) == 0
+    clr = json.loads(capsys.readouterr().out)
+    assert clr["removed_files"] == 2
+
+    monkeypatch.setattr(OpenAIStreamClient, "_stream_once", lambda *_: ModelReply(
+        text="done", usage=Usage(prompt_tokens=20, completion_tokens=5)))
+    assert cli.main(["run", "quiet task", "--cwd", str(workspace), "--base-url", "http://offline",
+                     "--model", "m", "--output", "json"]) == 0
+    run_out = json.loads(capsys.readouterr().out)
+    assert not (state_root / "telemetry/runs.jsonl").exists()
+    assert not list((state_root / "telemetry/usage").glob("*.jsonl"))
+    assert config.read_live_state(run_out["session_id"])["live_unrecorded"] is False
+
+    # 3. Re-enable and verify sub-phase timings + diagnostic error recording
+    assert cli.main(["telemetry", "on", "--output", "json"]) == 0
+    capsys.readouterr()
+    attempts = [0]
+
+    def flaky_stream(client, *args):
+        attempts[0] += 1
+        if attempts[0] == 1:
+            client.telemetry.observe_attempt(AttemptRecord(
+                branch_id="main", attempt=1, ok=False, elapsed_ms=15.0,
+                http_status=502, error_type="ModelHTTPError", error="upstream 502", retryable=True))
+        if attempts[0] == 1:
+            return ModelReply(usage=Usage(prompt_tokens=30, completion_tokens=4),
+                              tool_calls=[ToolCall("c1", "bash", {"command": "true"})])
+        return ModelReply(text="ok", usage=Usage(prompt_tokens=40, cached_tokens=30, completion_tokens=6))
+
+    monkeypatch.setattr(OpenAIStreamClient, "_stream_once", flaky_stream)
+    assert cli.main(["run", "timed task", "--cwd", str(workspace), "--base-url", "http://offline",
+                     "--model", "m", "--output", "json"]) == 0
+    capsys.readouterr()
+    last_run = tel_mod.read_runs()[-1]
+    assert last_run["timings_ms"]["tool_exec_ms"] >= 0 and last_run["timings_ms"]["snapshot_ms"] > 0
+    assert cli.main(["telemetry", "errors", "--limit", "5", "--output", "json"]) == 0
+    err_rep = json.loads(capsys.readouterr().out)
+    assert err_rep["count"] == 1 and err_rep["errors"][0]["http_status"] == 502

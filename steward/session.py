@@ -16,11 +16,11 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
-from . import auth, config, llm, loop, mcp, reap, snapshots, trace, worldline
+from . import auth, config, llm, loop, mcp, reap, snapshots, telemetry as _telemetry, trace, worldline
 from .bridge import KernelBridge
 from .context import is_genuine_user_task
 from .dag import Store, effect_history
-from .llm import OpenAIStreamClient, RequestRecord, Telemetry
+from .llm import AttemptRecord, OpenAIStreamClient, RequestRecord, Telemetry
 from .paths import DEFAULT_PERMISSIONS, ExecutionPolicy, is_read_only_permission
 from .race_apply import apply_tree_delta
 from .tools import DEFAULT_SYSTEM_PROMPT, Write
@@ -104,10 +104,13 @@ def make_usage_sink(session_id: str, cwd: str | Path, resolved: dict, *,
     """Bind transport records to one user turn, including its side branches."""
     lock = threading.Lock()
     turn_started = False
-    pinned_mirror = config.mirror_usage_dir(store_root)
+    enabled = _telemetry.is_enabled()
+    pinned_dir = _telemetry.telemetry_dir() if enabled else None
 
     def emit(record: RequestRecord) -> None:
         nonlocal turn_started
+        if not enabled:
+            return
         is_main = main_branch_id is not None and record.branch_id == main_branch_id
         with lock:
             is_turn_start = not turn_started and (is_main or main_branch_id is None)
@@ -125,14 +128,39 @@ def make_usage_sink(session_id: str, cwd: str | Path, resolved: dict, *,
                 "is_main_branch": is_main, "is_turn_start": is_turn_start,
             }
             try:
-                if pinned_mirror is None:
-                    config.append_usage(session_id, row, store_root)
-                else:
-                    config.append_usage(session_id, row, store_root, mirror_dir=pinned_mirror)
+                config.append_usage(session_id, row, pinned_dir)
             except Exception:  # Usage reporting is best effort.
                 pass
 
     return emit
+
+
+def make_error_sink(session_id: str | None, cwd: str | Path, resolved: dict, *,
+                    telemetry_root: Path | None = None,
+                    enabled: bool | None = None) -> Callable[[AttemptRecord], None]:
+    """Record failed/retried LLM transport attempts to local telemetry/errors.jsonl."""
+    eff_enabled = _telemetry.is_enabled() if enabled is None else enabled
+    pinned_dir = (telemetry_root or _telemetry.telemetry_dir()) if eff_enabled else None
+
+    def emit_error(attempt: AttemptRecord) -> None:
+        if not eff_enabled:
+            return
+        try:
+            config.append_error({
+                "kind": "llm_retry" if attempt.retryable else "llm_error",
+                "session_id": session_id, "branch_id": attempt.branch_id, "cwd": str(cwd),
+                "model": config.canonical_usage_model(resolved.get("model")),
+                "api": attempt.api, "service_tier": attempt.service_tier,
+                "reasoning_effort": attempt.reasoning_effort, "attempt": attempt.attempt,
+                "http_status": attempt.http_status, "retryable": attempt.retryable,
+                "mid_stream": attempt.mid_stream, "ttft_ms": attempt.ttft_ms,
+                "duration_ms": round(attempt.elapsed_ms, 3),
+                "error_type": attempt.error_type, "error": attempt.error,
+            }, pinned_dir)
+        except Exception:
+            pass
+
+    return emit_error
 
 
 def find_session_entry(session_id: str, store_root=None, *, index=None) -> tuple[Path, dict] | None:
@@ -358,9 +386,14 @@ def result_payload(*, session_id: str, result: InplaceResult, elapsed_ms: float,
     }
 
 
-def append_run(record: dict, store_root: Path | None) -> bool:
+def append_run(record: dict, store_root: Path | None = None, *,
+               telemetry_root: Path | None = None, enabled: bool | None = None) -> bool:
+    eff_enabled = _telemetry.is_enabled() if enabled is None else enabled
+    if not eff_enabled:
+        return True
+    target = telemetry_root if telemetry_root is not None else _telemetry.telemetry_dir()
     try:
-        config.append_run(record, store_root)
+        config.append_run(record, target)
     except Exception as exc:
         print(f'steward: warning: could not append runs.jsonl ({exc})', file=sys.stderr)
         return False
@@ -370,7 +403,10 @@ def append_run(record: dict, store_root: Path | None) -> bool:
 def _append_run(handle: SessionHandle, resolved: dict, telemetry: Telemetry, elapsed_ms: float, *,
                 state: str, steps: int, error: str | None, files_changed: list[str],
                 review_enabled: bool = False, folded: int = 0, tool_counts=None,
-                review_verdict: str | None = None, branch_id: str | None = None, **metadata) -> bool:
+                review_verdict: str | None = None, branch_id: str | None = None,
+                telemetry_root: Path | None = None, telemetry_enabled: bool | None = None,
+                **metadata) -> bool:
+    full_summary = telemetry_payload(telemetry)
     return append_run({
         "session_id": handle.session_id, "branch_id": branch_id or handle.branch_id,
         "cwd": str(handle.cwd), **metadata,
@@ -378,12 +414,16 @@ def _append_run(handle: SessionHandle, resolved: dict, telemetry: Telemetry, ela
         "review_enabled": review_enabled, "state": state, "steps": steps,
         "elapsed_ms": round(elapsed_ms, 3), "error": error, "folded": folded,
         "tool_counts": tool_counts or {}, "files_changed": files_changed,
-        "review_verdict": review_verdict, "telemetry": run_telemetry(telemetry),
-    }, handle.store_root)
+        "review_verdict": review_verdict,
+        "timings_ms": full_summary.get("timings_ms"),
+        "scratch": full_summary.get("scratch"),
+        "telemetry": {key: full_summary.get(key) for key in _RUN_TELEMETRY_KEYS},
+    }, handle.store_root, telemetry_root=telemetry_root, enabled=telemetry_enabled)
 
 
 def record_run(handle: SessionHandle, resolved: dict, result: InplaceResult, telemetry: Telemetry,
-               elapsed_ms: float, *, review_enabled: bool, leased: bool = False) -> bool:
+               elapsed_ms: float, *, review_enabled: bool, leased: bool = False,
+               telemetry_root: Path | None = None, telemetry_enabled: bool | None = None) -> bool:
     entry = handle.entry
     handle.branch_id = entry["branch_id"] = result.branch_id
     if not leased:
@@ -392,7 +432,8 @@ def record_run(handle: SessionHandle, resolved: dict, result: InplaceResult, tel
     return _append_run(handle, resolved, telemetry, elapsed_ms, state=result.state, steps=result.steps,
                        error=result.error, folded=result.folded, tool_counts=result.tool_counts,
                        files_changed=result.files_changed, review_enabled=review_enabled,
-                       review_verdict=result.review.verdict if result.review else None)
+                       review_verdict=result.review.verdict if result.review else None,
+                       telemetry_root=telemetry_root, telemetry_enabled=telemetry_enabled)
 
 
 class _LeaseHeartbeat(threading.Thread):
@@ -414,13 +455,15 @@ class _LeaseHeartbeat(threading.Thread):
 
 
 class SessionLease:
-    def __init__(self, handle: SessionHandle, on_event, *, on_record=None):
+    def __init__(self, handle: SessionHandle, on_event, *, on_record=None, on_error=None):
         self.handle = handle
         self.on_event = on_event
         self.steps = 0
         self.lock = threading.Lock()
         self.heartbeat = _LeaseHeartbeat(self.flush)
-        self.telemetry = Telemetry(on_record=on_record)
+        self.telemetry_enabled = _telemetry.is_enabled()
+        self.telemetry_root = _telemetry.telemetry_dir() if self.telemetry_enabled else None
+        self.telemetry = Telemetry(on_record=on_record, on_error=on_error)
         self.started = time.monotonic()
 
     def elapsed_ms(self) -> float:
@@ -488,7 +531,8 @@ def _record_exception(lease: SessionLease, resolved: dict, exc: BaseException, i
             error = f"{type(exc).__name__}: {exc}"
         recorded = _append_run(handle, resolved, lease.telemetry, elapsed_ms, error=error, files_changed=changed,
                                state="INCOMPLETE" if interrupted else "FAILED", steps=lease.steps if interrupted else 0,
-                               review_enabled=review_enabled, **race)
+                               review_enabled=review_enabled, telemetry_root=lease.telemetry_root,
+                               telemetry_enabled=lease.telemetry_enabled, **race)
     except Exception:  # never mask the original error
         recorded = False
     lease.flush(unrecorded=not recorded, clear_owner=True)
@@ -525,7 +569,8 @@ async def execute_turn(handle: SessionHandle, prompt: str, resolved: dict, telem
                                max_worldlines=resolved.get('max_worldlines', 4),
                                timeout=resolved.get('worldline_timeout'),
                                child_tools=mcp.bind_tools(tools_factory, bus))
-    with (bus or nullcontext(), llm.causal_scope(session=sid, branch=handle.branch_id, role="trunk", parent_branch=None),
+    with (bus or nullcontext(), _telemetry.telemetry_scope(telemetry),
+          llm.causal_scope(session=sid, branch=handle.branch_id, role="trunk", parent_branch=None),
           reap.TrackedBatchRunner(4, session_id=sid, store_root=handle.store_root) as runner,
           worldline.trunk_scope(turn), _attached_model(resolved, telemetry, model_factory, attach_client) as client):
         return await run_turn_inplace(
@@ -546,8 +591,11 @@ async def run_turn(handle: SessionHandle, prompt: str, resolved: dict, *, review
                    policy: ExecutionPolicy | None = None, tools_factory=None,
                    max_steps: int = 120, new_turn: bool = False, on_event=None,
                    model_factory=make_model, attach_client=None, interrupted_reason=None) -> TurnOutcome:
-    lease = SessionLease(handle, on_event, on_record=make_usage_sink(
-        handle.session_id, handle.cwd, resolved, main_branch_id=handle.branch_id, store_root=handle.store_root))
+    lease = SessionLease(
+        handle, on_event,
+        on_record=make_usage_sink(handle.session_id, handle.cwd, resolved, main_branch_id=handle.branch_id, store_root=handle.store_root),
+        on_error=make_error_sink(handle.session_id, handle.cwd, resolved),
+    )
     telemetry = lease.telemetry
     try:
         lease.start()
@@ -561,7 +609,8 @@ async def run_turn(handle: SessionHandle, prompt: str, resolved: dict, *, review
         await asyncio.sleep(0)  # Honor cancellation before recording the finished turn.
         elapsed_ms = lease.elapsed_ms()
         lease.steps = result.steps
-        recorded = record_run(handle, resolved, result, telemetry, elapsed_ms, review_enabled=review, leased=True)
+        recorded = record_run(handle, resolved, result, telemetry, elapsed_ms, review_enabled=review, leased=True,
+                              telemetry_root=lease.telemetry_root, telemetry_enabled=lease.telemetry_enabled)
         lease.flush(unrecorded=not recorded, clear_owner=True)
         if result.review is not None:
             lease.emit({"type": "review.finished", "branch_id": result.review.branch_id,
@@ -659,25 +708,29 @@ def _relocate_venv_scripts(source: Path, clone: Path) -> None:
 
 def clone_heavy_deps(cwd: Path, candidate_ws: Path) -> None:
     """Seed ignored dependencies without ever aliasing a live, writable inode."""
-    for name in ('node_modules', '.venv'):
-        src, dst = cwd / name, candidate_ws / name
-        if src.is_symlink() or not src.is_dir() or dst.exists() or dst.is_symlink():
-            continue
-        # A slow or over-budget optional seed must not wedge the session's DB pipe.
-        try:
-            with KernelBridge(':memory:') as kernel:
-                kernel.request('clone_tree_cow', source=str(src), target=str(dst))
-        except ValueError:
-            continue  # The kernel removes only a tree it created itself.
-        except TimeoutError:
-            shutil.rmtree(dst, ignore_errors=True)
-            continue
-        if name == '.venv':
+    t0 = time.perf_counter()
+    try:
+        for name in ('node_modules', '.venv'):
+            src, dst = cwd / name, candidate_ws / name
+            if src.is_symlink() or not src.is_dir() or dst.exists() or dst.is_symlink():
+                continue
+            # A slow or over-budget optional seed must not wedge the session's DB pipe.
             try:
-                _relocate_venv_scripts(src, dst)
-            except OSError:
-                # Never expose a partially relocated environment on fallback.
-                shutil.rmtree(dst)
+                with KernelBridge(':memory:') as kernel:
+                    kernel.request('clone_tree_cow', source=str(src), target=str(dst))
+            except ValueError:
+                continue  # The kernel removes only a tree it created itself.
+            except TimeoutError:
+                shutil.rmtree(dst, ignore_errors=True)
+                continue
+            if name == '.venv':
+                try:
+                    _relocate_venv_scripts(src, dst)
+                except OSError:
+                    # Never expose a partially relocated environment on fallback.
+                    shutil.rmtree(dst)
+    finally:
+        _telemetry.record_phase("scratch_fork_ms", (time.perf_counter() - t0) * 1000.0)
 
 
 async def run_race(handle: SessionHandle, prompt: str, resolved: dict, *, strategies: list[str],
@@ -689,8 +742,11 @@ async def run_race(handle: SessionHandle, prompt: str, resolved: dict, *, strate
     policy.validate_workspace(cwd, store_root=store.store_root)
     protected = policy.protected_for(cwd)
     n = len(strategies)
-    lease = SessionLease(handle, on_event, on_record=make_usage_sink(
-        handle.session_id, cwd, resolved, store_root=handle.store_root))
+    lease = SessionLease(
+        handle, on_event,
+        on_record=make_usage_sink(handle.session_id, cwd, resolved, store_root=handle.store_root),
+        on_error=make_error_sink(handle.session_id, cwd, resolved),
+    )
     telemetry = lease.telemetry
     race_root = None
     scratch = None
@@ -717,7 +773,8 @@ async def run_race(handle: SessionHandle, prompt: str, resolved: dict, *, strate
                     "branch_id": initial_branch_id, "cwd": str(cwd), "model": resolved.get("model"),
                     "mode": "race", "candidates": n, "recon_steps": recon_steps})
         specs = resolved.get('mcp_servers')
-        with ((mcp.McpBus(specs, session_id=handle.session_id, store_root=handle.store_root) if specs else nullcontext()) as bus,
+        with (_telemetry.telemetry_scope(telemetry, root=lease.telemetry_root, enabled=lease.telemetry_enabled),
+              (mcp.McpBus(specs, session_id=handle.session_id, store_root=handle.store_root) if specs else nullcontext()) as bus,
               llm.causal_scope(session=handle.session_id, branch=initial_branch_id, role="trunk", parent_branch=None),
               reap.TrackedBatchRunner(max(4, n * 2), session_id=handle.session_id, store_root=handle.store_root) as runner,
               _attached_model(resolved, telemetry, model_factory, attach_client) as client):
@@ -801,7 +858,8 @@ async def run_race(handle: SessionHandle, prompt: str, resolved: dict, *, strate
         lease.steps = total_steps
         recorded = _append_run(handle, resolved, telemetry, elapsed_ms, mode="race", candidates=n, **details,
                                state=state, steps=total_steps, error=error, files_changed=changed,
-                               folded=sum(r.folded for r in race.results.values()), tool_counts=tool_counts)
+                               folded=sum(r.folded for r in race.results.values()), tool_counts=tool_counts,
+                               telemetry_root=lease.telemetry_root, telemetry_enabled=lease.telemetry_enabled)
         lease.flush(unrecorded=not recorded, clear_owner=True)
         lease.emit({"type": "turn.completed", "session_id": handle.session_id,
                     "branch_id": handle.branch_id, "winner_branch": winner, "state": state,
@@ -1017,11 +1075,14 @@ async def review_in_store(store: Store, branch_id: str, entry: dict, resolved: d
                           max_steps: int = DEFAULT_REVIEW_MAX_STEPS, model_factory=make_model) -> ReviewResult:
     branch = store.branch(branch_id)
     sid = entry.get("session_id")
-    on_record = make_usage_sink(sid, entry.get('workspace') or branch.workspace or '', resolved,
-                                store_root=store.store_root) if sid else None
-    with (llm.causal_scope(session=sid, role="review", parent_branch=branch_id),
+    ws_hint = entry.get('workspace') or branch.workspace or ''
+    on_record = make_usage_sink(sid, ws_hint, resolved, store_root=store.store_root) if sid else None
+    on_error = make_error_sink(sid, ws_hint, resolved) if sid else None
+    rev_tel = Telemetry(on_record=on_record, on_error=on_error)
+    with (_telemetry.telemetry_scope(rev_tel),
+          llm.causal_scope(session=sid, role="review", parent_branch=branch_id),
           reap.TrackedBatchRunner(4, session_id=sid, store_root=store.store_root) as runner,
-          _attached_model(resolved, Telemetry(on_record=on_record), model_factory, None) as client):
+          _attached_model(resolved, rev_tel, model_factory, None) as client):
         return await blind_review(
             store, branch.head_id, last_user_task(store, branch_id),
             client, runner,

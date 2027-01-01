@@ -46,6 +46,7 @@ description: >-
 ~/.local/bin/steward status --cwd /path/to/repo --output json
 ~/.local/bin/steward sessions --output json
 ~/.local/bin/steward stats --output json
+~/.local/bin/steward telemetry status --output json  # on | off | summary | errors --limit 20 | clear --yes | migrate
 ~/.local/bin/steward diff --cwd /path/to/repo
 ~/.local/bin/steward undo --cwd /path/to/repo
 ~/.local/bin/steward trace --cwd /path/to/repo --html /tmp/steward-trace.html

@@ -400,11 +400,9 @@ class SplitTurn:
     async def _run_children(self, store, model, tools, runner, node, tree, tasks, budget, prompt, on_event,
                             *, paths=None, bus=None):
         from . import llm, loop, workflows
-        from .tools import slice_build_policy
 
         system = store.branch(self.trunk).system_prompt
         probe = paths is None
-        slice_policy = tools.policy if probe else slice_build_policy(tools.policy, len(tasks))
         hard_timeout = (float(self.timeout) if self.timeout is not None
                         else default_worldline_timeout(getattr(model, 'reasoning_effort', None)))
         soft_margin = min(180.0, hard_timeout * 0.2)
@@ -425,10 +423,12 @@ class SplitTurn:
                 frozen = tools.definitions() if probe else tools._wire_definitions
                 local = (self.child_tools or Tools)(
                     db=store.db, workspace=path, tree_id=tree, permissions=tools.permissions if probe else 'workspace-write',
-                    allowed=tools.allowed, spill_dir=tools.spill_dir, policy=slice_policy, verification_commands=(),
+                    allowed=tools.allowed, spill_dir=tools.spill_dir, policy=tools.policy, verification_commands=(),
                     **({'logical_workspace': tools.workspace} if not probe and self.child_tools is None and tools.workspace is not None else {}),
                     **({'wire_definitions': frozen} if frozen is not None else {}),
                     **({'read_only_probe': True, 'snapshot_root': tools.workspace or tools.snapshot_root} if probe else {}))
+                if not probe:
+                    local._build_fanout = len(tasks)
                 local.writable &= Write.TREE
                 soft_deadline = time.monotonic() + max(0.0, hard_timeout - soft_margin)
                 async with asyncio.timeout(hard_timeout):
