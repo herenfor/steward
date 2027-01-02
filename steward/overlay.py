@@ -123,6 +123,12 @@ def overlay_mode() -> str:
     raise ValueError(f"invalid STEWARD_OVERLAY value {raw!r}; expected auto, off, or require")
 
 
+def is_namespace_ready() -> bool:
+    """Return True if the unprivileged user+mount namespace is active in this process."""
+    with _LOCK:
+        return bool(_NS_READY)
+
+
 def ensure_namespace() -> bool:
     """Enter a private 1:1 user+mount namespace once while single-threaded."""
     global _NS_READY, _SAVED_PERMITTED

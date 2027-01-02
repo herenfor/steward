@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
 import json
 import math
 import os
@@ -25,8 +26,15 @@ def _encode(data: bytes) -> str:
     return base64.b64encode(data).decode('ascii')
 
 
-def attachment(preview: dict) -> dict:
-    return {k: preview[k] for k in ('mime_type', 'blob_sha256', 'width', 'height')}
+def attachment(preview: dict, *, source_key: str | None = None, source_sha256: str | None = None) -> dict:
+    item = {k: preview[k] for k in ('mime_type', 'blob_sha256', 'width', 'height')}
+    key = preview.get('source_key') if source_key is None else source_key
+    sha = preview.get('source_sha256') if source_sha256 is None else source_sha256
+    if key is not None:
+        item['source_key'] = str(key)
+    if sha is not None:
+        item['source_sha256'] = str(sha)
+    return item
 
 
 def _options(args: dict) -> dict:
@@ -73,7 +81,8 @@ def _audio(db, data, header, **options):
     return text, [attachment(result)]
 
 
-async def inspect(db, suffix: str, data: bytes, arguments: dict, env: dict) -> tuple[str, list[dict]]:
+async def inspect(db, suffix: str, data: bytes, arguments: dict, env: dict, *,
+                  source_key: str | None = None, source_sha256: str | None = None) -> tuple[str, list[dict]]:
     if len(data) > MAX_BYTES:
         raise ValueError('media exceeds the 256 MiB read limit')
     options = _options(arguments)
@@ -83,19 +92,25 @@ async def inspect(db, suffix: str, data: bytes, arguments: dict, env: dict) -> t
                   f"{result['color']}, {result['byte_size']} bytes")
         if result.get('frame_count', 1) > 1:
             header += f", {result['frame_count']} frames, {result['duration_sec']:.3f}s"
-        return _visual(result, header)
-    header = f'{suffix[1:].upper()}, {len(data)} bytes'
-    if suffix == '.wav':
-        return await asyncio.to_thread(_audio, db, data, header, format='wav',
-                                       start_sec=options['start_sec'], end_sec=options['end_sec'])
-    ffmpeg, probe = (_find(name, env) for name in ('ffmpeg', 'ffprobe'))
-    if not ffmpeg or not probe:
-        return f'{header}; header {data[:16].hex(" ")}. Install ffmpeg and ffprobe to preview.', []
-    # Both programs only ever see this copy, never the path supplied to read.
-    with tempfile.TemporaryDirectory(prefix='steward-media-') as directory:
-        with tempfile.NamedTemporaryFile(dir=directory, suffix=suffix, delete=False) as stream:
-            await asyncio.to_thread(stream.write, data)
-        return await _container(db, stream.name, header, env, ffmpeg, probe, **options)
+        text, images = _visual(result, header)
+    else:
+        header = f'{suffix[1:].upper()}, {len(data)} bytes'
+        if suffix == '.wav':
+            text, images = await asyncio.to_thread(_audio, db, data, header, format='wav',
+                                                   start_sec=options['start_sec'], end_sec=options['end_sec'])
+        else:
+            ffmpeg, probe = (_find(name, env) for name in ('ffmpeg', 'ffprobe'))
+            if not ffmpeg or not probe:
+                return f'{header}; header {data[:16].hex(" ")}. Install ffmpeg and ffprobe to preview.', []
+            # Both programs only ever see this copy, never the path supplied to read.
+            with tempfile.TemporaryDirectory(prefix='steward-media-') as directory:
+                with tempfile.NamedTemporaryFile(dir=directory, suffix=suffix, delete=False) as stream:
+                    await asyncio.to_thread(stream.write, data)
+                text, images = await _container(db, stream.name, header, env, ffmpeg, probe, **options)
+    if source_key is not None and images:
+        sha = source_sha256 if source_sha256 is not None else hashlib.sha256(data).hexdigest()
+        images = [attachment(img, source_key=source_key, source_sha256=sha) for img in images]
+    return text, images
 
 
 def _find(name, env):

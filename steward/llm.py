@@ -36,6 +36,8 @@ from typing import Any, Callable
 from urllib.parse import SplitResult, unquote, urljoin, urlparse, urlsplit
 from urllib.request import Request, getproxies, proxy_bypass
 
+from . import budget
+
 
 # -- Wire types, errors & telemetry ------------------------------------------
 
@@ -70,6 +72,8 @@ _ACTIVE_ROLE: contextvars.ContextVar[str | None] = contextvars.ContextVar("_ACTI
 _ACTIVE_REQUEST: contextvars.ContextVar[str | None] = contextvars.ContextVar("_ACTIVE_REQUEST", default=None)
 _ACTIVE_ABORT: contextvars.ContextVar["_AbortHandle | None"] = contextvars.ContextVar("_ACTIVE_ABORT", default=None)
 _ACTIVE_TIMEOUTS: contextvars.ContextVar[tuple[float, float] | None] = contextvars.ContextVar("_ACTIVE_TIMEOUTS", default=None)
+_ACTIVE_CLOSING: contextvars.ContextVar[bool] = contextvars.ContextVar("_ACTIVE_CLOSING", default=False)
+_BUDGET_ADMITTED: contextvars.ContextVar[bool] = contextvars.ContextVar("_BUDGET_ADMITTED", default=False)
 _UNSET = object()
 HANDOFF_SUFFIX = ":handoff"
 _LONG_WAIT_STALL_SECONDS = 180.0
@@ -201,27 +205,87 @@ class ModelResponseError(ValueError):
     """The provider returned an incomplete or invalid response."""
 
     def __init__(self, *args: object, truncated: bool = False, part: str = "reply",
-                 tool: str | None = None) -> None:
+                 tool: str | None = None, usage: Any = None) -> None:
         super().__init__(*args)
         self.truncated = truncated
         self.part = part
         self.tool = tool
+        self.usage = usage
 
     @classmethod
-    def output_limit(cls, part: str, tool: str | None = None) -> ModelResponseError:
+    def output_limit(cls, part: str, tool: str | None = None, *, usage: Any = None) -> ModelResponseError:
         return cls(f"model output was truncated during {part} (finish_reason=length)",
-                   truncated=True, part=part, tool=tool)
+                   truncated=True, part=part, tool=tool, usage=usage)
+
+
+class BudgetExhausted(Exception):
+    """Raised when an active per-turn budget refuses or halts a model call."""
+
+
+def _extract_usage_tokens(usage: Any) -> tuple[int | None, int | None, int | None]:
+    if usage is None:
+        return None, None, None
+    if isinstance(usage, dict):
+        inp = usage.get("prompt_tokens") if "prompt_tokens" in usage else usage.get("input_tokens")
+        out = usage.get("completion_tokens") if "completion_tokens" in usage else usage.get("output_tokens")
+        tot = usage.get("total_tokens")
+        inp = int(inp) if inp is not None else None
+        out = int(out) if out is not None else None
+        tot = int(tot) if tot is not None else None
+    else:
+        prompt = int(getattr(usage, "prompt_tokens", 0) or 0)
+        comp = int(getattr(usage, "completion_tokens", 0) or 0)
+        total = int(getattr(usage, "total_tokens", 0) or 0)
+        inp = prompt or None
+        out = comp or None
+        tot = total or None
+    if inp is None and out is None and tot is None:
+        return None, None, None
+    if inp is None and out is not None and tot is not None and tot > out:
+        inp = tot - out
+    return inp, out, tot
+
+
+def _charge_budget(active: budget.TurnBudget, reply_or_usage: Any, messages: list[dict]) -> None:
+    usage = (reply_or_usage if reply_or_usage is None or isinstance(reply_or_usage, (Usage, dict))
+             else getattr(reply_or_usage, "usage", None))
+    inp, out, tot = _extract_usage_tokens(usage)
+    est = max(1, sum(_token_budget_bytes(m) for m in messages) // 4) if inp is None else 0
+    active.charge(inp, out, total_tokens=tot, estimated_input=est)
 
 
 async def request_with_recovery(model, messages: list[dict], tools: list[dict] | None, *,
-                                branch_id: str):
+                                branch_id: str, closing: bool = False):
     """Return the successful request and reply, including any transient retry turns."""
     request = messages
     for attempt in range(3):
+        active = budget.current_budget()
+        if active is not None and not active.admit_call(closing=closing):
+            raise BudgetExhausted(active.reached or "budget_reached")
+        closing_tok = _ACTIVE_CLOSING.set(closing)
+        admitted_tok = _BUDGET_ADMITTED.set(active is not None)
         try:
-            reply = await model.complete(request, tools=tools, branch_id=branch_id)
+            if active is not None and (rem := active.remaining_wall_sec(closing=closing)) is not None:
+                if rem <= 0:
+                    active._latch("maxWallMs")
+                    raise BudgetExhausted("maxWallMs")
+                cm = asyncio.timeout(rem)
+                try:
+                    async with cm:
+                        reply = await model.complete(request, tools=tools, branch_id=branch_id)
+                except TimeoutError as exc:
+                    if cm.expired():
+                        active._latch("maxWallMs")
+                        raise BudgetExhausted("maxWallMs") from exc
+                    raise
+            else:
+                reply = await model.complete(request, tools=tools, branch_id=branch_id)
+            if active is not None:
+                _charge_budget(active, reply, request)
             return request, reply
         except ModelResponseError as exc:
+            if active is not None and (exc.truncated or exc.usage is not None):
+                _charge_budget(active, exc.usage, request)
             if not exc.truncated or attempt == 2:
                 raise
             if exc.tool is not None:
@@ -234,11 +298,14 @@ async def request_with_recovery(model, messages: list[dict], tools: list[dict] |
                 hint = first if attempt == 0 else "Finish in at most two sentences."
             request = [*request, {"role": "assistant", "content": report},
                        {"role": "context", "content": hint}]
+        finally:
+            _BUDGET_ADMITTED.reset(admitted_tok)
+            _ACTIVE_CLOSING.reset(closing_tok)
 
 
 async def complete_with_recovery(model, messages: list[dict], tools: list[dict] | None, *,
-                                 branch_id: str):
-    _, reply = await request_with_recovery(model, messages, tools, branch_id=branch_id)
+                                 branch_id: str, closing: bool = False):
+    _, reply = await request_with_recovery(model, messages, tools, branch_id=branch_id, closing=closing)
     return reply
 
 
@@ -349,13 +416,21 @@ class RequestRecord:
     ttft_ms: float | None = None
 
 
-def _serialized_bytes(message: dict, reasoning_mode: str = "none") -> int:
+def _visible_message_bytes(message: dict, reasoning_mode: str = "none") -> int:
     visible = {k: v for k, v in message.items()
                if k not in {"response_items", "response_model", "images"}
                and (k != "reasoning_content" or reasoning_mode == "all")}
+    return len(json.dumps(visible, ensure_ascii=False).encode())
+
+
+def _serialized_bytes(message: dict, reasoning_mode: str = "none") -> int:
     media_bytes = sum(len(image['data']) if 'data' in image else 24_000
                       for image in message.get('images') or ())
-    return len(json.dumps(visible, ensure_ascii=False).encode()) + media_bytes
+    return _visible_message_bytes(message, reasoning_mode) + media_bytes
+
+
+def _token_budget_bytes(message: dict, reasoning_mode: str = "none") -> int:
+    return _visible_message_bytes(message, reasoning_mode) + 24_000 * len(message.get("images") or ())
 
 
 def _summarize_in_flight(items: list[dict], now: float) -> dict[str, Any] | None:
@@ -475,7 +550,7 @@ class Telemetry:
     def observe(self, branch_id: str | None, messages: list[dict], record: RequestRecord, *,
                 projection: list[dict] | None = None, reasoning_mode: str = "none") -> None:
         source = messages if projection is None else projection
-        record.prompt_bytes = sum(_serialized_bytes(m, reasoning_mode) for m in source)
+        record.prompt_bytes = sum(_token_budget_bytes(m, reasoning_mode) for m in source)
         key = branch_id or ""
         with self._lock:
             if record.prompt_tokens > 0:
@@ -1001,8 +1076,8 @@ def _parse_chat_sse(response, *, model: str, timeout: float, idle_timeout: float
     if finish_reason == "length":
         if tool_calls:
             raise ModelResponseError.output_limit(
-                "tool arguments", tool_calls[max(tool_calls)]["name"] or "tool")
-        raise ModelResponseError.output_limit("reply" if content else "reasoning")
+                "tool arguments", tool_calls[max(tool_calls)]["name"] or "tool", usage=usage)
+        raise ModelResponseError.output_limit("reply" if content else "reasoning", usage=usage)
     if not saw_done and finish_reason is None:
         raise ModelTransportError(
             "SSE stream ended prematurely before [DONE] or finish_reason",
@@ -1028,12 +1103,13 @@ def _parse_chat_json(raw: bytes, *, model: str, on_delta: _OnDelta | None = None
     finish = choice.get("finish_reason")
     message = choice.get("message")
     if finish == "length":
+        usage = Usage.from_payload(payload.get("usage"))
         partial = message if isinstance(message, dict) else {}
         calls = partial.get("tool_calls") or []
         if calls:
             function = calls[-1].get("function") or {}
-            raise ModelResponseError.output_limit("tool arguments", function.get("name") or "tool")
-        raise ModelResponseError.output_limit("reply" if partial.get("content") else "reasoning")
+            raise ModelResponseError.output_limit("tool arguments", function.get("name") or "tool", usage=usage)
+        raise ModelResponseError.output_limit("reply" if partial.get("content") else "reasoning", usage=usage)
     if not isinstance(message, dict):
         raise ModelResponseError("model choice has no message")
     text = message.get("content")
@@ -1146,9 +1222,9 @@ def _finish_responses(model: str, content: list[str], reasoning_parts: list[str]
     if status == "incomplete":
         if incomplete_reason == "max_output_tokens":
             if fc_slots:
-                raise ModelResponseError.output_limit("tool arguments", fc_slots[-1]["name"] or "tool")
-            raise ModelResponseError.output_limit("reply" if content else "reasoning")
-        raise ModelResponseError(f"response incomplete: {incomplete_reason or 'unknown'}")
+                raise ModelResponseError.output_limit("tool arguments", fc_slots[-1]["name"] or "tool", usage=usage)
+            raise ModelResponseError.output_limit("reply" if content else "reasoning", usage=usage)
+        raise ModelResponseError(f"response incomplete: {incomplete_reason or 'unknown'}", usage=usage)
     if not saw_terminal:
         raise ModelTransportError(
             "Responses SSE stream ended before response.completed",
@@ -1727,6 +1803,11 @@ class OpenAIStreamClient:
         payload, outbound = self._build_request(
             messages, tools, effort, branch_id, sent_reasoning, rejected=rejected)
         eff_timeouts = self.effective_timeouts(effort)
+        active_budget = budget.current_budget()
+        is_closing = _ACTIVE_CLOSING.get()
+        direct_budget = active_budget is not None and not _BUDGET_ADMITTED.get()
+        if direct_budget and not active_budget.admit_call(closing=is_closing):
+            raise BudgetExhausted(active_budget.reached or "budget_reached")
 
         attempts = 0
         total_attempts = 0  # Include protocol negotiations, which refund the normal retry budget.
@@ -1735,6 +1816,14 @@ class OpenAIStreamClient:
         negotiated_reasoning = False
         fell_back_replay = False
         while True:
+            attempt_timeouts = eff_timeouts
+            if active_budget is not None:
+                rem = active_budget.remaining_wall_sec(closing=is_closing)
+                if rem is not None:
+                    if rem <= 0:
+                        active_budget._latch("maxWallMs")
+                        raise BudgetExhausted("maxWallMs")
+                    attempt_timeouts = (min(eff_timeouts[0], rem), min(eff_timeouts[1], rem))
             attempts += 1
             total_attempts += 1
             started = time.monotonic()
@@ -1746,7 +1835,7 @@ class OpenAIStreamClient:
                 token = _ACTIVE_BRANCH.set(branch_id or _ACTIVE_BRANCH.get())
                 req_token = _ACTIVE_REQUEST.set(req_id)
                 abort_token = _ACTIVE_ABORT.set(abort_handle)
-                timeout_token = _ACTIVE_TIMEOUTS.set(eff_timeouts)
+                timeout_token = _ACTIVE_TIMEOUTS.set(attempt_timeouts)
                 try:
                     if callback is None:
                         reply = await _to_daemon_thread(self._stream_once, payload, on_cancel=abort_handle.abort)
@@ -1759,6 +1848,11 @@ class OpenAIStreamClient:
                     _ACTIVE_REQUEST.reset(req_token)
                     _ACTIVE_BRANCH.reset(token)
             except Exception as exc:
+                if isinstance(exc, BudgetExhausted):
+                    self.telemetry.finish_attempt(req_id)
+                    raise
+                if direct_budget and isinstance(exc, ModelResponseError) and (exc.truncated or exc.usage is not None):
+                    _charge_budget(active_budget, exc.usage, messages)
                 elapsed_ms = (time.monotonic() - started) * 1000.0
                 # A usage-only streamed reply has no side effects; retry like a transport blip.
                 retryable = (exc.retryable if isinstance(exc, ModelTransportError)
@@ -1774,6 +1868,11 @@ class OpenAIStreamClient:
                     reasoning_effort=effort, api=self.api, service_tier=self.service_tier,
                     mid_stream=mid_stream,
                 ))
+                if active_budget is not None:
+                    rem = active_budget.remaining_wall_sec(closing=is_closing)
+                    if rem is not None and rem <= 0:
+                        active_budget._latch("maxWallMs")
+                        raise BudgetExhausted("maxWallMs") from exc
                 gauge = self.telemetry.token_gauge(branch_id)
                 heavy_prompt = (
                     (gauge is not None and gauge[0] >= _HEAVY_RETRY_PROMPT_TOKENS)
@@ -1888,6 +1987,9 @@ class OpenAIStreamClient:
                                  if exc.retry_after is not None
                                  else min(2.0, self.retry_backoff * quota_retries))
                         if delay:
+                            if active_budget is not None and (rem := active_budget.remaining_wall_sec(closing=is_closing)) is not None and delay >= rem:
+                                active_budget._latch("maxWallMs")
+                                raise BudgetExhausted("maxWallMs") from exc
                             await asyncio.sleep(delay)
                         continue
                 if not retryable or attempts > self.max_retries:
@@ -1896,6 +1998,9 @@ class OpenAIStreamClient:
                 hint = exc.retry_after if isinstance(exc, ModelHTTPError) else None
                 delay = max(backoff, min(_MAX_RETRY_AFTER_SECONDS, hint)) if hint is not None else backoff
                 if delay:
+                    if active_budget is not None and (rem := active_budget.remaining_wall_sec(closing=is_closing)) is not None and delay >= rem:
+                        active_budget._latch("maxWallMs")
+                        raise BudgetExhausted("maxWallMs") from exc
                     await asyncio.sleep(delay)
                 continue
             except BaseException:
@@ -1938,6 +2043,8 @@ class OpenAIStreamClient:
                 reply.prefix_reproducible = _wire_json(outbound) == _wire_json(normal_outbound)
                 if branch_id and rejected:
                     self._rejected_response_items.setdefault(branch_id, set()).update(rejected)
+            if direct_budget:
+                _charge_budget(active_budget, reply, messages)
             return reply
 
     def _headers(self, bearer_override: str | None = None) -> dict[str, str]:

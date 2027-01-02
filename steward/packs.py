@@ -1,5 +1,6 @@
 """Expand an explicitly authorized domain pack into ordinary tool policy."""
 import json
+import math
 import os
 import re
 import stat
@@ -9,14 +10,17 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 
 from . import config, skills
-from .paths import (READ_FLAGS, ExecutionPolicy, ReadMount, _mount_index, file_parent, is_read_only_permission,
-                    mount_read_roots, mount_write_roots, open_directory, validate_path_prepend)
+from .paths import (READ_FLAGS, DeclaredTool, DeclaredToolPack, ExecutionPolicy, ReadMount, _mount_index, file_parent,
+                    is_read_only_permission, mount_read_roots, mount_write_roots, open_directory,
+                    validate_path_prepend)
 
 PACK_SCHEMA = "steward.pack.v1"
 MOUNT_NOTE_PREFIX = "Reference mounts (read-only): "
 WRITE_MOUNT_NOTE_PREFIX = "Off-Bonsai writable mounts (trunk only): "
 _PACK_NAME = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
-_ALLOWED_KEYS = frozenset({"schema", "name", "version", "index", "bin", "checks"})
+_ALLOWED_KEYS = frozenset({"schema", "name", "version", "index", "bin", "checks", "tools"})
+_TOOL_KEYS = frozenset({"name", "description", "readOnly", "timeoutMs", "inputSchema"})
+_MAX_TOOL_TIMEOUT_MS = 1_800_000
 
 
 @dataclass(frozen=True)
@@ -26,6 +30,139 @@ class DomainPack:
     version: str | None = None
     bin_dir: Path | None = None
     checks: tuple[str, ...] = ()
+    tools: tuple[DeclaredTool, ...] = ()
+
+
+def verify_pack_executable(pack_root: Path, raw_exec: str) -> str:
+    """Verify a pack tool executable inside pack_root without following symlinks."""
+    if (not isinstance(raw_exec, str) or not raw_exec.strip() or "\\" in raw_exec
+            or "\0" in raw_exec or raw_exec.startswith("/") or raw_exec.endswith("/")):
+        raise ValueError(f"tool exec must be a relative POSIX path: {raw_exec!r}")
+    if ".." in raw_exec.split("/"):
+        raise ValueError(f"tool exec must stay inside pack root: {raw_exec!r}")
+    rel = Path(raw_exec).as_posix()
+    with file_parent(pack_root, rel) as (parent, leaf):
+        fd = os.open(leaf, READ_FLAGS, dir_fd=parent)
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise ValueError(f"tool exec is not a regular file: {pack_root / rel}")
+            if not (st.st_mode & 0o111):
+                raise ValueError(f"tool exec is not executable: {pack_root / rel}")
+        finally:
+            os.close(fd)
+    return rel
+
+
+def parse_declared_tools(raw_list, *, require_exec: bool, pack_root: Path | None = None) -> tuple[DeclaredTool, ...]:
+    """Validate declared tool descriptors for a Domain Pack or ACP host."""
+    if not isinstance(raw_list, list):
+        raise ValueError("tools must be a list")
+    if require_exec and pack_root is None:
+        raise ValueError("pack_root is required when require_exec is True")
+    allowed = _TOOL_KEYS | {"exec"} if require_exec else _TOOL_KEYS
+    seen: set[str] = set()
+    parsed: list[DeclaredTool] = []
+    for item in raw_list:
+        if not isinstance(item, dict):
+            raise ValueError("each declared tool must be an object")
+        if not require_exec and "exec" in item:
+            raise ValueError("host tools must not declare exec")
+        if unknown := set(item) - allowed:
+            raise ValueError(f"unknown declared tool keys: {', '.join(sorted(unknown))}")
+        name = item.get("name")
+        if not isinstance(name, str) or not _PACK_NAME.fullmatch(name):
+            raise ValueError(f"invalid declared tool name: {name!r}")
+        if name in seen:
+            raise ValueError(f"duplicate declared tool name: {name}")
+        seen.add(name)
+        desc = item.get("description")
+        if not isinstance(desc, str) or not desc.strip() or len(desc) > 1024:
+            raise ValueError(f"tool {name}: description must be a non-empty string (<= 1024 chars)")
+        read_only = item.get("readOnly", False)
+        if not isinstance(read_only, bool):
+            raise ValueError(f"tool {name}: readOnly must be a boolean")
+        timeout_ms = item.get("timeoutMs", 120_000)
+        if type(timeout_ms) is not int or not (1 <= timeout_ms <= _MAX_TOOL_TIMEOUT_MS):
+            raise ValueError(f"tool {name}: timeoutMs must be an integer in 1..{_MAX_TOOL_TIMEOUT_MS}")
+        raw_schema = item["inputSchema"] if "inputSchema" in item else {"type": "object"}
+        if not isinstance(raw_schema, dict) or raw_schema.get("type") != "object":
+            raise ValueError(f"tool {name}: inputSchema must be a JSON Schema object with type 'object'")
+        if "properties" in raw_schema:
+            props = raw_schema["properties"]
+            if not isinstance(props, dict) or any(not isinstance(k, str) or not isinstance(v, dict)
+                                                  for k, v in props.items()):
+                raise ValueError(f"tool {name}: inputSchema.properties must map names to schema objects")
+        if "required" in raw_schema:
+            req = raw_schema["required"]
+            if not isinstance(req, list) or any(not isinstance(k, str) for k in req):
+                raise ValueError(f"tool {name}: inputSchema.required must be a list of strings")
+        if "additionalProperties" in raw_schema and not isinstance(raw_schema["additionalProperties"], (bool, dict)):
+            raise ValueError(f"tool {name}: inputSchema.additionalProperties must be a boolean or object")
+        try:
+            schema = json.loads(json.dumps(raw_schema))
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"tool {name}: inputSchema must be JSON-serializable") from exc
+        executable = None
+        if require_exec:
+            if "exec" not in item:
+                raise ValueError(f"tool {name}: pack tool requires exec")
+            try:
+                executable = verify_pack_executable(pack_root, item["exec"])
+            except OSError as exc:
+                raise ValueError(f"tool {name}: invalid exec {item['exec']!r}: {exc}") from exc
+        parsed.append(DeclaredTool(name, desc, schema, read_only=read_only,
+                                   timeout_ms=timeout_ms, executable=executable))
+    return tuple(parsed)
+
+
+def _matches_json_type(value, expected: str) -> bool:
+    if expected == "string":
+        return isinstance(value, str)
+    if expected == "boolean":
+        return isinstance(value, bool)
+    if expected == "integer":
+        return type(value) is int
+    if expected == "number":
+        return not isinstance(value, bool) and isinstance(value, (int, float)) and math.isfinite(value)
+    if expected == "array":
+        return isinstance(value, list)
+    if expected == "object":
+        return isinstance(value, dict)
+    if expected == "null":
+        return value is None
+    return True
+
+
+def validate_declared_arguments(tool: DeclaredTool, arguments: dict) -> dict:
+    """Validate tool call arguments against a DeclaredTool's top-level inputSchema."""
+    if not isinstance(arguments, dict):
+        raise ValueError(f"{tool.name}: arguments must be an object")
+    schema = tool.input_schema if isinstance(tool.input_schema, dict) else {"type": "object"}
+    props = schema.get("properties") if isinstance(schema.get("properties"), dict) else {}
+    required = schema.get("required") if isinstance(schema.get("required"), list) else []
+    missing = [k for k in required if k not in arguments]
+    if missing:
+        raise ValueError(f"{tool.name}: missing required arguments: {', '.join(missing)}")
+    if schema.get("additionalProperties") is False:
+        extra = sorted(set(arguments) - set(props))
+        if extra:
+            raise ValueError(f"{tool.name}: unexpected arguments: {', '.join(extra)}")
+    for key, value in arguments.items():
+        prop = props.get(key)
+        if not isinstance(prop, dict):
+            continue
+        expected = prop.get("type")
+        if isinstance(expected, str):
+            if not _matches_json_type(value, expected):
+                raise ValueError(f"{tool.name}: argument {key!r} must have type {expected}")
+        elif isinstance(expected, list) and expected:
+            if not any(_matches_json_type(value, t) for t in expected if isinstance(t, str)):
+                raise ValueError(f"{tool.name}: argument {key!r} must match one of {expected}")
+        if "enum" in prop and isinstance(prop["enum"], list):
+            if not any(value == opt and (type(value) is bool) == (type(opt) is bool) for opt in prop["enum"]):
+                raise ValueError(f"{tool.name}: argument {key!r} must be one of {prop['enum']}")
+    return dict(arguments)
 
 
 @contextmanager
@@ -73,7 +210,8 @@ def _load_manifest(mount: ReadMount) -> DomainPack:
     except OSError as exc:
         raise ValueError(f"invalid pack path in {root}: {exc}") from exc
     checks = config.check_commands(data.get("checks", []), "checks")
-    return DomainPack(name, replace(mount, index=index), version, bin_dir, checks)
+    tools = parse_declared_tools(data["tools"], require_exec=True, pack_root=root) if "tools" in data else ()
+    return DomainPack(name, replace(mount, index=index), version, bin_dir, checks, tools)
 
 
 def load_pack(raw_dir: str | Path) -> DomainPack:
@@ -134,9 +272,18 @@ def resolve_execution_policy(*, explicit_read_dirs=(), explicit_packs=(), ambien
     prefixes = (MOUNT_NOTE_PREFIX, skills.SKILL_NOTE_PREFIX, WRITE_MOUNT_NOTE_PREFIX)
     notes = tuple(n for n in base.context_notes if not n.startswith(prefixes))
     bins = tuple(p.bin_dir for p in by_canon.values() if p.bin_dir)
+    existing_tool_packs = tuple(tp for tp in base.tool_packs if tp.root not in by_canon)
+    tool_packs = existing_tool_packs + tuple(
+        DeclaredToolPack(p.name, p.mount.canon, p.tools) for p in by_canon.values() if p.tools)
+    seen_pack_names: set[str] = set()
+    for tp in tool_packs:
+        if tp.name in seen_pack_names:
+            raise ValueError(f"duplicate tool pack name: {tp.name}")
+        seen_pack_names.add(tp.name)
     policy = replace(base, read_roots=roots, write_roots=writable,
                      path_prepend=tuple(dict.fromkeys(base.path_prepend + bins)),
-                     context_notes=tuple(filter(None, (note, write_note, skill_note, *notes))))
+                     context_notes=tuple(filter(None, (note, write_note, skill_note, *notes))),
+                     tool_packs=tool_packs)
     return policy, tuple(dict.fromkeys(c for p in by_canon.values() for c in p.checks))
 
 

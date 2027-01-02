@@ -8,7 +8,7 @@ import shutil
 import time
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path, PureWindowsPath
 from typing import Callable
 
@@ -18,7 +18,7 @@ from .tools import Tools, Write
 SPLIT_CONTEXT_NOTE = (
     "Do not split small localized fixes; batch them in one `edit` patch on trunk. "
     "Establish shared interfaces and types on trunk first. Split only with disjoint file ownership "
-    "(+ for new files) and local checks. Reply only with:\n"
+    "(+ for new files) and local checks. To stay serial on trunk, call tools normally; only if splitting into >=2 slices, reply solely with:\n"
     'STEWARD_SPLIT: ["scope A; own=a.py,tests/test_a.py; check=pytest -q tests/test_a.py", '
     '"scope B; own=+pkg/b.py; check=pytest -q tests/test_b.py"]')
 COLLAPSE_NOTE = 'Worldline collapse. Evidence is slice-local; verify the published workspace.'
@@ -389,7 +389,9 @@ class SplitTurn:
                     self.probe_declined = True
                 else:
                     self.declined = True
-                note = f'{"Probe" if probe else "Split"} declined ({exc}); continue serially on this workspace.'
+                directive = "STEWARD_PROBE" if probe else "STEWARD_SPLIT"
+                note = (f'{"Probe" if probe else "Split"} declined ({exc}); '
+                        f'continue serially on this workspace by calling tools directly (do not emit {directive} again).')
                 # Neither a transient lease question nor a malformed proposal is committed.
                 notes = prefix[:-1] if lease else prefix
                 store.append_node(self.trunk, [*notes, {'role': 'context', 'content': note}])
@@ -420,11 +422,13 @@ class SplitTurn:
                     on_event({**event, ('probe' if probe else 'slice'): i, 'step': step})
 
             try:
-                frozen = tools.definitions() if probe else tools._wire_definitions
+                frozen = tools.definitions() if (probe or self.child_tools is None) else tools._wire_definitions
+                child_policy = (replace(tools.policy, artifact_dir=None)
+                                if tools.policy.artifact_dir is not None else tools.policy)
                 local = (self.child_tools or Tools)(
                     db=store.db, workspace=path, tree_id=tree, permissions=tools.permissions if probe else 'workspace-write',
-                    allowed=tools.allowed, spill_dir=tools.spill_dir, policy=tools.policy, verification_commands=(),
-                    **({'logical_workspace': tools.workspace} if not probe and self.child_tools is None and tools.workspace is not None else {}),
+                    allowed=tools.allowed, spill_dir=tools.spill_dir, policy=child_policy, verification_commands=(),
+                    **({'logical_workspace': tools.workspace} if not probe and tools.workspace is not None else {}),
                     **({'wire_definitions': frozen} if frozen is not None else {}),
                     **({'read_only_probe': True, 'snapshot_root': tools.workspace or tools.snapshot_root} if probe else {}))
                 if not probe:
@@ -437,7 +441,7 @@ class SplitTurn:
                                                    closing_spec=workflows.PROBE_CLOSING if probe else loop.AUTHOR_CLOSING,
                                                    soft_deadline=soft_deadline,
                                                    on_event=emit, channel=None if probe else (bus, i))
-                summary = result.text if probe else reason or result.text
+                summary = result.text if probe else reason or result.stop_reason or result.text
                 return result.steps, result.error or summary
             except TimeoutError:
                 store.set_state(bid, 'INCOMPLETE')
@@ -491,20 +495,30 @@ class SplitTurn:
         tree = store.branch(self.trunk).tree_id
         node = store.append_node(self.trunk, messages, tree_id=tree)
         self.probes_used += 1
+        probe_plan = [{'index': i, 'role': 'probe', 'task': t, 'budget': budget}
+                      for i, t in enumerate(tasks, 1)]
         loop._emit(on_event, {'type': 'worldline.probe_split', 'branch_id': self.trunk, 'node_id': node,
-                              'count': len(tasks)})
+                              'count': len(tasks), 'slices': probe_plan})
         try:
             children, results = await self._run_children(store, model, tools, runner, node, tree, tasks, budget,
                                                          prompt, on_event)
             lines = [PROBE_COLLAPSE_NOTE]
-            for i, (focus, bid, (_, summary)) in enumerate(zip(tasks, children, results), 1):
-                lines.append(f'[P{i}] {store.branch(bid).state}: {focus}; '
+            probe_verdicts = []
+            for i, (focus, bid, (slice_steps, summary)) in enumerate(zip(tasks, children, results), 1):
+                st = store.branch(bid).state
+                lines.append(f'[P{i}] {st}: {focus}; '
                              f'{_clip(summary, _MAX_PROBE_SLICE_BYTES)}')
+                probe_verdicts.append({
+                    'index': i, 'branchId': bid, 'role': 'probe', 'task': focus,
+                    'state': st, 'steps': slice_steps, 'admitted': st == 'COMPLETE',
+                    'verdict': 'admitted' if st == 'COMPLETE' else 'incomplete',
+                })
             card = _clip('\n'.join(lines), _MAX_PROBE_CARD_BYTES)
             await asyncio.sleep(0)
             node = store.append_node(self.trunk, [{'role': 'context', 'content': card}], tree_id=tree)
             loop._emit(on_event, {'type': 'worldline.probe_collapse', 'branch_id': self.trunk, 'node_id': node,
-                                  'tree_id': tree, 'children': children, 'steps': sum(r[0] for r in results)})
+                                  'tree_id': tree, 'children': children, 'steps': sum(r[0] for r in results),
+                                  'slices': probe_verdicts})
             await asyncio.sleep(0)
             return sum(steps for steps, _ in results)
         except asyncio.CancelledError:
@@ -521,7 +535,9 @@ class SplitTurn:
         base = await loop._capture_workspace(store, tools, store.branch(self.trunk).tree_id)
         child_base = snapshots.race_base(store.db, base)
         files = set(snapshots.list_files(store.db, child_base))
-        for owned in parse_slice_plans(tasks, known_files=files):
+        parsed_plans = parse_slice_plans(tasks, known_files=files)
+        parsed_checks = parse_slice_checks(tasks)
+        for owned in parsed_plans:
             for path in owned:
                 try:
                     target = tools.write_cache_key(path.as_posix())
@@ -548,17 +564,27 @@ class SplitTurn:
             split = store.append_node(self.trunk, [*messages[:-1], {**messages[-1], 'worldline_split': True}],
                                       tree_id=base)
             self.splits_used += 1
+            split_plan = [
+                {
+                    'index': i, 'role': 'slice', 'task': t,
+                    'ownedFiles': sorted(p.as_posix() for p in owned),
+                    'check': chk, 'budget': budget,
+                }
+                for i, (t, owned, chk) in enumerate(zip(tasks, parsed_plans, parsed_checks), 1)
+            ]
             loop._emit(on_event, {'type': 'worldline.split', 'branch_id': self.trunk, 'node_id': split,
-                                  'count': len(tasks)})
+                                  'count': len(tasks), 'slices': split_plan})
             children, results = await self._run_children(store, model, tools, runner, split, child_base, tasks, budget,
                                                          prompt, on_event, paths=paths, bus=bus)
-            merged, ledger = _merge(store, child_base, tasks, children, results)
+            merged, ledger, slice_verdicts, conflicts = _merge_details(
+                store, child_base, tasks, children, results)
 
             def publish(live):
                 delta = {'collapse_base': child_base, 'collapse_merged': merged}
                 node = store.append_node(self.trunk, [{'role': 'context', 'content': ledger, **delta}], tree_id=live)
                 loop._emit(on_event, {'type': 'worldline.collapse', 'branch_id': self.trunk, 'node_id': node,
-                                      'tree_id': live, 'children': children, 'steps': sum(r[0] for r in results), **delta})
+                                      'tree_id': live, 'children': children, 'steps': sum(r[0] for r in results),
+                                      'slices': slice_verdicts, 'conflicts': conflicts, **delta})
 
             await asyncio.sleep(0)  # Last cancellable boundary before atomic publication.
             if merged != child_base:
@@ -574,14 +600,15 @@ class SplitTurn:
             snapshots.cleanup_scratch_root(root, db=store.db if store.is_alive() else None)
 
 
-def _merge(store, base, tasks, children, results):
+def _merge_details(store, base, tasks, children, results):
     admitted, lines = [], [COLLAPSE_NOTE]
+    slice_verdicts = []
     slice_checks = parse_slice_checks(tasks)
     try:
         slice_plans = parse_slice_plans(tasks, known_files=set(snapshots.list_files(store.db, base)))
     except PolicyDeclined:
         slice_plans = [set() for _ in tasks]
-    for i, (focus, bid, (_, reason), parsed_check, owned) in enumerate(
+    for i, (focus, bid, (slice_steps, reason), parsed_check, owned) in enumerate(
             zip(tasks, children, results, slice_checks, slice_plans), 1):
         child = store.branch(bid)
         tree = child.tree_id
@@ -595,22 +622,43 @@ def _merge(store, base, tasks, children, results):
             if cmds and _within_owned(changes, owned):
                 checks = context.branch_checks(store, bid, tree, cmds, local=True)
                 verified_incomplete = context.check_status(checks)[0] == 'passed'
+        is_admitted = False
+        withheld_reason = None
         if child.state != 'COMPLETE' and not verified_incomplete:
             label = f'WITHHELD ({child.state} — slice changes were NOT applied to workspace)'
+            verdict = 'withheld'
+            withheld_reason = reason if reason in ('timeout', 'step_limit_reached') else child.state.lower()
         elif tree == base:
             label = 'COMPLETE (no changes)'
+            verdict = 'no_changes'
         else:
             admitted.append((i, tree))
+            is_admitted = True
             if verified_incomplete:
                 why = 'timed out' if reason == 'timeout' else 'step limit reached'
                 label = f'Admitted ({why} after verified local receipt)'
+                verdict = 'admitted_verified_incomplete'
             else:
                 label = 'Admitted'
+                verdict = 'admitted'
         if receipt:
             freshness = 'on final snapshot' if receipt['tree_id'] == tree else 'on earlier snapshot'
             evidence = f"{receipt['command']!r} exit={receipt['exit_code']} ({freshness})"
+            receipt_info = {'command': receipt['command'], 'exitCode': receipt['exit_code'],
+                            'fresh': receipt['tree_id'] == tree}
         else:
             evidence = 'none'
+            receipt_info = None
+        entry = {
+            'index': i, 'branchId': bid, 'role': 'slice', 'task': focus,
+            'state': child.state, 'steps': slice_steps, 'admitted': is_admitted,
+            'verdict': verdict, 'filesChanged': changes,
+            'ownedFiles': sorted(p.as_posix() for p in owned),
+            'receipt': receipt_info,
+        }
+        if withheld_reason is not None:
+            entry['withheldReason'] = withheld_reason
+        slice_verdicts.append(entry)
         lines.append(f'W{i} {label}: {focus}; '
                      f'files={changes!r}; local receipt: {evidence}; {_clip(reason, 600)}')
     merge = snapshots.merge_trees(store.db, base, admitted)
@@ -618,7 +666,12 @@ def _merge(store, base, tasks, children, results):
         lines.append('Unresolved: ' + json.dumps(conflict, ensure_ascii=False))
     if merge['approximate_files']:
         lines.append(f"Approximate alignment: {merge['approximate_files']!r}")
-    return merge['tree_id'], '\n'.join(lines)
+    return merge['tree_id'], '\n'.join(lines), slice_verdicts, merge['conflicts']
+
+
+def _merge(store, base, tasks, children, results):
+    tree_id, ledger, _, _ = _merge_details(store, base, tasks, children, results)
+    return tree_id, ledger
 
 
 def batch_changes(db, previous, batch):

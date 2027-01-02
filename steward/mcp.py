@@ -10,16 +10,20 @@ import signal
 import subprocess
 import threading
 import time
+import uuid
 from collections import deque
+from collections.abc import Sequence
 from contextlib import suppress
 from functools import partial
 from urllib.request import Request
 
 from agent_runtime.batch import TaskSpec
 
-from . import __version__, auth, config, media, reap
-from .llm import _ACTIVE_ABORT, _AbortHandle, _ConnectionPool, _to_daemon_thread, ModelTransportError
-from .tools import ApprovalRequest, Effect, Invocation, SENSITIVE_ENV_KEYS, Tools, Write, _ToolView, _definition, _opt_str, _req_str
+from . import __version__, artifacts, auth, config, logstream, media, packs, reap
+from .llm import _ACTIVE_ABORT, _ACTIVE_ROLE, _AbortHandle, _ConnectionPool, _to_daemon_thread, ModelTransportError
+from .paths import DeclaredTool, DeclaredToolPack, READ_FLAGS, absolute_parent
+from .tools import (ApprovalRequest, BASH_HEAD_BYTES, BASH_TAIL_BYTES, Effect, Invocation, MAX_BASH_BYTES,
+                    SENSITIVE_ENV_KEYS, Tools, Write, _SPILL_GREP_TIP, _ToolView, _definition, _opt_str, _req_str)
 
 MCP_SCHEMA = "steward.mcp.v1"
 MCP_CATALOG_PREFIX = "Active MCP servers: "
@@ -43,6 +47,18 @@ MCP_DEFINITIONS = (
 _SUPPORTED_VERSIONS = {MCP_PROTOCOL_VERSION, "2025-03-26", "2024-11-05"}
 _NAME = re.compile(r"[A-Za-z0-9_.-]{1,64}")
 _HEADER = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+")
+_HOST_SERVER = "@host"
+_PACK_SERVER_PREFIX = "@pack:"
+_MAX_TOOL_ARGS_ENV_BYTES = 32768
+
+
+def _declared_row(tool: DeclaredTool) -> dict:
+    return {
+        "name": tool.name,
+        "description": tool.description,
+        "inputSchema": tool.input_schema,
+        "annotations": {"readOnlyHint": tool.read_only},
+    }
 
 
 def _string_map(value, field, *, acp=False) -> dict[str, str]:
@@ -236,7 +252,10 @@ class StdioMcpClient(_Client):
         sid = self.session_id
         self._stderr = deque(maxlen=4)
         self._env_token = reap.new_runtime_token(sid, self.store_root) if sid is not None else ""
-        env = {k: v for k, v in os.environ.items() if k not in SENSITIVE_ENV_KEYS and k != "AGENT_RUNTIME_TOKEN"}
+        env = {
+            k: v for k, v in os.environ.items()
+            if k not in SENSITIVE_ENV_KEYS and k not in ("AGENT_RUNTIME_TOKEN", artifacts.ARTIFACT_ENV)
+        }
         env.update(self.spec.get("env", {}))
         if sid is not None:
             env["AGENT_RUNTIME_TOKEN"] = self._env_token
@@ -590,8 +609,12 @@ def _call_fields(tool, arguments, uri):
 
 
 class McpBus:
-    def __init__(self, servers: dict[str, dict], *, session_id: str | None = None, store_root=None):
-        validated = validate_servers(servers)
+    def __init__(self, servers: dict[str, dict] | None = None, *, session_id: str | None = None, store_root=None,
+                 tool_packs: Sequence[DeclaredToolPack] = (), host_tools: Sequence[DeclaredTool] = (),
+                 host_caller=None):
+        validated = validate_servers(servers or {})
+        self.session_id = session_id
+        self.store_root = store_root
         self.timeouts = {name: spec["timeout"] for name, spec in validated.items()}
         self.clients = {
             name: (
@@ -602,6 +625,25 @@ class McpBus:
             for name, spec in validated.items()
         }
         self._tools: dict[str, dict[str, dict]] = {}
+        self.host_tools: dict[str, DeclaredTool] = {}
+        for descriptor in host_tools:
+            if descriptor.name in self.host_tools:
+                raise ValueError(f"duplicate host tool: {descriptor.name}")
+            self.host_tools[descriptor.name] = descriptor
+        self.host_caller = host_caller
+        self.pack_providers: dict[str, tuple[DeclaredToolPack, dict[str, DeclaredTool]]] = {}
+        for pack in tool_packs:
+            if not pack.tools:
+                continue
+            key = f"{_PACK_SERVER_PREFIX}{pack.name}"
+            if key in self.pack_providers:
+                raise ValueError(f"duplicate tool pack provider: {key}")
+            tools_map: dict[str, DeclaredTool] = {}
+            for descriptor in pack.tools:
+                if descriptor.name in tools_map:
+                    raise ValueError(f"duplicate tool {descriptor.name} in {key}")
+                tools_map[descriptor.name] = descriptor
+            self.pack_providers[key] = (pack, tools_map)
 
     def __enter__(self):
         return self
@@ -610,7 +652,32 @@ class McpBus:
         self.close()
 
     def __bool__(self):
-        return bool(self.clients)
+        return bool(self.clients or self.host_tools or self.pack_providers)
+
+    def server_names(self) -> tuple[str, ...]:
+        return tuple(sorted((
+            *self.clients.keys(),
+            *((_HOST_SERVER,) if self.host_tools else ()),
+            *self.pack_providers.keys(),
+        )))
+
+    def _virtual_tools(self, server: str) -> dict[str, DeclaredTool] | None:
+        if server == _HOST_SERVER and self.host_tools:
+            return self.host_tools
+        if server in self.pack_providers:
+            return self.pack_providers[server][1]
+        return None
+
+    def is_virtual(self, server: str) -> bool:
+        return self._virtual_tools(server) is not None
+
+    def get_virtual_tool(self, server: str, tool: str) -> DeclaredTool:
+        tools = self._virtual_tools(server)
+        if tools is None:
+            raise ValueError(f"unknown MCP server: {server}")
+        if tool not in tools:
+            raise ValueError(f"unknown tool {tool!r} on MCP server {server}")
+        return tools[tool]
 
     def _client(self, server):
         if server not in self.clients:
@@ -618,6 +685,10 @@ class McpBus:
         return self.clients[server]
 
     def _entries(self, server, kind):
+        if (vtools := self._virtual_tools(server)) is not None:
+            if kind == "resources":
+                raise ValueError(f"MCP server {server} does not support resources")
+            return [_declared_row(d) for d in vtools.values()]
         client = self._client(server)
         params, rows = {}, []
         for _ in range(20):
@@ -638,9 +709,12 @@ class McpBus:
     def list_entries(self, server=None, query=None, tool=None, kind="tools") -> str:
         if kind not in ("tools", "resources") or (kind == "resources" and tool is not None):
             raise ValueError("kind must be tools or resources; tool inspection requires kind=tools")
-        if server is None and not self.clients:
+        all_servers = self.server_names()
+        if server is None and not all_servers:
             return 'No MCP servers attached.'
-        servers = self.clients if server is None else (server,)
+        if server is not None and self.is_virtual(server) and kind == "resources":
+            raise ValueError(f"MCP server {server} does not support resources")
+        servers = (tuple(self.clients.keys()) if kind == "resources" else all_servers) if server is None else (server,)
         lines = []
         for name in servers:
             try:
@@ -664,7 +738,17 @@ class McpBus:
                 lines.append(f"{name}:\n" + ("\n".join(matches) or f"No {kind} available."))
         return "\n".join(lines) or f"No matching MCP {kind}."
 
+    def virtual_tool_effect(self, server: str, tool: str, *, require_approval: bool = False) -> Effect:
+        descriptor = self.get_virtual_tool(server, tool)
+        writes = Write(0) if descriptor.read_only else Write.EXTERNAL
+        if descriptor.read_only and not require_approval:
+            return Effect(writes)
+        operation = f"{server}/{tool}"
+        return Effect(writes, approval=ApprovalRequest(f"mcp:{operation}", "fetch", operation, {"mcpServer": server}))
+
     def tool_effect(self, server: str, tool: str) -> Effect:
+        if self.is_virtual(server):
+            return self.virtual_tool_effect(server, tool)
         if server not in self._tools:
             self._entries(server, "tools")
         row = self._tools[server].get(tool, {})
@@ -692,6 +776,10 @@ class McpBus:
                  uri: str | None = None) -> dict:
         """Keep the complete structured reply available to internal adapters."""
         _call_fields(tool, arguments, uri)
+        if self.is_virtual(server):
+            if uri is not None:
+                raise ValueError(f"MCP server {server} does not support resources")
+            raise McpError(f"virtual MCP server {server} requires McpTools dispatch")
         client = self._client(server)
         if tool is not None:
             return client.request("tools/call", {"name": tool, "arguments": arguments or {}})
@@ -716,6 +804,88 @@ class McpBus:
                     client.stop()
 
 
+class _StreamCapture:
+    """Bounded-RAM streaming capture for pack tool stdout/stderr."""
+
+    def __init__(self, spill_dir, source: str):
+        self.total = 0
+        self._part = None
+        self._log = None
+        self._stream = None
+        self._head = bytearray()
+        self._tail = bytearray()
+        if spill_dir is not None:
+            label = re.sub(r"[^A-Za-z0-9_-]", "-", source).strip("-_")[:32] or "tool"
+            stem = f"{label}-{uuid.uuid4().hex}"
+            self._log = spill_dir / "logs" / f"{stem}.log"
+            self._part = spill_dir / "work" / f"{stem}.part"
+            with absolute_parent(self._part, create=True, mode=0o700) as (src_fd, name):
+                fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=src_fd)
+                self._stream = os.fdopen(fd, "wb")
+
+    def write(self, data: bytes) -> None:
+        self.total += len(data)
+        if self._stream is not None:
+            self._stream.write(data)
+            return
+        if len(self._head) < MAX_BASH_BYTES:
+            self._head.extend(data[: MAX_BASH_BYTES - len(self._head)])
+        if len(data) >= BASH_TAIL_BYTES:
+            self._tail[:] = data[-BASH_TAIL_BYTES:]
+        else:
+            self._tail.extend(data)
+            if len(self._tail) > BASH_TAIL_BYTES:
+                del self._tail[: len(self._tail) - BASH_TAIL_BYTES]
+
+    def close(self) -> None:
+        if self._stream is not None:
+            with suppress(OSError):
+                self._stream.close()
+            self._stream = None
+
+    def cleanup(self) -> None:
+        self.close()
+        if self._part is not None:
+            with suppress(OSError), absolute_parent(self._part) as (src_fd, name):
+                os.unlink(name, dir_fd=src_fd)
+            self._part = None
+
+    def preview(self, max_bytes: int) -> str:
+        self.close()
+        if self.total == 0:
+            self.cleanup()
+            return ""
+        if self._part is not None:
+            with absolute_parent(self._part) as (src_fd, name):
+                fd = os.open(name, READ_FLAGS, dir_fd=src_fd)
+                with os.fdopen(fd, "rb") as reader:
+                    text, truncated = logstream.bash_preview_stream(
+                        reader, self._log, max_bytes=max_bytes,
+                        head_bytes=BASH_HEAD_BYTES, tail_bytes=BASH_TAIL_BYTES, tip=_SPILL_GREP_TIP,
+                    )
+                if truncated:
+                    with absolute_parent(self._log, create=True, mode=0o700) as (dst_fd, target):
+                        os.replace(name, target, src_dir_fd=src_fd, dst_dir_fd=dst_fd)
+                else:
+                    with suppress(FileNotFoundError):
+                        os.unlink(name, dir_fd=src_fd)
+                self._part = None
+            return text
+        if self.total <= max_bytes:
+            decoded = bytes(self._head).decode("utf-8", errors="replace")
+            if len(decoded.encode("utf-8")) <= max_bytes:
+                return decoded
+        marker = "\n...[truncated]...\n"
+        if len(marker) + 8 > max_bytes:
+            marker = "..." if max_bytes >= 11 else ""
+        room = max(0, max_bytes - len(marker.encode("utf-8")))
+        head_n = min(BASH_HEAD_BYTES, room // 2)
+        tail_n = room - head_n
+        head_s = bytes(self._head[:head_n]).decode("utf-8", "ignore")
+        tail_s = bytes(self._tail[-tail_n:]).decode("utf-8", "ignore") if tail_n else ""
+        return head_s + marker + tail_s
+
+
 class McpTools(_ToolView):
     """Compose peripherals around an ordinary tool view, without changing its constructor."""
 
@@ -734,14 +904,42 @@ class McpTools(_ToolView):
             return name, arguments
         return self._base.resolve_call(name, arguments)
 
+    def _is_trunk(self) -> bool:
+        return (getattr(self, "trunk", True)
+                and not self.read_only_probe
+                and _ACTIVE_ROLE.get() in (None, "trunk"))
+
+    def _prepare_virtual_call(self, server: str, tool: str | None, payload, uri: str | None) -> tuple[DeclaredTool, dict]:
+        if uri is not None:
+            raise ValueError(f"MCP server {server} does not support resources")
+        if not self._is_trunk():
+            raise ValueError(f"{server} tools are trunk-only and unavailable in this context")
+        descriptor = self.mcp_bus.get_virtual_tool(server, tool)
+        validated = packs.validate_declared_arguments(descriptor, {} if payload is None else payload)
+        if self.permissions == "read-only":
+            if server.startswith(_PACK_SERVER_PREFIX):
+                raise ValueError(f"{server} tools are unavailable in read-only mode")
+            if not descriptor.read_only:
+                raise ValueError(f"write tool {server}/{tool} is unavailable in read-only mode")
+        return descriptor, validated
+
     async def resolve_effect(self, name, arguments):
         if self.mcp_bus is None or name not in (MCP_LIST, MCP_CALL):
             return await self._base.resolve_effect(name, arguments)
-        if name == MCP_LIST or self.read_only_probe:
+        if name == MCP_LIST:
             return Effect()
         server = _req_str(arguments, 'server', 'MCP server is required')
         tool = _opt_str(arguments, 'tool')
-        _call_fields(tool, arguments.get('arguments'), _opt_str(arguments, 'uri'))
+        uri, payload = _opt_str(arguments, 'uri'), arguments.get('arguments')
+        _call_fields(tool, payload, uri)
+        if self.mcp_bus.is_virtual(server):
+            self._prepare_virtual_call(server, tool, payload, uri)
+            return self.mcp_bus.virtual_tool_effect(
+                server, tool,
+                require_approval=server.startswith(_PACK_SERVER_PREFIX) and self.permissions == "read-only-exec",
+            )
+        if self.read_only_probe:
+            return Effect()
         return await _blocking(self.mcp_bus.tool_effect, server, tool) if tool else Effect()
 
     def definitions(self) -> list[dict]:
@@ -772,6 +970,204 @@ class McpTools(_ToolView):
             text = f"Error: {exc}"
         return self.spill_output(text, source=source)
 
+    async def _attach_mcp_images(self, task_id: str, images: list[tuple[str, str]]) -> None:
+        attachments = []
+        for mime, data in images:
+            try:
+                preview = await _blocking(self.db.request, 'inspect_media', data_b64=data)
+                attachments.append(media.attachment(preview))
+            except ValueError:
+                # Preserve unrecognized image formats; malformed base64 stays a text placeholder.
+                with suppress(ValueError):
+                    blob = await _blocking(self.db.request, 'put_blob', data_b64=data)
+                    attachments.append(dict(mime_type=mime, blob_sha256=blob['sha256']))
+        self.attach_media(task_id, attachments)
+
+    async def _run_host_tool(self, bus: McpBus, descriptor: DeclaredTool, validated: dict, task_id: str) -> str:
+        if bus.host_caller is None:
+            return self.spill_output("Error: host tool caller is not configured", source=MCP_CALL)
+        images: list[tuple[str, str]] = []
+        try:
+            result = await bus.host_caller(descriptor.name, validated, task_id, descriptor.timeout_ms)
+            if isinstance(result, dict):
+                blocks = result.get("content")
+                if not isinstance(blocks, list) or any(not isinstance(b, dict) for b in blocks):
+                    raise McpError(f"malformed host tool response for {descriptor.name}")
+                if "isError" in result and not isinstance(result["isError"], bool):
+                    raise McpError(f"malformed host tool response for {descriptor.name}: isError must be boolean")
+                text = "\n".join(filter(None, (_format_content(block, images) for block in blocks)))
+                if result.get("isError") is True:
+                    text = f"Error: {text}"
+            elif isinstance(result, str):
+                text = result
+            else:
+                raise McpError(f"malformed host tool response for {descriptor.name}")
+        except (McpError, ValueError) as exc:
+            text = f"Error: {exc}"
+        spilled = self.spill_output(text, source=MCP_CALL)
+        if images and getattr(self, "db", None) is not None:
+            await self._attach_mcp_images(task_id, images)
+        return spilled
+
+    def _run_pack_tool(self, bus: McpBus, pack: DeclaredToolPack, descriptor: DeclaredTool,
+                       validated: dict, *, is_trunk: bool) -> str:
+        source = f"pack-{pack.name}-{descriptor.name}"
+        try:
+            rel = packs.verify_pack_executable(pack.root, descriptor.executable or "")
+        except (OSError, ValueError) as exc:
+            return self.spill_output(f"Error: {exc}", source=source)
+        env = self.subprocess_env()
+        for key in SENSITIVE_ENV_KEYS:
+            env.pop(key, None)
+        env.pop(artifacts.ARTIFACT_ENV, None)
+        env.pop("AGENT_RUNTIME_TOKEN", None)
+        args_json = json.dumps(validated, ensure_ascii=False)
+        env["STEWARD_PACK_ROOT"] = str(pack.root)
+        env["STEWARD_WORKSPACE"] = str(self.workspace)
+        env["STEWARD_TOOL_NAME"] = descriptor.name
+        if len(args_json.encode("utf-8")) <= _MAX_TOOL_ARGS_ENV_BYTES:
+            env["STEWARD_TOOL_ARGS"] = args_json
+        else:
+            env.pop("STEWARD_TOOL_ARGS", None)
+        art_dir = (getattr(self, "_artifact_dir", None)
+                   or getattr(getattr(self, "_base", None), "_artifact_dir", None)
+                   or self.policy.artifact_dir)
+        if self.writable and is_trunk and art_dir is not None:
+            artifacts.ensure_artifact_dir(art_dir)
+            env[artifacts.ARTIFACT_ENV] = str(art_dir)
+        env_token = reap.new_runtime_token(bus.session_id, bus.store_root) if bus.session_id is not None else ""
+        if bus.session_id is not None:
+            env["AGENT_RUNTIME_TOKEN"] = env_token
+        capture = _StreamCapture(self.spill_dir, source)
+        try:
+            try:
+                proc = subprocess.Popen(
+                    [str(pack.root / rel)],
+                    cwd=str(self.workspace),
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    start_new_session=True,
+                    close_fds=True,
+                    env=env,
+                    bufsize=0,
+                )
+            except OSError as exc:
+                return self.spill_output(f"Error: could not execute {pack.name}/{descriptor.name}: {exc}", source=source)
+            pgid = proc.pid
+            start_token = config.proc_start_token(pgid)
+            registered = False
+            timed_out = cancelled = False
+            try:
+                reap.register_process_group(bus.session_id, f"pack:{pack.name}/{descriptor.name}",
+                                            pgid, env_token, bus.store_root)
+                registered = bus.session_id is not None
+                os.set_blocking(proc.stdin.fileno(), False)
+                os.set_blocking(proc.stdout.fileno(), False)
+                in_buf = memoryview((args_json + "\n").encode("utf-8"))
+                in_fd: int | None = proc.stdin.fileno()
+                out_fd: int | None = proc.stdout.fileno()
+                deadline = time.monotonic() + descriptor.timeout_ms / 1000.0
+                while in_fd is not None or out_fd is not None:
+                    if getattr(_ACTIVE_ABORT.get(), "cancelled", False):
+                        cancelled = True
+                        break
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        timed_out = True
+                        break
+                    rlist = [out_fd] if out_fd is not None else []
+                    wlist = [in_fd] if in_fd is not None else []
+                    readable, writable, _ = select.select(rlist, wlist, [], min(remaining, 0.05))
+                    if writable and in_fd is not None:
+                        try:
+                            written = os.write(in_fd, in_buf)
+                            in_buf = in_buf[written:]
+                            if not in_buf:
+                                proc.stdin.close()
+                                in_fd = None
+                        except BlockingIOError:
+                            pass
+                        except OSError:
+                            with suppress(OSError):
+                                proc.stdin.close()
+                            in_fd = None
+                    if readable and out_fd is not None:
+                        try:
+                            data = os.read(out_fd, 65536)
+                        except BlockingIOError:
+                            data = None
+                        except OSError:
+                            data = b""
+                        if data == b"":
+                            proc.stdout.close()
+                            out_fd = None
+                        elif data:
+                            capture.write(data)
+                if not timed_out and not cancelled:
+                    while proc.poll() is None:
+                        if getattr(_ACTIVE_ABORT.get(), "cancelled", False):
+                            cancelled = True
+                            break
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            timed_out = True
+                            break
+                        with suppress(subprocess.TimeoutExpired):
+                            proc.wait(timeout=min(remaining, 0.05))
+            finally:
+                with suppress(OSError):
+                    proc.stdin.close()
+                with suppress(OSError):
+                    proc.stdout.close()
+                exited = proc.poll() is not None
+                now_token = None if not exited else config.proc_start_token(pgid)
+                if not exited or now_token in (None, start_token):
+                    with suppress(ProcessLookupError, OSError):
+                        os.killpg(pgid, signal.SIGKILL)
+                    if not exited:
+                        with suppress(subprocess.TimeoutExpired):
+                            proc.wait(timeout=1.0)
+                        exited = proc.poll() is not None
+                    wait_end = time.monotonic() + 1.0
+                    while time.monotonic() < wait_end:
+                        try:
+                            os.killpg(pgid, 0)
+                        except OSError:
+                            break
+                        time.sleep(0.01)
+                fenced = exited
+                swept = False
+                if bus.session_id is not None and env_token:
+                    try:
+                        sweep = reap.sweep_session_children(
+                            bus.session_id, grace=0.05, tokens={env_token},
+                            stopped=exited, store_root=bus.store_root,
+                        )
+                        fenced = bool(sweep.get("fenced"))
+                        swept = True
+                    except (OSError, ValueError):
+                        fenced = False
+                if registered and not (swept and fenced):
+                    reap.unregister_process_group(bus.session_id, env_token, escaped=not fenced, store_root=bus.store_root)
+            if timed_out:
+                rc = -1
+                prefix = f"Error: pack tool {pack.name}/{descriptor.name} timed out after {descriptor.timeout_ms}ms\n"
+            elif cancelled:
+                rc = -1
+                prefix = f"Error: pack tool {pack.name}/{descriptor.name} cancelled\n"
+            else:
+                rc = proc.returncode if proc.returncode is not None else -1
+                prefix = f"Error: pack tool {pack.name}/{descriptor.name} exited with status {rc}\n" if rc != 0 else ""
+            footer = f"\n[exit code: {rc}]" if capture.total else f"[exit code: {rc}]"
+            body_budget = max(1, MAX_BASH_BYTES - len(prefix.encode()) - len(footer.encode()))
+            body = capture.preview(body_budget) if capture.total else ""
+            if body and not body.endswith("\n"):
+                body += "\n"
+            return f"{prefix}{body}[exit code: {rc}]"
+        finally:
+            capture.cleanup()
+
     def invocation(self, name: str, arguments: dict, task_id: str) -> Invocation:
         bus = self.mcp_bus
         if self.read_only_probe or bus is None or name not in (MCP_LIST, MCP_CALL):
@@ -787,22 +1183,24 @@ class McpTools(_ToolView):
         server = _req_str(arguments, "server", "MCP server is required")
         uri, payload = _opt_str(arguments, "uri"), arguments.get("arguments")
         _call_fields(tool, payload, uri)
+        if bus.is_virtual(server):
+            descriptor, validated = self._prepare_virtual_call(server, tool, payload, uri)
+            timeout_sec = descriptor.timeout_ms / 1000.0 + 5.0
+            if server == _HOST_SERVER:
+                run = partial(self._run_host_tool, bus, descriptor, validated, task_id)
+                return Invocation(TaskSpec(task_id, run, timeout_sec), self._finish_task)
+            if self.workspace is None:
+                raise ValueError(f"{server} requires a physical workspace")
+            pack, _ = bus.pack_providers[server]
+            run = partial(_blocking, self._run_pack_tool, bus, pack, descriptor, validated,
+                          is_trunk=self._is_trunk())
+            return Invocation(TaskSpec(task_id, run, timeout_sec), self._finish_task)
 
         async def run():
             images = []
             text = await _blocking(self._model_output, name, bus.call, server, tool=tool,
                                    arguments=payload, uri=uri, images=images)
-            attachments = []
-            for mime, data in images:
-                try:
-                    preview = await _blocking(self.db.request, 'inspect_media', data_b64=data)
-                    attachments.append(media.attachment(preview))
-                except ValueError:
-                    # Preserve unrecognized image formats; malformed base64 stays a text placeholder.
-                    with suppress(ValueError):
-                        blob = await _blocking(self.db.request, 'put_blob', data_b64=data)
-                        attachments.append(dict(mime_type=mime, blob_sha256=blob['sha256']))
-            self.attach_media(task_id, attachments)
+            await self._attach_mcp_images(task_id, images)
             return text
 
         server_timeout = bus.timeouts.get(server, 120)

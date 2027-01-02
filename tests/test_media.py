@@ -180,14 +180,15 @@ def test_window_evicts_individual_images_before_hydration_and_respects_fold(repo
     monkeypatch.setattr(store.db, 'request', observe)
     messages, _ = context.prepare_step_messages(store, branch, None, tools, None, None)
     assert 'images' not in messages[1] and 'evicted' in messages[1]['content']
-    assert len(messages[2]['images']) == 2 and 'evicted' in messages[2]['content']
-    assert len(loaded) == 9
+    assert 'images' not in messages[2] and 'evicted' in messages[2]['content']
+    assert len(messages[3]['images']) == 6
+    assert len(loaded) == 7
     assert [img['data'] for m in messages for img in m.get('images', [])] == [
-        img['data'] for img in [images[0], *images[-8:]]]
+        img['data'] for img in [images[0], *images[-6:]]]
     assert 'images' in store.projection(branch)[1]
     store.record_fold(branch, head, None, 'summary')
     folded = context.build_step_messages(store, branch, None, tools, None, None)
-    assert not any(m.get('tool_media') for m in folded) and len(loaded) == 10
+    assert not any(m.get('tool_media') for m in folded) and len(loaded) == 8
 
 
 def test_ffmpeg_arguments_staging_limits_and_missing_fallback(repo, monkeypatch):

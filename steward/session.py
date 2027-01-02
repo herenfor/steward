@@ -16,7 +16,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
-from . import auth, config, llm, loop, mcp, reap, snapshots, telemetry as _telemetry, trace, worldline
+from . import artifacts, auth, budget, config, llm, loop, mcp, reap, snapshots, telemetry as _telemetry, trace, worldline
 from .bridge import KernelBridge
 from .context import is_genuine_user_task
 from .dag import Store, effect_history
@@ -375,15 +375,22 @@ def run_telemetry(telemetry: Telemetry) -> dict:
 
 
 def result_payload(*, session_id: str, result: InplaceResult, elapsed_ms: float,
-                    telemetry: Telemetry, external_files_changed: list[str] | None = None) -> dict:
-    return {
+                    telemetry: Telemetry, external_files_changed: list[str] | None = None,
+                    deliverables: list[dict] | None = None,
+                    budget_summary: dict | None = None) -> dict:
+    payload = {
         "schema": "steward.result.v1", "session_id": session_id, "branch_id": result.branch_id,
         "head_id": result.head_id, "tree_id": result.tree_id, "state": result.state,
         "steps": result.steps, "text": result.text, "error": result.error,
         "files_changed": result.files_changed, "external_files_changed": external_files_changed or [],
+        "deliverables": deliverables if deliverables is not None else [],
+        "stop_reason": result.stop_reason or "",
         "review": review_payload(result.review),
         "telemetry": telemetry_payload(telemetry), "elapsed_ms": round(elapsed_ms, 3),
     }
+    if budget_summary is not None:
+        payload["budget"] = budget_summary
+    return payload
 
 
 def append_run(record: dict, store_root: Path | None = None, *,
@@ -554,6 +561,19 @@ def _attached_model(resolved, telemetry, model_factory, attach_client):
                 close()
 
 
+def _open_mcp_bus(resolved: dict, policy: ExecutionPolicy, *, session_id: str | None,
+                  store_root: Path | None) -> mcp.McpBus | None:
+    if resolved.get("no_mcp"):
+        return None
+    specs = resolved.get("mcp_servers") or {}
+    if not specs and not policy.tool_packs:
+        return None
+    return mcp.McpBus(
+        specs, session_id=session_id, store_root=store_root,
+        **({"tool_packs": policy.tool_packs} if policy.tool_packs else {}),
+    )
+
+
 async def execute_turn(handle: SessionHandle, prompt: str, resolved: dict, telemetry: Telemetry, *,
                        policy: ExecutionPolicy | None = None, tools_factory=None,
                        review: bool = False, max_steps: int = 120, new_turn: bool = False,
@@ -561,15 +581,17 @@ async def execute_turn(handle: SessionHandle, prompt: str, resolved: dict, telem
     permissions = resolved.get('permissions', DEFAULT_PERMISSIONS)
     policy = session_policy(handle.entry, policy or handle.policy)
     sid = handle.entry.get('session_id')
-    specs = resolved.get('mcp_servers')
-    bus = mcp.McpBus(specs, session_id=sid, store_root=handle.store_root) if specs else None
+    if tools_factory is None and sid and not is_read_only_permission(permissions) and policy.artifact_dir is None:
+        policy = replace(policy, artifact_dir=config.session_artifact_dir(sid, handle.store_root))
+    bus = None if tools_factory is not None else _open_mcp_bus(
+        resolved, policy, session_id=sid, store_root=handle.store_root)
     turn = worldline.SplitTurn(handle.branch_id, explicit_split=resolved.get('explicit_split', False),
                                allow_split=bool(resolved.get('explicit_split')) and not is_read_only_permission(permissions),
                                allow_probe=bool(policy.read_roots or policy.write_roots) or resolved.get('explicit_probe', False),
                                max_worldlines=resolved.get('max_worldlines', 4),
                                timeout=resolved.get('worldline_timeout'),
                                child_tools=mcp.bind_tools(tools_factory, bus))
-    with (bus or nullcontext(), _telemetry.telemetry_scope(telemetry),
+    with (bus if bus is not None else nullcontext(), _telemetry.telemetry_scope(telemetry),
           llm.causal_scope(session=sid, branch=handle.branch_id, role="trunk", parent_branch=None),
           reap.TrackedBatchRunner(4, session_id=sid, store_root=handle.store_root) as runner,
           worldline.trunk_scope(turn), _attached_model(resolved, telemetry, model_factory, attach_client) as client):
@@ -583,7 +605,7 @@ async def execute_turn(handle: SessionHandle, prompt: str, resolved: dict, telem
             policy=policy, tools_factory=tools_factory,
             permissions=permissions,
             verification_commands=resolved.get("verification_commands", ()), new_turn=new_turn,
-            prefix_context_notes=(mcp.MCP_NOTE,) if bus else (), mcp_bus=bus,
+            prefix_context_notes=(mcp.MCP_NOTE,) if bus is not None else (), mcp_bus=bus,
         )
 
 
@@ -597,13 +619,19 @@ async def run_turn(handle: SessionHandle, prompt: str, resolved: dict, *, review
         on_error=make_error_sink(handle.session_id, handle.cwd, resolved),
     )
     telemetry = lease.telemetry
+    permissions = resolved.get("permissions", DEFAULT_PERMISSIONS)
+    sid = handle.entry.get("session_id")
+    eff_policy = session_policy(handle.entry, policy or handle.policy)
+    if sid and not is_read_only_permission(permissions) and eff_policy.artifact_dir is None:
+        eff_policy = replace(eff_policy, artifact_dir=config.session_artifact_dir(sid, handle.store_root))
+    art_baseline = artifacts.snapshot_artifacts(eff_policy.artifact_dir)
     try:
         lease.start()
         lease.emit({"type": "session.started", "session_id": handle.session_id,
                     "branch_id": handle.branch_id, "cwd": str(handle.cwd),
                     "model": resolved.get("model"), "review": review})
         result = await execute_turn(handle, prompt, resolved, telemetry, review=review,
-                                    policy=policy, tools_factory=tools_factory,
+                                    policy=eff_policy, tools_factory=tools_factory,
                                     max_steps=max_steps, new_turn=new_turn, on_event=lease.emit,
                                     model_factory=model_factory, attach_client=attach_client)
         await asyncio.sleep(0)  # Honor cancellation before recording the finished turn.
@@ -619,9 +647,13 @@ async def run_turn(handle: SessionHandle, prompt: str, resolved: dict, *, review
         lease.emit({"type": "turn.completed", "session_id": handle.session_id,
                     "branch_id": result.branch_id, "state": result.state,
                     "steps": result.steps, "files_changed": result.files_changed})
+        active_budget = budget.current_budget()
+        deliverables = artifacts.collect_deliverables(eff_policy.artifact_dir, art_baseline)
         return TurnOutcome(result, elapsed_ms, telemetry, result_payload(
             session_id=handle.session_id, result=result, elapsed_ms=elapsed_ms, telemetry=telemetry,
-            external_files_changed=handle.store.effects(result.branch_id).external_files_changed))
+            external_files_changed=handle.store.effects(result.branch_id).external_files_changed,
+            deliverables=deliverables,
+            budget_summary=active_budget.summary() if active_budget is not None else None))
     except (Exception, KeyboardInterrupt, asyncio.CancelledError) as exc:
         _record_exception(lease, resolved, exc, interrupted_reason, review_enabled=review)
         raise
@@ -772,9 +804,10 @@ async def run_race(handle: SessionHandle, prompt: str, resolved: dict, *, strate
         lease.emit({"type": "session.started", "session_id": handle.session_id,
                     "branch_id": initial_branch_id, "cwd": str(cwd), "model": resolved.get("model"),
                     "mode": "race", "candidates": n, "recon_steps": recon_steps})
-        specs = resolved.get('mcp_servers')
+        bus = None if tools_factory is not None else _open_mcp_bus(
+            resolved, policy, session_id=handle.session_id, store_root=handle.store_root)
         with (_telemetry.telemetry_scope(telemetry, root=lease.telemetry_root, enabled=lease.telemetry_enabled),
-              (mcp.McpBus(specs, session_id=handle.session_id, store_root=handle.store_root) if specs else nullcontext()) as bus,
+              (bus if bus is not None else nullcontext()),
               llm.causal_scope(session=handle.session_id, branch=initial_branch_id, role="trunk", parent_branch=None),
               reap.TrackedBatchRunner(max(4, n * 2), session_id=handle.session_id, store_root=handle.store_root) as runner,
               _attached_model(resolved, telemetry, model_factory, attach_client) as client):
@@ -789,7 +822,7 @@ async def run_race(handle: SessionHandle, prompt: str, resolved: dict, *, strate
                 base_tree=live_tree, lower_tree_id=live_tree, share_deps=share_deps, protected=protected,
                 permissions=permissions, verification_commands=checks,
                 default_system_prompt=base.system_prompt or DEFAULT_SYSTEM_PROMPT,
-                prefix_context_notes=(mcp.MCP_NOTE,) if bus else (),
+                prefix_context_notes=(mcp.MCP_NOTE,) if bus is not None else (),
             )
         # Deliver pending cancellation before publishing anything to the live workspace.
         await asyncio.sleep(0)
@@ -869,6 +902,10 @@ async def run_race(handle: SessionHandle, prompt: str, resolved: dict, *, strate
                       text=winner_result.text if winner_result is not None else "")
         payload = {"schema": "steward.race.v1", **fields, "telemetry": telemetry_payload(telemetry),
                    "elapsed_ms": round(elapsed_ms, 3)}
+        if (active_budget := budget.current_budget()) is not None:
+            payload["budget"] = active_budget.summary()
+            if active_budget.reached is not None and not materialized:
+                payload["stop_reason"] = "budget_reached"
         return RaceOutcome(**fields, materialized=materialized, total_steps=total_steps,
                            telemetry=telemetry, elapsed_ms=elapsed_ms, payload=payload)
     except (Exception, KeyboardInterrupt, asyncio.CancelledError) as exc:

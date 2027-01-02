@@ -238,6 +238,23 @@ def validate_path_prepend(entries) -> tuple[Path, ...]:
 
 
 @dataclass(frozen=True)
+class DeclaredTool:
+    name: str
+    description: str
+    input_schema: dict
+    read_only: bool = False
+    timeout_ms: int = 120_000
+    executable: str | None = None
+
+
+@dataclass(frozen=True)
+class DeclaredToolPack:
+    name: str
+    root: Path
+    tools: tuple[DeclaredTool, ...] = ()
+
+
+@dataclass(frozen=True)
 class ExecutionPolicy:
     read_roots: tuple[ReadMount, ...] = ()
     path_prepend: tuple[Path, ...] = ()
@@ -246,6 +263,8 @@ class ExecutionPolicy:
     workspace_exclusions: tuple[str, ...] = ()
     published_log_roots: tuple[Path, ...] = ()
     write_roots: tuple[ReadMount, ...] = ()
+    tool_packs: tuple[DeclaredToolPack, ...] = ()
+    artifact_dir: Path | None = None
 
     def __post_init__(self):
         if isinstance(self.workspace_exclusions, str) or isinstance(self.published_log_roots, str):

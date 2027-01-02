@@ -24,7 +24,7 @@ from typing import Callable
 from agent_runtime.batch import BatchRunner
 from agent_runtime.task_state import TaskRecord
 
-from . import context, snapshots, telemetry as _telemetry, worldline
+from . import budget, context, snapshots, telemetry as _telemetry, worldline
 from .race_apply import WorkspaceConflict
 from .context import (
     ProgressTracker as _ProgressTracker,
@@ -32,7 +32,10 @@ from .context import (
     fold_receipt as _fold_receipt,
 )
 from .dag import EFFECT_INTENT, CausalState, Store, VerificationContract, effect_history
-from .llm import ToolCall, _ACTIVE_ROLE, _serialized_bytes, complete_with_recovery, request_with_recovery
+from .llm import (
+    BudgetExhausted, ModelReply, ToolCall, _ACTIVE_ROLE, _serialized_bytes,
+    complete_with_recovery, request_with_recovery,
+)
 from .paths import is_read_only_permission
 from .tools import DEFAULT_SYSTEM_PROMPT, Effect, Invocation, Tools, Write, _PROBE_ERROR
 
@@ -43,6 +46,16 @@ FOLD_MAX_TAIL_BYTES = context.DEFAULT_FOLD_LIMITS.max_tail_bytes
 READ_DEDUP_MIN_BYTES = 400
 HEARTBEAT_INTERVAL_SECONDS = 5.0
 EXPLORE_LEASE_STEPS = 25
+_SPILL_PATH_RE = re.compile(r"full output at ([^\]]+)\]")
+_FAILURE_PREFIXES = ("Error:", "[command timed out", "[command cancelled", "[command failed")
+
+
+def _tool_preview(text: str, limit: int = 500) -> str:
+    if len(text) <= limit:
+        return text
+    tail = min(135, max(40, limit // 4))
+    head = max(0, limit - tail - 5)
+    return f"{text[:head]}\n...\n{text[-tail:]}"
 EDIT_INITIAL_LEASE_STEPS = 50
 LEASE_RENEWAL_STEPS = 35
 UNVERIFIED_VERIFY_LEASE_STEPS = 10
@@ -121,6 +134,7 @@ class StepResult:
     resume: bool = False
     child_steps: int = 0
     writes: Write = Write(0)
+    stop_reason: str | None = None
 
 
 @dataclass
@@ -133,6 +147,7 @@ class RunResult:
     error: str | None
     folded: int
     tool_counts: dict[str, int]
+    stop_reason: str | None = None
 
 
 @dataclass(frozen=True)
@@ -228,11 +243,14 @@ def _start_heartbeat(model, branch_id: str, step_index: int | None,
     return lambda: handle[0].cancel() if handle[0] is not None else None
 
 
-async def _tool_heartbeat(on_event, branch_id, names, started):
+async def _tool_heartbeat(on_event, branch_id, names, started, *, step_index=None):
     while True:
         await asyncio.sleep(HEARTBEAT_INTERVAL_SECONDS)
-        _emit(on_event, {'type': 'tool.heartbeat', 'branch_id': branch_id, 'tools': names,
-                         'elapsed_ms': round((time.monotonic() - started) * 1000, 1)})
+        payload = {'type': 'tool.heartbeat', 'branch_id': branch_id, 'tools': names,
+                   'elapsed_ms': round((time.monotonic() - started) * 1000, 1)}
+        if step_index is not None:
+            payload['step'] = step_index
+        _emit(on_event, payload)
 
 
 def _stale_reminders(claims, edited_paths) -> list[str]:
@@ -245,7 +263,7 @@ def _stale_reminders(claims, edited_paths) -> list[str]:
     return parts
 
 
-def _absorb_boundary(store: Store, branch_id: str) -> None:
+def _absorb_boundary(store: Store, branch_id: str, on_event: Callable[[dict], None] | None = None) -> None:
     pending = store.pending_inbox(branch_id)
     claims = store.stale_claims(branch_id, mark_reported=False)
     if not pending and not claims:
@@ -258,9 +276,12 @@ def _absorb_boundary(store: Store, branch_id: str) -> None:
         edited = {p for msg in head['messages'] for p in msg.get('_steward_effect', {}).get('edited_paths', ())}
         reminders.extend(_stale_reminders(claims, edited))
     content = '\n\n'.join([*steering, *reminders]) or 'The previous edit invalidated earlier file claims.'
-    store.append_node(branch_id, [{'role': 'user' if steering else 'context', 'content': content}],
-                      consume_inbox_ids=[item['id'] for item in pending],
-                      report_claim_ids=[claim['id'] for claim in claims])
+    node_id = store.append_node(branch_id, [{'role': 'user' if steering else 'context', 'content': content}],
+                                consume_inbox_ids=[item['id'] for item in pending],
+                                report_claim_ids=[claim['id'] for claim in claims])
+    if pending:
+        _emit(on_event, {"type": "inbox.absorbed", "branch_id": branch_id, "node_id": node_id,
+                         "ids": [item["id"] for item in pending]})
 
 
 async def _capture_workspace(store: Store, tools: Tools,
@@ -314,8 +335,9 @@ class _Dispatch:
         if self.error:
             return
         request = self.effect.approval
-        if self.call.name == 'bash' and tools.permissions == 'read-only-exec' and not tools.authorizer:
-            self.error = 'Error: bash requires per-command approval in read-only-exec mode'
+        if request is not None and tools.permissions == 'read-only-exec' and not tools.authorizer:
+            label = 'bash' if self.call.name == 'bash' else request.title
+            self.error = f'Error: {label} requires per-command approval in read-only-exec mode'
             return
         if request and tools.authorizer and not await tools.authorizer(task_id, self.call, request):
             label = 'bash command' if self.call.name == 'bash' else request.title
@@ -377,7 +399,8 @@ class _ExecutedTools:
 
 
 async def _execute_segments(store: Store, branch_id: str, base_tree: str | None, tools: Tools,
-                            runner: BatchRunner, calls: list[ToolCall], task_prefix: str, on_event) -> _ExecutedTools:
+                            runner: BatchRunner, calls: list[ToolCall], task_prefix: str, on_event,
+                            *, step_index: int | None = None) -> _ExecutedTools:
     sole = getattr(tools, 'requires_sole_call', None)
     if len(calls) > 1 and sole and (name := next((c.name for c in calls if sole(c.name)), None)):
         message = f'Error: {name} must be the sole tool call. No tools in this batch ran.'
@@ -394,98 +417,163 @@ async def _execute_segments(store: Store, branch_id: str, base_tree: str | None,
     edited_paths = set()
     writes = Write(0)
     effect_id = None
-    async for segment in _segments(calls, tools):
-        specs = []
-        for item in segment:
-            call, effect = item.call, item.effect
-            _emit(on_event, {"type": "tool.started", "branch_id": branch_id,
-                             "call_id": call.call_id, "name": call.name,
-                             "arguments": call.arguments})
-            await item.prepare(tools, f'{task_prefix}:{call.call_id}')
-            if item.invocation is None:
-                continue
-            specs.append(item.invocation.spec)
-            if effect.writes & Write.EXTERNAL:
-                if needs_capture and writes & Write.TREE:
-                    # Keep earlier edits undoable if preemption leaves just this intent.
-                    tree = await _capture_workspace(store, tools, tree)
-                # The operation itself names the new causal state, even without any receipts.
-                effect_id = uuid.uuid4().hex
-                try:
-                    target, _ = tools.resolve_call(call.name, call.arguments)
-                except ValueError:
-                    target = call.name
-                title = effect.approval.title if effect.approval else target
-                item.audit.update(operation_id=effect_id, effect_id=effect_id, tool=target,
-                                  title=title[:240], call_id=call.call_id, writes=int(effect.writes))
-                store.append_node(branch_id, [{'role': EFFECT_INTENT, **item.audit}], tree_id=tree)
-            writes |= effect.writes
-        records: list[TaskRecord] | None
-        batch_error: str | None = None
-        heartbeat = None
-        if specs and on_event is not None and (HEARTBEAT_INTERVAL_SECONDS or 0) > 0:
-            names = [item.call.name for item in segment if item.invocation is not None]
-            heartbeat = asyncio.create_task(_tool_heartbeat(on_event, branch_id, names, time.monotonic()))
-        has_bash = any(item.call.name == "bash" for item in segment if item.invocation is not None)
-        seg_t0 = time.monotonic()
-        try:
-            records = (await runner.run(specs)).records if specs else []
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:  # noqa: BLE001 - a broken batch must not kill the loop
-            records = None
-            batch_error = f"Error: tool batch failed: {exc}"
-        finally:
-            if specs:
-                seg_ms = max(0.0, (time.monotonic() - seg_t0) * 1000.0)
-                _telemetry.record_phase("tool_exec_ms", seg_ms)
-                if has_bash:
-                    _telemetry.record_phase("bash_exec_ms", seg_ms)
-            if heartbeat is not None:
-                heartbeat.cancel()
-                await asyncio.gather(heartbeat, return_exceptions=True)
-        segment_receipts = []
-        media_calls, images = [], []
-        results = iter(records or ())
-        for item in segment:
-            call, effect = item.call, item.effect
-            text = item.finish(results, batch_error)
-            text = context.dedup_read_output(call, text, tools, prior_reads, min_bytes=READ_DEDUP_MIN_BYTES)
-            tool_messages.append({"role": "tool", "tool_call_id": call.call_id, "content": text})
-            _emit(on_event, {"type": "tool.finished", "branch_id": branch_id,
-                             "call_id": call.call_id, "name": call.name,
-                             "preview": text[:500]})
-            if item.invocation is None:
-                continue
-            if attached := tools.pop_media(item.invocation.spec.task_id):
-                media_calls.append(call.call_id)
-                images.extend(attached)
-            if effect.writes:
-                needs_capture = True
-                failed = context.tool_result_failed(text)
-                tool_messages[-1]['_steward_effect'] = dict(item.audit, writes=int(effect.writes), failed=failed)
+    active_budget = budget.current_budget()
+    handled_count = 0
+    wall_stopped = active_budget is not None and active_budget.wall_exhausted()
+    if wall_stopped:
+        needs_capture = False
+    else:
+        async for segment in _segments(calls, tools):
+            if active_budget is not None and active_budget.wall_exhausted():
+                wall_stopped = True
+                break
+            specs = []
+            for item in segment:
+                call, effect = item.call, item.effect
+                target_tool, target_args = call.name, call.arguments
+                with suppress(Exception):
+                    target_tool, target_args = tools.resolve_call(call.name, call.arguments)
+                started_event = {"type": "tool.started", "branch_id": branch_id,
+                                 "call_id": call.call_id, "name": call.name,
+                                 "arguments": call.arguments}
+                if target_tool != call.name:
+                    started_event.update(target_tool=target_tool, target_arguments=target_args)
+                _emit(on_event, started_event)
+                await item.prepare(tools, f'{task_prefix}:{call.call_id}')
+                if item.invocation is None:
+                    continue
+                if active_budget is not None and active_budget.wall_exhausted():
+                    item.invocation = None
+                    wall_stopped = True
+                    break
+                specs.append(item.invocation.spec)
                 if effect.writes & Write.EXTERNAL:
-                    tool_messages[-1]['external_write_after'] = len(receipts)
-                touched = context.invalidate_reads(prior_reads, effect.writes, call.name, call.arguments, tools)
-                if not failed and touched:
-                    edited_paths.update(touched)
-                    tool_messages[-1]['_steward_effect']['edited_paths'] = sorted(touched)
-            receipt = tools.extract_receipt(call, text)
-            if receipt is None and effect.check is not None and (rc := context.exit_code(text)) is not None:
-                receipt = effect.check, rc
-            if receipt is not None:
-                key, rc = receipt
-                segment_receipts.append((call, key, text, rc))
-        if images:
-            tool_messages.append({'role': 'context', 'tool_media': True, 'images': images,
-                                  'content': f"[Visual media attached for tool call(s) {', '.join(media_calls)}]"})
-        if segment_receipts:
-            # Diagnostics observe the live workspace without advancing the read-only turn's tree.
-            receipt_tree = await _capture_workspace(store, tools, tree, for_receipt=True)
-            if not is_read_only_permission(tools.permissions):
-                tree = receipt_tree
-            needs_capture = False
-            receipts.extend((*receipt, receipt_tree) for receipt in segment_receipts)
+                    if needs_capture and writes & Write.TREE:
+                        # Keep earlier edits undoable if preemption leaves just this intent.
+                        tree = await _capture_workspace(store, tools, tree)
+                    # The operation itself names the new causal state, even without any receipts.
+                    effect_id = uuid.uuid4().hex
+                    try:
+                        target, _ = tools.resolve_call(call.name, call.arguments)
+                    except ValueError:
+                        target = call.name
+                    title = effect.approval.title if effect.approval else target
+                    item.audit.update(operation_id=effect_id, effect_id=effect_id, tool=target,
+                                      title=title[:240], call_id=call.call_id, writes=int(effect.writes))
+                    store.append_node(branch_id, [{'role': EFFECT_INTENT, **item.audit}], tree_id=tree)
+                writes |= effect.writes
+            if wall_stopped:
+                break
+            records: list[TaskRecord] | None
+            batch_error: str | None = None
+            heartbeat = None
+            if specs and on_event is not None and (HEARTBEAT_INTERVAL_SECONDS or 0) > 0:
+                names = [item.call.name for item in segment if item.invocation is not None]
+                heartbeat = asyncio.create_task(_tool_heartbeat(on_event, branch_id, names, time.monotonic(),
+                                                                step_index=step_index))
+            has_bash = any(item.call.name == "bash" for item in segment if item.invocation is not None)
+            seg_t0 = time.monotonic()
+            try:
+                records = (await runner.run(specs)).records if specs else []
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - a broken batch must not kill the loop
+                records = None
+                batch_error = f"Error: tool batch failed: {exc}"
+            finally:
+                if specs:
+                    seg_ms = max(0.0, (time.monotonic() - seg_t0) * 1000.0)
+                    _telemetry.record_phase("tool_exec_ms", seg_ms)
+                    if has_bash:
+                        _telemetry.record_phase("bash_exec_ms", seg_ms)
+                if heartbeat is not None:
+                    heartbeat.cancel()
+                    await asyncio.gather(heartbeat, return_exceptions=True)
+            segment_receipts = []
+            media_calls, images = [], []
+            results = iter(records or ())
+            for item in segment:
+                call, effect = item.call, item.effect
+                target_tool = call.name
+                with suppress(Exception):
+                    target_tool, _ = tools.resolve_call(call.name, call.arguments)
+                text = item.finish(results, batch_error)
+                text = context.dedup_read_output(call, text, tools, prior_reads, min_bytes=READ_DEDUP_MIN_BYTES)
+                tool_messages.append({"role": "tool", "tool_call_id": call.call_id, "content": text})
+                failed = context.tool_result_failed(text) or text.startswith(_FAILURE_PREFIXES)
+                rc = context.exit_code(text)
+                spill_match = _SPILL_PATH_RE.search(text)
+                spill_path = spill_match.group(1) if spill_match else None
+                item_edited: list[str] = []
+                if item.invocation is not None:
+                    if attached := tools.pop_media(item.invocation.spec.task_id):
+                        media_calls.append(call.call_id)
+                        images.extend(attached)
+                    drain_artifacts = getattr(tools, 'consume_external_artifact_writes', None)
+                    artifact_writes = drain_artifacts() if drain_artifacts is not None else []
+                    item_writes = effect.writes | (Write.EXTERNAL if artifact_writes else Write(0))
+                    if artifact_writes and not (effect.writes & Write.EXTERNAL):
+                        writes |= item_writes
+                        effect_id = uuid.uuid4().hex
+                        title = effect.approval.title if effect.approval else target_tool
+                        item.audit.update(operation_id=effect_id, effect_id=effect_id, tool=target_tool,
+                                          title=title[:240], call_id=call.call_id, writes=int(item_writes))
+                    if item_writes:
+                        needs_capture = True
+                        tool_messages[-1]['_steward_effect'] = dict(item.audit, writes=int(item_writes), failed=failed)
+                        if item_writes & Write.EXTERNAL:
+                            tool_messages[-1]['external_write_after'] = len(receipts)
+                        touched = context.invalidate_reads(prior_reads, item_writes, call.name, call.arguments, tools)
+                        if artifact_writes and (art_dir := getattr(tools, 'artifact_dir', None)) is not None:
+                            touched.update(str(art_dir / rel) for rel in artifact_writes)
+                        if not failed and touched:
+                            item_edited = sorted(touched)
+                            edited_paths.update(touched)
+                            tool_messages[-1]['_steward_effect']['edited_paths'] = item_edited
+                    receipt = tools.extract_receipt(call, text)
+                    if receipt is None and effect.check is not None and rc is not None:
+                        receipt = effect.check, rc
+                    if receipt is not None:
+                        key, r_rc = receipt
+                        segment_receipts.append((call, key, text, r_rc))
+                finished_event: dict = {
+                    "type": "tool.finished", "branch_id": branch_id,
+                    "call_id": call.call_id, "name": call.name,
+                    "failed": failed, "preview": _tool_preview(text),
+                }
+                if rc is not None:
+                    finished_event["exit_code"] = rc
+                if spill_path is not None:
+                    finished_event["spill_path"] = spill_path
+                if item_edited:
+                    finished_event["edited_paths"] = item_edited
+                if target_tool != call.name:
+                    finished_event["target_tool"] = target_tool
+                _emit(on_event, finished_event)
+            handled_count += len(segment)
+            if images:
+                tool_messages.append({'role': 'context', 'tool_media': True, 'images': images,
+                                      'content': f"[Visual media attached for tool call(s) {', '.join(media_calls)}]"})
+            if segment_receipts:
+                # Diagnostics observe the live workspace without advancing the read-only turn's tree.
+                receipt_tree = await _capture_workspace(store, tools, tree, for_receipt=True)
+                if not is_read_only_permission(tools.permissions):
+                    tree = receipt_tree
+                needs_capture = False
+                receipts.extend((*receipt, receipt_tree) for receipt in segment_receipts)
+            if active_budget is not None and active_budget.wall_exhausted():
+                wall_stopped = True
+                break
+
+    if wall_stopped:
+        msg = "Error: budget_reached; tool was not dispatched."
+        for call in calls[handled_count:]:
+            tool_messages.append({"role": "tool", "tool_call_id": call.call_id, "content": msg})
+            _emit(on_event, {
+                "type": "tool.finished", "branch_id": branch_id,
+                "call_id": call.call_id, "name": call.name,
+                "failed": True, "preview": msg,
+            })
 
     if needs_capture:
         tree = await _capture_workspace(store, tools, tree)
@@ -514,7 +602,26 @@ def _append_bash_hints(batch: _ExecutedTools, tools: Tools) -> None:
 def _worldline_offers(turn, trunk_steps, remaining):
     if not turn or remaining is None:
         return False, False
+    if (active := budget.current_budget()) is not None and active.exhausted:
+        return False, False
     return turn.offer_ready(trunk_steps, remaining), turn.probe_eligible(remaining)
+
+
+def _has_worldline_directive(turn, text: str, *, lease: bool = False) -> bool:
+    if not turn or not text:
+        return False
+    parsers = []
+    if turn.allow_probe or turn.probe_offered:
+        parsers.append(worldline.parse_probe)
+    if turn.allow_split or turn.offered or turn.declined or turn.splits_used:
+        parsers.append(worldline.parse_split)
+    for parse in parsers:
+        try:
+            if parse(text, turn.max_worldlines, lease=lease) is not None:
+                return True
+        except worldline.Declined:
+            return True
+    return False
 
 
 async def step(store: Store, branch_id: str, model, tools: Tools, runner: BatchRunner, *,
@@ -536,7 +643,7 @@ async def step(store: Store, branch_id: str, model, tools: Tools, runner: BatchR
     contract = _contract or _turn_contract(store, branch_id, tools, store.root_tree(branch_id))
     store.start_running(branch_id)
     _emit(on_event, {"type": "step.started", "branch_id": branch_id, "step": step_index})
-    _absorb_boundary(store, branch_id)
+    _absorb_boundary(store, branch_id, on_event)
     branch = store.branch(branch_id)
     tools.tree_id = branch.tree_id
 
@@ -552,7 +659,7 @@ async def step(store: Store, branch_id: str, model, tools: Tools, runner: BatchR
         messages.extend(correction)
         if context.preflight_fold(store, branch, model, default_system_prompt, messages,
                                   tools=tools, contract=contract, limits=_fold_limits(),
-                                  split_headroom=split_elig or probe_elig):
+                                  split_headroom=split_elig or probe_elig, on_event=on_event):
             folded = True
             continue  # Rebuild the request including transient hints and corrections.
         if split_elig and not _turn.confirm_split_offer(model, messages):
@@ -569,12 +676,17 @@ async def step(store: Store, branch_id: str, model, tools: Tools, runner: BatchR
             break
 
         if _turn:
-            result = await _turn.respond(store, model, tools, runner, reply, prefix, remaining,
-                                         default_system_prompt, on_event, lease=False, trunk_steps=trunk_steps,
-                                         sent=None if _lease_hint or correction else sent_messages)
-            if result:
-                result.folded = folded
-                return result
+            active = budget.current_budget()
+            if active is not None and active.exhausted:
+                if _has_worldline_directive(_turn, reply.text, lease=False):
+                    raise BudgetExhausted(active.reached or "budget_reached")
+            else:
+                result = await _turn.respond(store, model, tools, runner, reply, prefix, remaining,
+                                             default_system_prompt, on_event, lease=False, trunk_steps=trunk_steps,
+                                             sent=None if _lease_hint or correction else sent_messages)
+                if result:
+                    result.folded = folded
+                    return result
         if channel:
             bus, i = channel
             notice, ack = bus.prepare(i, branch.tree_id, ())
@@ -603,14 +715,18 @@ async def step(store: Store, branch_id: str, model, tools: Tools, runner: BatchR
         store.set_state(branch_id, state)
         event = {"type": "step.committed", "branch_id": branch_id,
                  "node_id": node_id, "tree_id": tree, "folded": folded}
+        step_stop_reason = None
         if state == "INCOMPLETE":
-            event.update(finalized=True, stop_reason="unverified_complete_rejected", state=state)
+            step_stop_reason = "unverified_complete_rejected"
+            event.update(finalized=True, stop_reason=step_stop_reason, state=state)
         _emit(on_event, event)
-        return StepResult(branch_id, node_id, tree, state, terminal.text, folded=folded)
+        return StepResult(branch_id, node_id, tree, state, terminal.text, folded=folded,
+                          stop_reason=step_stop_reason)
 
     task_prefix = f'{branch_id}:{step_index}' if channel else branch_id
     paused = getattr(tools, 'host_wait_seconds', 0)
-    batch = await _execute_segments(store, branch_id, branch.tree_id, tools, runner, reply.tool_calls, task_prefix, on_event)
+    batch = await _execute_segments(store, branch_id, branch.tree_id, tools, runner, reply.tool_calls,
+                                    task_prefix, on_event, step_index=step_index)
     before = CausalState(branch.tree_id, contract.effect_id)
     contract.effect_id = batch.effect_id or contract.effect_id
     # An external intent advances the audit ID even if the operation failed.
@@ -662,12 +778,13 @@ async def step(store: Store, branch_id: str, model, tools: Tools, runner: BatchR
     if _turn:
         _turn.observe(store.db, branch.tree_id, batch, reply.tool_calls, tools)
     drop_tail = progress.stall_warned or any_failed
-    folded |= await context.post_step_fold(store, branch_id, node_id, batch.tree_id, model,
-                                           default_system_prompt, contract=contract, remaining_steps=remaining,
-                                           keep_tail=not drop_tail, writable=bool(tools.writable),
-                                           wrap_up_warned=progress.wrap_up_warned,
-                                           sent_messages=sent_messages, result_count=1 + len(batch.messages),
-                                           tool_definitions=definitions, limits=_fold_limits())
+    if not ((active := budget.current_budget()) is not None and active.exhausted):
+        folded |= await context.post_step_fold(store, branch_id, node_id, batch.tree_id, model,
+                                               default_system_prompt, contract=contract, remaining_steps=remaining,
+                                               keep_tail=not drop_tail, writable=bool(tools.writable),
+                                               wrap_up_warned=progress.wrap_up_warned,
+                                               sent_messages=sent_messages, result_count=1 + len(batch.messages),
+                                               tool_definitions=definitions, limits=_fold_limits(), on_event=on_event)
     _emit(on_event, {"type": "step.committed", "branch_id": branch_id,
                      "node_id": node_id, "tree_id": batch.tree_id, "folded": folded})
     return StepResult(branch_id, node_id, batch.tree_id, "RUNNING", reply.text,
@@ -730,6 +847,14 @@ def _commit_closing(store, branch_id, reply, tree_id, outcome, stop_reason, on_e
                          "state": outcome.state, "declared_status": outcome.declared})
 
 
+def _deterministic_budget_closing(active_budget: budget.TurnBudget | None,
+                                  ledger: _ClosingLedger) -> ClosingOutcome:
+    limit = active_budget.reached if active_budget is not None and active_budget.reached else "budget"
+    note = context._ledger_note(ledger.has_changes, ledger.verified, ledger.last_bash_exit, ledger.blast_radius)
+    state = "COMPLETE" if ledger.allows_complete else "INCOMPLETE"
+    return ClosingOutcome(f"Budget limit ({limit}) reached. Kernel ledger: {note}", state, state)
+
+
 async def _closing_turn(store: Store, branch_id: str, model, tools: Tools,
                         default_system_prompt: str | None,
                         on_event: Callable[[dict], None] | None, *,
@@ -749,7 +874,29 @@ async def _closing_turn(store: Store, branch_id: str, model, tools: Tools,
     messages.append({"role": "context", "content": spec.prompt(stop_reason, ledger)})
     if hasattr(model, "pin_tools"):
         model.pin_tools(branch_id, tools.definitions())
-    reply = await complete_with_recovery(model, messages, None, branch_id=branch_id)
+    active_budget = budget.current_budget()
+    is_trunk = _ACTIVE_ROLE.get() in (None, "trunk")
+    use_budget_closing = stop_reason == "budget_reached" and is_trunk
+
+    async def fallback() -> ClosingOutcome:
+        nonlocal tree_id, ledger
+        tree_id, ledger = await _live_ledger(
+            store, branch_id, tools, wrote_workspace, contract, tree_id)
+        outcome = _deterministic_budget_closing(active_budget, ledger)
+        _commit_closing(store, branch_id, ModelReply(text=outcome.text), tree_id, outcome, stop_reason, on_event)
+        return outcome
+
+    try:
+        reply = await complete_with_recovery(
+            model, messages, None, branch_id=branch_id, closing=use_budget_closing)
+    except BudgetExhausted:
+        if not is_trunk:
+            raise
+        return await fallback()
+    except Exception:
+        if is_trunk and active_budget is not None and (stop_reason == "budget_reached" or active_budget.exhausted):
+            return await fallback()
+        raise
     tree_id, ledger = await _live_ledger(
         store, branch_id, tools, wrote_workspace, contract, tree_id)
     outcome = spec.evaluate(reply.text, ledger)
@@ -789,7 +936,7 @@ async def _lease_checkpoint(store: Store, branch_id: str, model, tools: Tools,
         messages.append(question)
         if (split_eligible or probe_eligible) and context.preflight_fold(
                 store, branch, model, default_system_prompt, messages, contract=contract, tools=tools,
-                split_headroom=True, limits=_fold_limits()):
+                split_headroom=True, limits=_fold_limits(), on_event=on_event):
             continue
         if split_eligible and not turn.confirm_split_offer(model, messages):
             split_eligible = False
@@ -798,17 +945,22 @@ async def _lease_checkpoint(store: Store, branch_id: str, model, tools: Tools,
     if hasattr(model, "pin_tools"):
         model.pin_tools(branch_id, tools.definitions())
     sent, reply = await request_with_recovery(model, messages, None, branch_id=branch_id)
+    active_budget = budget.current_budget()
     if turn and not reply.tool_calls:
-        prefix = [note, question] if note else [question]
-        result = await turn.respond(store, model, tools, runner, reply, prefix, remaining,
-                                    default_system_prompt, on_event, lease=True, sent=sent, trunk_steps=trunk_steps)
-        if result:
-            if result.state != 'RUNNING':
-                return _LeaseOutcome('stop', state=result.state)
-            new_limit = min(max_steps, steps + result.child_steps + LEASE_RENEWAL_STEPS)
-            _emit(on_event, dict(type='lease.renewed', branch_id=branch_id, steps=steps + result.child_steps,
-                                 lease_limit=new_limit, reason='worldline'))
-            return _LeaseOutcome('renew', lease_limit=new_limit, child_steps=result.child_steps)
+        if active_budget is not None and active_budget.exhausted:
+            if _has_worldline_directive(turn, reply.text, lease=True):
+                raise BudgetExhausted(active_budget.reached or "budget_reached")
+        else:
+            prefix = [note, question] if note else [question]
+            result = await turn.respond(store, model, tools, runner, reply, prefix, remaining,
+                                        default_system_prompt, on_event, lease=True, sent=sent, trunk_steps=trunk_steps)
+            if result:
+                if result.state != 'RUNNING':
+                    return _LeaseOutcome('stop', state=result.state)
+                new_limit = min(max_steps, steps + result.child_steps + LEASE_RENEWAL_STEPS)
+                _emit(on_event, dict(type='lease.renewed', branch_id=branch_id, steps=steps + result.child_steps,
+                                     lease_limit=new_limit, reason='worldline'))
+                return _LeaseOutcome('renew', lease_limit=new_limit, child_steps=result.child_steps)
     tree_id, ledger = await _live_ledger(
         store, branch_id, tools, wrote_workspace, contract, tree_id)
     summary, declared = _split_lease_status(reply.text)
@@ -849,14 +1001,14 @@ async def _lease_checkpoint(store: Store, branch_id: str, model, tools: Tools,
     hint = context.renewed_lease_hint(steps, max_steps, new_limit, note)
     folded = False
     low = getattr(model, 'soft_fold_low_tokens', None)
-    if declared == 'RENEW' and low is not None:
+    if declared == 'RENEW' and low is not None and not (active_budget is not None and active_budget.exhausted):
         projection = store.projection(branch_id, default_system_prompt=default_system_prompt)
         if context.estimated_tokens(model, branch_id, projection) >= low:
             folded = await context.post_step_fold(
                 store, branch_id, branch.head_id, tree_id, model, default_system_prompt,
                 contract=contract, remaining_steps=max_steps - steps, keep_tail=False, wrap_up_warned=wrap_up_warned,
                 sent_messages=[*sent, _assistant_message(reply)], result_count=0,
-                tool_definitions=tools.definitions(), limits=_fold_limits())
+                tool_definitions=tools.definitions(), limits=_fold_limits(), on_event=on_event)
     _emit(on_event, {
         "type": "lease.renewed",
         "branch_id": branch_id,
@@ -915,6 +1067,8 @@ async def run_branch(store: Store, branch_id: str, model, tools: Tools, runner: 
             turn.allow_split = can_split
     pending_lease_hint: str | None = None
     role = _ACTIVE_ROLE.set(_ACTIVE_ROLE.get() or "trunk")
+    is_child = _ACTIVE_ROLE.get() != "trunk"
+    active_budget = budget.current_budget()
 
     async def safe_point():
         # No children, pending batches or unaccounted step results at this boundary.
@@ -932,14 +1086,21 @@ async def run_branch(store: Store, branch_id: str, model, tools: Tools, runner: 
 
     try:
         while steps < max_steps:
+            if active_budget is not None and active_budget.exhausted:
+                stop_reason = "budget_reached"
+                break
             warned = progress.stall_warned
             paused = getattr(tools, 'host_wait_seconds', 0)
-            result = await step(store, branch_id, model, tools, runner,
-                                default_system_prompt=default_system_prompt,
-                                step_index=steps + 1, max_steps=max_steps, wrap_up_deadline=wrap_up_deadline,
-                                _progress=progress, _lease_hint=pending_lease_hint, closing_spec=closing_spec,
-                                _contract=contract, _wrote_workspace=wrote_workspace,
-                                on_event=on_event, _turn=turn, trunk_steps=trunk_steps, channel=channel)
+            try:
+                result = await step(store, branch_id, model, tools, runner,
+                                    default_system_prompt=default_system_prompt,
+                                    step_index=steps + 1, max_steps=max_steps, wrap_up_deadline=wrap_up_deadline,
+                                    _progress=progress, _lease_hint=pending_lease_hint, closing_spec=closing_spec,
+                                    _contract=contract, _wrote_workspace=wrote_workspace,
+                                    on_event=on_event, _turn=turn, trunk_steps=trunk_steps, channel=channel)
+            except BudgetExhausted:
+                stop_reason = "budget_reached"
+                break
             pending_lease_hint = None
             trunk_steps += 1
             steps += 1 + result.child_steps
@@ -967,6 +1128,11 @@ async def run_branch(store: Store, branch_id: str, model, tools: Tools, runner: 
                 _emit(on_event, dict(type='progress.stalled', branch_id=branch_id, severity='warning'))
             await safe_point()
             if result.state != "RUNNING":
+                if result.stop_reason:
+                    stop_reason = result.stop_reason
+                break
+            if active_budget is not None and active_budget.exhausted:
+                stop_reason = "budget_reached"
                 break
             if soft_deadline is not None and time.monotonic() >= soft_deadline:
                 stop_reason = "time_limit_approaching"
@@ -981,38 +1147,58 @@ async def run_branch(store: Store, branch_id: str, model, tools: Tools, runner: 
                 _emit(on_event, dict(type='progress.stalled', branch_id=branch_id, severity='stopped'))
                 break
             if closing_spec.allow_lease_checkpoints and steps >= lease_limit and steps < max_steps:
-                outcome = await _lease_checkpoint(
-                    store, branch_id, model, tools, default_system_prompt, on_event,
-                    steps=steps, max_steps=max_steps, wrote_workspace=wrote_workspace,
-                    contract=contract, turn=turn, runner=runner, trunk_steps=trunk_steps,
-                    wrap_up_warned=progress.wrap_up_warned)
+                try:
+                    outcome = await _lease_checkpoint(
+                        store, branch_id, model, tools, default_system_prompt, on_event,
+                        steps=steps, max_steps=max_steps, wrote_workspace=wrote_workspace,
+                        contract=contract, turn=turn, runner=runner, trunk_steps=trunk_steps,
+                        wrap_up_warned=progress.wrap_up_warned)
+                except BudgetExhausted:
+                    stop_reason = "budget_reached"
+                    break
                 steps += outcome.child_steps
                 folded += outcome.folded
                 await safe_point()
                 if outcome.action == "stop":
                     text = outcome.text or text
+                    stop_reason = "lease_checkpoint"
                     break
                 lease_renewals += 1
                 lease_limit = outcome.lease_limit
                 pending_lease_hint = outcome.hint
+                if active_budget is not None and active_budget.exhausted:
+                    stop_reason = "budget_reached"
+                    break
                 if soft_deadline is not None and time.monotonic() >= soft_deadline:
                     stop_reason = "time_limit_approaching"
                     break
         else:
             stop_reason = "step_limit_reached"
-        if stop_reason is not None:
-            outcome = await _closing_turn(
-                store, branch_id, model, tools, default_system_prompt, on_event,
-                stop_reason=stop_reason, wrote_workspace=wrote_workspace, contract=contract, spec=closing_spec)
-            text = outcome.text
+        if stop_reason == "budget_reached" and is_child:
+            if store.branch(branch_id).state not in HALT_STATES:
+                store.set_state(branch_id, "INCOMPLETE")
+        elif stop_reason is not None and (
+                store.branch(branch_id).state == "RUNNING"
+                or (stop_reason == "budget_reached" and store.branch(branch_id).state not in HALT_STATES)):
+            try:
+                outcome = await _closing_turn(
+                    store, branch_id, model, tools, default_system_prompt, on_event,
+                    stop_reason=stop_reason, wrote_workspace=wrote_workspace, contract=contract, spec=closing_spec)
+                text = outcome.text
+            except BudgetExhausted:
+                stop_reason = "budget_reached"
+                if store.branch(branch_id).state not in HALT_STATES:
+                    store.set_state(branch_id, "INCOMPLETE")
     except WorkspaceConflict as exc:
         error = str(exc)
+        stop_reason = "workspace_conflict"
         store.set_state(branch_id, 'INCOMPLETE')
     except Exception as exc:  # Cancellation is not a failed branch.
         error = f"{type(exc).__name__}: {exc}"
+        stop_reason = "error"
         store.set_state(branch_id, "FAILED")
     finally:
         _ACTIVE_ROLE.reset(role)
     branch = store.branch(branch_id)
     return RunResult(branch_id, branch.state, steps, text, branch.tree_id, error,
-                     folded, dict(counts))
+                     folded, dict(counts), stop_reason=stop_reason)

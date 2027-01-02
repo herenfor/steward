@@ -24,7 +24,7 @@ from typing import Callable, Literal
 
 from agent_runtime.batch import BatchRunner
 
-from . import config, context, llm, loop, mcp, reap, snapshots
+from . import budget, config, context, llm, loop, mcp, reap, snapshots
 from .context import RECON_READ_PROMPT
 from .dag import Store, effect_history
 from .paths import DEFAULT_PERMISSIONS, ExecutionPolicy, is_read_only_permission, normalise_permissions
@@ -127,6 +127,12 @@ class InplaceResult:
     tool_counts: dict[str, int]
     files_changed: list[str]
     review: ReviewResult | None
+    stop_reason: str = ""
+
+
+def _without_artifact_dir(policy: ExecutionPolicy | None) -> ExecutionPolicy:
+    base = policy or ExecutionPolicy()
+    return replace(base, artifact_dir=None) if base.artifact_dir is not None else base
 
 
 def _spill_dir(value: str | Path | None, store: Store) -> Path:
@@ -249,7 +255,7 @@ async def run_probe(store: Store, node_id: str, goal: str, model, runner: BatchR
     origin = source.workspace or store.branch_at(node_id).workspace
     tools = (tools_factory or Tools)(db=store.db, tree_id=store.tree_id(branch_id), snapshot_root=origin,
                                      permissions="read-only", read_only_probe=True, spill_dir=_spill_dir(spill_dir, store),
-                                     policy=(policy or ExecutionPolicy()).with_env(env))
+                                     policy=_without_artifact_dir(policy).with_env(env))
     with llm.causal_scope(role="probe", branch=branch_id, parent_branch=source.branch_id):
         result = await loop.run_branch(store, branch_id, model, tools, runner,
                                        max_steps=max_steps, closing_spec=PROBE_CLOSING,
@@ -265,7 +271,9 @@ async def blind_review(store: Store, candidate_head: str, task: str, model,
                        verification_commands: tuple[str, ...] = (),
                        max_steps: int = DEFAULT_REVIEW_MAX_STEPS, spill_dir: str | Path | None = None,
                        env: dict[str, str] | None = None,
-                       reasoning_effort: str | None = None) -> ReviewResult:
+                       reasoning_effort: str | None = None,
+                       on_event: Callable[[dict], None] | None = None,
+                       on_delta: Callable[[str, str], None] | None = None) -> ReviewResult:
     """Review a candidate from a zero-disk, zero-author-history fork."""
     model = _stage_model(model, reasoning_effort)
     candidate = store.node(candidate_head)
@@ -355,12 +363,33 @@ async def blind_review(store: Store, candidate_head: str, task: str, model,
     tools = (tools_factory or Tools)(db=store.db, tree_id=candidate_tree,
                                      snapshot_root=workspace_root,
                                      permissions="read-only", read_only_probe=True, spill_dir=_spill_dir(spill_dir, store),
-                                     policy=policy.with_env(env))
-    with llm.causal_scope(role="review", branch=branch_id, parent_branch=candidate_branch.branch_id):
-        result = await loop.run_branch(store, branch_id, model, tools, runner,
-                                       baseline_tree=baseline_tree,
-                                       max_steps=max_steps, closing_spec=REVIEW_CLOSING,
-                                       default_system_prompt=REVIEW_SYSTEM_PROMPT)
+                                     policy=_without_artifact_dir(policy).with_env(env))
+    review_on_event = None
+    if on_event is not None:
+        def _wrap_review_event(event: dict) -> None:
+            wrapped = dict(event)
+            wrapped["role"] = "review"
+            wrapped.setdefault("branch_id", branch_id)
+            on_event(wrapped)
+        review_on_event = _wrap_review_event
+    target_client = getattr(model, "_client", model)
+    had_on_delta = hasattr(target_client, "on_delta")
+    prev_on_delta = getattr(target_client, "on_delta", None)
+    if on_delta is not None:
+        target_client.on_delta = on_delta
+    try:
+        with llm.causal_scope(role="review", branch=branch_id, parent_branch=candidate_branch.branch_id):
+            result = await loop.run_branch(store, branch_id, model, tools, runner,
+                                           baseline_tree=baseline_tree,
+                                           max_steps=max_steps, closing_spec=REVIEW_CLOSING,
+                                           default_system_prompt=REVIEW_SYSTEM_PROMPT,
+                                           on_event=review_on_event)
+    finally:
+        if on_delta is not None:
+            if had_on_delta:
+                target_client.on_delta = prev_on_delta
+            else:
+                delattr(target_client, "on_delta")
     if result.error is not None or result.state == "FAILED":
         return ReviewResult(branch_id, "ERROR", result.error or "review failed", result.text,
                             result.steps, "FAILED", result.error, False, result.tool_counts,
@@ -369,7 +398,7 @@ async def blind_review(store: Store, candidate_head: str, task: str, model,
     review_error = result.error
     if verdict not in {"APPROVED", "NEEDS_FIX"}:
         verdict = "ERROR"
-        reason = "reviewer did not return a valid verdict"
+        reason = "budget_reached" if result.stop_reason == "budget_reached" else "reviewer did not return a valid verdict"
         review_error = reason
     return ReviewResult(branch_id, verdict, reason, result.text, result.steps, result.state,
                         review_error, False, result.tool_counts, coverage_complete, **trees)
@@ -399,7 +428,9 @@ async def _reviewed_turn(store, branch_id, task, model, runner, *, baseline, spi
     head = store.branch(branch_id)
     if destroy_author_workspace:
         shutil.rmtree(head.workspace, ignore_errors=True)
-    if not review or author.state != "COMPLETE" or author.error is not None:
+    if (not review or author.state != "COMPLETE" or author.error is not None
+            or author.stop_reason == "budget_reached"
+            or ((active_budget := budget.current_budget()) is not None and active_budget.exhausted)):
         return author, None, None
     verdict = await blind_review(store, head.head_id, task, model, runner, baseline_tree=baseline,
                                  max_steps=review_max_steps, spill_dir=spill,
@@ -595,6 +626,9 @@ async def run_turn_inplace(
         counts.update(repair.tool_counts)
     files_changed = snapshots.changed_files(store.db, baseline, final.tree_id)
     final_branch = store.branch(branch_id)
+    stop_reason = final.stop_reason or author.stop_reason or ""
+    if not stop_reason and review_result is not None and review_result.reason == "budget_reached":
+        stop_reason = "budget_reached"
     return InplaceResult(
         branch_id=branch_id,
         head_id=final_branch.head_id,
@@ -607,6 +641,7 @@ async def run_turn_inplace(
         tool_counts=dict(counts),
         files_changed=files_changed,
         review=review_result,
+        stop_reason=stop_reason,
     )
 
 
@@ -640,7 +675,7 @@ async def _run_shared_recon(store: Store, base_node: str, task: str, model,
         read_only_probe=True,
         permissions=permissions,
         verification_commands=verification_commands,
-        policy=(policy or ExecutionPolicy()).with_env(env),
+        policy=_without_artifact_dir(policy).with_env(env),
     )
     loop._emit(on_event, {"type": "recon.started", "branch_id": recon_branch, "max_steps": max_steps})
 
@@ -662,6 +697,8 @@ async def _run_shared_recon(store: Store, base_node: str, task: str, model,
     progress = loop._ProgressTracker()
     contract = loop._turn_contract(store, recon_branch, tools, base_tree)
     for idx in range(1, max_steps + 1):
+        if (active_budget := budget.current_budget()) is not None and active_budget.exhausted:
+            break
         prev_head = store.branch(recon_branch).head_id
         hint = (
             f"[steward: shared read-only recon ({idx}/{max_steps}) — batch parallel "
@@ -670,15 +707,18 @@ async def _run_shared_recon(store: Store, base_node: str, task: str, model,
             "`bash` yet; once key locations and root causes are clear, reply with a concise "
             "technical map without tool calls so implementation candidates can fork.]"
         )
-        with llm.causal_scope(role="recon", branch=recon_branch, parent_branch=source_branch):
-            res = await loop.step(
-                store, recon_branch, model, tools, runner,
-                default_system_prompt=default_system_prompt,
-                step_index=idx, max_steps=max_steps,
-                _progress=progress, _lease_hint=hint,
-                _contract=contract, _wrote_workspace=False,
-                on_event=_recon_event,
-            )
+        try:
+            with llm.causal_scope(role="recon", branch=recon_branch, parent_branch=source_branch):
+                res = await loop.step(
+                    store, recon_branch, model, tools, runner,
+                    default_system_prompt=default_system_prompt,
+                    step_index=idx, max_steps=max_steps,
+                    _progress=progress, _lease_hint=hint,
+                    _contract=contract, _wrote_workspace=False,
+                    on_event=_recon_event,
+                )
+        except llm.BudgetExhausted:
+            break
         steps_used += 1
         calls = set(res.tool_calls)
         fork_node = prev_head if calls and not calls.intersection(("read", "glob", "grep")) else res.head_id
@@ -732,7 +772,7 @@ async def speculative_race(store: Store, base_node: str, task: str, model,
         raise ValueError("speculative_race needs at least two workspaces")
     if len({str(path) for path in paths}) != len(paths):
         raise ValueError("race workspaces must be distinct")
-    policy = (policy or ExecutionPolicy()).with_env(env)
+    policy = _without_artifact_dir(policy).with_env(env)
     for path in paths:
         policy.validate_workspace(path, spill_dir=spill_dir, store_root=store.store_root)
     if strategies is not None:

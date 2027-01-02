@@ -2,7 +2,10 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import time
+import uuid
+from collections import deque
 from dataclasses import dataclass, field
 from typing import Callable
 
@@ -110,6 +113,47 @@ class HostWait:
 
 
 @dataclass
+class EventBuffer:
+    """Bounded per-session replay ring buffer for session/update events."""
+    max_events: int = 512
+    max_bytes: int = 2 * 1024 * 1024
+    stream_id: str = field(default_factory=lambda: uuid.uuid4().hex[:12])
+    _items: deque[tuple[int, int, dict]] = field(default_factory=deque)
+    _total_bytes: int = 0
+
+    def append(self, seq: int, event: dict) -> None:
+        encoded = json.dumps(event, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        size = len(encoded)
+        self._items.append((seq, size, json.loads(encoded)))
+        self._total_bytes += size
+        while self._items and (len(self._items) > self.max_events or self._total_bytes > self.max_bytes):
+            _, old_size, _ = self._items.popleft()
+            self._total_bytes -= old_size
+
+    def snapshot(self, session_id: str, after_seq: int, current_seq: int) -> dict:
+        if current_seq == 0:
+            oldest_seq = 0
+            truncated = False
+            items: list[dict] = []
+        elif not self._items:
+            oldest_seq = current_seq + 1
+            truncated = after_seq < current_seq
+            items = []
+        else:
+            oldest_seq = self._items[0][0]
+            truncated = after_seq + 1 < oldest_seq
+            items = [ev for seq, _, ev in self._items if seq > after_seq]
+        return {
+            "sessionId": session_id,
+            "streamId": self.stream_id,
+            "oldestSeq": oldest_seq,
+            "seq": current_seq,
+            "truncated": truncated,
+            "events": items,
+        }
+
+
+@dataclass
 class MilestoneReducer:
     """One per live operation. Reduce committed Trunk facts, never model prose or child previews."""
     turn_id: str
@@ -120,9 +164,17 @@ class MilestoneReducer:
     reason: str | None = None
     state: str | None = None
     verification: str | None = None
-    changed: bool = False
+    last_tree: str | None = None
+    last_effect: str | None = None
+    baseline_initialized: bool = False
     parallel: tuple[str, int] | None = None
     finished: bool = False
+
+    def reset_baseline(self, base_tree: str | None, effect_id: str | None = None) -> None:
+        self.base_tree = base_tree
+        self.last_tree = base_tree
+        self.last_effect = effect_id
+        self.baseline_initialized = True
 
     def emit(self, kind, **data):
         if self.finished:
@@ -135,32 +187,44 @@ class MilestoneReducer:
 
     def committed(self, store, branch_id, commands):
         tree = store.tree_id(branch_id)
-        if not self.changed and tree != self.base_tree:
-            self.changed = True
-            self.emit('workspace.changed', filesChanged=snapshots.changed_files(store.db, self.base_tree, tree))
+        history = store.effects(branch_id)
+        if not self.baseline_initialized:
+            self.last_tree = self.base_tree
+            self.last_effect = history.effect_id
+            self.baseline_initialized = True
+        if tree != self.last_tree or history.effect_id != self.last_effect:
+            self.last_tree = tree
+            self.last_effect = history.effect_id
+            files = snapshots.changed_files(store.db, self.base_tree, tree)
+            _, summary = context.tree_blast_radius_summary(
+                store, self.base_tree, tree, files=files, lightweight=True)
+            self.emit('workspace.changed', filesChanged=files,
+                      externalFilesChanged=history.external_files_changed,
+                      effectId=history.effect_id,
+                      blastRadiusSummary=summary)
         status = (context.check_status(context.branch_checks(store, branch_id, tree, commands))[0]
                   if commands else 'not_configured')
         if status != self.verification:
             previous, self.verification = self.verification, status
             self.emit('verification.changed', previous=previous, status=status)
 
-    def parallel_start(self, strategy, count):
+    def parallel_start(self, strategy, count, **extra):
         if self.parallel is None:
             self.parallel = strategy, count
-            self.emit('parallel.started', strategy=strategy, count=count)
+            self.emit('parallel.started', strategy=strategy, count=count, **extra)
 
-    def parallel_finish(self, states, materialized):
+    def parallel_finish(self, states, materialized, **extra):
         if self.parallel is not None:
             (strategy, count), self.parallel = self.parallel, None
             complete, failed = states.count('COMPLETE'), states.count('FAILED')
             self.emit('parallel.finished', strategy=strategy, completed=complete, failed=failed,
-                      incomplete=count - complete - failed, materialized=materialized)
+                      incomplete=count - complete - failed, materialized=materialized, **extra)
 
-    def finish(self, store, branch_id, commands, state, reason):
+    def finish(self, store, branch_id, commands, state, reason, **extra):
         if self.finished:
             return
         self.parallel_finish([], False)
         self.committed(store, branch_id, commands)
         files = snapshots.changed_files(store.db, self.base_tree, store.tree_id(branch_id))
         self.emit('turn.finished', state=state, reason=reason, steps=self.step,
-                  filesChanged=files, verification=self.verification)
+                  filesChanged=files, verification=self.verification, **extra)

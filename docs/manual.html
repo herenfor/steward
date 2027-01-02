@@ -1297,8 +1297,8 @@ steward config --show   # 安全查看配置（自动脱敏 api_key）</pre>
               </tr>
               <tr>
                 <td><code>steward run</code></td>
-                <td><code>-p</code> / <code>--prompt</code> · <code>--cwd</code> · <code>-c</code> / <code>--continue</code> · <code>--session</code> · <code>--review</code> · <code>--review-max-steps</code> · <code>--review-effort</code> · <code>--new-turn</code> · <code>--check</code> · <code>--mcp</code> · <code>--no-mcp</code> · <code>--output</code> + 共享模型参数</td>
-                <td>在隔离上下文中执行单轮任务，支持验证收据锁、无盘盲审返修闭环及按需 <code>--mcp</code> / <code>--no-mcp</code> 外围总线控制。</td>
+                <td><code>-p</code> / <code>--prompt</code> · <code>--cwd</code> · <code>-c</code> / <code>--continue</code> · <code>--session</code> · <code>--review</code> · <code>--review-max-steps</code> · <code>--review-effort</code> · <code>--new-turn</code> · <code>--check</code> · <code>--max-wall-ms</code> · <code>--max-input-tokens</code> · <code>--max-total-tokens</code> · <code>--max-model-calls</code> · <code>--mcp</code> · <code>--no-mcp</code> · <code>--output</code> + 共享模型参数</td>
+                <td>在隔离上下文中执行单轮任务，支持验证收据锁、无盘盲审返修闭环、硬预算优雅收尾及按需 <code>--mcp</code> / <code>--no-mcp</code> 外围总线控制。</td>
               </tr>
               <tr>
                 <td><code>steward race</code></td>
@@ -1393,8 +1393,8 @@ steward config --show   # 安全查看配置（自动脱敏 api_key）</pre>
               </tr>
               <tr>
                 <td>Steward 因果原语</td>
-                <td><code>_steward/status</code> · <code>_steward/contract</code> · <code>_steward/undo</code> · <code>_steward/review</code> · <code>_steward/race</code> · <code>_steward/reap</code> · <code>_steward/reconfigure</code></td>
-                <td><code>contractVersion: 1</code>；将微内核状态、验证锁、三路回滚、无盘盲审、多路竞速与带外强抢占正交暴露给宿主。</td>
+                <td><code>_steward/status</code> · <code>_steward/contract</code> · <code>_steward/undo</code> · <code>_steward/review</code> · <code>_steward/race</code> · <code>_steward/reap</code> · <code>_steward/reconfigure</code> · <code>_steward/trace</code> · <code>_steward/telemetry</code> · <code>_steward/events</code></td>
+                <td><code>contractVersion: 1</code>；将微内核状态、验证锁、三路回滚、无盘盲审、多路竞速、带外强抢占与增量游标事件重放正交暴露给宿主。</td>
               </tr>
               <tr>
                 <td>退出码与 JSON Schema</td>
@@ -1404,11 +1404,11 @@ steward config --show   # 安全查看配置（自动脱敏 api_key）</pre>
               <tr>
                 <td>多媒体预览</td>
                 <td><code>read</code> · <code>crop=[x,y,width,height]</code> · <code>start_sec</code> · <code>end_sec</code> · <code>frames</code>（1–16，默认 9，1 为单帧）</td>
-                <td>图片、GIF 和 WAV 原生解码，SVG 仍按文本读取。视频和压缩音频使用 PATH 中的 ffmpeg 和 ffprobe，可用 <code>STEWARD_FFMPEG</code> 和 <code>STEWARD_FFPROBE</code> 指定路径。模型可见最近八张工具图片，含 MCP 图片。</td>
+                <td>图片、GIF 和 WAV 原生解码，SVG 仍按文本读取。视频和压缩音频使用 PATH 中的 ffmpeg 和 ffprobe，可用 <code>STEWARD_FFMPEG</code> 和 <code>STEWARD_FFPROBE</code> 指定路径。工具视觉窗口采用 <code>8 → 4</code> 批量迟滞淘汰与同路径覆盖即时替换。</td>
               </tr>
               <tr>
                 <td>运行时环境变量</td>
-                <td><code>STEWARD_HOME</code> · <code>STEWARD_STORE_DIR</code> · <code>STEWARD_TELEMETRY</code> · <code>STEWARD_TELEMETRY_DIR</code> · <code>STEWARD_BLOB_STORAGE</code> · <code>STEWARD_SQLITE_JOURNAL</code> · <code>STEWARD_STAT_CACHE</code> · <code>STEWARD_KERNEL_BIN</code> · <code>STEWARD_SANDBOX</code> · <code>STEWARD_OVERLAY</code> · <code>STEWARD_MAX_DEP_FILES</code> · <code>STEWARD_MAX_DEP_COPY_BYTES</code> · <code>STEWARD_BASH_LOGIN</code> · <code>STEWARD_CAUSAL_HEADERS</code> · <code>STEWARD_NO_PROGRESS</code> · <code>STEWARD_BASE_URL</code> · <code>STEWARD_MODEL</code> · <code>STEWARD_API_KEY</code> · <code>STEWARD_API</code> · <code>STEWARD_SERVICE_TIER</code> · <code>STEWARD_EFFORT</code> · <code>STEWARD_MAX_TOKENS</code> · <code>STEWARD_FOLD_TOKENS</code> · <code>STEWARD_TIMEOUT</code> · <code>STEWARD_IDLE_TIMEOUT</code> · <code>STEWARD_WORLDLINE_TIMEOUT</code> · <code>STEWARD_MAX_WORKSPACE_FILES</code> · <code>STEWARD_MAX_WORKSPACE_INLINE_BYTES</code> · <code>STEWARD_PERMISSIONS</code></td>
+                <td><code>STEWARD_HOME</code> · <code>STEWARD_STORE_DIR</code> · <code>STEWARD_TELEMETRY</code> · <code>STEWARD_TELEMETRY_DIR</code> · <code>STEWARD_ARTIFACT_DIR</code> · <code>STEWARD_PACK_ROOT</code> · <code>STEWARD_TOOL_NAME</code> · <code>STEWARD_TOOL_ARGS</code> · <code>STEWARD_BLOB_STORAGE</code> · <code>STEWARD_SQLITE_JOURNAL</code> · <code>STEWARD_STAT_CACHE</code> · <code>STEWARD_KERNEL_BIN</code> · <code>STEWARD_SANDBOX</code> · <code>STEWARD_OVERLAY</code> · <code>STEWARD_MAX_DEP_FILES</code> · <code>STEWARD_MAX_DEP_COPY_BYTES</code> · <code>STEWARD_BASH_LOGIN</code> · <code>STEWARD_CAUSAL_HEADERS</code> · <code>STEWARD_NO_PROGRESS</code> · <code>STEWARD_BASE_URL</code> · <code>STEWARD_MODEL</code> · <code>STEWARD_API_KEY</code> · <code>STEWARD_API</code> · <code>STEWARD_SERVICE_TIER</code> · <code>STEWARD_EFFORT</code> · <code>STEWARD_MAX_TOKENS</code> · <code>STEWARD_FOLD_TOKENS</code> · <code>STEWARD_TIMEOUT</code> · <code>STEWARD_IDLE_TIMEOUT</code> · <code>STEWARD_WORLDLINE_TIMEOUT</code> · <code>STEWARD_MAX_WORKSPACE_FILES</code> · <code>STEWARD_MAX_WORKSPACE_INLINE_BYTES</code> · <code>STEWARD_PERMISSIONS</code></td>
                 <td>覆盖目录拓扑（<code>STEWARD_STORE_DIR</code> 分离热存储域）、存储与缓存策略（<code>auto|pool|inline</code>、<code>WAL|DELETE|TRUNCATE|MEMORY</code>、<code>auto|on|off</code>）、快照扫描预算（默认 50,000 个非忽略文件、1 GiB 内联内容和 16 GiB 总大小；两个正整数环境变量仅在显式扩容时覆盖）、桥接二进制定位、集群登录 Shell 继承与单次模型参数覆盖。</td>
               </tr>
             </tbody>

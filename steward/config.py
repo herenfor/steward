@@ -86,7 +86,7 @@ def sensitive_paths() -> tuple[Path, ...]:
     # the store and must remain usable by their own tools.
     return (cfg, cfg.with_name('config.lock'), cfg.with_name('config.tmp'), *extra,
             *(root / name for root in roots for name in (
-                'sessions', 'telemetry', 'usage', 'runs.jsonl', 'blobs', 'spill', 'storage.lock',
+                'sessions', 'telemetry', 'usage', 'runs.jsonl', 'blobs', 'spill', 'artifacts', 'storage.lock',
                 'auth.json', 'auth.lock', 'auth.tmp')))
 
 
@@ -259,6 +259,11 @@ def validate_session_id(session_id: str) -> str:
 def session_spill_dir(session_id: str, root: Path | None = None) -> Path:
     sid = validate_session_id(session_id)
     return (root or store_dir()) / 'spill' / f's-{sid}'
+
+
+def session_artifact_dir(session_id: str, root: Path | None = None) -> Path:
+    sid = validate_session_id(session_id)
+    return (root or store_dir()) / 'artifacts' / f's-{sid}'
 
 
 def telemetry_dir(root: Path | None = None) -> Path:

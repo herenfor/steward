@@ -11,7 +11,7 @@ Steward separates domain knowledge, cross-process tool protocols, and in-process
 
 | Tier | Mechanism | When to Use |
 | --- | --- | --- |
-| **Tier 1 · Static Knowledge + Unix CLI Validators** | **Domain Pack (`steward.pack.v1`, `--pack` / `--read-dir`)** | Reference manuals, SDK headers, and deterministic shell/binary validators (`--check` + `[DOC]` pointers). Purely declarative—never embeds executable JSON tool catalogs. |
+| **Tier 1 · Static Knowledge + Unix CLI Validators & Pack Tools** | **Domain Pack (`steward.pack.v1`, `--pack` / `--read-dir`)** | Reference manuals, SDK headers, deterministic shell/binary validators (`--check` + `[DOC]` pointers), and optional declarative `tools` surfaced through the existing `mcp_list`/`mcp_call` `@pack:<name>` virtual provider with zero Byte-0 tool-array bloat. |
 | **Tier 2 · Cross-Process / Cross-Language Tools** | **Peripheral MCP Server (`steward mcp` / ACP `mcpServers`)** | External `stdio` or Streamable HTTP services accessed through fixed `mcp_list` / `mcp_call` meta-tools with OAuth 2.1, `reap` fencing, and host approval. |
 | **Tier 3 · In-process Python tools** | **`RoutedTools` / `route_tools`** | Keep selected `hot` tools visible (optionally with `compact` schemas); discover full schemas on demand. The target's `Effect` governs scheduling, approval and verification. |
 
@@ -103,8 +103,11 @@ Place `pack.json` as a regular (non-symlink) UTF-8 file at the pack root. Unknow
 | `index` | No | Symlink-free relative path to a regular UTF-8 index file inside the pack root (defaults to auto-probed `llms.txt` or `INDEX.md`). |
 | `bin` | No | Symlink-free relative directory inside the pack root; its canonical path (must contain no `:`, `\r`, `\n`, `\0`) is safely prepended to `PATH` for `bash`. |
 | `checks` | No | Array of exact shell verification commands (`1–3999` chars each, deduplicated). |
+| `tools` | No | Optional array of declarative pack tools surfaced as virtual MCP server `@pack:<name>` via existing `mcp_list`/`mcp_call` (Byte-0 `TOOL_NAMES` and `MCP_DEFINITIONS` remain unchanged). Each entry specifies `{name, description, exec, readOnly?, timeoutMs?, inputSchema?}`: `name` matches `[A-Za-z0-9_.-]{1,64}` (unique per pack), `description` is non-empty (`<= 1024` chars), `readOnly` defaults to `false`, `timeoutMs` defaults to `120000` (`1..1800000`), `inputSchema` is a JSON Schema object with `type: "object"`, and `exec` is a symlink-free relative POSIX path verified with `O_NOFOLLOW` + `fstat(S_ISREG)` + executable bit (`0o111`) at both load and invocation time. |
 
-**Expansion equivalence:** `--pack <dir>` is strictly a macro expanding to: `read_root += canon` + `path_prepend += canon/<bin>` + default `checks` (lowest precedence) + one static single-paragraph `role="context"` entry route (`Reference mounts (read-only): ...`).
+**Pack tool execution & authority:** `@pack:<name>` tools execute `[<pack_canon>/<exec>]` directly (never via a shell) in the physical workspace inside a dedicated process group (`start_new_session=True`), receiving validated JSON arguments on `stdin` (plus `STEWARD_PACK_ROOT`, `STEWARD_WORKSPACE`, `STEWARD_TOOL_NAME`, `STEWARD_TOOL_ARGS` when `<= 32 KiB`, and `STEWARD_ARTIFACT_DIR` on writable Trunk turns only; `SENSITIVE_ENV_KEYS` and ambient `STEWARD_ARTIFACT_DIR` are stripped). Timeout or cancellation kills the process group (`SIGKILL`), stdout+stderr are merged under Steward's `8 KiB` lossless spill (`[exit code: N]`, `Error:` prefix on non-zero exit), and execution is Trunk-only (denied in probes, slices, blind review, and `read-only`; `read-only-exec` permits `readOnly: true` tools behind host approval).
+
+**Expansion equivalence:** `--pack <dir>` is strictly a macro expanding to: `read_root += canon` + `path_prepend += canon/<bin>` + default `checks` (lowest precedence) + optional `tool_packs` (`@pack:<name>`) + one static single-paragraph `role="context"` entry route (`Reference mounts (read-only): ...`).
 
 ---
 

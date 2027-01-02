@@ -565,3 +565,7 @@ class Store:
         messages = self._writer().request("consume_inbox", branch=branch_id)["messages"]
         return [{"id": message["id"], "content": message["content"],
                  "supersedes": bool(message["supersedes"])} for message in messages]
+
+    def clear_inbox(self, branch_id: str) -> list[dict]:
+        """Drain and mark pending steering inbox entries consumed without appending a node."""
+        return self.consume_inbox(branch_id)

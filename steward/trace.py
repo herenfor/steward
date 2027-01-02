@@ -8,13 +8,14 @@ from __future__ import annotations
 
 import heapq
 import json
+import re
 import time
 from collections import Counter
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
-from . import config, snapshots, workflows
+from . import config, context, snapshots, workflows
 from .dag import EFFECT_INTENT, Branch, Store
 
 TRACE_SCHEMA = "steward.trace.v1"
@@ -23,6 +24,7 @@ MAX_TOTAL_DIFF_BYTES = 512_000
 MAX_SESSION_DIFF_BYTES = 256_000
 _DIFF_TRUNCATED_NOTICE = "\n... [diff truncated in trace]\n"
 _TOOL_PREVIEW_CHARS = 240
+_SPILL_PATH_RE = re.compile(r"full output at ([^\]]+)\]")
 
 
 def _truncate_utf8(text: str, max_bytes: int, suffix: str) -> tuple[str, int, bool]:
@@ -116,7 +118,13 @@ def _parse_node_messages(raw_messages: list[dict]) -> dict[str, Any]:
         if role == "user":
             if text:
                 user_parts.append(text)
-            normalized_messages.append({"role": "user", "content": text})
+            user_msg: dict[str, Any] = {"role": "user", "content": text}
+            if raw_images := message.get("images"):
+                user_msg["images"] = [
+                    {"mime_type": img.get("mime_type"), "blob_sha256": img.get("blob_sha256")}
+                    for img in raw_images if isinstance(img, dict)
+                ]
+            normalized_messages.append(user_msg)
         elif role == "assistant":
             if text:
                 assistant_parts.append(text)
@@ -154,28 +162,43 @@ def _parse_node_messages(raw_messages: list[dict]) -> dict[str, Any]:
             })
         elif role == "tool":
             call_id = str(message.get("tool_call_id") or "")
-            res = {
+            failed = context.tool_result_failed(text)
+            rc = context.exit_code(text)
+            spill_match = _SPILL_PATH_RE.search(text)
+            spill_path = spill_match.group(1) if spill_match else None
+            res: dict[str, Any] = {
                 "tool_call_id": call_id,
                 "content": text,
                 "preview": _preview_text(text),
                 "length": len(text),
+                "failed": failed,
                 "has_steward_hint": "[steward:" in text,
-                "has_spill": ("spill" in text.lower() and (
+                "has_spill": spill_path is not None or ("spill" in text.lower() and (
                     "saved" in text.lower() or "path" in text.lower() or "output" in text.lower()
                 )),
             }
+            if rc is not None:
+                res["exit_code"] = rc
+            if spill_path is not None:
+                res["spill_path"] = spill_path
             if '_steward_effect' in message:
                 res['_steward_effect'] = message['_steward_effect']
             tool_results_list.append(res)
             if call_id:
                 tool_results_by_id[call_id] = res
-            normalized_messages.append({
+            norm_tool: dict[str, Any] = {
                 "role": "tool",
                 "tool_call_id": call_id,
                 "content": text,
                 "preview": res["preview"],
                 "length": res["length"],
-            })
+                "failed": failed,
+            }
+            if rc is not None:
+                norm_tool["exit_code"] = rc
+            if spill_path is not None:
+                norm_tool["spill_path"] = spill_path
+            normalized_messages.append(norm_tool)
         elif role == EFFECT_INTENT:
             normalized_messages.append({**message, 'content': f"External intent: {message.get('title', '')}"})
         else:
@@ -317,6 +340,11 @@ def build_session_trace(
     active_branch_id: str | None = None,
     entry: dict | None = None,
     runs_path: Path | str | None = None,
+    *,
+    branch_id: str | None = None,
+    after_node_id: str | None = None,
+    include_diffs: bool = True,
+    max_diff_bytes: int | None = None,
 ) -> dict[str, Any]:
     """Build a complete, JSON-serializable causal trace for a Steward session."""
     entry_dict = entry if isinstance(entry, dict) else {}
@@ -505,6 +533,11 @@ def build_session_trace(
         fork_point_map[bid] = fork_nid
 
     # Determine session baseline & active head.
+    if branch_id is not None and branch_id not in chains_by_branch:
+        raise ValueError(f"unknown branchId: {branch_id}")
+    if after_node_id is not None and after_node_id not in raw_nodes:
+        raise ValueError(f"unknown afterNodeId: {after_node_id}")
+
     active_branch = next((b for b in all_branches if b.branch_id == active_branch_id), None)
     base_tree = entry_dict.get("base_tree")
     if base_tree is None and active_branch is not None:
@@ -513,10 +546,24 @@ def build_session_trace(
         base_tree = store.root_tree(all_branches[0].branch_id)
     active_tree = active_branch.tree_id if active_branch is not None else None
 
+    selected_pairs = list(enumerate(ordered_ids))
+    if branch_id is not None:
+        target_nodes = set(branch_node_sets.get(branch_id, set()))
+        for bid, (att_node, _att_tree) in attached_by_branch.items():
+            if att_node is not None and att_node in target_nodes:
+                target_nodes.update(branch_node_sets.get(bid, set()))
+        selected_pairs = [(idx, nid) for idx, nid in selected_pairs if nid in target_nodes]
+    if after_node_id is not None:
+        after_idx = ordered_ids.index(after_node_id)
+        selected_pairs = [(idx, nid) for idx, nid in selected_pairs if idx > after_idx]
+
+    diff_budget = MAX_TOTAL_DIFF_BYTES if max_diff_bytes is None else max(0, int(max_diff_bytes))
+    session_diff_budget = MAX_SESSION_DIFF_BYTES if max_diff_bytes is None else max(0, int(max_diff_bytes))
+
     # Build node list with parsed messages and capped diffs vs parent tree.
     total_diff_bytes = 0
     nodes_payload: list[dict[str, Any]] = []
-    for step_idx, nid in enumerate(ordered_ids):
+    for step_idx, nid in selected_pairs:
         raw = raw_nodes[nid]
         parent_id = raw.get("parent")
         parent_tree = raw_nodes[parent_id].get("tree_id") if parent_id in raw_nodes else None
@@ -527,21 +574,22 @@ def build_session_trace(
         diff_truncated = False
         if parent_tree and node_tree and parent_tree != node_tree:
             changed_files = snapshots.changed_files(store.db, parent_tree, node_tree)
-            remaining = MAX_TOTAL_DIFF_BYTES - total_diff_bytes
-            if remaining <= 0:
-                diff_text = _DIFF_TRUNCATED_NOTICE.lstrip("\n")
-                diff_truncated = True
-            else:
-                raw_diff = snapshots.tree_diff(store.db, parent_tree, node_tree)
-                if raw_diff:
-                    limit = min(MAX_NODE_DIFF_BYTES, remaining)
-                    diff_text, used_bytes, diff_truncated = _truncate_utf8(
-                        raw_diff, limit, _DIFF_TRUNCATED_NOTICE
-                    )
-                    if diff_truncated and remaining <= MAX_NODE_DIFF_BYTES:
-                        total_diff_bytes = MAX_TOTAL_DIFF_BYTES
-                    else:
-                        total_diff_bytes += used_bytes
+            if include_diffs:
+                remaining = diff_budget - total_diff_bytes
+                if remaining <= 0:
+                    diff_text = _DIFF_TRUNCATED_NOTICE.lstrip("\n")
+                    diff_truncated = True
+                else:
+                    raw_diff = snapshots.tree_diff(store.db, parent_tree, node_tree)
+                    if raw_diff:
+                        limit = min(MAX_NODE_DIFF_BYTES, remaining)
+                        diff_text, used_bytes, diff_truncated = _truncate_utf8(
+                            raw_diff, limit, _DIFF_TRUNCATED_NOTICE
+                        )
+                        if diff_truncated and remaining <= MAX_NODE_DIFF_BYTES:
+                            total_diff_bytes = diff_budget
+                        else:
+                            total_diff_bytes += used_bytes
 
         parsed = _parse_node_messages(raw.get("messages", []))
         att_node, att_tree = attached_by_node.get(nid, (None, None))
@@ -619,11 +667,12 @@ def build_session_trace(
     session_diff_truncated = False
     if base_tree and active_tree and base_tree != active_tree:
         session_changed_files = snapshots.changed_files(store.db, base_tree, active_tree)
-        raw_session_diff = snapshots.tree_diff(store.db, base_tree, active_tree)
-        if raw_session_diff:
-            session_diff, _, session_diff_truncated = _truncate_utf8(
-                raw_session_diff, MAX_SESSION_DIFF_BYTES, _DIFF_TRUNCATED_NOTICE
-            )
+        if include_diffs:
+            raw_session_diff = snapshots.tree_diff(store.db, base_tree, active_tree)
+            if raw_session_diff:
+                session_diff, _, session_diff_truncated = _truncate_utf8(
+                    raw_session_diff, session_diff_budget, _DIFF_TRUNCATED_NOTICE
+                )
 
     raw_tree_stats = snapshots.tree_stats(store.db)
     tree_stats = {
@@ -659,6 +708,10 @@ def build_session_trace(
     return {
         "schema": TRACE_SCHEMA,
         "generated_ms": int(time.time() * 1000),
+        "incremental": after_node_id is not None,
+        "after_node_id": after_node_id,
+        "filter_branch_id": branch_id,
+        "include_diffs": include_diffs,
         "session": {
             "session_id": session_id,
             "workspace": workspace,

@@ -17,7 +17,7 @@ from pathlib import Path
 from . import snapshots
 from .bridge import KernelBridge
 from .dag import EFFECT_INTENT, CausalState, Store, VerificationContract, effect_history
-from .llm import HANDOFF_SUFFIX, ToolCall, _ACTIVE_ROLE, _serialized_bytes, complete_with_recovery
+from .llm import HANDOFF_SUFFIX, ToolCall, _ACTIVE_ROLE, _serialized_bytes, _token_budget_bytes, complete_with_recovery
 from .tools import Tools, Write, _EXIT_CODE, _format_outline, write_targets
 
 
@@ -31,6 +31,8 @@ class FoldLimits:
 
 DEFAULT_FOLD_LIMITS = FoldLimits()
 MAX_ACTIVE_TOOL_MEDIA_IMAGES = 8
+TOOL_MEDIA_LOW_WATER = 4
+_EVICTION_SUFFIX_RE = re.compile(r' \[\d+ image\(s\) evicted from the active vision window\.\]$')
 FOLD_TAIL_SPRINT_STEPS = 10
 RECON_READ_PROMPT = "Read the key target files before concluding shared recon."
 NOGIT_NOTE = ("Workspace note: this directory has no .git repository; "
@@ -101,7 +103,7 @@ def lease_checkpoint_prompt(steps: int, max_steps: int, wrote_workspace: bool,
 
         budget_line = split_budget_note(max_steps - steps, max_worldlines) if max_steps > steps else ""
         split_section = (
-            '- STEWARD_STATUS: SPLIT — for independent slices reply with exactly two lines:\n'
+            '- STEWARD_STATUS: SPLIT — for >=2 independent slices with disjoint file ownership, reply with exactly two lines:\n'
             'STEWARD_SPLIT: ["scope A; own=a.py,tests/test_a.py; check=pytest -q tests/test_a.py", '
             '"scope B; own=+pkg/b.py; check=pytest -q tests/test_b.py"]\n'
             'STEWARD_STATUS: SPLIT\n'
@@ -286,26 +288,98 @@ def pending_context_note(messages, tools, contract, extra_note=None) -> dict | N
     return {"role": "context", "content": "\n\n".join(notes)} if notes else None
 
 
+def _append_eviction_note(item: dict, evicted_count: int) -> None:
+    if evicted_count <= 0:
+        return
+    content = item.get('content')
+    text = content if isinstance(content, str) else str(content or '')
+    if not _EVICTION_SUFFIX_RE.search(text):
+        item['content'] = f'{text} [{evicted_count} image(s) evicted from the active vision window.]'
+
+
 def hydrate_images(store, messages: list[dict]) -> list[dict]:
-    """Resolve only active images, counting individual tool images newest first."""
-    remaining = MAX_ACTIVE_TOOL_MEDIA_IMAGES
-    result = messages.copy()
-    for i in reversed(range(len(messages))):
-        message = messages[i]
-        if not (images := message.get('images')):
+    """Resolve active images using same-path supersession and hysteresis batch eviction."""
+    active: list[tuple[int, int, dict]] = []
+    for mi, message in enumerate(messages):
+        if not message.get('tool_media'):
             continue
-        result[i] = item = message.copy()
+        images = message.get('images')
+        if not images:
+            continue
+        for ii, img in enumerate(images):
+            sk = img.get('source_key')
+            sh = img.get('source_sha256')
+            if sk and sh:
+                active = [
+                    entry for entry in active
+                    if not (entry[2].get('source_key') == sk and entry[2].get('source_sha256') != sh)
+                ]
+            active.append((mi, ii, img))
+            if len(active) > MAX_ACTIVE_TOOL_MEDIA_IMAGES:
+                active = active[-TOOL_MEDIA_LOW_WATER:]
+
+    active_keys = {(mi, ii) for mi, ii, _ in active}
+    result = messages.copy()
+    for mi, message in enumerate(messages):
+        images = message.get('images')
+        if not images:
+            continue
+        result[mi] = item = message.copy()
+        if message.get('tool_media'):
+            kept = [img for ii, img in enumerate(images) if (mi, ii) in active_keys]
+            evicted_count = len(images) - len(kept)
+            if evicted_count:
+                _append_eviction_note(item, evicted_count)
+            if not kept:
+                del item['images']
+                continue
+            item['images'] = [img if 'data' in img else store.hydrate_image(img) for img in kept]
+        else:
+            item['images'] = [img if 'data' in img else store.hydrate_image(img) for img in images]
+    return result
+
+
+def _hydrate_handoff_history(store, prefix: list[dict], appended: list[dict] = ()) -> list[dict]:
+    """Preserve the already-sent cached prefix and hydrate newly appended tail images within budget."""
+    hydrated_prefix = []
+    prefix_tool_images = 0
+    for message in prefix:
+        images = message.get('images')
+        if not images:
+            hydrated_prefix.append(message)
+            continue
+        if message.get('tool_media'):
+            prefix_tool_images += len(images)
+        if all('data' in img for img in images):
+            hydrated_prefix.append(message)
+        else:
+            item = message.copy()
+            item['images'] = [img if 'data' in img else store.hydrate_image(img) for img in images]
+            hydrated_prefix.append(item)
+    if not appended:
+        return hydrated_prefix
+    remaining = max(0, MAX_ACTIVE_TOOL_MEDIA_IMAGES - prefix_tool_images)
+    tail_result = list(appended)
+    for i in reversed(range(len(appended))):
+        message = appended[i]
+        images = message.get('images')
+        if not images:
+            continue
+        item = message.copy()
         if message.get('tool_media'):
             keep = min(len(images), remaining)
             remaining -= keep
-            if keep < len(images):
-                item['content'] += f' [{len(images) - keep} image(s) evicted from the active vision window.]'
+            evicted = len(images) - keep
+            if evicted:
+                _append_eviction_note(item, evicted)
                 if not keep:
                     del item['images']
+                    tail_result[i] = item
                     continue
                 images = images[-keep:]
-        item['images'] = [store.hydrate_image(img) for img in images]
-    return result
+        item['images'] = [img if 'data' in img else store.hydrate_image(img) for img in images]
+        tail_result[i] = item
+    return [*hydrated_prefix, *tail_result]
 
 
 def prepare_step_messages(store, branch_id, default_system_prompt, tools, contract, lease_hint,
@@ -641,7 +715,7 @@ def dedup_read_output(call: ToolCall, text: str, tools: Tools, prior_reads: dict
 
 def estimated_tokens(model, branch_id: str, messages: list[dict]) -> int:
     mode = getattr(model, "reasoning_mode", "none")
-    size = sum(_serialized_bytes(m, mode) for m in messages)
+    size = sum(_token_budget_bytes(m, mode) for m in messages)
     telemetry = getattr(model, "telemetry", None)
     gauge = telemetry.token_gauge(branch_id) if telemetry else None
     if gauge is None:
@@ -704,11 +778,13 @@ def _diffs(store, base_tree, tree_id, **limits):
     return {entry['path']: entry['diff'] for entry in batch['entries'] if not entry['truncated']}
 
 
-def tree_blast_radius(store, base_tree, tree_id, *, diffs=None, files=None, lightweight=False):
+def tree_blast_radius_summary(store, base_tree, tree_id, *, diffs=None, files=None, lightweight=False):
     if files is None:
         files = list(diffs) if diffs is not None else snapshots.changed_files(store.db, base_tree, tree_id)
     if not files:
-        return 'changed_files=0 (+0/-0)'
+        return 'changed_files=0 (+0/-0)', {
+            'totalFiles': 0, 'added': 0, 'removed': 0, 'statsComplete': True, 'files': [],
+        }
     if diffs is None and len(files) <= 32:
         limits = dict(max_files=32, max_file_bytes=65_536) if lightweight else {}
         diffs = _diffs(store, base_tree, tree_id, **limits)
@@ -716,28 +792,57 @@ def tree_blast_radius(store, base_tree, tree_id, *, diffs=None, files=None, ligh
     if diffs is None or len(diffs) != len(files) or (lightweight and len(files) > 32):
         names = ', '.join(files[:24])
         more = f', ... (+{len(files) - 24} more)' if len(files) > 24 else ''
-        return f'changed_files={len(files)}: {names}{more}'
+        summary = {
+            'totalFiles': len(files),
+            'added': 0,
+            'removed': 0,
+            'statsComplete': False,
+            'files': [{'path': p, 'kind': 'unknown', 'added': 0, 'removed': 0} for p in files[:64]],
+        }
+        return f'changed_files={len(files)}: {names}{more}', summary
     details = []
+    file_entries = []
     added = removed = 0
     for path in files:
         diff = diffs[path]
         if diff.startswith('Binary files '):
             delta = '[binary]'
+            file_entries.append({'path': path, 'kind': 'binary', 'added': 0, 'removed': 0})
         elif diff.startswith('External file '):
             delta = '[external]'
+            file_entries.append({'path': path, 'kind': 'external', 'added': 0, 'removed': 0})
         elif '\n@@ mode @@\n' in diff:
             delta = '[mode]'
+            file_entries.append({'path': path, 'kind': 'mode', 'added': 0, 'removed': 0})
         else:
             body = diff.partition('\n@@ -')[2]
             a, r = body.count('\n+'), body.count('\n-')
             added += a
             removed += r
             delta = f'(+{a}/-{r})'
+            file_entries.append({'path': path, 'kind': 'text', 'added': a, 'removed': r})
         if len(details) < 24:
             details.append(f'{path} {delta}')
     if len(files) > len(details):
         details.append(f'... (+{len(files) - len(details)} more)')
-    return f'changed_files={len(files)} (+{added}/-{removed}): ' + ', '.join(details)
+    summary = {
+        'totalFiles': len(files),
+        'added': added,
+        'removed': removed,
+        'statsComplete': True,
+        'files': file_entries[:64],
+    }
+    return f'changed_files={len(files)} (+{added}/-{removed}): ' + ', '.join(details), summary
+
+
+def tree_blast_radius(store, base_tree, tree_id, *, diffs=None, files=None, lightweight=False):
+    return tree_blast_radius_summary(
+        store, base_tree, tree_id, diffs=diffs, files=files, lightweight=lightweight)[0]
+
+
+def tree_blast_radius_detail(store, base_tree, tree_id, *, diffs=None, files=None, lightweight=False):
+    return tree_blast_radius_summary(
+        store, base_tree, tree_id, diffs=diffs, files=files, lightweight=lightweight)[1]
 
 
 def _text_bytes(text):
@@ -1066,26 +1171,52 @@ def _iter_fold_cuts(store: Store, branch_id: str, default_system_prompt: str | N
         yield checkpoint_node_id, fold_slice, tail, needed, dropped, prepared
 
 
+def _next_fold_id(store: Store) -> int:
+    highest = 0
+    for br in store.branches():
+        for fold in store.folds(br.branch_id):
+            fid = fold.get("id")
+            if isinstance(fid, int) and fid > highest:
+                highest = fid
+    return highest + 1
+
+
+def _emit_fold_event(on_event, event: dict) -> None:
+    if on_event is None:
+        return
+    try:
+        on_event(event)
+    except Exception:
+        pass
+
+
 def maybe_fold(store: Store, branch_id: str, head_id: str, tree_id: str | None,
                default_system_prompt: str | None,
                high_water_bytes: int | None = None, *, min_reclaim: int | None = None,
                reasoning_mode: str = "none", handoff: str = "", keep_tail: bool = True,
                preflight: bool = False, limits: FoldLimits = DEFAULT_FOLD_LIMITS,
                contract=None, low_water_bytes=None, claim_paths=(), include_live_diff=True,
-               tools=None) -> bool:
+               tools=None, on_event=None) -> bool:
     for checkpoint_node_id, fold_slice, _tail, needed, dropped, prepared in _iter_fold_cuts(
             store, branch_id, default_system_prompt, high_water_bytes, min_reclaim=min_reclaim,
             reasoning_mode=reasoning_mode, keep_tail=keep_tail, preflight=preflight, limits=limits,
             contract=contract, low_water_bytes=low_water_bytes, include_live_diff=include_live_diff, tools=tools):
         receipt = _render_receipt(store, branch_id, fold_slice, prepared, handoff, claim_paths, include_live_diff)
         if dropped - _serialized_bytes({"role": "user", "content": receipt}) >= needed:
-            store.record_fold(branch_id, checkpoint_node_id, prepared[3], receipt)
+            compaction_id = f"cmp-{_next_fold_id(store)}" if on_event is not None else None
+            if compaction_id is not None:
+                _emit_fold_event(on_event, {"type": "compaction.started", "branch_id": branch_id,
+                                            "compaction_id": compaction_id})
+            fold_id = store.record_fold(branch_id, checkpoint_node_id, prepared[3], receipt)
+            if compaction_id is not None:
+                _emit_fold_event(on_event, {"type": "compaction.completed", "branch_id": branch_id,
+                                            "compaction_id": compaction_id, "fold_id": fold_id})
             return True
     return False
 
 
 def preflight_fold(store, branch, model, system_prompt, messages, *, contract, tools, limits=DEFAULT_FOLD_LIMITS,
-                   split_headroom=False) -> bool:
+                   split_headroom=False, on_event=None) -> bool:
     """If the actual request hits the hard guard, fold it and require a rebuild."""
     hard = getattr(model, "hard_context_tokens", None)
     soft = getattr(model, 'soft_fold_tokens', hard or limits.high_water_bytes // 4)
@@ -1096,7 +1227,7 @@ def preflight_fold(store, branch, model, system_prompt, messages, *, contract, t
                       threshold * 4, min_reclaim=max(1, tokens - (hard or tokens) + 1) * 4,
                       low_water_bytes=_soft_low(model, soft) * 4,
                       reasoning_mode=getattr(model, "reasoning_mode", "none"), preflight=True,
-                      tools=tools, contract=contract, limits=limits):
+                      tools=tools, contract=contract, limits=limits, on_event=on_event):
         if hard is not None and tokens >= hard:
             raise ValueError("Pinned context exceeds the configured hard guard; start a fresh branch.")
         return False
@@ -1169,11 +1300,12 @@ async def post_step_fold(store, branch_id, node_id, tree_id, model, system_promp
                          *, contract, remaining_steps=None, sent_messages: list[dict], result_count: int,
                          tool_definitions: list[dict] | None = None,
                          keep_tail: bool = True, writable: bool = True, wrap_up_warned: bool = False,
-                         limits=DEFAULT_FOLD_LIMITS) -> bool:
+                         limits=DEFAULT_FOLD_LIMITS, on_event=None) -> bool:
     soft = getattr(model, "soft_fold_tokens", None)
     if soft is None:
         return maybe_fold(store, branch_id, node_id, tree_id, system_prompt,
-                          getattr(model, "fold_high_water_bytes", None), contract=contract, keep_tail=keep_tail, limits=limits)
+                          getattr(model, "fold_high_water_bytes", None), contract=contract, keep_tail=keep_tail,
+                          limits=limits, on_event=on_event)
     messages = store.projection(branch_id, default_system_prompt=system_prompt)
     tokens = estimated_tokens(model, branch_id, messages)
     hard = model.hard_context_tokens
@@ -1198,21 +1330,30 @@ async def post_step_fold(store, branch_id, node_id, tree_id, model, system_promp
         return False
     checkpoint_node_id, fold_slice, tail, needed, dropped, prepared = cut
     ck_tree = prepared[3]
+    compaction_id = f"cmp-{_next_fold_id(store)}" if on_event is not None else None
+    if compaction_id is not None:
+        _emit_fold_event(on_event, {"type": "compaction.started", "branch_id": branch_id,
+                                    "compaction_id": compaction_id})
     # Handoff sees the exact cached prefix up to c_k; when tail is empty, include committed step results.
-    history = sent_messages[:len(messages) - len(tail)] if tail else sent_messages
-    if not tail and result_count:
-        history = [*history, *messages[-result_count:]]
-    history = hydrate_images(store, history)
+    prefix = sent_messages[:len(messages) - len(tail)] if tail else sent_messages
+    appended = messages[-result_count:] if (not tail and result_count) else ()
+    history = _hydrate_handoff_history(store, prefix, appended)
     prompt = {"role": "context", "content": HANDOFF_PROMPT}
     handoff, claim_paths = '', []
     if hard is None or estimated_tokens(model, branch_id, history) + (_serialized_bytes(prompt) + 3) // 4 < hard:
         handoff, claim_paths = await _fold_handoff(store, branch_id, ck_tree, model, [*history, prompt], tool_definitions)
     receipt = _render_receipt(store, branch_id, fold_slice, prepared, handoff, claim_paths, True)
     if dropped - _serialized_bytes({"role": "user", "content": receipt}) < needed:
+        if compaction_id is not None:
+            _emit_fold_event(on_event, {"type": "compaction.failed", "branch_id": branch_id,
+                                        "compaction_id": compaction_id})
         return False
-    store.record_fold(branch_id, checkpoint_node_id, ck_tree, receipt)
+    fold_id = store.record_fold(branch_id, checkpoint_node_id, ck_tree, receipt)
     if getattr(model, "telemetry", None):
         model.telemetry.clear_gauge(branch_id)
+    if compaction_id is not None:
+        _emit_fold_event(on_event, {"type": "compaction.completed", "branch_id": branch_id,
+                                    "compaction_id": compaction_id, "fold_id": fold_id})
     return True
 
 

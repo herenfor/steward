@@ -13,8 +13,11 @@ write barriers.
 from __future__ import annotations
 
 import asyncio
+import codecs
 import copy
 import difflib
+import errno
+import hashlib
 import json
 import os
 import re
@@ -36,12 +39,12 @@ from typing import Callable, Iterable, Mapping
 from agent_runtime.batch import CommandSpec, TaskSpec
 from agent_runtime.task_state import Cleanup, TaskRecord, TaskState
 
-from . import config, logstream, media, snapshots
+from . import artifacts, config, logstream, media, snapshots
 from .bridge import resolve_binary
-from .llm import ToolCall
+from .llm import ToolCall, _ACTIVE_ROLE
 from .paths import (DEFAULT_PERMISSIONS, READ_FLAGS, ExecutionPolicy, ReadMount, absolute_parent, file_parent,
                      is_read_only_permission, mount_read_roots, mount_write_roots, normalise_permissions, open_directory,
-                     validate_path_prepend, workspace_relative)
+                     validate_path_prepend, validate_relative_parts, workspace_relative)
 
 DEFAULT_SYSTEM_PROMPT = """You are a pragmatic software engineer working in the repository at the current working directory.
 - Use `read`, `glob`, and `grep` for file inspection and search. During unknown-code investigation, follow the trail with parallel `read`/`glob`/`grep` calls in a single turn; on large files, use `read(..., outline=true)` to map symbol line numbers before reading target `offset`/`limit` slices.
@@ -62,6 +65,8 @@ SENSITIVE_ENV_KEYS = frozenset({
     "OPENAI_API_KEY",
     "DEEPSEEK_API_KEY",
     "ANTHROPIC_API_KEY",
+    "GEMINI_API_KEY",
+    "GOOGLE_API_KEY",
 })
 
 MAX_READ_LINES = 2000
@@ -72,6 +77,12 @@ MAX_GREP_MATCHES = 200
 MAX_GREP_CONTEXT = 20
 MAX_GREP_BYTES = 32 * 1024
 MAX_GREP_FILE_BYTES = 2 * 1024 * 1024
+_ARTIFACT_BINARY_MAX_TEXT = 2 * 1024 * 1024
+_ARTIFACT_TEXT_SUFFIXES = frozenset({
+    ".log", ".txt", ".md", ".markdown", ".mdx", ".csv", ".tsv",
+    ".json", ".jsonl", ".ndjson", ".xml", ".yaml", ".yml", ".toml",
+    ".html", ".htm", ".css", ".js", ".ts", ".py", ".sh", ".svg",
+})
 MAX_MOUNT_ENTRIES = 50_000
 MAX_MOUNT_DEPTH = 32
 MAX_MOUNT_GREP_FILES = 10_000
@@ -350,7 +361,8 @@ class Tools:
                  read_only_probe: bool = False, wire_definitions: list[dict] | None = None,
                  permissions: str = DEFAULT_PERMISSIONS,
                  verification_commands: Iterable[str] = (),
-                 writable: Write = Write.TREE | Write.EXTERNAL, authorizer=None) -> None:
+                 writable: Write = Write.TREE | Write.EXTERNAL, authorizer=None,
+                 artifact_dir: str | Path | None = None) -> None:
         self.db = db
         self._media: dict[str, list[dict]] = {}
         self._media_lock = threading.Lock()
@@ -421,6 +433,12 @@ class Tools:
             policy = replace(policy, read_roots=roots, write_roots=writable_roots,
                              path_prepend=prepend, context_notes=notes)
         self.policy: ExecutionPolicy = policy
+        raw_artifact_dir = artifact_dir if artifact_dir is not None else self.policy.artifact_dir
+        self._artifact_dir: Path | None = (
+            Path(os.path.abspath(Path(raw_artifact_dir).expanduser()))
+            if raw_artifact_dir is not None else None
+        )
+        self._external_artifact_writes: list[str] = []
         self._mounts = {p: m for m in (*roots, *writable_roots) for p in (m.alias, m.canon)}
         if self.spill_dir is not None:
             with absolute_parent(self.spill_dir / 'logs' / 'entry', create=True, mode=0o700):
@@ -464,10 +482,41 @@ class Tools:
     def context_notes(self) -> tuple[str, ...]:
         return self.policy.context_notes
 
+    @property
+    def artifact_dir(self) -> Path | None:
+        return self._artifact_dir
+
+    def _is_trunk_writable(self) -> bool:
+        return (
+            bool(self.writable & Write.EXTERNAL)
+            and not self.read_only_probe
+            and _ACTIVE_ROLE.get() in (None, "trunk")
+        )
+
+    def _can_read_artifacts(self) -> bool:
+        return (
+            self._artifact_dir is not None
+            and not self.read_only_probe
+            and _ACTIVE_ROLE.get() != "probe"
+        )
+
+    def _record_artifact_writes(self, paths: Iterable[str]) -> None:
+        items = [p for p in paths if p]
+        if items:
+            with self._media_lock:
+                self._external_artifact_writes.extend(items)
+
+    def consume_external_artifact_writes(self) -> list[str]:
+        with self._media_lock:
+            changed = list(dict.fromkeys(self._external_artifact_writes))
+            self._external_artifact_writes.clear()
+            return changed
+
     def subprocess_env(self, *, overrides: dict[str, str] | None = None, prepend_path: bool = True) -> dict[str, str]:
         """Build a fresh domain subprocess environment without exporting it process-wide."""
         env = {k: v for k, v in os.environ.items() if k not in SENSITIVE_ENV_KEYS}
         env.update(self.policy.env)
+        env.pop(artifacts.ARTIFACT_ENV, None)
         env.update(overrides or {})
         if (self.workspace is not None and not (self.workspace / ".git").exists()
                 and "GIT_CEILING_DIRECTORIES" not in env):
@@ -588,9 +637,16 @@ class Tools:
             return Effect(check=arguments.get('command'), approval=ApprovalRequest('bash', scope=scope),
                           exclusive=exclusive)
         writes = Write(0)
-        if name in ('edit', 'write') and (self.write_roots or self.permissions == 'full-access'):
+        if name in ('edit', 'write') and (
+            self.write_roots or self._artifact_dir is not None or self.permissions == 'full-access'
+        ):
             for path in write_targets(name, arguments):
-                writes |= Write.EXTERNAL if Path(self.write_cache_key(path)).is_absolute() else Write.TREE
+                if self._artifact_rel(path) is not None:
+                    writes |= Write.EXTERNAL
+                elif self.write_roots or self.permissions == 'full-access':
+                    writes |= Write.EXTERNAL if Path(self.write_cache_key(path)).is_absolute() else Write.TREE
+                elif self.mutates_state(name):
+                    writes |= Write.TREE
         elif self.mutates_state(name):
             writes = Write.TREE
         return Effect(writes, exclusive=exclusive)
@@ -655,8 +711,11 @@ class Tools:
                     path = _req_str(arguments, 'file_path', 'read requires file_path')
                     suffix = Path(path.strip()).suffix.lower()
                     if suffix in media.SUPPORTED:
-                        data = await asyncio.to_thread(self._media_bytes, path)
-                        text, images = await media.inspect(self.db, suffix, data, arguments, self.subprocess_env())
+                        data, source_key = await asyncio.to_thread(self._read_media_source, path)
+                        text, images = await media.inspect(
+                            self.db, suffix, data, arguments, self.subprocess_env(),
+                            source_key=source_key,
+                        )
                         self.attach_media(task_id, images)
                         return text
                 return self._dispatch(name, arguments)
@@ -748,9 +807,22 @@ class Tools:
         log = self.spill_dir / 'logs' / f'bash-{token}.log'
         text, truncated = '', False
 
+        # The wrapper prepends PATH after login initialization, not before /etc/profile.
+        env = self.subprocess_env(prepend_path=False)
+        expose_artifacts = (
+            self._artifact_dir is not None
+            and self._is_trunk_writable()
+            and self.workspace is not None
+        )
+        if expose_artifacts:
+            env[artifacts.ARTIFACT_ENV] = str(artifacts.ensure_artifact_dir(self._artifact_dir))
+        before_art: dict[str, tuple[int, str]] | None = None
+
         @contextmanager
         def resources(record):
-            nonlocal text, truncated
+            nonlocal text, truncated, before_art
+            if expose_artifacts:
+                before_art = artifacts.snapshot_artifacts(self._artifact_dir)
             # Allocate only after permission is granted, and clean up even if the
             # batch is cancelled and its result formatter is never called.
             with absolute_parent(part, create=True, mode=0o700) as (fd, name):
@@ -775,6 +847,13 @@ class Tools:
                         with suppress(FileNotFoundError):
                             os.unlink(name, dir_fd=fd)
                         work.rmdir()
+                    if expose_artifacts and before_art is not None:
+                        after_art = artifacts.snapshot_artifacts(self._artifact_dir)
+                        changed = sorted(
+                            rel for rel in (before_art.keys() | after_art.keys())
+                            if before_art.get(rel) != after_art.get(rel)
+                        )
+                        self._record_artifact_writes(changed)
 
         def finish(record):
             if truncated:
@@ -783,8 +862,6 @@ class Tools:
                 work.rmdir()
             return self._finish_bash(record, text)
 
-        # The wrapper prepends PATH after login initialization, not before /etc/profile.
-        env = self.subprocess_env(prepend_path=False)
         no_login = env.get("STEWARD_BASH_LOGIN") == "0"
         wrapper = [sys.executable, '-c', _CHDIR_EXEC, str(self.workspace)]
         redirect = 'exec </dev/null >"$1" 2>&1; '
@@ -951,9 +1028,94 @@ class Tools:
             raise ValueError(f'refusing to follow a symlink: {raw}')
         return path
 
+    def _artifact_rel(self, raw_path: str) -> str | None:
+        if self._artifact_dir is None or not isinstance(raw_path, str):
+            return None
+        cleaned = raw_path.strip().replace("\\", "/")
+        if not cleaned:
+            return None
+        if "\0" in cleaned:
+            raise ValueError(f"invalid relative file path: {raw_path!r}")
+        requested = Path(self._workspace_alias(cleaned)).expanduser()
+        if not requested.is_absolute():
+            if self.workspace is None:
+                return None
+            requested = self.workspace / requested
+        art_root = self._artifact_dir
+        path = Path(requested.anchor)
+        in_art = False
+        for part in requested.parts[1:]:
+            if part in ("", "."):
+                continue
+            if part == "..":
+                if in_art and path == art_root:
+                    raise ValueError(f"path escapes artifact directory: {raw_path}")
+                path = path.parent
+                continue
+            path /= part
+            if not in_art:
+                if path == art_root:
+                    if art_root.parent.is_symlink() or path.is_symlink():
+                        raise ValueError(f"refusing to follow a symlink in artifact directory: {raw_path}")
+                    in_art = True
+            elif path.is_symlink():
+                raise ValueError(f"refusing to follow a symlink in artifact directory: {raw_path}")
+        if not in_art or path == art_root:
+            return None
+        rel = path.relative_to(art_root).as_posix()
+        validate_relative_parts(rel)
+        return rel
+
+    def _artifact_path_rel(self, path: Path) -> str | None:
+        if self._artifact_dir is None:
+            return None
+        try:
+            rel = path.relative_to(self._artifact_dir).as_posix()
+        except ValueError:
+            return None
+        if rel in ("", "."):
+            return None
+        validate_relative_parts(rel)
+        return rel
+
+    @staticmethod
+    def _fdopen_regular(fd: int, label: str, *, reject_hardlinks: bool = False):
+        try:
+            st = os.fstat(fd)
+            if stat.S_ISDIR(st.st_mode):
+                raise ValueError(f"not a file: {label}")
+            if not stat.S_ISREG(st.st_mode):
+                raise ValueError(f"not a regular file: {label}")
+            if reject_hardlinks and st.st_nlink != 1:
+                raise ValueError(f"refusing to read hardlinked artifact: {label}")
+            return os.fdopen(fd, "rb")
+        except BaseException:
+            os.close(fd)
+            raise
+
+    def _open_artifact_binary(self, rel: str, label: str):
+        if not self._can_read_artifacts():
+            raise ValueError("artifact directory reads are not allowed in read-only probe")
+        assert self._artifact_dir is not None
+        try:
+            with artifacts.open_artifact_dir(self._artifact_dir, create=False) as art_fd:
+                with file_parent(art_fd, rel) as (parent, name):
+                    fd = os.open(name, READ_FLAGS, dir_fd=parent)
+        except (FileNotFoundError, NotADirectoryError) as exc:
+            raise FileNotFoundError(f"file not found: {label}") from exc
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise ValueError(f"refusing to follow a symlink: {label}") from exc
+            raise
+        return self._fdopen_regular(fd, label, reject_hardlinks=True)
+
     @contextmanager
     def open_readable(self, raw: str, *, mounts_only: bool = False):
         """Pin each ancestor, then check and read the same regular file descriptor."""
+        if not mounts_only and (art_rel := self._artifact_rel(raw)) is not None:
+            with self._open_artifact_binary(art_rel, raw) as stream:
+                yield stream
+            return
         path = self.resolve_read_path(raw, mounts_only=mounts_only)
         with self._open_binary(path, raw) as stream:
             yield stream
@@ -1026,6 +1188,11 @@ class Tools:
         return next((m for m in self.write_roots if path.is_relative_to(m.canon)), None)
 
     def _writable_path(self, raw: str) -> Path:
+        if (art_rel := self._artifact_rel(raw)) is not None:
+            if not self._is_trunk_writable():
+                raise ValueError("artifact directory writes are allowed on writable Trunk only")
+            assert self._artifact_dir is not None
+            return self._artifact_dir / art_rel
         path = self._write_path(raw)
         writes = Write.TREE if self.workspace and path.is_relative_to(self.workspace) else Write.EXTERNAL
         if writes & ~self.writable:
@@ -1033,6 +1200,9 @@ class Tools:
         return path
 
     def _write_path(self, raw: str) -> Path:
+        if (art_rel := self._artifact_rel(raw)) is not None:
+            assert self._artifact_dir is not None
+            return self._artifact_dir / art_rel
         raw = self._workspace_alias(raw, write=True)
         mount, rel = self._mount_target(raw, write=True)
         if mount:
@@ -1055,7 +1225,12 @@ class Tools:
 
     @contextmanager
     def _write_parent(self, path: Path, *, create=False):
-        if mount := self._write_mount(path):
+        if (art_rel := self._artifact_path_rel(path)) is not None:
+            assert self._artifact_dir is not None
+            with artifacts.open_artifact_dir(self._artifact_dir, create=create) as art_fd:
+                with file_parent(art_fd, art_rel, create=create, mode=0o700) as leaf:
+                    yield leaf
+        elif mount := self._write_mount(path):
             # A grant never allows recreating a missing root or any of its ancestors.
             with absolute_parent(mount.canon) as (parent, name), open_directory(name, parent) as fd:
                 with file_parent(fd, path.relative_to(mount.canon).as_posix(), create=create) as leaf:
@@ -1068,6 +1243,8 @@ class Tools:
         return str(path.relative_to(self.workspace) if self.workspace and path.is_relative_to(self.workspace) else path)
 
     def read_cache_key(self, raw: str) -> str | None:
+        if (art_rel := self._artifact_rel(raw)) is not None:
+            return f"artifact:{art_rel}"
         if self._spill_path(raw) is not None:
             return None
         mount, rel = self._mount_target(raw)
@@ -1146,7 +1323,17 @@ class Tools:
 
     # -- read --------------------------------------------------------------
 
+    def _read_media_source(self, raw: str) -> tuple[bytes, str]:
+        data = self._media_bytes(raw)
+        key = self.read_cache_key(raw)
+        return data, str(key) if key is not None else raw.strip()
+
     def _media_bytes(self, raw: str) -> bytes:
+        if (art_rel := self._artifact_rel(raw)) is not None:
+            with self._open_artifact_binary(art_rel, raw) as stream:
+                if os.fstat(stream.fileno()).st_size > media.MAX_BYTES:
+                    raise ValueError('media exceeds the 256 MiB read limit')
+                return stream.read(media.MAX_BYTES + 1)
         spill = self._spill_path(raw)
         raw = self._workspace_alias(raw)
         mount, rel = self._mount_target(raw) if spill is None else (None, "")
@@ -1182,9 +1369,13 @@ class Tools:
         if type(outline) is not bool:
             raise ValueError("outline must be a boolean")
 
+        markdown = Path(file_path).suffix.lower() in {".md", ".markdown", ".mdx"}
+        if (art_rel := self._artifact_rel(file_path)) is not None:
+            return self._read_artifact(
+                art_rel, file_path, offset=offset, limit=limit, outline=outline, markdown=markdown
+            )
         spill = self._spill_path(file_path)
         mount, rel = self._mount_target(file_path) if spill is None else (None, "")
-        markdown = Path(file_path).suffix.lower() in {".md", ".markdown", ".mdx"}
         if mount:
             if not rel:
                 raise ValueError("not a file")
@@ -1250,23 +1441,49 @@ class Tools:
         body = "\n".join(f"{number}: {line}" for number, line in selected)
         return f"{body}\n\n{footer}"
 
+    def _read_artifact(self, art_rel: str, file_path: str, *, offset: int, limit: int,
+                       outline: bool, markdown: bool) -> str:
+        suffix = Path(art_rel).suffix.lower()
+        with self._open_artifact_binary(art_rel, file_path) as stream:
+            st = os.fstat(stream.fileno())
+            sample = stream.read(65_536)
+            is_binary = b"\0" in sample
+            if not is_binary:
+                decoder = codecs.getincrementaldecoder("utf-8")("strict")
+                try:
+                    decoder.decode(sample, final=(len(sample) >= st.st_size))
+                except UnicodeDecodeError:
+                    is_binary = True
+            if not is_binary and st.st_size > _ARTIFACT_BINARY_MAX_TEXT and suffix not in _ARTIFACT_TEXT_SUFFIXES:
+                is_binary = True
+            if is_binary:
+                digest = hashlib.sha256(sample)
+                while chunk := stream.read(1024 * 1024):
+                    digest.update(chunk)
+                return f"Binary artifact {art_rel}: {st.st_size} bytes, sha256={digest.hexdigest()[:16]}..."
+            stream.seek(0)
+            return logstream.read_stream_paged(
+                stream,
+                is_spill=False,
+                offset=offset,
+                limit=limit,
+                max_read_bytes=MAX_READ_BYTES,
+                max_line_chars=MAX_LINE_CHARS,
+                outline=outline,
+                markdown=markdown,
+                outline_fn=_outline_symbol,
+            )
+
     def _open_binary(self, path: Path, label: str = ""):
         shown = label or str(path)
+        if (art_rel := self._artifact_path_rel(path)) is not None:
+            return self._open_artifact_binary(art_rel, shown)
         try:
             with absolute_parent(path) as (parent, name):
                 fd = os.open(name, READ_FLAGS, dir_fd=parent)
         except (FileNotFoundError, NotADirectoryError) as exc:
             raise FileNotFoundError(f"file not found: {shown}") from exc
-        try:
-            mode = os.fstat(fd).st_mode
-            if stat.S_ISDIR(mode):
-                raise ValueError(f"not a file: {shown}")
-            if not stat.S_ISREG(mode):
-                raise ValueError(f"not a regular file: {shown}")
-            return os.fdopen(fd, "rb")
-        except BaseException:
-            os.close(fd)
-            raise
+        return self._fdopen_regular(fd, shown)
 
     # -- edit and write ----------------------------------------------------
 
@@ -1378,6 +1595,8 @@ class Tools:
                     raise ValueError(f"cannot patch symbolic link: {label}")
                 if not stat.S_ISREG(st.st_mode):
                     raise ValueError(f"not a regular file: {label}")
+                if self._artifact_path_rel(path) is not None and st.st_nlink > 1:
+                    raise ValueError(f"refusing to modify hardlinked artifact: {label}")
                 state = (self._read_utf8_file(path, label), stat.S_IMODE(st.st_mode))
             states[path] = state
             return state
@@ -1422,10 +1641,13 @@ class Tools:
                 self._atomic_write(path, content.encode("utf-8"), mode, create_parents=True)
         for path, (content, _) in states.items():
             if content is None:
+                art_rel = self._artifact_path_rel(path)
                 with self._write_parent(path) as (parent, name):
-                    self._target_mode(parent, name)
+                    self._target_mode(parent, name, reject_hardlinks=art_rel is not None)
                     with suppress(FileNotFoundError):
                         os.unlink(name, dir_fd=parent)
+                if art_rel is not None:
+                    self._record_artifact_writes((art_rel,))
         return "Success. Updated the following files:\n" + "\n".join(summary)
 
     def _write(self, arguments: dict) -> str:
@@ -1438,18 +1660,22 @@ class Tools:
         return f"Wrote {file_path} ({len(content.splitlines())} lines)"
 
     @staticmethod
-    def _target_mode(parent: int, name: str) -> int:
+    def _target_mode(parent: int, name: str, *, reject_hardlinks: bool = False) -> int:
         try:
-            mode = os.stat(name, dir_fd=parent, follow_symlinks=False).st_mode
+            st = os.stat(name, dir_fd=parent, follow_symlinks=False)
         except FileNotFoundError:
             return 0o644
-        if not stat.S_ISREG(mode):
+        if not stat.S_ISREG(st.st_mode):
             raise ValueError(f"not a regular file: {name}")
-        return stat.S_IMODE(mode)
+        if reject_hardlinks and st.st_nlink > 1:
+            raise ValueError(f"refusing to modify hardlinked artifact: {name}")
+        return stat.S_IMODE(st.st_mode)
 
     def _atomic_write(self, path: Path, data: bytes, mode: int | None = None, *, create_parents: bool = False) -> None:
+        art_rel = self._artifact_path_rel(path)
+        reject_hardlinks = art_rel is not None
         with self._write_parent(path, create=create_parents) as (parent, name):
-            old_mode = self._target_mode(parent, name)
+            old_mode = self._target_mode(parent, name, reject_hardlinks=reject_hardlinks)
             temporary = f".steward-{uuid.uuid4().hex}"
             fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=parent)
             try:
@@ -1458,12 +1684,14 @@ class Tools:
                     stream.flush()
                     os.fchmod(fd, old_mode if mode is None else mode)
                     os.fsync(fd)
-                self._target_mode(parent, name)  # Reject a symlink installed while staging the replacement.
+                self._target_mode(parent, name, reject_hardlinks=reject_hardlinks)  # Reject a symlink/hardlink installed while staging.
                 os.replace(temporary, name, src_dir_fd=parent, dst_dir_fd=parent)
             except BaseException:
                 with suppress(FileNotFoundError):
                     os.unlink(temporary, dir_fd=parent)
                 raise
+        if art_rel is not None:
+            self._record_artifact_writes((art_rel,))
 
     # -- glob --------------------------------------------------------------
 

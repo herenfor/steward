@@ -164,8 +164,12 @@ MCP_SERVER_TOOLS: tuple[dict[str, Any], ...] = (
 
 
 def _steward_cmd_prefix() -> list[str]:
-    launcher = Path(__file__).resolve().parent.parent / "bin" / "steward"
-    return [sys.executable, str(launcher)] if launcher.is_file() else [sys.executable, "-m", "steward"]
+    root = Path(__file__).resolve().parent.parent
+    for candidate in (root / "bin" / "steward", root.parent / "bin" / "steward",
+                      root.parent.parent / "bin" / "steward"):
+        if candidate.is_file():
+            return [sys.executable, str(candidate)]
+    return [sys.executable, "-m", "steward"]
 
 
 def _event_tools(event: dict[str, Any]) -> list[str]:

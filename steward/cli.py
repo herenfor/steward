@@ -41,8 +41,8 @@ if _PLATFORM["ok"]:
     from agent_runtime.batch import BatchRunner
 
     from . import (
-        acp, auth, config, connect as connect_mod, gc, loop, mcp, mcp_server, packs, reap, session, skills,
-        telemetry as telemetry_mod, trace,
+        acp, auth, budget, config, connect as connect_mod, gc, loop, mcp, mcp_server, overlay, packs, reap, session,
+        skills, telemetry as telemetry_mod, trace,
     )
     from .bridge import bridge_version, resolve_binary
     from .config import _mount_filesystem, filesystem_type as _state_filesystem
@@ -138,7 +138,20 @@ def _resolved_for_run(args) -> dict:
     ) | {'explicit_split': args.split, 'explicit_probe': args.probe, 'max_worldlines': args.max_worldlines,
          'review_max_steps': args.review_max_steps, 'review_effort': args.review_effort,
          'mcp_servers': mcp.select_cli_servers(cfg, include=getattr(args, 'mcp_servers', None),
-                                              no_mcp=getattr(args, 'no_mcp', False))}
+                                               no_mcp=getattr(args, 'no_mcp', False)),
+         'no_mcp': bool(getattr(args, 'no_mcp', False))}
+
+
+def _budget_from_args(args) -> budget.TurnBudget | None:
+    raw = {
+        key: val for key, attr in (
+            ("maxWallMs", "max_wall_ms"),
+            ("maxInputTokens", "max_input_tokens"),
+            ("maxTotalTokens", "max_total_tokens"),
+            ("maxModelCalls", "max_model_calls"),
+        ) if (val := getattr(args, attr, None)) is not None
+    }
+    return budget.parse_budget(raw) if raw else None
 
 
 def _cwd(args) -> Path:
@@ -156,9 +169,10 @@ def _open_session(args, resolved):
         explicit_write_dirs=args.write_dirs or (), ambient_write_dirs=resolved["write_dirs"],
         ambient_read_dirs=resolved["read_dirs"], ambient_packs=resolved["packs"])
     packs.apply_pack_checks(resolved, checks)
+    has_mcp = bool(resolved.get("mcp_servers") or (policy.tool_packs and not resolved.get("no_mcp")))
     handle = session.open_session(cwd=cwd, session_id=args.session, continue_session=args.continue_, policy=policy,
                                   explicit_cwd=args.cwd, no_guide=args.no_guide, store_root=root,
-                                  extra_system_notes=(mcp.MCP_NOTE,) if resolved.get("mcp_servers") else ())
+                                  extra_system_notes=(mcp.MCP_NOTE,) if has_mcp else ())
     return handle, checks
 
 
@@ -454,11 +468,14 @@ def _cli_tools_factory(permissions):
     lock = asyncio.Lock()
 
     async def authorize(task_id, call, request):
-        if call.name != 'bash':
+        if call.name == 'bash':
+            question = f"Allow bash to run {call.arguments.get('command')!r} once? [y/N] "
+        elif request is not None:
+            question = f"Allow {request.title} once? [y/N] "
+        else:
             return False
         async with lock:
-            print(f"Allow bash to run {call.arguments.get('command')!r} once? [y/N] ",
-                  file=sys.stderr, end='', flush=True)
+            print(question, file=sys.stderr, end='', flush=True)
             loop = asyncio.get_running_loop()
             ready = asyncio.Event()
             loop.add_reader(sys.stdin, ready.set)
@@ -518,13 +535,14 @@ def _run_command(args, prompt, run, **options) -> int:
     with handle:
         try:
             try:
-                outcome = _run_async(run(
-                    handle, prompt, resolved, **options, policy=handle.policy, max_steps=args.max_steps,
-                    tools_factory=_cli_tools_factory(resolved['permissions']),
-                    on_event=_make_sink(args, progress), model_factory=_make_model,
-                    attach_client=lambda client: _attach_progress(client, progress),
-                    interrupted_reason=interrupted_reason,
-                ))
+                with budget.budget_scope(_budget_from_args(args)):
+                    outcome = _run_async(run(
+                        handle, prompt, resolved, **options, policy=handle.policy, max_steps=args.max_steps,
+                        tools_factory=_cli_tools_factory(resolved['permissions']),
+                        on_event=_make_sink(args, progress), model_factory=_make_model,
+                        attach_client=lambda client: _attach_progress(client, progress),
+                        interrupted_reason=interrupted_reason,
+                    ))
             finally:
                 progress.clear()
         except KeyboardInterrupt as exc:
@@ -1870,11 +1888,12 @@ def _cmd_repl(args) -> int:
                 on_error=session.make_error_sink(handle.session_id, handle.cwd, resolved),
             )
             try:
-                result = _run_async(session.execute_turn(
-                    handle, text, resolved, telemetry, review=args.review, max_steps=args.max_steps,
-                    tools_factory=_cli_tools_factory(resolved['permissions']),
-                    on_event=sink, new_turn=new_turn, model_factory=_make_model, policy=handle.policy,
-                    attach_client=lambda client: _attach_progress(client, progress)))
+                with budget.budget_scope(_budget_from_args(args)):
+                    result = _run_async(session.execute_turn(
+                        handle, text, resolved, telemetry, review=args.review, max_steps=args.max_steps,
+                        tools_factory=_cli_tools_factory(resolved['permissions']),
+                        on_event=sink, new_turn=new_turn, model_factory=_make_model, policy=handle.policy,
+                        attach_client=lambda client: _attach_progress(client, progress)))
                 progress.clear()
             except _SigtermInterrupt:
                 raise
@@ -1955,6 +1974,14 @@ def _add_run_args(parser: argparse.ArgumentParser, *, top_level: bool,
                         help="Attach a named MCP server. Repeatable.")
     parser.add_argument("--no-mcp", action="store_true", default=flag_default,
                          help="Disable MCP for this run.")
+    parser.add_argument("--max-wall-ms", type=_positive_int, default=default,
+                        help="Per-turn wall-clock budget in milliseconds.")
+    parser.add_argument("--max-input-tokens", type=_positive_int, default=default,
+                        help="Per-turn cumulative input token budget.")
+    parser.add_argument("--max-total-tokens", type=_positive_int, default=default,
+                        help="Per-turn cumulative total (input+output) token budget.")
+    parser.add_argument("--max-model-calls", type=_positive_int, default=default,
+                        help="Per-turn ordinary model call budget.")
     _add_model_args(parser, top_level=top_level)
     parser.add_argument("--output", choices=("text", "json", "jsonl"),
                         default="text" if top_level else argparse.SUPPRESS)
@@ -2237,6 +2264,10 @@ def _main(argv: list[str] | None) -> int:
         print("steward: no prompt and no interactive terminal", file=sys.stderr)
         return 2
     if args.command == "acp":
+        try:
+            overlay.ensure_namespace()
+        except ValueError:
+            pass
         return _run_async(acp.run_acp_stdio(args))
     if args.command == "mcp-serve":
         return mcp_server.serve_stdio()
