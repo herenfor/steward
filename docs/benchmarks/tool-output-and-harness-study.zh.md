@@ -28,7 +28,7 @@
 
 > **方法论边界**：下表属于**无控现场观测（Observational Telemetry）**，各底座承担的任务阶段、模型分布与时间跨度不同，仅用于揭示**工具结构配比、单条返回字节长尾分布与模型 Shell 管道习惯**。
 
-![跨 4 套底座的工具结构、超 8 KiB 字节集中度与测试命令管道截断比例](assets/tool-output-study/chart-1-cross-harness-outputs.svg)
+![跨 4 套底座的工具结构、超 8 KiB 字节集中度与测试命令管道截断比例](../assets/tool-output-study/chart-1-cross-harness-outputs.svg)
 
 ### 1. 跨底座工具输出体积分布与重尾效应
 
@@ -69,7 +69,7 @@
 
 我们回溯审计了 `v2.9.0` 前全部 **`201` 个真实会话库**（`26,654` 条工具返回、`4,964` 次 `bash` 调用，覆盖 `gpt-6.2-sol`、`gpt-6.2-astra`、`gpt-6.3-astra` 与 `deepseek-flash` 四款模型）：
 
-![Steward 201 会话 Spill 检索漏斗与 Issue #5 L2 线缆对照](assets/tool-output-study/chart-2-spill-and-l2-wire.svg)
+![Steward 201 会话 Spill 检索漏斗与 Issue #5 L2 线缆对照](../assets/tool-output-study/chart-2-spill-and-l2-wire.svg)
 
 ### 1. Spill 触发与按需回查漏斗
 

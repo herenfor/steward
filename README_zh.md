@@ -1,156 +1,94 @@
-# <img src="docs/assets/steward-mascot.svg" alt="" width="42" height="42" align="absmiddle" /> Steward
+# <img src="docs/assets/steward-mascot.svg" alt="" width="40" height="40" align="absmiddle" /> Steward
 
 [English](README.md) | **简体中文**
 
 > **All Context You Need; All Attention You Need.**
-> 面向长程软件工程的**因果快照编码微内核**（Causal Snapshot Coding Microkernel）
+> 面向长程编码、巨型日志排障与多模态迭代的**因果快照执行微内核**
 > `v2.16.0` · `Apache-2.0` · `Python >= 3.12（零第三方依赖）` · `Rust Bonsai + SQLite` · `ACP v1`
 
-**Steward** 将模型可见的工具面永久固定为 **6 个纯文本工具**（`read`、`edit`、`write`、`glob`、`grep`、`bash`），不向提示词堆叠子代理派单、轮询或数十个动态编排工具。快照隔离、Byte-0 前缀缓存钉死、`8 KiB` 无损日志落盘（`spill`）、因果世界线分裂合并（`Split-Fold`）、双水位上下文折叠、零先验盲审、投机竞速（`race`）与三树安全回滚，全部由底层 **Rust 静态内核 + Python 标准库调度层** 确定性接管。
+**Steward** 向模型永久只暴露 **6 个纯文本工具**（`read`、`edit`、`write`、`glob`、`grep`、`bash`），把快照隔离、前缀缓存钉死（Byte-0）、大日志落盘分流、多模态图片滞回淘汰、并行世界线合并、零历史盲审与并发安全回滚全部下沉给 **静态 Rust 引擎 + Python 标准库调度层** 确定性处理。
 
 ---
 
-## 核心设计速览
+## 1. 安装与快速上手
 
-| 维度 | 微内核机制 |
-| :--- | :--- |
-| **固定 6 工具面与并发合批** | `read` / `edit` / `write` / `glob` / `grep` / `bash`；支持只读工具单轮并发（约 `3` 工具/步）、`outline=True` 符号大纲、重复读去重、跨文件原子补丁与零依赖多模态 `read`。 |
-| **Bonsai 快照与三树安全 `undo`** | 每轮批次落盘内容寻址快照树（`1,638` 文件无盘 `grep` 仅 `25.5 ms`）；`steward undo` 按三树（`B, M, P`）仅逆转作者改动，不覆盖编辑器并发保存，并由外部写前意图屏障 `S = (T, E)` 阻断残缺回滚。 |
-| **`8 KiB` 无损 Spill 输出预算** | `bash` 与路由工具在 `8 KiB`（`2K 头 + 6K 尾`）内严格预留 `[exit code: N]`，完整日志落盘 `spill/*.log` 供并发 `grep`/`read` 定向调阅；`Tools.bash_hint` 仅追加独立上下文提示，绝不篡改物理回执。 |
-| **因果并行（`Split-Fold` & `race`）** | `STEWARD_SPLIT` 原地派生 Byte-0 同构世界线，经 Rust `merge_trees` 执行 K-路 Myers 行级合并（零 `<<<<<<<` 脏标记）；`steward race --recon -n 3` 共享无盘探路后并行竞速，仅发布首个通过 `--check` 的增量。 |
-| **双水位迟滞折叠（`180K / 250K`）** | 在 `[180K, 250K)` 自然边界折叠为四段式因果回执（`:handoff` 交接 + Bonsai 增量 + 去重命令收据 + SHA-256 `CLAIM`），全程保持 `append_only_rate = 1.0`。 |
-| **零先验无盘盲审（`--review`）** | 收敛后派生零作者历史、`workspace=None` 的只读分支审计 `tree_diff` 与验证证据包，命中 `NEEDS_FIX` 自动分叉返修。 |
-| **外置知识挂载、Pack 与 Skill** | 只读挂载 `--read-dir`、无盘查册 `STEWARD_PROBE`、声明式领域包 `--pack`、只读技能包 `steward skill` 与主干限定外写 `--write-dir`，零新增模型工具且不污染快照库。 |
-| **Byte-0 外围扩展（MCP / ACP）** | `stdio` 与 Streamable HTTP MCP + OAuth 2.1 金库固定折叠为 `mcp_list` / `mcp_call`；进程内 `RoutedTools(..., split_writes=True)` 提供固定读写分离元工具；内置零网络阻塞 `steward acp` v1 服务。 |
-
----
-
-## 30 秒安装（Linux / macOS / WSL2）
-
-需要 **Python 3.12+** 与 **Bash**，无需检出源码、无需 Rust 工具链、零 PyPI 运行时依赖（[预构建发行版](https://github.com/herenfor/steward/releases)支持 Linux `x86_64`/`aarch64` 与 macOS `arm64`/`x86_64`；**Windows 用户请在 WSL2 内安装运行 Linux 版**）：
+支持 **Linux `x86_64`/`aarch64`**、**macOS `arm64`/`x86_64`** 与 **WSL2**（仅需 Python 3.12+ 与 Bash，零 PyPI 依赖）：
 
 ```bash
-# 方式 1：一键校验安装（自动匹配平台并按 SHA256SUMS 验签，默认装入 ~/.local/bin）
+# 一键验签安装（默认装入 ~/.local/bin；离线包与 Wheel 见 GitHub Releases）
 curl -fsSL https://github.com/herenfor/steward/releases/latest/download/install.sh | sh
-
-# 方式 2：离线归档包（可选 --prefix DIR 或 --skill antigravity|claude|codex|all）
-tar -xzf steward-*.tar.gz && ./steward-*/install.sh
-
-# 方式 3：离线 Python Wheel（虚拟环境内）
-python -m pip install --no-index --no-deps ./steward-*.whl
-
-# 离线自检（校验 POSIX 能力、Python、Bash 与静态内核桥，不打印任何密钥）
 steward doctor --output json
 ```
 
-*(若直接从源码仓库运行，请先执行 `cargo build --release -p steward-kernel-bridge`，并用 `./bin/steward` 替代 `steward`；跨系统共享目录时可通过 `STEWARD_KERNEL_BIN` 指定对应平台桥接程序。)*
+*(源码运行请先执行 `cargo build --release -p steward-kernel-bridge`，再用 `./bin/steward` 调用。)*
 
----
+### 方式 A：挂载进现有 Agent CLI（推荐）
 
-## 快速上手
-
-### 1. 配置模型池与一键接入上层 Harness
-
-原生支持 OpenAI `chat` / `responses`、Anthropic `messages`（`/v1/messages`）与 Google `gemini`（`:streamGenerateContent`）四大协议：
+一条命令将 Steward 作为隔离执行内核接入 **Claude Code**、**Codex**、**DSH** 与 **Antigravity**（详见 [多宿主接入指南](docs/harness-integration.zh.md)）：
 
 ```bash
-# 交互式一键向导：自动发现本地网关（如 Magpie）/ Sign in with ChatGPT 官方授权，并接入 Claude Code、Codex、DSH、Antigravity
 steward connect
-
-# 或显式通过命令行配置（支持 --api chat|responses|anthropic|gemini 及对应域名自动推断）
-steward config --profile work \
-  --base-url https://api.openai.com/v1 \
-  --api-key "$STEWARD_API_KEY" \
-  --set-default
-
-# 打开纯标准库方向键 TUI：自动探测上游模型与原生协议标签（[responses] / [anthropic] / [gemini]）并勾选白名单
-steward config --profile work --discover
-steward config --show
 ```
 
-### 2. 常用工作流
+### 方式 B：独立命令行执行
+
+原生直连 OpenAI `chat`/`responses`、Anthropic `messages` 与 Google `gemini` 四大协议：
 
 ```bash
-# 单任务执行 + 硬验证门禁 + 零先验盲审
+# 1. 配置网关或官方模型池（或运行 steward config --profile work --discover 交互勾选）
+steward config --profile work --base-url https://api.openai.com/v1 --api-key "$STEWARD_API_KEY" --set-default
+
+# 2. 单任务执行 + 硬验证门禁 + 零先验盲审
 steward run --cwd /path/to/repo --check "pytest -q" --review "修复分页越界并补充回归测试"
 
-# 跨模块重构：开启因果世界线分裂（主干先落盘公共接口，再并行合流子模块）
-steward run --cwd /path/to/repo --split --max-worldlines 4 --check "pytest -q" "同步扩展核心协议、CLI 与测试"
+# 3. 重型跨模块重构（按需开启并行世界线）或疑难 Bug 多路竞速
+steward run  --cwd /path/to/repo --split --check "cargo test" "同步重构协议层与存储层"
+steward race --cwd /path/to/repo --recon -n 3 --check "cargo test" "消除通道关闭死锁"
 
-# 疑难问题攻坚：先共享无盘探路，再开 3 路隔离候选并行竞速
-steward race --cwd /path/to/repo --recon -n 3 --check "cargo test --workspace" "消除通道关闭偶发死锁"
-
-# 挂载领域包（--pack）、只读技能包（steward skill）或外部 MCP 服务（steward mcp）
-steward run --cwd /path/to/repo --pack /opt/packs/sta-tcl "更新时序约束并通过校验"
-steward skill list --cwd /repo --discover-external --output json   # steward.skills.v1
-steward skill add docs /opt/skills/docs && steward run --cwd /repo --skill docs "核对示例"  # 或 --no-skills
-steward mcp add docs --url https://mcp.example.com/mcp && steward mcp login docs --no-browser
-steward run --cwd /path/to/repo --mcp docs "核对远端 Schema 并更新客户端"
-
-# 状态巡检 / 快照差异 / 三树安全回滚 / 孤儿进程收割 / 离线 HTML 轨迹
-steward status --cwd /path/to/repo
-steward diff   --cwd /path/to/repo
-steward undo   --cwd /path/to/repo
-steward reap   --session <id> --output json                        # steward.reap.v1
-steward trace  --cwd /path/to/repo --html /tmp/steward-trace.html
+# 4. 查看快照差异 / 不伤编辑器并发保存的三树安全回滚
+steward diff --cwd /path/to/repo
+steward undo --cwd /path/to/repo
 ```
 
-### 3. 接入编辑器与 ACP 宿主（`steward acp`）
+### 方式 C：编辑器 ACP v1 服务
 
-在 **Zed**、**Steward Desk**、**`ds-bot`** 等支持 Agent Client Protocol v1 的宿主中配置 stdio 命令：
-
-```json
-{ "name": "Steward", "command": "steward", "args": ["acp"] }
-```
-
-- **动态热插拔与双向协商**：`_steward/reconfigure` 可在主干安全点热更新挂载、技能、MCP 与折叠窗口（推送 `steward_capabilities_update`），不改动 Byte-0 前缀；Desk 宿主可协商 `ask_host`（反向 `_steward/ask_host`）与 `steward_milestone`（`steward.milestone.v1`）。
-- **进程围栏与硬抢占**：崩溃后可用 `steward reap`（`steward.reap.v1`）清剿残留进程组；活跃 ACP 会话支持带内 `_steward/reap` 即刻终止子进程并可选回滚。
-- **远端 `ssh -T`、共享 NFS 与本地因果头**：SSH 接入需禁用伪终端（`ssh -T`）并保持 `stdout` 纯净；共享网络盘环境可将 `STEWARD_STORE_DIR` 指向节点本地盘以启用 `WAL` 并发；本地回环代理自动附带 `X-Steward-Session` 等亲和路由头（外网默认关闭，显式设 `STEWARD_CAUSAL_HEADERS=1` 开启）。
-
-### 4. 作为上层 Harness 的执行内核（`steward connect` / `steward mcp-serve`）
-
-只需一条 `steward connect` 即可将 Steward 以原生 Plugin / 40 分钟长超时 stdio MCP + 快捷指令形态挂载进 **Antigravity (`agy`)**、**Claude Code (`cc`)**、**Codex (`codex`)** 与 **DeepSeek Harness (`dsh`)**：平时由主 Agent 负责对话与小改，遇到跨模块重构（`steward_run` / `/steward`）、疑难 Bug 竞速（`steward_race` / `/steward-race`）或提交前零历史盲审（`steward_review` / `/steward-review`）时一键下沉给 Steward 隔离执行，不撑爆主会话上下文。详见 **[多宿主接入与推荐使用指南](docs/harness-integration.zh.md)**。
+在 Zed 等支持 Agent Client Protocol v1 的宿主中配置：`{ "command": "steward", "args": ["acp"] }`（协议细节见 [ACP v1 契约](docs/acp-contract.md)）。
 
 ---
 
-## 实测表现摘要
+## 2. 核心设计要点
 
-- **极小静态足迹**：strip 后静态 `musl` 桥仅 **`3.25 MB`** + Python 标准库层 **`~580 KB`**（`0` 第三方依赖）；空载 `steward acp` 物理内存 **`20.5 MB`**，`10` 并发会话合计 **`35.3 MB`**（摊薄 `3.53 MB`/会话）；`1,638` 文件快照建库 `16.9 ms`、无盘 `grep` **`25.5 ms`**。
+- **干净上下文与前缀缓存钉死**：固定 6 工具面（`mcp_list`/`mcp_call` 统一折叠外部扩展，Byte-0 零漂移）；超 `8 KiB` 输出无损落盘 `spill/*.log`；原生 `read(..., crop=...)` 与 `8 -> 4` 图片批量滞回淘汰抑制多模态膨胀；`180K / 250K` 双水位因果折叠自动滤除试错死胡同。
+- **内核级 `OverlayFS` 与并发安全回滚**：每批次生成内容寻址 Bonsai 快照树（`1,638` 文件无盘 `grep` 仅 `25.5 ms`）；`steward undo` 基于三树比对仅逆转模型改动，不覆盖用户并发保存。
+- **按需因果并发与零历史盲审**：面对重编译或大型多子系统任务，可按需开启 `--split` 世界线（经 Rust `merge_trees` 执行 K-路无冲突合并）或 `steward race` 多候选竞速；收敛后由 `--review` 派生零历史只读分支独立审计。
+- **仓外知识包与零污染交付（Off-Bonsai）**：`--read-dir`、`--pack` 与 `steward skill` 只读挂载外部规范与声明式工具；`STEWARD_ARTIFACT_DIR` 将 `.glb`、`.png` 等二进制交付物隔离在源码仓与快照库之外。
 
-| 实证维度（均保留完整成败样本） | 核心结果 | 详细报告 |
+---
+
+## 3. 实测基准摘要（完整数据归档于 [`docs/benchmarks/`](docs/benchmarks/README.md)）
+
+静态 `musl` 桥仅 **`3.25 MB`** · 空载 `steward acp` 物理内存 **`20.5 MB` PSS**（`10` 并发会话合计 `35.3 MB`）· 零第三方运行时依赖。
+
+| 实测专题（最新优先，保留全部正反样本） | 核心实测结果 | 详细报告 |
 | :--- | :--- | :--- |
-| **内核 `OverlayFS` 与 `O(1)` 流式大日志（`v2.14.0`）** | `100k` 文件 `cat` **`0.62s`**（较公开 `LayerFS` `23.8s` 快 **`38.4×`**），`MultiLib-C` `C1a`/`C8` ABI 安全 **`5/5`**（对比 `.lww` `0/5`）；`60k` 文件 `node_modules` `K=4` 派生 **`0.74 ms`**（快 **`1,654×`**）；`120 MiB` 大日志深翻页快 **`2,362×`**（`4.7 ms`，峰值堆 `< 0.45 MB`）；`10` 会话 `40` 分支总物理内存仅 **`229 MB` PSS**。 | [OverlayFS 与大日志专题](docs/overlayfs-and-logstream-study.zh.md) |
-| **同模型自举 vs 单流 Shell Agent** | 同一 Responses 模型下，3 次自举（含 3 次盲审 + 2 次返修，21 文件）总等效计费 **`1,441K`**，低于单次无盲审 `Codex CLI` 实现（`1,547K`），单轮合批达 `3.0+` 工具/请求。 | [基准账单](docs/benchmarks.md) |
-| **开源 Python PR 纯基座盲测（Issue #5）** | `@Gu995` 同模型盲测 `pallets/click` 与 `Textualize/rich` 真实 PR：耗时 **`-30.5%`**、总输入 **`-51.9%`**、计费 **`-38.5%`**；`rich` 延迟导入达标 **`9/9`**（对照组 `600s` 超时仅 `2/9`）。 | [工具输出与跨底座专题](docs/tool-output-and-harness-study.zh.md) |
-| **`8 KiB` + Spill vs `~50 KB` 线缆压测** | 本机 `732` 次 Spill 中 **`91.9%` 无需回查**，中段报错 `20/20`（`100%`）经 `read`/`grep` 闭环；第三方线缆解包证实 `50 KB` 预算在 `55.9 KB` 中段故障上**省 `0` 步**，却令定位上下文膨胀 **`3.39×`**、峰值膨胀 **`1.96×`**。 | [工具输出与跨底座专题](docs/tool-output-and-harness-study.zh.md) |
-| **工业 EDA 与千步级长程重构（Issue #2）** | 65nm CMOS 全流程 `6/6` 签核（`450.3s` vs 自由 Shell `1,200.8s` 超时，吞吐降 **`85.9%`**）；CentOS 7.7 千步重构 `50` 文件（`1,064` 步，缓存命中 **`97.45%`**，`0` 崩溃）。 | [基准账单](docs/benchmarks.md) |
-| **`15.4B` 跨底座生态与 v2.8 系统实证** | Steward 单工具输入重放仅 **`41.1K`**（单工具循环底座 `147K–257K`）；公开仓 `28` 条盲审阳性精确率 **`28/28`**；Rust `diff_batch` 加速 **`18.3×`**。 | [v2.8.0 实证研究](docs/empirical-study-v2.8.zh.md) · [3051c4d 评测](docs/benchmark-cross-harness-3051c4d.md) |
+| **`v2.16` · 800K 多模态 3D 建模与 33MB 仿真日志** | 同 `deepseek-flash` 对决无头 `DSH`：百分制双盲成品持平（`97.4` vs `97.6`），长程视觉末轮上下文压低 **`2.7×`**（`129K` vs `348K`），峰值物理内存省 **`3.3×`**（**`132 MiB`** vs `440 MiB` PSS），源码仓 `0` 二进制污染。 | [3D 与大日志报告](docs/benchmarks/multimodal-3d-and-simlog-study.zh.md) |
+| **`v2.14` · 内核 `OverlayFS` 与 `120 MiB` 流式大日志** | `100k` 文件读取快 **`38.4×`**（`0.62s` vs `LayerFS` `23.8s`）；`60k` 文件 `node_modules` 4 路派生 **`0.74 ms`**；`120 MiB` 深日志翻页 **`4.7 ms`**（堆增 `< 0.45 MB`）。 | [OverlayFS 与流式日志](docs/benchmarks/overlayfs-and-logstream-study.zh.md) |
+| **`v2.9` · 开源 Python PR 盲测与 `8 KiB` Spill 取证** | `click` / `rich` 同模型盲测耗时 **`-30.5%`**、计费 **`-38.5%`**；`732` 次 Spill 中 **`91.9%`** 无需回读，线缆取证证实 `50 KB` 内联预算省 `0` 步却令上下文膨胀 **`3.39×`**。 | [输出预算与跨底座](docs/benchmarks/tool-output-and-harness-study.zh.md) |
+| **`v2.8` · `15.4B` 生产遥测与零历史盲审** | 单工具输入重放仅 **`41.1K`**（单工具循环底座 `147K–257K`）；公开仓 `28` 条盲审阳性精确率 **`28/28`**。 | [v2.8 系统实证](docs/benchmarks/empirical-study-v2.8.zh.md) |
+| **工业 65nm EDA 签核与千步长程重构** | 65nm CMOS 全流程 `6/6` 签核省 **`85.9%`** Token；CentOS 7.7 `1,064` 步重构 `50` 文件缓存命中 **`97.45%`**，`0` 崩溃。 | [综合基准汇总](docs/benchmarks/benchmarks.md) |
 
 ---
 
-## 目录结构与离线测试
+## 4. 文档与代码结构
+
+- **使用与协议文档（[`docs/`](docs/README.md)）**：[多宿主接入指南](docs/harness-integration.zh.md) · [离线交互手册](docs/manual.html) · [架构设计手记](docs/engineering-notes.md) · [Domain Pack 契约](docs/domain-pack-contract.md) · [ACP v1 契约](docs/acp-contract.md) · [MCP 与认证契约](docs/mcp-and-auth-contract.md) · [Rust 内核契约](docs/rust-kernel-contract.md) · [执行层语义](docs/runtime.md) · [Agent 机器契约 (`llms.txt`)](llms.txt)
+- **实测基准归档（[`docs/benchmarks/`](docs/benchmarks/README.md)）**：全部跨底座跑分、文件系统压测与历史原始记录统一存放于 [`docs/benchmarks/`](docs/benchmarks/README.md)。
 
 ```text
-crates/
-  steward-kernel/         纯语义内核：因果模型、忽略规则、Myers K-路行级 Diff/Merge、SHA-256
-  steward-kernel-sqlite/  存储引擎：Bonsai 关键帧/增量树、merge_trees 拓扑修复、Zlib Blob、SQLite 账本
-  steward-kernel-bridge/  常驻 JSONL 管道桥接进程
-steward/                  零第三方依赖 Python >= 3.12 微内核（tools / llm / loop / worldline / packs / mcp / auth / workflows / cli / acp）
-agent_runtime/            确定性进程组隔离、SIGTERM -> SIGKILL 清理契约与并发屏障
+crates/         Rust 静态内核（因果模型、Myers K-路合并、Bonsai 增量树、SQLite 账本与 JSONL 桥）
+steward/        Python >= 3.12 零依赖调度层（tools / loop / context / worldline / packs / mcp / acp / cli）
+agent_runtime/  确定性进程组隔离、信号收割围栏与并发屏障
 ```
-
-```bash
-cargo test
-.venv/bin/python -m pytest -W error -q
-```
-
----
-
-## 文档导航
-
-- **上手与机器契约**：[多宿主接入与推荐使用指南（`docs/harness-integration.zh.md`）](docs/harness-integration.zh.md) · [交互式离线操作手册（`docs/manual.html`）](docs/manual.html) · [Agent 零漂移机器契约（`llms.txt`）](llms.txt) · [完整文档索引（`docs/README.md`）](docs/README.md)
-- **实证研究专题**：[v2.14.0 内核 OverlayFS、流式大日志与跨文件系统专题](docs/overlayfs-and-logstream-study.zh.md)（[EN](docs/overlayfs-and-logstream-study.md)） · [v2.9.0 工具输出预算、Spill 检索与跨底座专题](docs/tool-output-and-harness-study.zh.md)（[EN](docs/tool-output-and-harness-study.md)） · [v2.8.0 系统实证研究](docs/empirical-study-v2.8.zh.md)（[EN](docs/empirical-study-v2.8.md)） · [基准汇总](docs/benchmarks.md) · [跨底座 9 组受控评测](docs/benchmark-cross-harness-3051c4d.md)
-- **架构与协议规范**：[开发手记](docs/engineering-notes.md) · [ACP v1 协议契约](docs/acp-contract.md)（[宿主集成](docs/acp-integration.md)） · [MCP 与 OAuth 2.1 契约](docs/mcp-and-auth-contract.md) · [Domain Pack 契约](docs/domain-pack-contract.md) · [Rust 内核契约](docs/rust-kernel-contract.md) · [执行层语义](docs/runtime.md)
 
 ## 许可证
 

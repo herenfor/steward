@@ -79,4 +79,4 @@ Steward 通过固定 6 工具、25.5ms 级 Rust 无盘批量 `grep`、`bash` 长
 **`All context you need; all attention you need.`**  
 给足真实的因果证据，剔除一切稀释注意力的过程噪音，连自己的缺陷与败局也一并诚实摊在阳光下持续迭代。
 
-> 全 9 组脱敏原始对账表、分阶段耗时与计费明细，见同目录下的 [`benchmark-cross-harness-3051c4d.md`](benchmark-cross-harness-3051c4d.md) 与 [`benchmarks.md`](benchmarks.md)。
+> 全 9 组脱敏原始对账表、分阶段耗时与计费明细，见 [`benchmarks/benchmark-cross-harness-3051c4d.md`](benchmarks/benchmark-cross-harness-3051c4d.md) 与 [`benchmarks/benchmarks.md`](benchmarks/benchmarks.md)。

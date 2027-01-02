@@ -1,24 +1,22 @@
-# Steward Documentation Index
+# Steward 文档总览（`docs/`）
 
-Active normative contracts and manuals live at the top level of `docs/` (and are packaged into offline release archives alongside `llms.txt` and `skills/steward/SKILL.md`). Historical benchmark transcripts and early v1/v2 evolution records are categorized into `docs/benchmarks/` and `docs/archive/`.
+`docs/` 顶层仅存放**使用指南、架构手记与规范契约**；所有**跨底座跑分、文件系统压测与生产遥测实证报告**均独立归档于 **[`docs/benchmarks/`](benchmarks/README.md)**。
 
-## 1. Active Manuals & Normative Contracts (`docs/`)
+## 1. 上手指南与离线手册
 
-- **[`manual.html`](manual.html)** — 100% offline single-file interactive operations workbench (instant search, CLI command builder, concurrency paradigm selector, and architecture diagrams).
-- **[`harness-integration.md`](harness-integration.md)** ([简体中文](harness-integration.zh.md)) — One-command multi-harness onboarding (`steward connect` & `steward mcp-serve`) for Claude Code, OpenAI Codex, DeepSeek Harness, and Google Antigravity, compliant subscription/gateway setup, and recommended outer-agent + Steward division-of-labor patterns.
-- **[`acp-contract.md`](acp-contract.md)** — Agent Client Protocol (ACP v1) over stdio, `_steward/reconfigure` Trunk safe-point capability hot-plug (`steward_capabilities_update`), fixed Byte-0 MCP declarations, and negotiated Desk v1 bidirectional extensions (`ask_host` / `_steward/ask_host` + `steward_milestone`).
-- **[`acp-integration.md`](acp-integration.md)** — Host integration guide for scoped Off-Bonsai writable roots (`writeDirs`), `externalFilesChanged` reporting, and zero-Byte-0-drift live `foldTokens` window reconfiguration.
-- **[`mcp-and-auth-contract.md`](mcp-and-auth-contract.md)** — `stdio` & Streamable HTTP MCP Client transports, `reap` process fencing, Byte-0 `mcp_list` / `mcp_call` meta-tool isolation, and open OAuth 2.1 credential vault (`<state_dir>/auth.json`, `steward.auth.v1`).
-- **[`domain-pack-contract.md`](domain-pack-contract.md)** — Off-Bonsai read-only reference mounts (`--read-dir`), declarative Domain Packs (`--pack`, `steward.pack.v1`), passive `SKILL.md` bundles (`steward skill`, `steward.skills.v1`), and diskless `STEWARD_PROBE` branches.
-- **[`rust-kernel-contract.md`](rust-kernel-contract.md)** — Rust `steward-kernel-bridge` ABI: content-addressed Bonsai tree snapshots, K-way Myers `merge_trees`, diskless `grep` / `read_bytes`, and zero-PyPI-dependency multimodal perception & CAS blob GC.
-- **[`runtime.md`](runtime.md)** — Subprocess execution, session process-group fencing (`steward.reap.v1`), and signal/cancellation semantics.
-- **[`engineering-notes.md`](engineering-notes.md)** — Microkernel design philosophy, Byte-0 KV-cache invariants, 4-section CWSP hysteresis folding, and worldline split-fold trade-offs.
-- **[`benchmarks.md`](benchmarks.md)** & **[`benchmark-cross-harness-3051c4d.md`](benchmark-cross-harness-3051c4d.md)** — Cross-harness & real-world industrial field benchmarks.
-- **[`empirical-study-v2.8.md`](empirical-study-v2.8.md)** ([简体中文](empirical-study-v2.8.zh.md)) — Full v2.8.0 empirical study (15.4B field telemetry, 215 production runs, 32 audited blind reviews, Rust scaling microbenchmarks, and `Serial` vs `--split` A/B).
-- **[`tool-output-and-harness-study.md`](tool-output-and-harness-study.md)** ([简体中文](tool-output-and-harness-study.zh.md)) — `v2.9.0` special study on cross-harness tool-output tail distributions (`107,678` tool results across 4 harnesses), RL `| head` / `| tail` conditioning, `201`-session spill-retrieval trajectories, and Issue #5 same-model A/B + Brotli wire-level `8 KiB` vs `~50 KB` log forensics.
-- **[`overlayfs-and-logstream-study.md`](overlayfs-and-logstream-study.md)** ([简体中文](overlayfs-and-logstream-study.zh.md)) — `v2.14.0` kernel `OverlayFS` + `O(delta log N)` Bonsai snapshot capture and `O(1)` streaming large-log benchmark study (`tools/bench_overlay.py` & `tools/bench_large_logs.py`), comparing against `Steward Copy` and cited `LayerFS` / `AgentFS` workloads across `100k` files, `MultiLib-C` `C1a`/`C8` ABI safety, warm Cargo builds, `60k`-file `node_modules`, `120 MiB` EDA logs, and multi-session OS PSS memory.
+- **[`harness-integration.zh.md`](harness-integration.zh.md)**（[English](harness-integration.md)）— 一键将 Steward 挂载进 Claude Code、OpenAI Codex、DeepSeek Harness (`dsh`) 与 Google Antigravity 的分工与配置指南。
+- **[`manual.html`](manual.html)** — 100% 离线单文件交互式操作手册（支持参数检索、命令构建器与架构图解）。
+- **[`../llms.txt`](../llms.txt)** — 面向外部 Agent 的零漂移机器可读契约。
 
-## 2. Historical Subdirectories
+## 2. 架构设计与协议契约
 
-- **[`benchmarks/`](benchmarks/)** — Detailed early v1/v2 raw benchmark transcripts (`ER-0252`, `selis#23`, and `v2-verify-results.md`).
-- **[`archive/`](archive/README.md)** — Historical Stage 1–6.3 design & implementation notes preserved for engineering provenance.
+- **[`engineering-notes.md`](engineering-notes.md)** — 微内核设计取舍、Byte-0 前缀钉死、双水位因果折叠与世界线并发边界。
+- **[`domain-pack-contract.md`](domain-pack-contract.md)** — 仓外只读挂载（`--read-dir`）、声明式领域包（`--pack`, `steward.pack.v1`）、只读技能包（`steward skill`）与无盘探针（`STEWARD_PROBE`）。
+- **[`acp-contract.md`](acp-contract.md)** & **[`acp-integration.md`](acp-integration.md)** — Agent Client Protocol (ACP v1) stdio 服务契约、热更新（`_steward/reconfigure`）与宿主集成说明。
+- **[`mcp-and-auth-contract.md`](mcp-and-auth-contract.md)** — `stdio` / Streamable HTTP MCP 客户端、Byte-0 元工具折叠与 OAuth 2.1 凭据库。
+- **[`rust-kernel-contract.md`](rust-kernel-contract.md)** — Rust `steward-kernel-bridge` 内容寻址 Bonsai 快照树、K-路 Myers `merge_trees` 与多模态感知桥接契约。
+- **[`runtime.md`](runtime.md)** — 进程组隔离、会话收割围栏（`steward.reap.v1`）与信号终止语义。
+
+## 3. 实测基准与评测归档
+
+- **[`benchmarks/README.md`](benchmarks/README.md)** — 全部实测基准总目录（`v2.16` 800K 多模态 3D 建模与 33MB 仿真日志跨框架对决、`v2.14` 内核 `OverlayFS` 与 `120 MiB` 流式大日志、`v2.9` 开源 Python PR 盲测与 `8 KiB` Spill 线缆取证、`v2.8` `15.4B` 生产遥测研究及早期历史归档）。

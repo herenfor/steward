@@ -32,7 +32,7 @@
 
 > **方法论声明**：下表为**无控现场观测数据（Observational Field Telemetry）**。不同底座对应的任务分布、模型家族、运行日期与单会话长度均不相同，因此**不能**用于推导同题受控 A/B 胜负（受控对比见第六节）。表中数据仅用于刻画真实长程工作流里的上下文体积与调用形态。
 
-![按无压缩段长度分桶的跨底座中位 Prompt 大小与缓存命中率](assets/empirical-study-v2.8/chart-1-harness-stratified.svg)
+![按无压缩段长度分桶的跨底座中位 Prompt 大小与缓存命中率](../assets/empirical-study-v2.8/chart-1-harness-stratified.svg)
 
 | 无压缩段长度 | 底座 | 段数 | 总调用 / 段均 | 中位 Prompt | p95 Prompt | 缓存读命中 | 缓存写 | `(未缓存+写)/调用` |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -63,7 +63,7 @@
 
 许多编码 Agent 框架会在顶层 `tools=[...]` 中持续追加编排工具（例如子代理派发、轮询、任务状态查询或数十个动态 MCP 工具）。Steward 选择相反的分层方式，由三层组件构成：
 
-![Steward 三层微内核架构](assets/empirical-study-v2.8/chart-0-architecture.svg)
+![Steward 三层微内核架构](../assets/empirical-study-v2.8/chart-0-architecture.svg)
 
 ### 1. 固定核心工具 ABI 与 Byte-0 前缀约束
 - **固定核心 `TOOL_NAMES`**：`read`、`edit`、`write`、`glob`、`grep`、`bash`。运行时支持只读工具单轮并发合批（`steps >= 5` 子集实测中位 `3.14` 工具/步、均值 `3.50`、p90 `5.71`）、符号骨架读取 `read(outline=True)`、重复读取去重（`[Unchanged in context]`）、跨文件原子补丁以及无第三方 PyPI 依赖的多模态 `read`。
@@ -99,7 +99,7 @@
 ### 2. Rust 内核桥随仓库规模扩展曲线（离线实测）
 在多包合成仓库（每包 `50` 文件，单文件 `1.6–2.0 KB`）上直接调用生产静态桥测得下表（`session DB` 按 `1024^2` 字节计，单位 **`MiB`**）：
 
-![Rust Bonsai 内核桥扩展性微基准](assets/empirical-study-v2.8/chart-3-rust-scaling.svg)
+![Rust Bonsai 内核桥扩展性微基准](../assets/empirical-study-v2.8/chart-3-rust-scaling.svg)
 
 | 仓库规模 | 冷 `capture` (ms) | 热无变 `capture` (ms) | 热改 20f `capture` (ms) | 3 分片 `merge_trees` (ms) | **`diff_batch` 20f (ms)** | 串行 `file_diff` ×20 (ms) | **加速比** | 快照 `grep` (ms / RPCs) | 会话 DB (MiB) |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -137,7 +137,7 @@
 
 > **窗口对齐限制**：上述网关账本时间窗覆盖到 `12-19`（输入量 `386.96M`），而 `runs.jsonl` 冻结快照止于 `12-18`（`auto/gpt-6.3-astra` `83` 次运行输入 `366.85M`）。由于目前未做逐请求键对齐，以下数据作为**上游渠道敏感性观察**，用于量化渠道差异，而不宣称完整因果分解了上表的 `86.63%`。
 
-![同分支折叠前后配对曲线与上游渠道归因](assets/empirical-study-v2.8/chart-2-folds-and-channels.svg)
+![同分支折叠前后配对曲线与上游渠道归因](../assets/empirical-study-v2.8/chart-2-folds-and-channels.svg)
 
 | 上游渠道（脱敏） | 请求 (`ok`) | `502` 率 | 总输入 | 全部命中 | 同渠道续步命中 *(≥10K 非折叠)* | 中位命中 | 续步零缓存跌落 | 中位 TTFT |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -211,7 +211,7 @@
 
 - **实验条件**：从干净无 `.git` 的 `4311fdb^` 快照解包起跑（真值参考 `22` 文件、`+1,492/-99`）。沙箱采用 `bwrap --unshare-net --tmpfs <sandbox-home>` 断网隔离并配合 `SandboxedTools` 限制路径（起跑前自检 **`12/12 PASS`**；运行期间实际拦截 Arm A `1` 次、Arm B `2` 次对 `<original-repo-path>` 的越界 `cd` 探测，未发生泄题）。模型为 `deepseek-flash`（网关 `1214`），`effort=high`，`fold_tokens = 475,000`（未设 `max_tokens` 时按源码 `steward/llm.py:1553-1566` 默认预留 `24K` 输出，硬上限 `451.0K`、迟滞折叠带 `259.8K / 360.8K`；**两臂峰值均未触达软折叠线**）。两臂共享 `--max-steps 120`、不启用 `--review`，**顺序复用同一隔离 `CARGO_TARGET_DIR`** 以避免双 Rust 编译引发内存溢出。
 
-![Serial vs --split 单对受控 A/B 对比](assets/empirical-study-v2.8/chart-4-ab-split.svg)
+![Serial vs --split 单对受控 A/B 对比](../assets/empirical-study-v2.8/chart-4-ab-split.svg)
 
 | 指标 | **Arm A（纯串行，`--max-worldlines 0`）** | **Arm B（分裂，`--split --max-worldlines 3` → `K=2`）** | 差值 / 备注 |
 | :--- | :---: | :---: | :---: |

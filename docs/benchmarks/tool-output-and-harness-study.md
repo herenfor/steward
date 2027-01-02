@@ -28,7 +28,7 @@ Using the same local developer corpus analyzed for prompt-replay dynamics in [`e
 
 > **Methodological Boundary**: The table below reports **uncontrolled observational field telemetry** across different models, tasks, and dates. It characterizes **tool-surface composition, inline payload tail distributions, and learned shell-piping habits**, not same-task win rates (see Section 3 for controlled A/B).
 
-![Cross-Harness Tool-Output Structure and Shell Truncation Conditioning](assets/tool-output-study/chart-1-cross-harness-outputs.svg)
+![Cross-Harness Tool-Output Structure and Shell Truncation Conditioning](../assets/tool-output-study/chart-1-cross-harness-outputs.svg)
 
 ### 1.1 Inline Payload Distributions and Heavy-Tail Concentration
 
@@ -69,7 +69,7 @@ A natural architectural question follows: **Without an external LLM summarizerâ€
 
 We audited every event across all **`201` pre-`v2.9.0` production Steward session databases** (`26,654` tool observations and `4,964` `bash` executions spanning `gpt-6.2-sol`, `gpt-6.2-astra`, `gpt-6.3-astra`, and `deepseek-flash`):
 
-![Steward 201-Session Spill Funnel and Issue #5 L2 Wire Comparison](assets/tool-output-study/chart-2-spill-and-l2-wire.svg)
+![Steward 201-Session Spill Funnel and Issue #5 L2 Wire Comparison](../assets/tool-output-study/chart-2-spill-and-l2-wire.svg)
 
 ### 2.1 Spill Frequency and On-Demand Retrieval Funnel
 

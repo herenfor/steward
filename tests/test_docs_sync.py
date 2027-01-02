@@ -146,7 +146,7 @@ def test_version_sources_match():
     assert f'version: "{__version__}"' in LLMS_TXT.read_text(encoding="utf-8")
 
 
-@pytest.mark.parametrize('path', [LLMS_TXT, MANUAL_HTML, ACP_CONTRACT, README_MD, README_ZH_MD, SKILL_MD])
+@pytest.mark.parametrize('path', [LLMS_TXT, MANUAL_HTML, ACP_CONTRACT, SKILL_MD])
 def test_preemption_contract(path):
     text = path.read_text(encoding='utf-8')
     for token in ('steward.reap.v1', '_steward/reap', 'X-Steward-Session', 'STEWARD_CAUSAL_HEADERS=1'):
@@ -162,7 +162,7 @@ def test_mcp_and_auth_contract_tokens(path):
         assert _has_token(text, token), f'{path.name} missing {token}'
 
 
-@pytest.mark.parametrize('path', [LLMS_TXT, MANUAL_HTML, ACP_CONTRACT, MCP_AUTH_CONTRACT, README_MD, README_ZH_MD, SKILL_MD])
+@pytest.mark.parametrize('path', [LLMS_TXT, MANUAL_HTML, ACP_CONTRACT, MCP_AUTH_CONTRACT, SKILL_MD])
 def test_skill_and_desk_contract_tokens(path):
     text = path.read_text(encoding='utf-8')
     for token in ('skill', '--skill', '--no-skills', '--discover-external', 'steward.skills.v1',

@@ -32,7 +32,7 @@ To examine how these dynamics behave in daily engineering work, we aggregated lo
 
 > **Methodology Note:** The table below is **uncontrolled observational field telemetry**. Task mixes, model families, run dates, and session lengths differ across harnesses; it **cannot** support controlled A/B head-to-head claims (see Section 6 for controlled comparisons). Its purpose is to characterize real-world context growth and tool-call density.
 
-![Median prompt size and cache hit rate by compaction-free segment length](assets/empirical-study-v2.8/chart-1-harness-stratified.svg)
+![Median prompt size and cache hit rate by compaction-free segment length](../assets/empirical-study-v2.8/chart-1-harness-stratified.svg)
 
 | Segment Length | Harness | Segments | Total Calls / Mean | Median Prompt | p95 Prompt | Cache Read Hit | Cache Write | `(Uncached + Write) / Call` |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -63,7 +63,7 @@ Three practical patterns emerge from these field logs:
 
 Many coding agent frameworks keep expanding top-level `tools=[...]` with orchestration verbs (sub-agent dispatch, polling, status checks, or dozens of dynamic MCP schemas). Steward separates the system into three layers instead:
 
-![Steward three-layer microkernel architecture](assets/empirical-study-v2.8/chart-0-architecture.svg)
+![Steward three-layer microkernel architecture](../assets/empirical-study-v2.8/chart-0-architecture.svg)
 
 ### 1. Fixed Core Tool ABI and Byte-0 Prefix Invariance
 - **Fixed core `TOOL_NAMES`:** `read`, `edit`, `write`, `glob`, `grep`, `bash`. The runtime supports single-turn concurrent batching of read-only tools (`steps >= 5` subset: median `3.14` tools/step, mean `3.50`, p90 `5.71`), symbol outlines via `read(outline=True)`, duplicate-read deduplication (`[Unchanged in context]`), cross-file atomic patches, and zero-PyPI-dependency multimodal `read`.
@@ -99,7 +99,7 @@ The figures below come from archived measurements in the public repository `READ
 ### 2. Rust Kernel Bridge Scaling Curve (Offline Benchmark)
 Measured directly against the production static bridge on synthetic multi-package repositories (`50` files/package, `1.6–2.0 KB`/file; `session DB` divided by `1024^2`, in **`MiB`**):
 
-![Rust Bonsai kernel bridge scaling microbenchmarks](assets/empirical-study-v2.8/chart-3-rust-scaling.svg)
+![Rust Bonsai kernel bridge scaling microbenchmarks](../assets/empirical-study-v2.8/chart-3-rust-scaling.svg)
 
 | Repo Size | Cold `capture` (ms) | Warm No-Op `capture` (ms) | Warm 20-File `capture` (ms) | 3-Slice `merge_trees` (ms) | **`diff_batch` 20f (ms)** | Sequential `file_diff` ×20 (ms) | **Speedup** | Snapshot `grep` (ms / RPCs) | Session DB (MiB) |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -137,7 +137,7 @@ To separate client-side prefix stability from upstream caching infrastructure, w
 
 > **Window-Alignment Limitation:** This gateway ledger extends through `12-19` (`386.96M` input), whereas the frozen `runs.jsonl` snapshot stops on `12-18` (`83` `auto/gpt-6.3-astra` runs, `366.85M` input). Because individual requests have not been joined 1:1 across both logs, the table below is reported as a **separate-window upstream sensitivity observation** rather than an exact causal decomposition of the `86.63%` figure above.
 
-![Paired same-branch fold curves and upstream channel cache attribution](assets/empirical-study-v2.8/chart-2-folds-and-channels.svg)
+![Paired same-branch fold curves and upstream channel cache attribution](../assets/empirical-study-v2.8/chart-2-folds-and-channels.svg)
 
 | Upstream Channel (anonymized) | Requests (`ok`) | `502` Rate | Total Input | Overall Hit | Same-Channel Cont. Hit *(≥10K non-fold)* | Median Hit | Zero-Cache Drops | Median TTFT |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -211,7 +211,7 @@ Reported externally by a community contributor (not re-run during this local aud
 
 - **Setup:** Clean `.git`-free snapshot unpacked from `4311fdb^` (reference commit: `22` files, `+1,492/-99`). Isolated via `bwrap --unshare-net --tmpfs <sandbox-home>` plus `SandboxedTools` path checks (`12/12 PASS` pre-run self-test; during execution it caught and blocked `1` Serial and `2` Split `cd <original-repo-path>` probes, zero leaks). Model: `deepseek-flash` (`1214` via gateway), `effort=high`, `fold_tokens = 475,000` (with `max_tokens` unset, `steward/llm.py:1553-1566` reserves `24K` output → `451.0K` hard cap, `259.8K / 360.8K` hysteresis band; **neither arm reached soft fold**). Shared `--max-steps 120`, no `--review`, executed sequentially reusing one isolated `CARGO_TARGET_DIR` to avoid double-Rust-compile OOM.
 
-![Single-pair controlled A/B comparison of Serial vs --split](assets/empirical-study-v2.8/chart-4-ab-split.svg)
+![Single-pair controlled A/B comparison of Serial vs --split](../assets/empirical-study-v2.8/chart-4-ab-split.svg)
 
 | Metric | **Arm A (Serial, `--max-worldlines 0`)** | **Arm B (Split, `--split --max-worldlines 3` → `K=2`)** | Delta / Notes |
 | :--- | :---: | :---: | :---: |
